@@ -2,7 +2,7 @@
 
 **English** · [Tiếng Việt](../vi/contracts/storage-and-secrets-contract.md)
 
-Status: Approved for M1 (backup archive format and E2EE sync details remain Draft until M4).
+Status: Approved for M1 (snippet and port-forward tables remain Draft until M2; backup archive format and E2EE sync details remain Draft until M4).
 
 ## 1. Scope
 
@@ -25,11 +25,11 @@ This contract covers local persistence (SQLite), OS credential storage, configur
 
 - Every opened connection runs `PRAGMA journal_mode = WAL;`, `PRAGMA foreign_keys = ON;`, and `PRAGMA busy_timeout = 5000;`.
 - Schema upgrades run forward inside a transaction keyed by `PRAGMA user_version`.
-- On startup, storage runs `PRAGMA quick_check;`. If SQLite fails to open the file or reports corruption, storage renames the damaged file and any `-wal` or `-shm` sidecar files to `torii.db.corrupt.<utc_timestamp>`, creates a fresh database, and returns a recovery notice for the UI.
+- On startup, storage runs `PRAGMA quick_check;`. If SQLite fails to open the file or reports corruption, storage moves each damaged artifact to a distinct quarantine path (`torii.db.corrupt.<utc_timestamp>` for the main database, `torii.db.corrupt.<utc_timestamp>-wal` for the WAL sidecar, and `torii.db.corrupt.<utc_timestamp>-shm` for the SHM sidecar), creates a fresh database, and returns a recovery notice for the UI.
 
 ### Schema version 1 tables
 
-All primary keys are canonical lowercase UUID strings stored as `TEXT`. All timestamps are UTC Unix epoch milliseconds stored as `INTEGER`.
+Schema version 1 covers M1 entities (`folders`, `identities`, `servers`, `host_keys`, and `app_settings`); tables for `snippets` and `port_forwards` are deferred to the M2 migration (schema version 2). All primary keys are canonical lowercase UUID strings stored as `TEXT`, and all timestamps are UTC Unix epoch milliseconds stored as `INTEGER`.
 
 ```sql
 CREATE TABLE folders (
@@ -77,9 +77,10 @@ CREATE TABLE host_keys (
     algorithm TEXT NOT NULL,
     public_key_blob BLOB NOT NULL,
     fingerprint_sha256 TEXT NOT NULL,
+    trust_state TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_state IN ('trusted', 'revoked')),
     first_seen_ms INTEGER NOT NULL,
     last_seen_ms INTEGER NOT NULL,
-    UNIQUE(host, port, algorithm)
+    UNIQUE(host, port, algorithm, fingerprint_sha256)
 );
 
 CREATE TABLE app_settings (
@@ -90,9 +91,12 @@ CREATE TABLE app_settings (
 
 CREATE INDEX idx_servers_folder_id ON servers(folder_id);
 CREATE INDEX idx_host_keys_host_port ON host_keys(host, port);
+CREATE UNIQUE INDEX idx_host_keys_single_trusted
+    ON host_keys(host, port, algorithm)
+    WHERE trust_state = 'trusted';
 ```
 
-One-way `~/.ssh/known_hosts` import parses standard `hostname`, `[hostname]:port`, and comma-separated host entries, ignores comments and `@revoked` lines, computes SHA-256 fingerprints, and inserts non-duplicate keys into `host_keys`. Torii never modifies `~/.ssh/known_hosts`.
+One-way `~/.ssh/known_hosts` import parses standard `hostname`, `[hostname]:port`, and comma-separated host entries, computes SHA-256 fingerprints, and preserves OpenSSH `@revoked` markers by inserting or updating matching rows with `trust_state = 'revoked'` so revoked keys are rejected instead of falling back to an unknown-key prompt. Comments are skipped, unsupported markers such as `@cert-authority` are counted in the import summary, and Torii never modifies `~/.ssh/known_hosts`.
 
 ## 4. Credential storage and fallback policy for M1
 
@@ -100,7 +104,8 @@ One-way `~/.ssh/known_hosts` import parses standard `hostname`, `[hostname]:port
 - M1 secret kinds are `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret`, and `cloudflare_jwt`.
 - On headless or minimal Linux environments without a running Secret Service daemon (such as GNOME Keyring or KWallet), persistent secret writes fail with `DomainError::KeyringUnavailable`. Storage never silently writes plaintext fallbacks to disk; callers may instead keep credentials in `SessionSecretCache` (memory only, zeroized on drop) for the current process or use the system SSH agent.
 
-## 5. Open design items for M4
+## 5. Open design items for M2 and M4
 
-- Encrypted backup archive format and optional master-password local vault fallback for headless Linux.
-- Conflict-resolution policy, tombstone retention window, and client-side encryption envelope for concurrent multi-device E2EE sync.
+- SQLite schema version 2 tables and indexes for `snippets` and `port_forwards` (M2).
+- Encrypted backup archive format and optional master-password local vault fallback for headless Linux (M4).
+- Conflict-resolution policy, tombstone retention window, and client-side encryption envelope for concurrent multi-device E2EE sync (M4).

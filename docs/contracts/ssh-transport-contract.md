@@ -30,6 +30,7 @@ This contract covers SSH client connections, authentication methods, transports,
 ### Host-key verification and authentication
 
 - Host-key checks run inside `check_server_key` before sending any authentication payload. Lookups match `(host, port, algorithm)` in `HostKeyRepository` and compare SHA-256 fingerprints.
+- Revoked host keys (`trust_state = 'revoked'`, including imported OpenSSH `@revoked` entries) are checked first and rejected unconditionally with `DomainError::HostKeyRevoked`, never offering `TrustAndSave` or `TrustOnce`.
 - Unknown host keys invoke `HostKeyVerifier` and proceed on `TrustAndSave` (persisted to SQLite) or `TrustOnce` (kept in memory for the current run); `Reject` aborts with `DomainError::HostKeyRejected`.
 - Changed host keys block automatic connection with `HostKeyCheckResult::Mismatch`, surfacing both stored and presented SHA-256 fingerprints, and proceed only on explicit `ReplaceStored`.
 - System SSH agent auth connects to `\\.\pipe\openssh-ssh-agent` via Tokio named pipes on Windows and to `SSH_AUTH_SOCK` via Unix domain sockets on Linux and macOS, delegating signing requests without reading private key material.

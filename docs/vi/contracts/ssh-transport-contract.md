@@ -30,6 +30,7 @@ Hợp đồng này quy định kết nối máy khách SSH, phương thức xác
 ### Xác minh host key và phương thức xác thực
 
 - Kiểm tra host key chạy trong `check_server_key` trước khi gửi bất kỳ dữ liệu xác thực nào. Tra cứu đối chiếu theo `(host, port, algorithm)` trong `HostKeyRepository` và so sánh dấu vân tay SHA-256.
+- Khóa máy chủ đã bị thu hồi (`trust_state = 'revoked'`, bao gồm các mục `@revoked` nhập từ OpenSSH) được kiểm tra trước tiên và từ chối vô điều kiện với `DomainError::HostKeyRevoked`, không bao giờ hiện tùy chọn `TrustAndSave` hay `TrustOnce`.
 - Khóa máy chủ chưa từng thấy sẽ gọi `HostKeyVerifier` và chỉ tiếp tục khi nhận `TrustAndSave` (lưu vào SQLite) hoặc `TrustOnce` (giữ trong RAM cho lần chạy hiện tại); `Reject` dừng kết nối với `DomainError::HostKeyRejected`.
 - Khóa máy chủ bị thay đổi sẽ chặn tự động kết nối với `HostKeyCheckResult::Mismatch`, hiển thị cả dấu vân tay SHA-256 đã lưu và dấu vân tay mới nhận, và chỉ tiếp tục khi người dùng xác nhận tường minh `ReplaceStored`.
 - Xác thực qua SSH agent hệ thống kết nối tới `\\.\pipe\openssh-ssh-agent` bằng named pipe của Tokio trên Windows và tới `SSH_AUTH_SOCK` bằng Unix domain socket trên Linux và macOS, ủy quyền ký trực tiếp mà không đọc khóa bí mật.

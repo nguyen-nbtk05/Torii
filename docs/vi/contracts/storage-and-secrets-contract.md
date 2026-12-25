@@ -2,7 +2,7 @@
 
 [English](../../contracts/storage-and-secrets-contract.md) · **Tiếng Việt**
 
-Trạng thái: Đã phê duyệt cho M1 (định dạng gói sao lưu và chi tiết đồng bộ E2EE giữ trạng thái Bản nháp cho tới M4).
+Trạng thái: Đã phê duyệt cho M1 (bảng snippet và chuyển tiếp cổng giữ trạng thái Bản nháp tới M2; định dạng gói sao lưu và chi tiết đồng bộ E2EE giữ trạng thái Bản nháp tới M4).
 
 ## 1. Phạm vi
 
@@ -25,11 +25,11 @@ Hợp đồng này quy định tầng lưu trữ cục bộ (SQLite), trình qu�
 
 - Mỗi kết nối khi mở đều bật `PRAGMA journal_mode = WAL;`, `PRAGMA foreign_keys = ON;` và `PRAGMA busy_timeout = 5000;`.
 - Quá trình nâng cấp lược đồ chạy một chiều trong transaction theo giá trị `PRAGMA user_version`.
-- Khi khởi động, tầng lưu trữ chạy `PRAGMA quick_check;`. Nếu SQLite không mở được tệp hoặc báo lỗi hỏng dữ liệu, tầng lưu trữ đổi tên tệp hỏng cùng các tệp phụ `-wal` và `-shm` sang `torii.db.corrupt.<utc_timestamp>`, khởi tạo cơ sở dữ liệu mới và trả thông báo phục hồi lên giao diện.
+- Khi khởi động, tầng lưu trữ chạy `PRAGMA quick_check;`. Nếu SQLite không mở được tệp hoặc báo lỗi hỏng dữ liệu, tầng lưu trữ chuyển từng tệp sang đường dẫn cách ly riêng biệt (`torii.db.corrupt.<utc_timestamp>` cho tệp cơ sở dữ liệu chính, `torii.db.corrupt.<utc_timestamp>-wal` cho tệp phụ WAL và `torii.db.corrupt.<utc_timestamp>-shm` cho tệp phụ SHM), khởi tạo cơ sở dữ liệu mới và trả thông báo phục hồi lên giao diện.
 
 ### Các bảng của lược đồ phiên bản 1
 
-Toàn bộ khóa chính là chuỗi UUID chữ thường chuẩn lưu dưới kiểu `TEXT`. Toàn bộ mốc thời gian là mili-giây Unix UTC lưu dưới kiểu `INTEGER`.
+Lược đồ phiên bản 1 bao gồm các thực thể M1 (`folders`, `identities`, `servers`, `host_keys` và `app_settings`); hai bảng `snippets` và `port_forwards` được hoãn sang migration M2 (lược đồ phiên bản 2). Toàn bộ khóa chính là chuỗi UUID chữ thường chuẩn lưu dưới kiểu `TEXT`, và toàn bộ mốc thời gian là mili-giây Unix UTC lưu dưới kiểu `INTEGER`.
 
 ```sql
 CREATE TABLE folders (
@@ -77,9 +77,10 @@ CREATE TABLE host_keys (
     algorithm TEXT NOT NULL,
     public_key_blob BLOB NOT NULL,
     fingerprint_sha256 TEXT NOT NULL,
+    trust_state TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_state IN ('trusted', 'revoked')),
     first_seen_ms INTEGER NOT NULL,
     last_seen_ms INTEGER NOT NULL,
-    UNIQUE(host, port, algorithm)
+    UNIQUE(host, port, algorithm, fingerprint_sha256)
 );
 
 CREATE TABLE app_settings (
@@ -90,9 +91,12 @@ CREATE TABLE app_settings (
 
 CREATE INDEX idx_servers_folder_id ON servers(folder_id);
 CREATE INDEX idx_host_keys_host_port ON host_keys(host, port);
+CREATE UNIQUE INDEX idx_host_keys_single_trusted
+    ON host_keys(host, port, algorithm)
+    WHERE trust_state = 'trusted';
 ```
 
-Tính năng nhập một chiều từ `~/.ssh/known_hosts` đọc các mục dạng `hostname`, `[hostname]:port` và danh sách host ngăn cách bằng dấu phẩy, bỏ qua dòng chú thích cùng `@revoked`, tính dấu vân tay SHA-256 và chèn các khóa chưa trùng vào `host_keys`. Torii không bao giờ ghi sửa tệp `~/.ssh/known_hosts`.
+Tính năng nhập một chiều từ `~/.ssh/known_hosts` đọc các mục dạng `hostname`, `[hostname]:port` và danh sách host ngăn cách bằng dấu phẩy, tính dấu vân tay SHA-256 và giữ nguyên các dấu `@revoked` của OpenSSH bằng cách chèn hoặc cập nhật bản ghi tương ứng sang `trust_state = 'revoked'` để khóa đã thu hồi luôn bị từ chối thay vì rơi về hộp thoại khóa mới. Các dòng chú thích được bỏ qua, các dấu chưa hỗ trợ như `@cert-authority` được thống kê trong báo cáo nhập, và Torii không bao giờ ghi sửa tệp `~/.ssh/known_hosts`.
 
 ## 4. Lưu trữ bí mật và chính sách dự phòng cho M1
 
@@ -100,7 +104,8 @@ Tính năng nhập một chiều từ `~/.ssh/known_hosts` đọc các mục d�
 - Các loại bí mật trong M1 gồm `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret` và `cloudflare_jwt`.
 - Trên môi trường Linux tối giản chưa chạy Secret Service daemon (như GNOME Keyring hoặc KWallet), thao tác lưu bí mật lâu dài trả về lỗi `DomainError::KeyringUnavailable`. Tầng lưu trữ không bao giờ âm thầm ghi bản rõ xuống đĩa; người dùng có thể giữ bí mật tạm trong `SessionSecretCache` (chỉ nằm trong RAM và tự xóa trắng khi đóng) cho phiên hiện tại hoặc xác thực qua SSH agent hệ thống.
 
-## 5. Các mục thiết kế mở cho M4
+## 5. Các mục thiết kế mở cho M2 và M4
 
-- Định dạng mã hóa gói sao lưu và tùy chọn kho bí mật cục bộ dùng mật khẩu chính cho môi trường Linux tối giản.
-- Chính sách giải quyết xung đột, thời hạn giữ tombstone và cấu trúc gói mã hóa phía máy khách cho đồng bộ E2EE đa thiết bị.
+- Lược đồ bảng và chỉ mục SQLite phiên bản 2 cho `snippets` và `port_forwards` (M2).
+- Định dạng mã hóa gói sao lưu và tùy chọn kho bí mật cục bộ dùng mật khẩu chính cho môi trường Linux tối giản (M4).
+- Chính sách giải quyết xung đột, thời hạn giữ tombstone và cấu trúc gói mã hóa phía máy khách cho đồng bộ E2EE đa thiết bị (M4).

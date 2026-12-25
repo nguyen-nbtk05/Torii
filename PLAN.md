@@ -1,29 +1,31 @@
-# Kế hoạch thực thi cột mốc M1
+# Milestone M1 execution plan
 
-Tệp này theo dõi thứ tự triển khai, bộ thư viện và tiến độ kiểm thử cho riêng cột mốc hiện tại (đóng M0 và hoàn thành M1). Các đặc tả kỹ thuật cố định nằm tại [kiến trúc hệ thống](docs/vi/architecture.md), [lộ trình phát triển](docs/vi/roadmap.md) và ba hợp đồng đã phê duyệt cho M1: [lưu trữ và bí mật](docs/vi/contracts/storage-and-secrets-contract.md), [truyền tải SSH](docs/vi/contracts/ssh-transport-contract.md), [terminal và trình sửa mã](docs/vi/contracts/terminal-and-editor-contract.md). Khi M1 hoàn tất trên cả Windows và Linux CI, tệp này sẽ được thay bằng kế hoạch của M2.
+**English** · [Tiếng Việt](PLAN.vi.md)
 
-## Quyết định đã chốt cho M1
+This file tracks the implementation sequence, crate choices, and verification status for the active milestone (closing M0 and completing M1). Authoritative specifications live in [system architecture](docs/architecture.md), [development roadmap](docs/roadmap.md), and the three approved M1 contracts: [storage and secrets](docs/contracts/storage-and-secrets-contract.md), [SSH transport](docs/contracts/ssh-transport-contract.md), and [terminal and editor](docs/contracts/terminal-and-editor-contract.md). Once M1 passes on Windows and Linux CI, this file will be replaced with the M2 plan.
 
-- Bộ thư viện cốt lõi: `gpui-kit` (GPUI + `gpui-component`), `russh` + `tokio-tungstenite`, `alacritty_terminal`, `rusqlite` (`bundled`) và `keyring`.
-- Dự phòng thiếu trình quản lý khóa hệ thống (OS Keyring) trên Linux tối giản: trả về `DomainError::KeyringUnavailable` khi lưu lâu dài, không ghi bản rõ xuống đĩa; hỗ trợ giữ bí mật tạm trong RAM cho phiên hiện tại hoặc xác thực bằng SSH agent.
-- Quản lý khóa máy chủ (host key): lưu trong bảng `host_keys` của SQLite (hỏi tường minh khi gặp khóa mới, chặn cảnh báo MITM khi khóa đổi), kèm chức năng nhập một chiều từ `~/.ssh/known_hosts`.
-- Cloudflare Access WebSocket TLS: hỗ trợ đủ cả Service Token và Interactive Browser SSO (mở trình duyệt hệ thống kèm cổng lắng nghe loopback cục bộ) trong M1.
-- Giao diện desktop M1: thanh điều hướng trái (`Home`/Quick Connect, `Servers`/Folders, `Identities`, `Settings`) cùng vùng làm việc đa tab SSH, hỗ trợ đa ngôn ngữ `en` và `vi` ngay từ đầu qua `assets/locales/` và gõ tiếng Việt IME. Chia khung split pane để sang đầu M2.
-- Kiểm thử SSH 2 lớp: lớp mặc định dùng loopback mock `russh::server` và cầu nối WebSocket chạy trong `cargo test --workspace` trên cả Windows/Linux CI; lớp tùy chọn dùng `tests/docker/sshd/` để kiểm chứng tương thích OpenSSH thật.
+## Locked decisions for M1
 
-## Danh sách mốc triển khai
+- Core crate stack: `gpui-kit` (GPUI + `gpui-component`), `russh` + `tokio-tungstenite`, `alacritty_terminal`, `rusqlite` (`bundled`), and `keyring`.
+- Missing OS keyring fallback on minimal Linux: return `DomainError::KeyringUnavailable` on persistent writes, never write plaintext secrets to disk, and allow ephemeral in-memory session credentials or system SSH agent auth.
+- Host-key management: store keys in the SQLite `host_keys` table with `trusted` and `revoked` states (prompt on unknown, block with MITM warning on mismatch, unconditionally reject revoked keys), plus one-way import from `~/.ssh/known_hosts` preserving `@revoked` entries.
+- Cloudflare Access WebSocket TLS: ship both Service Token headers and Interactive Browser SSO (OS browser launch with an ephemeral loopback listener) in M1.
+- Desktop UI scope for M1: left navigation sidebar (`Home`/Quick Connect, `Servers`/Folders, `Identities`, `Settings`) and a multi-tab SSH workspace with `en` and `vi` localization from `assets/locales/` plus Vietnamese IME support. Split panes are deferred to early M2.
+- Two-layer SSH tests: default tests run against in-process loopback `russh::server` and WebSocket-to-SSH mocks inside `cargo test --workspace` on both Windows and Linux CI; opt-in tests use `tests/docker/sshd/` to verify real OpenSSH interoperability.
 
-- [x] 1. Đóng M0 và lập kế hoạch M1: phê duyệt phần M1 của 3 cặp hợp đồng song ngữ, chuyển M0 sang Hoàn thành và M1 sang Đang thực hiện trên lộ trình, tạo tệp `PLAN.md`.
-- [ ] 2. Lõi `crates/domain`: xây dựng mô hình miền (`ServerProfile`, `Folder`, `Identity`, `HostKeyRecord`, `AppSettings`, `TerminalSettings`), kiểu `SecretString` tự xóa trắng và ẩn khỏi nhật ký, hệ thống `DomainError` và các trait liên crate (`SecretStore`, các repository, `HostKeyVerifier`, handle phiên SSH).
-- [ ] 3. Tầng `crates/storage`: triển khai SQLite `rusqlite` (`bundled`) chạy trên luồng nền riêng, migration `PRAGMA user_version = 1`, phát hiện và cách ly tệp hỏng sang `torii.db.corrupt.<utc_timestamp>`, `OsKeyringSecretStore` + `SessionSecretCache`, CRUD repository và bộ nhập một chiều `~/.ssh/known_hosts`.
-- [ ] 4. Tầng `crates/ssh` (TCP, ProxyJump, Agent, Pool và kiểm thử): triển khai kết nối TCP trực tiếp, `ProxyJump` qua `direct-tcpip` có chặn vòng lặp, xác thực mật khẩu/khóa OpenSSH/SSH agent (named pipe Windows và `SSH_AUTH_SOCK` Unix), xác minh host key trước khi gửi bí mật, `SessionPool` + keepalive, kiểm thử loopback `russh::server` và Docker lab `tests/docker/sshd/`.
-- [ ] 5. Tầng `crates/ssh` (Cloudflare Access WebSocket TLS): xây dựng `WebSocketStreamAdapter` trên `tokio-tungstenite`, xác thực Service Token, luồng Interactive Browser SSO với cổng loopback `127.0.0.1:0` và kiểm thử loopback WebSocket-to-SSH.
-- [ ] 6. Lõi `crates/terminal`: tích hợp `alacritty_terminal` tách khỏi UI, xuất khung hình `TerminalFrameSnapshot` hỗ trợ màu 24-bit, kiểm soát áp lực ngược kênh có giới hạn, tìm kiếm scrollback, bảo vệ dán nhiều dòng, chính sách OSC 52 và các bộ theme TOML trong `assets/themes/`.
-- [ ] 7. Ứng dụng `apps/desktop` và CI: bổ sung gói thư viện hệ thống Linux cho `gpui-kit` trong `.github/workflows/test.yml`, nạp bản dịch `assets/locales/{en,vi}.toml`, cầu nối runtime Tokio, các màn hình `home`, `servers`, `identities`, `workspace`, `terminal` (kèm IME tiếng Việt), `settings`, hộp thoại xác minh host key/bảo vệ dán và nghiệm thu trên Windows cùng Linux.
+## Implementation checklist
 
-## Cổng kiểm tra cho từng mốc
+- [x] 1. Close M0 and publish M1 plan: approve M1 slices of the three bilingual contracts, mark M0 completed and M1 in progress on the roadmap, and add `PLAN.md` and `PLAN.vi.md`.
+- [ ] 2. Build `crates/domain`: domain models (`ServerProfile`, `Folder`, `Identity`, `HostKeyRecord`, `AppSettings`, `TerminalSettings`), zeroizing redacted `SecretString`, `DomainError` hierarchy, and cross-crate traits (`SecretStore`, repositories, `HostKeyVerifier`, SSH session handles).
+- [ ] 3. Build `crates/storage`: `rusqlite` (`bundled`) on a dedicated background worker thread, `PRAGMA user_version = 1` migration, corruption quarantine into distinct `torii.db.corrupt.<utc_timestamp>` (`-wal`, `-shm`) files, `OsKeyringSecretStore` + `SessionSecretCache`, CRUD repositories, and one-way `~/.ssh/known_hosts` importer preserving `@revoked`.
+- [ ] 4. Build `crates/ssh` (TCP, ProxyJump, Agent, Pool, and tests): direct TCP, recursive `ProxyJump` over `direct-tcpip` with cycle detection, password/OpenSSH key/SSH agent auth (Windows named pipe and Unix `SSH_AUTH_SOCK`), pre-auth host-key verification with revocation enforcement, `SessionPool` + keepalive, loopback `russh::server` tests, and `tests/docker/sshd/` lab.
+- [ ] 5. Build `crates/ssh` (Cloudflare Access WebSocket TLS): `WebSocketStreamAdapter` over `tokio-tungstenite`, Service Token auth, Interactive Browser SSO with loopback callback (`127.0.0.1:0`), and loopback WebSocket-to-SSH tests.
+- [ ] 6. Build `crates/terminal`: headless `alacritty_terminal` engine, immutable 24-bit RGB `TerminalFrameSnapshot`, bounded backpressure channel, scrollback search, multi-line paste protection, OSC 52 policy, and bundled TOML themes in `assets/themes/`.
+- [ ] 7. Build `apps/desktop` and CI updates: install Linux native dependencies for `gpui-kit` in `.github/workflows/test.yml`, load `assets/locales/{en,vi}.toml`, wire the Tokio async bridge, build `home`, `servers`, `identities`, `workspace`, `terminal` (with Vietnamese IME), `settings`, host-key/paste dialogs, and verify on Windows and Linux.
 
-Chạy đủ bốn lệnh sau từ thư mục gốc trước mỗi lần commit:
+## Verification gate per checkpoint
+
+Run all four checks from the repository root before each commit:
 
 ```bash
 cargo fmt --all -- --check
@@ -32,7 +34,7 @@ cargo xtask quality
 cargo test --workspace --all-targets
 ```
 
-Khi cần kiểm thử bổ sung với OpenSSH thật trong Docker lab (từ mốc 4 trở đi):
+Run the optional real OpenSSH Docker lab when verifying OpenSSH interoperability (from step 4 onward):
 
 ```bash
 docker compose -f tests/docker/sshd/docker-compose.yml up -d --build
