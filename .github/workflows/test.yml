@@ -1,0 +1,120 @@
+name: Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Test jobs to run
+        type: choice
+        options:
+          - all
+          - quality
+          - linux
+          - windows
+        default: all
+
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref_name) || format('manual-{0}', github.run_id)) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  code-quality:
+    name: Code Quality
+    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.suite == 'all' || inputs.suite == 'quality' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check naming and documentation
+        run: cargo xtask quality
+
+  linux-tests:
+    name: Linux Tests
+    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.suite == 'all' || inputs.suite == 'linux' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets
+
+  windows-tests:
+    name: Windows Tests
+    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.suite == 'all' || inputs.suite == 'windows' }}
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets
+
+  pr-checks:
+    name: ${{ github.event_name == 'pull_request' && 'PR checks' || (github.event_name == 'push' && 'Main checks' || 'Manual run checks') }}
+    if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+    needs:
+      - code-quality
+      - linux-tests
+      - windows-tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Require all three jobs to pass
+        env:
+          CODE_QUALITY_RESULT: ${{ needs['code-quality'].result }}
+          LINUX_TESTS_RESULT: ${{ needs['linux-tests'].result }}
+          WINDOWS_TESTS_RESULT: ${{ needs['windows-tests'].result }}
+        run: cargo xtask ci verify-pr-checks

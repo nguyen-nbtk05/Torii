@@ -1,0 +1,90 @@
+frozen_paths = [
+  { path = "temp/**", reason = "Local scratch reference material; never shipped as product source." },
+  { path = "tests/fixtures/**", reason = "Frozen test corpora and recorded protocol fixtures are immutable evidence." },
+  { path = "docs/archive/**", reason = "Archived documentation is retained as historical record." },
+]
+
+[naming]
+identifier_exceptions = [
+  { path = "xtask/src/naming.rs", identifier = "session_v2", reason = "Unit-test fixture exercising temporary revision marker detection." },
+  { path = "xtask/src/naming.rs", identifier = "ClientRev3", reason = "Unit-test fixture exercising CamelCase revision marker detection." },
+  { path = "xtask/src/naming.rs", identifier = "crawler2", reason = "Unit-test fixture exercising trailing counter detection." },
+  { path = "xtask/src/naming.rs", identifier = "stage4_runner", reason = "Unit-test fixture exercising stage marker detection." },
+  { path = "xtask/src/naming.rs", identifier = "bad_helper_v2", reason = "Unit-test fixture inside Rust lexer naming test." },
+]
+
+markdown_exceptions = [
+  { path = "AGENTS.md", text = "V1", reason = "Exact version-marker example in the normative naming rule." },
+  { path = "AGENTS.md", text = "V01", reason = "Exact temporary work-code example in the permanent-documentation rule." },
+  { path = "AGENTS.md", text = "V02", reason = "Exact temporary work-code example in the permanent-documentation rule." },
+  { path = "AGENTS.md", text = "R2", reason = "Exact revision-marker example in the normative naming rule." },
+  { path = "AGENTS.md", text = "Rev3", reason = "Exact revision-marker example in the normative naming rule." },
+  { path = "AGENTS.md", text = "CP1", reason = "Exact work-code example in the normative naming rule." },
+  { path = "AGENTS.md", text = "CP2", reason = "Exact work-code example in the permanent-documentation rule." },
+  { path = "AGENTS.md", text = "D01", reason = "Exact work-code example in the normative naming rule." },
+  { path = "AGENTS.md", text = "Q03", reason = "Exact work-code example in the normative naming rule." },
+  { path = "AGENTS.md", text = "Stage4", reason = "Exact work-code example in the normative naming rule." },
+  { path = "AGENTS.md", text = "client2", reason = "Exact trailing-counter example in the normative naming rule." },
+  { path = "AGENTS.md", text = "session3", reason = "Exact trailing-counter example in the normative naming rule." },
+  { path = "skills/documentation-editorial/references/style-and-bilingual.md", text = "V1", reason = "Illustration of forbidden revision suffix in documentation style guide." },
+  { path = "skills/documentation-editorial/references/style-and-bilingual.md", text = "CP1", reason = "Illustration of forbidden temporary work code in documentation style guide." },
+]
+
+[docs]
+maintained_globs = [
+  "AGENTS.md",
+  "README.md",
+  "README.vi.md",
+  "docs/**/*.md",
+  "skills/**/*.md",
+]
+
+bilingual_pairs = [
+  { en = "README.md", vi = "README.vi.md" },
+  { en = "docs/architecture.md", vi = "docs/vi/architecture.md" },
+  { en = "docs/roadmap.md", vi = "docs/vi/roadmap.md" },
+  { en = "docs/contracts/storage-and-secrets-contract.md", vi = "docs/vi/contracts/storage-and-secrets-contract.md" },
+  { en = "docs/contracts/ssh-transport-contract.md", vi = "docs/vi/contracts/ssh-transport-contract.md" },
+  { en = "docs/contracts/monitor-contract.md", vi = "docs/vi/contracts/monitor-contract.md" },
+  { en = "docs/contracts/terminal-and-editor-contract.md", vi = "docs/vi/contracts/terminal-and-editor-contract.md" },
+  { en = "docs/contracts/remote-desktop-contract.md", vi = "docs/vi/contracts/remote-desktop-contract.md" },
+]
+
+forbidden_patterns = [
+  { id = "internal_pr_reference", kind = "pr_reference", message = "do not embed PR numbers in maintained documentation" },
+  { id = "mistranslated_terminal_state", kind = "substring_ci", needle = "thiết bị đầu cuối trạng thái", message = "translate terminal lifecycle state as 'trạng thái kết thúc', not 'thiết bị đầu cuối'" },
+  { id = "mistranslated_registry", kind = "substring_ci", needle = "danh mục bộ xử lý", message = "translate registry contextually ('bộ đăng ký' or 'kho lưu trữ')" },
+  { id = "mistranslated_keychain_calque", kind = "substring_ci", needle = "móc khóa hệ thống", message = "use 'trình quản lý khóa hệ thống (OS Keyring)' instead of literal calque 'móc khóa hệ thống'" },
+  { id = "mistranslated_shell_wrapper", kind = "substring_ci", needle = "vỏ dòng lệnh", message = "use 'shell' or 'trình bao dòng lệnh (shell)' instead of literal calque 'vỏ dòng lệnh'" },
+  { id = "duplicated_vietnamese_words", kind = "substring_ci", needle = "môi trường môi trường", message = "remove accidental duplicated Vietnamese phrase" },
+  { id = "duplicated_vietnamese_reuse", kind = "substring_ci", needle = "tái sử dụng tái sử dụng", message = "remove accidental duplicated Vietnamese phrase" },
+]
+
+pattern_exceptions = [
+  { path = "skills/documentation-editorial/references/style-and-bilingual.md", pattern_id = "internal_pr_reference", reason = "Explicit Before/After example showing a rejected PR number reference." },
+  { path = "skills/documentation-editorial/references/style-and-bilingual.md", pattern_id = "mistranslated_registry", reason = "Explicit glossary example of a forbidden mechanical translation." },
+  { path = "skills/documentation-editorial/references/style-and-bilingual.md", pattern_id = "mistranslated_keychain_calque", reason = "Explicit glossary example of a forbidden mechanical translation." },
+  { path = "skills/documentation-editorial/references/style-and-bilingual.md", pattern_id = "mistranslated_shell_wrapper", reason = "Explicit glossary example of a forbidden mechanical translation." },
+]
+
+scope_exceptions = []
+
+[docs.readme_overview_scope]
+path_globs = ["README.md", "README.vi.md"]
+usage_boundary_headings = [
+  "getting started",
+  "installation",
+  "quick start",
+  "usage",
+  "building from source",
+  "bắt đầu sử dụng",
+  "cài đặt",
+  "hướng dẫn sử dụng",
+  "biên dịch từ mã nguồn",
+]
+disallowed_overview_fence_langs = ["json", "jsonc", "yaml", "yml", "toml", "rust", "rs", "sql"]
+max_overview_inline_code_tokens = 6
+max_overview_internal_identifiers = 4
+min_overview_field_list_run = 4
+max_body_schema_block_lines = 25
+min_body_field_list_run = 8
