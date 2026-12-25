@@ -2,7 +2,7 @@
 
 [English](../../contracts/storage-and-secrets-contract.md) · **Tiếng Việt**
 
-Trạng thái: Bản nháp (lược đồ SQLite chi tiết và quy tắc migration sẽ chốt trước khi triển khai M1; định dạng đồng bộ chốt trước M4).
+Trạng thái: Đã phê duyệt cho M1 (định dạng gói sao lưu và chi tiết đồng bộ E2EE giữ trạng thái Bản nháp cho tới M4).
 
 ## 1. Phạm vi
 
@@ -12,12 +12,95 @@ Hợp đồng này quy định tầng lưu trữ cục bộ (SQLite), trình qu�
 
 - Dữ liệu cấu trúc (máy chủ, thư mục, danh tính không kèm bí mật, snippet, quy tắc chuyển tiếp cổng, host key và cài đặt ứng dụng/terminal) nằm trong một cơ sở dữ liệu SQLite có đánh phiên bản và nâng cấp xác định qua `PRAGMA user_version`.
 - Mật khẩu, khóa bí mật (private key), passphrase và token bí mật chỉ lưu trong trình quản lý khóa hệ thống (Windows Credential Manager, Linux Secret Service, macOS Keychain); Torii không bao giờ ghi chúng ở dạng bản rõ vào SQLite, nhật ký hay dữ liệu chẩn đoán lỗi.
+- Giá trị bí mật trong bộ nhớ được bọc trong kiểu `SecretString` tự xóa trắng vùng nhớ khi giải phóng, in `[REDACTED]` ở `Debug` và `Display`, và không triển khai `serde::Serialize`.
 - Khi phát hiện tệp cơ sở dữ liệu bị hỏng, tầng lưu trữ phải chuyển bản hỏng sang một bên để phục hồi và không bao giờ âm thầm xóa dữ liệu người dùng.
 - Khi bật đồng bộ, bản ghi đã xóa vẫn giữ tombstone có thời hạn để các thiết bị ngoại tuyến hợp nhất mà không làm hồi sinh mục đã xóa.
 - Đồng bộ mã hóa đầu cuối (E2EE) mã hóa dữ liệu và bí mật ngay phía máy khách trước khi tải lên hạ tầng người dùng tự chọn (WebDAV, kho tương thích S3 hoặc Git), tránh phụ thuộc vào một nhà cung cấp đám mây duy nhất.
 
-## 3. Các mục thiết kế mở
+## 3. Lược đồ SQLite và vòng đời dữ liệu cho M1
 
-- Lược đồ bảng SQLite chi tiết, kiểu khóa chính (`UUID`) và chiến lược đánh chỉ mục.
-- Hành vi dự phòng cho trình quản lý khóa trên môi trường Linux tối giản không chạy sẵn Secret Service daemon.
-- Định dạng mã hóa gói sao lưu và chính sách giải quyết xung đột khi nhiều thiết bị sửa đồng thời.
+### Cấu hình cơ sở dữ liệu và phục hồi lỗi
+
+`crates/storage` nhúng sẵn SQLite qua `rusqlite` với cờ `bundled` để bản dựng Windows và Linux không phụ thuộc vào thư viện SQLite của hệ điều hành. Mọi truy vấn SQLite chạy trên một luồng nền riêng phía sau handle bất đồng bộ để luồng giao diện GPUI không bao giờ thực hiện I/O ổ đĩa đồng bộ.
+
+- Mỗi kết nối khi mở đều bật `PRAGMA journal_mode = WAL;`, `PRAGMA foreign_keys = ON;` và `PRAGMA busy_timeout = 5000;`.
+- Quá trình nâng cấp lược đồ chạy một chiều trong transaction theo giá trị `PRAGMA user_version`.
+- Khi khởi động, tầng lưu trữ chạy `PRAGMA quick_check;`. Nếu SQLite không mở được tệp hoặc báo lỗi hỏng dữ liệu, tầng lưu trữ đổi tên tệp hỏng cùng các tệp phụ `-wal` và `-shm` sang `torii.db.corrupt.<utc_timestamp>`, khởi tạo cơ sở dữ liệu mới và trả thông báo phục hồi lên giao diện.
+
+### Các bảng của lược đồ phiên bản 1
+
+Toàn bộ khóa chính là chuỗi UUID chữ thường chuẩn lưu dưới kiểu `TEXT`. Toàn bộ mốc thời gian là mili-giây Unix UTC lưu dưới kiểu `INTEGER`.
+
+```sql
+CREATE TABLE folders (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    parent_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE identities (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    username TEXT NOT NULL,
+    auth_method TEXT NOT NULL,
+    secret_ref TEXT,
+    passphrase_ref TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE servers (
+    id TEXT PRIMARY KEY,
+    folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    username TEXT,
+    identity_id TEXT REFERENCES identities(id) ON DELETE SET NULL,
+    auth_method TEXT,
+    secret_ref TEXT,
+    passphrase_ref TEXT,
+    transport_kind TEXT NOT NULL,
+    transport_config_json TEXT NOT NULL,
+    keepalive_interval_secs INTEGER NOT NULL DEFAULT 30,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE host_keys (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    algorithm TEXT NOT NULL,
+    public_key_blob BLOB NOT NULL,
+    fingerprint_sha256 TEXT NOT NULL,
+    first_seen_ms INTEGER NOT NULL,
+    last_seen_ms INTEGER NOT NULL,
+    UNIQUE(host, port, algorithm)
+);
+
+CREATE TABLE app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_servers_folder_id ON servers(folder_id);
+CREATE INDEX idx_host_keys_host_port ON host_keys(host, port);
+```
+
+Tính năng nhập một chiều từ `~/.ssh/known_hosts` đọc các mục dạng `hostname`, `[hostname]:port` và danh sách host ngăn cách bằng dấu phẩy, bỏ qua dòng chú thích cùng `@revoked`, tính dấu vân tay SHA-256 và chèn các khóa chưa trùng vào `host_keys`. Torii không bao giờ ghi sửa tệp `~/.ssh/known_hosts`.
+
+## 4. Lưu trữ bí mật và chính sách dự phòng cho M1
+
+- `OsKeyringSecretStore` dùng crate `keyring` (`windows-native` trên Windows, Linux Secret Service qua `zbus` thuần Rust khi hỗ trợ và `apple-native` trên macOS) dưới không gian tên dịch vụ `torii` với khóa mục theo mẫu `<secret_kind>:<uuid>`.
+- Các loại bí mật trong M1 gồm `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret` và `cloudflare_jwt`.
+- Trên môi trường Linux tối giản chưa chạy Secret Service daemon (như GNOME Keyring hoặc KWallet), thao tác lưu bí mật lâu dài trả về lỗi `DomainError::KeyringUnavailable`. Tầng lưu trữ không bao giờ âm thầm ghi bản rõ xuống đĩa; người dùng có thể giữ bí mật tạm trong `SessionSecretCache` (chỉ nằm trong RAM và tự xóa trắng khi đóng) cho phiên hiện tại hoặc xác thực qua SSH agent hệ thống.
+
+## 5. Các mục thiết kế mở cho M4
+
+- Định dạng mã hóa gói sao lưu và tùy chọn kho bí mật cục bộ dùng mật khẩu chính cho môi trường Linux tối giản.
+- Chính sách giải quyết xung đột, thời hạn giữ tombstone và cấu trúc gói mã hóa phía máy khách cho đồng bộ E2EE đa thiết bị.

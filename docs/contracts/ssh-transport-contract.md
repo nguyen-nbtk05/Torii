@@ -2,7 +2,7 @@
 
 **English** · [Tiếng Việt](../vi/contracts/ssh-transport-contract.md)
 
-Status: Draft (concrete Rust traits, error enums, and retry/timeout budgets will be finalized before M1 implementation).
+Status: Approved for M1 (SFTP chunking, port forwarding, and batch snippet budgets remain Draft until M2).
 
 ## 1. Scope
 
@@ -17,8 +17,30 @@ This contract covers SSH client connections, authentication methods, transports,
 - SFTP transfers pipeline concurrent chunk requests for throughput, cancel between chunks on request, and reject `.`, `..`, or path-escaping remote filenames (`CVE-2019-6111`).
 - Keepalive probes detect dead connections within bounded intervals and tear down dependent jump-host chains on close or cancellation.
 
-## 3. Open design items
+## 3. Transport, authentication, and pooling specification for M1
 
-- Concrete async SSH and SFTP library abstractions and cancellation token boundaries.
-- Interactive Cloudflare Access SSO flow (opening the OS default browser with a loopback callback listener) alongside service-token headers.
-- Exact SFTP chunk size, in-flight window limits, and recursive depth limits.
+### Transports, timeouts, and cancellation
+
+`crates/ssh` implements asynchronous SSH over Tokio using `russh` with explicit `CancellationToken` propagation through TCP connect, WebSocket upgrade, SSH handshake, authentication, and channel open.
+
+- Default operational budgets are 15 seconds for TCP or WebSocket connect, 15 seconds for SSH handshake, 30 seconds between keepalive probes, and 3 consecutive missed keepalive replies before declaring a session dead.
+- `ProxyJump` resolves jump chains recursively through `ServerRepository`, rejects cycles with `DomainError::ProxyJumpCycle`, borrows or establishes each bastion through `SessionPool`, opens a `direct-tcpip` channel to the next hop, and tears down dependent channels on close or cancellation.
+- `SessionPool` holds one authenticated session handle per `ServerId` and issues `PooledSession` handles for opening interactive shell channels (`open_shell` with PTY dimensions and `TERM`). Dropping a channel or `PooledSession` never closes the shared transport while other borrowers remain active.
+
+### Host-key verification and authentication
+
+- Host-key checks run inside `check_server_key` before sending any authentication payload. Lookups match `(host, port, algorithm)` in `HostKeyRepository` and compare SHA-256 fingerprints.
+- Unknown host keys invoke `HostKeyVerifier` and proceed on `TrustAndSave` (persisted to SQLite) or `TrustOnce` (kept in memory for the current run); `Reject` aborts with `DomainError::HostKeyRejected`.
+- Changed host keys block automatic connection with `HostKeyCheckResult::Mismatch`, surfacing both stored and presented SHA-256 fingerprints, and proceed only on explicit `ReplaceStored`.
+- System SSH agent auth connects to `\\.\pipe\openssh-ssh-agent` via Tokio named pipes on Windows and to `SSH_AUTH_SOCK` via Unix domain sockets on Linux and macOS, delegating signing requests without reading private key material.
+
+### Cloudflare Access WebSocket TLS
+
+- `WebSocketStreamAdapter` adapts `tokio-tungstenite` binary WebSocket frames into `tokio::io::AsyncRead` and `tokio::io::AsyncWrite` so `russh::client::connect_stream` runs directly over `wss://<hostname>` without invoking `cloudflared`.
+- Service Token authentication attaches `CF-Access-Client-Id` and `CF-Access-Client-Secret` (loaded from `SecretStore`) to the WebSocket HTTP upgrade request.
+- Interactive Browser SSO binds an ephemeral loopback listener on `127.0.0.1:0` with a one-time CSRF state nonce and bounded timeout, requests OS browser launch through a `UrlLauncher` trait, validates the callback state, wraps the returned `CF_Authorization` JWT in `SecretString` with expiry metadata, and attaches it to the WebSocket upgrade headers.
+
+## 4. Open design items for M2
+
+- Exact SFTP chunk size, in-flight pipeline window limits, and recursive directory depth limits.
+- Listener lifecycle for local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) port forwards, plus concurrency limits for batch snippet execution.

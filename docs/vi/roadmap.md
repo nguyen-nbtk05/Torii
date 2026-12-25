@@ -8,8 +8,8 @@ Torii chia thành năm cột mốc từ nền móng workspace đến Remote Desk
 
 | Cột mốc | Trọng tâm | Trạng thái | Kết quả |
 | --- | --- | --- | --- |
-| M0 | Nền móng workspace, quy tắc, CI và lập kế hoạch kiến trúc | Đang thực hiện | Cargo workspace gốc, `AGENTS.md`, bộ `skills/`, công cụ `xtask` kiểm tra chất lượng và CI, workflow GitHub Actions, bộ khung crate và phê duyệt các hợp đồng |
-| M1 | Lưu trữ lõi, bộ máy SSH và bản MVP terminal GPUI | Dự kiến | Lưu trữ SQLite + trình quản lý khóa hệ thống (OS Keyring), quản lý máy chủ/thư mục/danh tính, SSH client (TCP, ProxyJump, Cloudflare Access WS, SSH agent) và terminal SSH GPU |
+| M0 | Nền móng workspace, quy tắc, CI và lập kế hoạch kiến trúc | Hoàn thành | Cargo workspace gốc, `AGENTS.md`, bộ `skills/`, công cụ `xtask` kiểm tra chất lượng và CI, workflow GitHub Actions, bộ khung crate và phê duyệt các hợp đồng cho M1 |
+| M1 | Lưu trữ lõi, bộ máy SSH và bản MVP terminal GPUI | Đang thực hiện | Lưu trữ SQLite + trình quản lý khóa hệ thống (OS Keyring), quản lý máy chủ/thư mục/danh tính, SSH client (TCP, ProxyJump, Cloudflare Access WS, SSH agent) và terminal SSH GPU |
 | M2 | Công cụ tác nghiệp hằng ngày | Dự kiến | Trình quản lý tệp SFTP chống path traversal, trình sửa mã nhẹ tích hợp lưu ngược lên máy chủ, chuyển tiếp cổng (`-L`/`-R`/`-D`) và chạy batch snippet |
 | M3 | Giám sát không cần agent và shell cục bộ | Dự kiến | Giám sát Linux/macOS/GPU NVIDIA không cần agent qua SSH kèm biểu đồ native, cộng hỗ trợ shell cục bộ trên Windows ConPTY và Unix PTY |
 | M4 | Remote Desktop và đồng bộ E2EE | Dự kiến | Phiên VNC và RDP native vẽ trực tiếp trên canvas GPUI, sao lưu/khôi phục và đồng bộ mã hóa đầu cuối (E2EE) đa thiết bị qua WebDAV/S3/Git |
@@ -25,7 +25,7 @@ Torii chia thành năm cột mốc từ nền móng workspace đến Remote Desk
 ### M0: Nền móng và quy tắc vận hành
 
 - Cargo workspace gốc, `.gitignore`, `AGENTS.md`, `skills/`, công cụ kiểm tra `xtask` và `.github/workflows/test.yml` đều chạy đạt ở máy cục bộ và trên CI.
-- Bố cục crate và các hợp đồng dùng chung trong `docs/vi/contracts/` được rà soát và phê duyệt trước khi bắt đầu triển khai M1.
+- Bố cục crate và các hợp đồng M1 dùng chung trong `docs/vi/contracts/` được rà soát và phê duyệt trước khi bắt đầu triển khai M1.
 
 ### M1: Lưu trữ lõi và bản MVP terminal SSH
 

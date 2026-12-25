@@ -2,7 +2,7 @@
 
 [English](../../contracts/ssh-transport-contract.md) · **Tiếng Việt**
 
-Trạng thái: Bản nháp (các trait Rust cụ thể, kiểu lỗi và hạn mức timeout/thử lại sẽ chốt trước khi triển khai M1).
+Trạng thái: Đã phê duyệt cho M1 (kích thước khối SFTP, chuyển tiếp cổng và hạn mức batch snippet giữ trạng thái Bản nháp cho tới M2).
 
 ## 1. Phạm vi
 
@@ -17,8 +17,30 @@ Hợp đồng này quy định kết nối máy khách SSH, phương thức xác
 - Truyền tệp SFTP gửi song song nhiều khối dữ liệu theo pipeline để tăng tốc độ, cho phép hủy tác vụ giữa các khối và từ chối tên tệp từ xa chứa `.`, `..` hoặc thoát khỏi thư mục đích (`CVE-2019-6111`).
 - Gói giữ kết nối (keepalive) phát hiện kết nối chết trong khoảng thời gian giới hạn và đóng toàn bộ chuỗi jump-host phụ thuộc khi đóng hoặc hủy phiên.
 
-## 3. Các mục thiết kế mở
+## 3. Đặc tả truyền tải, xác thực và bể kết nối cho M1
 
-- Thiết kế lớp trừu tượng bất đồng bộ cho thư viện SSH/SFTP và ranh giới cancellation token.
-- Luồng đăng nhập Cloudflare Access SSO tương tác (mở trình duyệt mặc định của hệ điều hành kèm cổng lắng nghe loopback) song song với header service-token.
+### Phương thức truyền tải, timeout và hủy tác vụ
+
+`crates/ssh` triển khai SSH bất đồng bộ trên Tokio bằng `russh`, truyền `CancellationToken` xuyên suốt các bước kết nối TCP, nâng cấp WebSocket, bắt tay SSH, xác thực và mở kênh.
+
+- Hạn mức mặc định gồm 15 giây cho kết nối TCP hoặc WebSocket, 15 giây cho bắt tay SSH, chu kỳ keepalive 30 giây và 3 lần mất phản hồi keepalive liên tiếp trước khi đánh dấu phiên đã đứt.
+- `ProxyJump` phân giải chuỗi máy chủ trung gian đệ quy qua `ServerRepository`, chặn vòng lặp bằng `DomainError::ProxyJumpCycle`, mượn hoặc mở kết nối bastion qua `SessionPool`, mở kênh `direct-tcpip` tới chặng kế tiếp và giải phóng toàn bộ chặng phụ thuộc khi đóng hoặc hủy phiên.
+- `SessionPool` giữ một phiên đã xác thực cho mỗi `ServerId` và cấp handle `PooledSession` để mở kênh shell tương tác (`open_shell` kèm kích thước PTY và `TERM`). Việc đóng một kênh hay giải phóng `PooledSession` không bao giờ đóng kết nối nền dùng chung khi vẫn còn thành phần khác đang sử dụng.
+
+### Xác minh host key và phương thức xác thực
+
+- Kiểm tra host key chạy trong `check_server_key` trước khi gửi bất kỳ dữ liệu xác thực nào. Tra cứu đối chiếu theo `(host, port, algorithm)` trong `HostKeyRepository` và so sánh dấu vân tay SHA-256.
+- Khóa máy chủ chưa từng thấy sẽ gọi `HostKeyVerifier` và chỉ tiếp tục khi nhận `TrustAndSave` (lưu vào SQLite) hoặc `TrustOnce` (giữ trong RAM cho lần chạy hiện tại); `Reject` dừng kết nối với `DomainError::HostKeyRejected`.
+- Khóa máy chủ bị thay đổi sẽ chặn tự động kết nối với `HostKeyCheckResult::Mismatch`, hiển thị cả dấu vân tay SHA-256 đã lưu và dấu vân tay mới nhận, và chỉ tiếp tục khi người dùng xác nhận tường minh `ReplaceStored`.
+- Xác thực qua SSH agent hệ thống kết nối tới `\\.\pipe\openssh-ssh-agent` bằng named pipe của Tokio trên Windows và tới `SSH_AUTH_SOCK` bằng Unix domain socket trên Linux và macOS, ủy quyền ký trực tiếp mà không đọc khóa bí mật.
+
+### Cloudflare Access qua WebSocket TLS
+
+- `WebSocketStreamAdapter` chuyển đổi khung nhị phân WebSocket của `tokio-tungstenite` thành `tokio::io::AsyncRead` và `tokio::io::AsyncWrite` để `russh::client::connect_stream` chạy trực tiếp trên `wss://<hostname>` mà không cần gọi `cloudflared`.
+- Chế độ Service Token gắn cặp header `CF-Access-Client-Id` và `CF-Access-Client-Secret` (lấy từ `SecretStore`) vào yêu cầu nâng cấp HTTP WebSocket.
+- Chế độ Interactive Browser SSO mở cổng lắng nghe loopback tạm tại `127.0.0.1:0` kèm mã nonce CSRF dùng một lần và timeout giới hạn, gọi mở trình duyệt hệ thống qua trait `UrlLauncher`, kiểm tra khớp nonce khi nhận callback, bọc JWT `CF_Authorization` trong `SecretString` kèm thời hạn hết hiệu lực và gửi trong header nâng cấp WebSocket.
+
+## 4. Các mục thiết kế mở cho M2
+
 - Kích thước khối SFTP cụ thể, giới hạn cửa sổ yêu cầu song song và giới hạn độ sâu đệ quy thư mục.
+- Vòng đời cổng lắng nghe cho chuyển tiếp cổng Local (`-L`), Remote (`-R`), Dynamic SOCKS5 (`-D`) và giới hạn đồng thời khi chạy batch snippet.

@@ -2,7 +2,7 @@
 
 **English** · [Tiếng Việt](../vi/contracts/storage-and-secrets-contract.md)
 
-Status: Draft (detailed SQLite schemas and migration rules will be finalized before M1 implementation; sync formats before M4).
+Status: Approved for M1 (backup archive format and E2EE sync details remain Draft until M4).
 
 ## 1. Scope
 
@@ -12,12 +12,95 @@ This contract covers local persistence (SQLite), OS credential storage, configur
 
 - Structured metadata (servers, folders, identities without secret payloads, snippets, port-forwarding rules, host keys, and application/terminal settings) lives in a single versioned SQLite database migrated forward deterministically via `PRAGMA user_version`.
 - Passwords, private keys, passphrases, and service-token secrets live only in the OS credential store (Windows Credential Manager, Linux Secret Service, macOS Keychain); Torii never writes them in plaintext to SQLite, logs, or crash diagnostics.
+- In-memory secret values are wrapped in a `SecretString` type that zeroizes on drop, emits `[REDACTED]` in `Debug` and `Display`, and does not implement `serde::Serialize`.
 - When database corruption is detected, storage must move the damaged file aside for recovery and never silently discard user data.
 - When sync is enabled, deletions keep bounded tombstones so offline devices merge without resurrecting deleted entries.
 - E2EE sync encrypts record payloads and secrets on the client before uploading to user-chosen backends (WebDAV, S3-compatible storage, or Git), avoiding lock-in to a single cloud vendor.
 
-## 3. Open design items
+## 3. SQLite schema and lifecycle for M1
 
-- Exact SQLite table schemas, primary key types (`UUID`), and indexing strategy.
-- Keyring backend fallback behavior on headless Linux environments without a running Secret Service daemon.
-- Backup archive encryption format and conflict-resolution policy for concurrent multi-device edits.
+### Database settings and recovery
+
+`crates/storage` embeds SQLite through `rusqlite` with the `bundled` feature so Windows and Linux builds do not depend on a system SQLite library. All SQLite queries run on a dedicated background worker thread behind an async handle so the GPUI UI thread never performs blocking disk I/O.
+
+- Every opened connection runs `PRAGMA journal_mode = WAL;`, `PRAGMA foreign_keys = ON;`, and `PRAGMA busy_timeout = 5000;`.
+- Schema upgrades run forward inside a transaction keyed by `PRAGMA user_version`.
+- On startup, storage runs `PRAGMA quick_check;`. If SQLite fails to open the file or reports corruption, storage renames the damaged file and any `-wal` or `-shm` sidecar files to `torii.db.corrupt.<utc_timestamp>`, creates a fresh database, and returns a recovery notice for the UI.
+
+### Schema version 1 tables
+
+All primary keys are canonical lowercase UUID strings stored as `TEXT`. All timestamps are UTC Unix epoch milliseconds stored as `INTEGER`.
+
+```sql
+CREATE TABLE folders (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    parent_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE identities (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    username TEXT NOT NULL,
+    auth_method TEXT NOT NULL,
+    secret_ref TEXT,
+    passphrase_ref TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE servers (
+    id TEXT PRIMARY KEY,
+    folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    username TEXT,
+    identity_id TEXT REFERENCES identities(id) ON DELETE SET NULL,
+    auth_method TEXT,
+    secret_ref TEXT,
+    passphrase_ref TEXT,
+    transport_kind TEXT NOT NULL,
+    transport_config_json TEXT NOT NULL,
+    keepalive_interval_secs INTEGER NOT NULL DEFAULT 30,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE host_keys (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    algorithm TEXT NOT NULL,
+    public_key_blob BLOB NOT NULL,
+    fingerprint_sha256 TEXT NOT NULL,
+    first_seen_ms INTEGER NOT NULL,
+    last_seen_ms INTEGER NOT NULL,
+    UNIQUE(host, port, algorithm)
+);
+
+CREATE TABLE app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_servers_folder_id ON servers(folder_id);
+CREATE INDEX idx_host_keys_host_port ON host_keys(host, port);
+```
+
+One-way `~/.ssh/known_hosts` import parses standard `hostname`, `[hostname]:port`, and comma-separated host entries, ignores comments and `@revoked` lines, computes SHA-256 fingerprints, and inserts non-duplicate keys into `host_keys`. Torii never modifies `~/.ssh/known_hosts`.
+
+## 4. Credential storage and fallback policy for M1
+
+- `OsKeyringSecretStore` uses the `keyring` crate (`windows-native` on Windows, Linux Secret Service via pure-Rust `zbus` where supported, and `apple-native` on macOS) under the service namespace `torii` with entry keys formatted as `<secret_kind>:<uuid>`.
+- M1 secret kinds are `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret`, and `cloudflare_jwt`.
+- On headless or minimal Linux environments without a running Secret Service daemon (such as GNOME Keyring or KWallet), persistent secret writes fail with `DomainError::KeyringUnavailable`. Storage never silently writes plaintext fallbacks to disk; callers may instead keep credentials in `SessionSecretCache` (memory only, zeroized on drop) for the current process or use the system SSH agent.
+
+## 5. Open design items for M4
+
+- Encrypted backup archive format and optional master-password local vault fallback for headless Linux.
+- Conflict-resolution policy, tombstone retention window, and client-side encryption envelope for concurrent multi-device E2EE sync.
