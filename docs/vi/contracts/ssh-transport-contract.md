@@ -29,8 +29,8 @@ Hợp đồng này quy định kết nối máy khách SSH, phương thức xác
 
 ### Xác minh host key và phương thức xác thực
 
-- Kiểm tra host key chạy trong `check_server_key` trước khi gửi bất kỳ dữ liệu xác thực nào. Tra cứu đối chiếu theo `(host, port, algorithm)` trong `HostKeyRepository` và so sánh dấu vân tay SHA-256.
-- Khóa máy chủ đã bị thu hồi (`trust_state = 'revoked'`, bao gồm các mục `@revoked` nhập từ OpenSSH) được kiểm tra trước tiên và từ chối vô điều kiện với `DomainError::HostKeyRevoked`, không bao giờ hiện tùy chọn `TrustAndSave` hay `TrustOnce`.
+- Kiểm tra host key chạy trong `check_server_key` trước khi gửi bất kỳ dữ liệu xác thực nào. Tra cứu kiểm tra trong `HostKeyRepository` cả bản ghi chính xác theo `(host, port, algorithm)` lẫn bản ghi `host_pattern_kind = 'hashed_hmac_sha1'` có HMAC-SHA1 khớp chuỗi đích chuẩn OpenSSH (`host` với cổng `22`, `[host]:port` với cổng khác) của `algorithm`, rồi so sánh dấu vân tay SHA-256.
+- Khóa máy chủ đã bị thu hồi (`trust_state = 'revoked'`, bao gồm cả mục `@revoked` dạng rõ và dạng băm nhập từ OpenSSH) được kiểm tra trước tiên và từ chối vô điều kiện với `DomainError::HostKeyRevoked`, không bao giờ hiện tùy chọn `TrustAndSave` hay `TrustOnce`.
 - Khóa máy chủ chưa từng thấy sẽ gọi `HostKeyVerifier` và chỉ tiếp tục khi nhận `TrustAndSave` (lưu vào SQLite) hoặc `TrustOnce` (giữ trong RAM cho lần chạy hiện tại); `Reject` dừng kết nối với `DomainError::HostKeyRejected`.
 - Khóa máy chủ bị thay đổi sẽ chặn tự động kết nối với `HostKeyCheckResult::Mismatch`, hiển thị cả dấu vân tay SHA-256 đã lưu và dấu vân tay mới nhận, và chỉ tiếp tục khi người dùng xác nhận tường minh `ReplaceStored`.
 - Xác thực qua SSH agent hệ thống kết nối tới `\\.\pipe\openssh-ssh-agent` bằng named pipe của Tokio trên Windows và tới `SSH_AUTH_SOCK` bằng Unix domain socket trên Linux và macOS, ủy quyền ký trực tiếp mà không đọc khóa bí mật.
@@ -39,7 +39,7 @@ Hợp đồng này quy định kết nối máy khách SSH, phương thức xác
 
 - `WebSocketStreamAdapter` chuyển đổi khung nhị phân WebSocket của `tokio-tungstenite` thành `tokio::io::AsyncRead` và `tokio::io::AsyncWrite` để `russh::client::connect_stream` chạy trực tiếp trên `wss://<hostname>` mà không cần gọi `cloudflared`.
 - Chế độ Service Token gắn cặp header `CF-Access-Client-Id` và `CF-Access-Client-Secret` (lấy từ `SecretStore`) vào yêu cầu nâng cấp HTTP WebSocket.
-- Chế độ Interactive Browser SSO mở cổng lắng nghe loopback tạm tại `127.0.0.1:0` kèm mã nonce CSRF dùng một lần và timeout giới hạn, gọi mở trình duyệt hệ thống qua trait `UrlLauncher`, kiểm tra khớp nonce khi nhận callback, bọc JWT `CF_Authorization` trong `SecretString` kèm thời hạn hết hiệu lực và gửi trong header nâng cấp WebSocket.
+- Chế độ Interactive Browser SSO dùng giao thức CLI edge token transfer của Cloudflare Access: client gửi yêu cầu thăm dò không chuyển hướng tới `https://<hostname>` để lấy miền xác thực Access cùng tham số chuyển hướng, tạo mã transfer ngẫu nhiên phía máy khách, gọi mở trình duyệt hệ thống qua trait `UrlLauncher` tới `https://<hostname>/cdn-cgi/access/cli?edge_token_transfer=true&redirect_url=<...>&send_org_token=true&token=<transfer_token>`, thăm dò điểm cuối edge transfer theo chu kỳ trong giới hạn timeout và `CancellationToken` cho tới khi nhận được app JWT đã ký, bọc JWT trong `SecretString` kèm mốc hết hạn `exp` (lưu đệm trong RAM hoặc OS Keyring dưới loại `cloudflare_jwt`) và gửi trong yêu cầu nâng cấp WebSocket `wss://<hostname>` qua `Cf-Access-Token: <jwt>` cùng `Cookie: CF_Authorization=<jwt>`.
 
 ## 4. Các mục thiết kế mở cho M2
 

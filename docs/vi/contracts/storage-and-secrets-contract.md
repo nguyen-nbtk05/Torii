@@ -72,6 +72,7 @@ CREATE TABLE servers (
 
 CREATE TABLE host_keys (
     id TEXT PRIMARY KEY,
+    host_pattern_kind TEXT NOT NULL DEFAULT 'exact' CHECK (host_pattern_kind IN ('exact', 'hashed_hmac_sha1')),
     host TEXT NOT NULL,
     port INTEGER NOT NULL,
     algorithm TEXT NOT NULL,
@@ -80,7 +81,7 @@ CREATE TABLE host_keys (
     trust_state TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_state IN ('trusted', 'revoked')),
     first_seen_ms INTEGER NOT NULL,
     last_seen_ms INTEGER NOT NULL,
-    UNIQUE(host, port, algorithm, fingerprint_sha256)
+    UNIQUE(host_pattern_kind, host, port, algorithm, fingerprint_sha256)
 );
 
 CREATE TABLE app_settings (
@@ -90,13 +91,15 @@ CREATE TABLE app_settings (
 );
 
 CREATE INDEX idx_servers_folder_id ON servers(folder_id);
-CREATE INDEX idx_host_keys_host_port ON host_keys(host, port);
+CREATE INDEX idx_host_keys_host_port ON host_keys(host_pattern_kind, host, port);
 CREATE UNIQUE INDEX idx_host_keys_single_trusted
     ON host_keys(host, port, algorithm)
-    WHERE trust_state = 'trusted';
+    WHERE host_pattern_kind = 'exact' AND trust_state = 'trusted';
 ```
 
-Tính năng nhập một chiều từ `~/.ssh/known_hosts` đọc các mục dạng `hostname`, `[hostname]:port` và danh sách host ngăn cách bằng dấu phẩy, tính dấu vân tay SHA-256 và giữ nguyên các dấu `@revoked` của OpenSSH bằng cách chèn hoặc cập nhật bản ghi tương ứng sang `trust_state = 'revoked'` để khóa đã thu hồi luôn bị từ chối thay vì rơi về hộp thoại khóa mới. Các dòng chú thích được bỏ qua, các dấu chưa hỗ trợ như `@cert-authority` được thống kê trong báo cáo nhập, và Torii không bao giờ ghi sửa tệp `~/.ssh/known_hosts`.
+- `servers.transport_config_json` và `app_settings.value_json` là hai cột cấu hình định kiểu kín không chứa bí mật: tầng repository chỉ nhận các kiểu miền đóng (`TransportKind` chỉ chứa siêu dữ liệu công khai và khóa tham chiếu `SecretKeyRef` như `DirectTcp`, `ProxyJump { jump_server_id }` hoặc `CloudflareAccessWs { hostname, auth_mode, client_id, secret_ref, jwt_ref }`; cùng `AppSettings` và `TerminalSettings`), từ chối ghi JSON tự do và cấm các trường không khai báo hoặc chứa bí mật thô.
+- Trong bảng `host_keys`, `host_pattern_kind = 'exact'` lưu `host` dạng rõ đã chuẩn hóa cùng `port`, còn `host_pattern_kind = 'hashed_hmac_sha1'` lưu nguyên văn chuỗi OpenSSH `|1|<base64_salt>|<base64_hmac_sha1>` trong cột `host` với `port = 0` (vì OpenSSH mã hóa cổng khác 22 ngay trong chuỗi đích `[host]:port` trước khi băm).
+- Tính năng nhập một chiều từ `~/.ssh/known_hosts` đọc cả mục tên host rõ (`hostname`, `[hostname]:port`, danh sách host ngăn cách bằng dấu phẩy) lẫn mục đã băm HMAC-SHA1 của OpenSSH (`|1|<salt>|<hash>`), tính dấu vân tay SHA-256 và bảo toàn dấu `@revoked` cho cả hai dạng bằng cách chèn hoặc cập nhật bản ghi tương ứng sang `trust_state = 'revoked'`. Nếu bất kỳ dòng `@revoked` nào dùng định dạng băm không nhận diện được hoặc sai cú pháp, bộ nhập đóng an toàn (fail-closed) bằng cách hủy giao dịch và trả lỗi thay vì bỏ qua lệnh thu hồi. Các dòng chú thích được bỏ qua, các dấu chưa hỗ trợ không phải thu hồi (như `@cert-authority`) được thống kê trong báo cáo nhập, và Torii không bao giờ ghi sửa tệp `~/.ssh/known_hosts`.
 
 ## 4. Lưu trữ bí mật và chính sách dự phòng cho M1
 

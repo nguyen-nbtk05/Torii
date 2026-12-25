@@ -29,8 +29,8 @@ This contract covers SSH client connections, authentication methods, transports,
 
 ### Host-key verification and authentication
 
-- Host-key checks run inside `check_server_key` before sending any authentication payload. Lookups match `(host, port, algorithm)` in `HostKeyRepository` and compare SHA-256 fingerprints.
-- Revoked host keys (`trust_state = 'revoked'`, including imported OpenSSH `@revoked` entries) are checked first and rejected unconditionally with `DomainError::HostKeyRevoked`, never offering `TrustAndSave` or `TrustOnce`.
+- Host-key checks run inside `check_server_key` before sending any authentication payload. Lookups query `HostKeyRepository` for both exact `(host, port, algorithm)` rows and `host_pattern_kind = 'hashed_hmac_sha1'` rows whose HMAC-SHA1 matches the canonical OpenSSH target (`host` for port `22`, `[host]:port` otherwise) for `algorithm`, then compare SHA-256 fingerprints.
+- Revoked host keys (`trust_state = 'revoked'`, including imported exact and hashed OpenSSH `@revoked` entries) are checked first and rejected unconditionally with `DomainError::HostKeyRevoked`, never offering `TrustAndSave` or `TrustOnce`.
 - Unknown host keys invoke `HostKeyVerifier` and proceed on `TrustAndSave` (persisted to SQLite) or `TrustOnce` (kept in memory for the current run); `Reject` aborts with `DomainError::HostKeyRejected`.
 - Changed host keys block automatic connection with `HostKeyCheckResult::Mismatch`, surfacing both stored and presented SHA-256 fingerprints, and proceed only on explicit `ReplaceStored`.
 - System SSH agent auth connects to `\\.\pipe\openssh-ssh-agent` via Tokio named pipes on Windows and to `SSH_AUTH_SOCK` via Unix domain sockets on Linux and macOS, delegating signing requests without reading private key material.
@@ -39,7 +39,7 @@ This contract covers SSH client connections, authentication methods, transports,
 
 - `WebSocketStreamAdapter` adapts `tokio-tungstenite` binary WebSocket frames into `tokio::io::AsyncRead` and `tokio::io::AsyncWrite` so `russh::client::connect_stream` runs directly over `wss://<hostname>` without invoking `cloudflared`.
 - Service Token authentication attaches `CF-Access-Client-Id` and `CF-Access-Client-Secret` (loaded from `SecretStore`) to the WebSocket HTTP upgrade request.
-- Interactive Browser SSO binds an ephemeral loopback listener on `127.0.0.1:0` with a one-time CSRF state nonce and bounded timeout, requests OS browser launch through a `UrlLauncher` trait, validates the callback state, wraps the returned `CF_Authorization` JWT in `SecretString` with expiry metadata, and attaches it to the WebSocket upgrade headers.
+- Interactive Browser SSO follows Cloudflare Access's CLI edge token transfer protocol: the client probes `https://<hostname>` without following redirects to discover the Access auth domain and redirect parameters, generates a random client-side transfer token, requests OS browser launch through a `UrlLauncher` trait to `https://<hostname>/cdn-cgi/access/cli?edge_token_transfer=true&redirect_url=<...>&send_org_token=true&token=<transfer_token>`, polls the edge transfer endpoint under a bounded timeout and `CancellationToken` until the signed application JWT is returned, wraps that JWT in `SecretString` with its `exp` expiry timestamp (cached in memory or OS keyring as `cloudflare_jwt`), and authenticates the `wss://<hostname>` WebSocket HTTP upgrade with `Cf-Access-Token: <jwt>` and `Cookie: CF_Authorization=<jwt>`.
 
 ## 4. Open design items for M2
 

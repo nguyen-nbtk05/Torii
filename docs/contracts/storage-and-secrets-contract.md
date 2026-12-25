@@ -72,6 +72,7 @@ CREATE TABLE servers (
 
 CREATE TABLE host_keys (
     id TEXT PRIMARY KEY,
+    host_pattern_kind TEXT NOT NULL DEFAULT 'exact' CHECK (host_pattern_kind IN ('exact', 'hashed_hmac_sha1')),
     host TEXT NOT NULL,
     port INTEGER NOT NULL,
     algorithm TEXT NOT NULL,
@@ -80,7 +81,7 @@ CREATE TABLE host_keys (
     trust_state TEXT NOT NULL DEFAULT 'trusted' CHECK (trust_state IN ('trusted', 'revoked')),
     first_seen_ms INTEGER NOT NULL,
     last_seen_ms INTEGER NOT NULL,
-    UNIQUE(host, port, algorithm, fingerprint_sha256)
+    UNIQUE(host_pattern_kind, host, port, algorithm, fingerprint_sha256)
 );
 
 CREATE TABLE app_settings (
@@ -90,13 +91,15 @@ CREATE TABLE app_settings (
 );
 
 CREATE INDEX idx_servers_folder_id ON servers(folder_id);
-CREATE INDEX idx_host_keys_host_port ON host_keys(host, port);
+CREATE INDEX idx_host_keys_host_port ON host_keys(host_pattern_kind, host, port);
 CREATE UNIQUE INDEX idx_host_keys_single_trusted
     ON host_keys(host, port, algorithm)
-    WHERE trust_state = 'trusted';
+    WHERE host_pattern_kind = 'exact' AND trust_state = 'trusted';
 ```
 
-One-way `~/.ssh/known_hosts` import parses standard `hostname`, `[hostname]:port`, and comma-separated host entries, computes SHA-256 fingerprints, and preserves OpenSSH `@revoked` markers by inserting or updating matching rows with `trust_state = 'revoked'` so revoked keys are rejected instead of falling back to an unknown-key prompt. Comments are skipped, unsupported markers such as `@cert-authority` are counted in the import summary, and Torii never modifies `~/.ssh/known_hosts`.
+- `servers.transport_config_json` and `app_settings.value_json` are strictly typed non-secret configuration columns: repositories accept only closed domain types (`TransportKind` carrying public metadata and `SecretKeyRef` pointers such as `DirectTcp`, `ProxyJump { jump_server_id }`, or `CloudflareAccessWs { hostname, auth_mode, client_id, secret_ref, jwt_ref }`; and `AppSettings` / `TerminalSettings`), reject untyped JSON writes, and forbid unknown or secret payload fields.
+- In `host_keys`, `host_pattern_kind = 'exact'` stores a normalized cleartext `host` and `port`, whereas `host_pattern_kind = 'hashed_hmac_sha1'` stores the verbatim OpenSSH `|1|<base64_salt>|<base64_hmac_sha1>` token in `host` with `port = 0` (since OpenSSH encodes non-default ports inside the hashed target string `[host]:port`).
+- One-way `~/.ssh/known_hosts` import parses both cleartext entries (`hostname`, `[hostname]:port`, comma-separated hosts) and OpenSSH HMAC-SHA1 hashed entries (`|1|<salt>|<hash>`), computes SHA-256 fingerprints, and preserves `@revoked` markers for both exact and hashed entries by inserting or updating matching rows with `trust_state = 'revoked'`. If any `@revoked` line has an unrecognized hash format or malformed syntax, the import fails closed by rolling back the transaction and returning an error instead of dropping the revocation. Comments are skipped, non-revoked unsupported markers (such as `@cert-authority`) are counted in the import summary, and Torii never modifies `~/.ssh/known_hosts`.
 
 ## 4. Credential storage and fallback policy for M1
 
