@@ -2,7 +2,7 @@
 
 [English](README.md) · **Tiếng Việt**
 
-Torii là ứng dụng desktop SSH và quản trị máy chủ thuần native viết bằng Rust với GPUI và `gpui-kit`. Ứng dụng ưu tiên Windows và Linux, đồng thời giữ lớp thư viện lõi chạy được trên macOS. Torii vẽ trực tiếp bằng GPU, không nhúng WebView hay runtime JavaScript.
+Torii là ứng dụng desktop đa nền tảng cho SSH và quản trị máy chủ, xây dựng bằng Rust với GPUI và `gpui-kit`. Ứng dụng dựng giao diện trực tiếp trên GPU, không dùng WebView nhúng hay runtime JavaScript.
 
 ## Biên dịch từ mã nguồn
 

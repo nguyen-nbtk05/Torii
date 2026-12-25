@@ -2,7 +2,7 @@
 
 **English** · [Tiếng Việt](README.vi.md)
 
-Torii is a native desktop SSH and server workflow client written in Rust with GPUI and `gpui-kit`. Windows and Linux are the primary targets, with macOS support kept viable in the core libraries. There is no embedded WebView or JavaScript runtime.
+Torii is a cross-platform desktop SSH client and server management workspace built in Rust with GPUI and `gpui-kit`. It renders natively on the GPU without an embedded WebView or JavaScript runtime.
 
 ## Building from source
 
