@@ -24,7 +24,7 @@ use crate::transport::cloudflare_ws::{
     build_jwt_headers, build_service_token_headers, connect_cloudflare_ws,
 };
 use crate::transport::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, ToriiClientHandler, connect_direct_tcp,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, SshClientHandler, connect_direct_tcp,
     handshake_and_auth, proxy_jump,
 };
 
@@ -143,7 +143,7 @@ impl TerminalResize for ShellChannel {
 
 struct PooledSessionEntry {
     server_id: ServerId,
-    handle: Mutex<Handle<ToriiClientHandler>>,
+    handle: Mutex<Handle<SshClientHandler>>,
     alive: Arc<AtomicBool>,
     cancel: CancellationToken,
 }
@@ -321,7 +321,7 @@ impl SessionPool {
         credentials: &ResolvedCredentials,
         visited: &mut HashSet<ServerId>,
         cancel: CancellationToken,
-    ) -> DomainResult<(Handle<ToriiClientHandler>, Option<CancellationToken>)> {
+    ) -> DomainResult<(Handle<SshClientHandler>, Option<CancellationToken>)> {
         let checker = Arc::new(HostKeyChecker::new(
             server.host.clone(),
             server.port,
@@ -429,7 +429,7 @@ impl SessionPool {
     fn build_entry(
         &self,
         server: &ServerProfile,
-        handle: Handle<ToriiClientHandler>,
+        handle: Handle<SshClientHandler>,
         parent_cancel: Option<CancellationToken>,
     ) -> Arc<PooledSessionEntry> {
         let cancel = match parent_cancel {

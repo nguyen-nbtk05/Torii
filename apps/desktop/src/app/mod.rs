@@ -218,6 +218,7 @@ impl ToriiApp {
             }),
             password: cx.new(|cx| {
                 InputState::new(window, cx)
+                    .masked(true)
                     .placeholder(i18n.text("servers", "password_label").to_string())
             }),
             cf_hostname: cx.new(|cx| {
@@ -251,6 +252,7 @@ impl ToriiApp {
             }),
             secret: cx.new(|cx| {
                 InputState::new(window, cx)
+                    .masked(true)
                     .placeholder(i18n.text("servers", "password_label").to_string())
             }),
             cf_hostname: cx.new(|cx| {
@@ -263,6 +265,7 @@ impl ToriiApp {
             }),
             cf_client_secret: cx.new(|cx| {
                 InputState::new(window, cx)
+                    .masked(true)
                     .placeholder(i18n.text("servers", "cf_client_secret").to_string())
             }),
             auth_method: AuthMethod::Password,
@@ -282,6 +285,7 @@ impl ToriiApp {
             }),
             secret: cx.new(|cx| {
                 InputState::new(window, cx)
+                    .masked(true)
                     .placeholder(i18n.text("servers", "password_label").to_string())
             }),
             auth_method: AuthMethod::Password,
@@ -558,6 +562,9 @@ impl ToriiApp {
             },
         };
         let title = profile.name.clone();
+        self.quick_connect
+            .password
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
         self.spawn_terminal_tab(server_id, title, Some((profile, Some(creds))), window, cx);
     }
 
@@ -812,7 +819,7 @@ impl ToriiApp {
         });
     }
 
-    fn handle_save_server(&mut self, cx: &mut Context<Self>) {
+    fn handle_save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.server_form.name.read(cx).value().trim().to_string();
         let host = self.server_form.host.read(cx).value().trim().to_string();
         let port: u16 = self
@@ -944,6 +951,12 @@ impl ToriiApp {
             .i18n
             .text("app", "keyring_unavailable_notice")
             .to_string();
+        self.server_form
+            .secret
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        self.server_form
+            .cf_client_secret
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
         self.services.runtime.spawn(async move {
             if let Some(reference) = &secret_ref {
                 let value = SecretString::new(raw_secret);
@@ -1003,7 +1016,7 @@ impl ToriiApp {
         });
     }
 
-    fn handle_save_identity(&mut self, cx: &mut Context<Self>) {
+    fn handle_save_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.identity_form.name.read(cx).value().trim().to_string();
         let username = self
             .identity_form
@@ -1041,6 +1054,9 @@ impl ToriiApp {
             .i18n
             .text("app", "keyring_unavailable_notice")
             .to_string();
+        self.identity_form
+            .secret
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
         self.services.runtime.spawn(async move {
             if let Some(reference) = &secret_ref {
                 let value = SecretString::new(raw_secret);
@@ -1231,9 +1247,9 @@ impl Render for ToriiApp {
                     },
                     on_save_server: {
                         let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
+                        Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.handle_save_server(app_cx);
+                                app.handle_save_server(window, app_cx);
                             }));
                         })
                     },
@@ -1297,9 +1313,9 @@ impl Render for ToriiApp {
                 },
                 {
                     let weak = app_weak.clone();
-                    Rc::new(move |_window, cx| {
+                    Rc::new(move |window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
-                            app.handle_save_identity(app_cx);
+                            app.handle_save_identity(window, app_cx);
                         }));
                     })
                 },

@@ -324,4 +324,148 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn known_hosts_handles_case_insensitive_revoked_negation_ipv6_and_cross_save_revoked() {
+        let handle = StorageHandle::open_in_memory().expect("memory db");
+        let host_keys = SqliteHostKeyRepository::new(handle.clone());
+
+        let key_blob = b"ed25519-key-material-for-edge-cases";
+        let fp = compute_sha256_fingerprint(key_blob);
+        let hashed_target =
+            encode_hashed_host("dual.internal", b"11223344556677889900").expect("hash");
+
+        // Case-insensitive @REVOKED, bare IPv6 `::1`, and negated sibling line skipping.
+        let content = format!(
+            "allowed.internal,!blocked.internal ssh-ed25519 {}\n\
+             ::1 ssh-ed25519 {}\n\
+             @REVOKED ::1 ssh-ed25519 {}\n\
+             dual.internal ssh-ed25519 {}\n\
+             {hashed_target} ssh-ed25519 {}\n",
+            STANDARD.encode(key_blob),
+            STANDARD.encode(key_blob),
+            STANDARD.encode(key_blob),
+            STANDARD.encode(key_blob),
+            STANDARD.encode(key_blob),
+        );
+        let summary = import_known_hosts(&handle, &content, 500)
+            .await
+            .expect("import edge cases");
+        assert_eq!(summary.skipped_unsupported, 1);
+        assert_eq!(summary.revoked, 1);
+        assert!(
+            host_keys
+                .find_exact("allowed.internal", 22, "ssh-ed25519")
+                .await
+                .expect("query allowed")
+                .is_empty(),
+            "line containing negation must not import positive sibling"
+        );
+        let ipv6_rows = host_keys
+            .find_exact("::1", 22, "ssh-ed25519")
+            .await
+            .expect("query ipv6");
+        assert_eq!(ipv6_rows.len(), 1);
+        assert_eq!(ipv6_rows[0].trust_state, TrustState::Revoked);
+
+        // Saving an exact revoked row when BOTH exact and hashed rows already exist as trusted
+        // must upgrade both rows to revoked.
+        let exact_revoked = HostKeyRecord {
+            id: HostKeyId::generate(),
+            host_pattern_kind: HostPatternKind::Exact,
+            host: "dual.internal".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            public_key_blob: key_blob.to_vec(),
+            fingerprint_sha256: fp.clone(),
+            trust_state: TrustState::Revoked,
+            first_seen_ms: 600,
+            last_seen_ms: 600,
+        };
+        host_keys
+            .save_revoked(&exact_revoked)
+            .await
+            .expect("save exact revoked");
+        for row in host_keys.list().await.expect("list after save_revoked") {
+            if row.host == "dual.internal" || row.host == hashed_target {
+                assert_eq!(row.trust_state, TrustState::Revoked);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn database_recovery_quarantines_corrupt_journal_and_preserves_valid_db() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("torii.db");
+        let journal_path = dir.path().join("torii.db-journal");
+        fs::write(&db_path, b"tiny").expect("write truncated db");
+        fs::write(&journal_path, b"corrupt-journal").expect("write journal");
+
+        let (_handle, notice) = StorageHandle::open(&db_path).expect("recover truncated");
+        let notice = notice.expect("notice expected");
+        assert_eq!(notice.sidecar_paths.len(), 1);
+        assert!(notice.sidecar_paths[0].exists());
+
+        // Passing a directory path produces a non-corruption Fatal error and does not rename it.
+        let dir_db = dir.path().join("directory-not-file.db");
+        fs::create_dir(&dir_db).expect("create dir");
+        assert!(StorageHandle::open(&dir_db).is_err());
+        assert!(dir_db.exists());
+    }
+
+    #[tokio::test]
+    async fn composite_secret_store_clears_stale_session_cache_and_handles_headless_delete() {
+        struct MemoryPersistent(SessionSecretCache);
+        impl SecretStore for MemoryPersistent {
+            fn get<'a>(
+                &'a self,
+                reference: &'a SecretKeyRef,
+            ) -> BoxFuture<'a, DomainResult<SecretString>> {
+                self.0.get(reference)
+            }
+            fn set<'a>(
+                &'a self,
+                reference: &'a SecretKeyRef,
+                value: SecretString,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.0.set(reference, value)
+            }
+            fn delete<'a>(
+                &'a self,
+                reference: &'a SecretKeyRef,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.0.delete(reference)
+            }
+            fn is_persistent(&self) -> bool {
+                true
+            }
+        }
+
+        let reference = SecretKeyRef::generate(SecretKind::Password);
+        let store = CompositeSecretStore::new(
+            Arc::new(MemoryPersistent(SessionSecretCache::new())),
+            SessionSecretCache::new(),
+        );
+        store
+            .set_session_only(&reference, SecretString::new("old-temp"))
+            .expect("session set");
+        store
+            .set_persistent(&reference, SecretString::new("new-persistent"))
+            .await
+            .expect("persistent set");
+        assert_eq!(
+            store.get(&reference).await.expect("get").expose_secret(),
+            "new-persistent"
+        );
+
+        let headless_store =
+            CompositeSecretStore::new(Arc::new(UnavailableKeyring), SessionSecretCache::new());
+        headless_store
+            .set_session_only(&reference, SecretString::new("session-only"))
+            .expect("session set");
+        headless_store
+            .delete(&reference)
+            .await
+            .expect("deleting session-only secret succeeds without keyring");
+    }
 }

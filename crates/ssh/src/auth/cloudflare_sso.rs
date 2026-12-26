@@ -7,7 +7,8 @@
 //! 5. Decrypts the JSON envelope (`app_token` / `org_token`), validates `app_token` against JWKS,
 //!    checks `aud` and unexpired `exp`, and wraps `app_token` in a redacted `SecretString`.
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -15,12 +16,13 @@ use crypto_box::aead::Aead;
 use crypto_box::{Nonce, PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
 use domain::traits::UrlLauncher;
 use domain::{DomainError, DomainResult, SecretString};
-use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+use jsonwebtoken::jwk::{JwkSet, PublicKeyUse};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use zeroize::Zeroize;
 
 use crate::transport::cloudflare_ws::ensure_rustls_ring_provider;
 
@@ -30,6 +32,22 @@ const NACL_NONCE_LEN: usize = 24;
 const NACL_KEY_LEN: usize = 32;
 const DEFAULT_SSO_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const METADATA_MAX_AGE_SECS: u64 = 3_600;
+const CLOCK_SKEW_SECS: u64 = 60;
+const ALLOWED_ACCESS_DOMAIN_SUFFIXES: &[&str] = &[
+    ".cloudflareaccess.com",
+    ".cloudflareaccess.us",
+    ".fed.cloudflareaccess.org",
+];
+const ALLOWED_JWT_ALGORITHM_NAMES: &[&str] =
+    &["RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA"];
+
+fn allowed_jwt_algorithms() -> Vec<Algorithm> {
+    ALLOWED_JWT_ALGORITHM_NAMES
+        .iter()
+        .filter_map(|name| serde_json::from_value(serde_json::Value::String((*name).into())).ok())
+        .collect()
+}
 
 /// Configuration overriding endpoints during deterministic loopback testing.
 #[derive(Debug, Clone)]
@@ -70,6 +88,10 @@ struct MetadataClaims {
     #[serde(default)]
     aud: Option<AudienceClaim>,
     #[serde(default)]
+    iat: Option<u64>,
+    #[serde(default)]
+    exp: Option<u64>,
+    #[serde(default)]
     is_fedramp: bool,
     #[serde(default)]
     fedramp: bool,
@@ -86,7 +108,10 @@ impl AudienceClaim {
     fn first(&self) -> Option<&str> {
         match self {
             Self::Single(value) => (!value.is_empty()).then_some(value.as_str()),
-            Self::Multiple(values) => values.first().map(String::as_str),
+            Self::Multiple(values) => values
+                .iter()
+                .map(String::as_str)
+                .find(|value| !value.is_empty()),
         }
     }
 }
@@ -98,11 +123,29 @@ struct EdgeTokenEnvelope {
     org_token: Option<String>,
 }
 
+impl Drop for EdgeTokenEnvelope {
+    fn drop(&mut self) {
+        self.app_token.zeroize();
+        if let Some(org) = &mut self.org_token {
+            org.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct AppTokenClaims {
     #[serde(default)]
+    iss: Option<String>,
+    #[serde(default)]
     aud: Option<AudienceClaim>,
     exp: u64,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Execute the full Cloudflare Access CLI edge token transfer SSO workflow.
@@ -142,7 +185,7 @@ async fn run_sso_flow(
     let preliminary = decode_unverified_payload::<MetadataClaims>(&metadata_jwt)?;
     let auth_origin = derive_auth_origin(&preliminary, config.allow_insecure_loopback)?;
     let jwks = fetch_jwks(client, &auth_origin).await?;
-    let verified_metadata = verify_jwt_with_jwks::<MetadataClaims>(&metadata_jwt, &jwks, false)?;
+    let verified_metadata = verify_metadata_jwt(&metadata_jwt, &jwks, &auth_origin)?;
 
     let expected_aud = verified_metadata
         .aud
@@ -160,7 +203,7 @@ async fn run_sso_flow(
         DomainError::CloudflareAuthFailed(format!("failed to generate ephemeral keypair: {err}"))
     })?;
     let client_secret = BoxSecretKey::from(secret_bytes);
-    secret_bytes.fill(0);
+    secret_bytes.zeroize();
     let client_public = BoxPublicKey::from(&client_secret);
     let client_public_base64url = URL_SAFE_NO_PAD.encode(client_public.as_bytes());
 
@@ -189,19 +232,28 @@ async fn run_sso_flow(
     let (ciphertext_base64, service_public_header) =
         poll_transfer_endpoint(client, &transfer_url, config.poll_interval, cancel).await?;
 
-    let decrypted_json =
+    let mut decrypted_json =
         decrypt_edge_token_payload(&client_secret, &service_public_header, &ciphertext_base64)?;
-    let envelope: EdgeTokenEnvelope = serde_json::from_slice(&decrypted_json).map_err(|err| {
-        DomainError::CloudflareAuthFailed(format!("invalid decrypted edge token envelope: {err}"))
-    })?;
+    let parse_result =
+        serde_json::from_slice::<EdgeTokenEnvelope>(&decrypted_json).map_err(|err| {
+            DomainError::CloudflareAuthFailed(format!(
+                "invalid decrypted edge token envelope: {err}"
+            ))
+        });
+    decrypted_json.zeroize();
+    let mut envelope = parse_result?;
     let app_token = envelope.app_token.trim().to_string();
+    envelope.app_token.zeroize();
+    if let Some(org) = &mut envelope.org_token {
+        org.zeroize();
+    }
     if app_token.is_empty() {
         return Err(DomainError::CloudflareAuthFailed(
             "edge token envelope did not contain a non-empty app_token".into(),
         ));
     }
 
-    let claims = verify_app_token(&app_token, &jwks, &expected_aud)?;
+    let claims = verify_app_token(&app_token, &jwks, &auth_origin, &expected_aud)?;
     let expires_at_ms = i64::try_from(claims.exp)
         .ok()
         .and_then(|secs| secs.checked_mul(1_000))
@@ -246,6 +298,16 @@ async fn fetch_metadata_jwt(client: &reqwest::Client, target_origin: &str) -> Do
     Ok(trimmed.to_string())
 }
 
+fn is_allowed_access_domain(host: &str, allow_insecure_loopback: bool) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if allow_insecure_loopback && is_loopback_host(Some(&lower)) {
+        return true;
+    }
+    ALLOWED_ACCESS_DOMAIN_SUFFIXES
+        .iter()
+        .any(|suffix| lower.len() > suffix.len() && lower.ends_with(suffix))
+}
+
 fn derive_auth_origin(
     claims: &MetadataClaims,
     allow_insecure_loopback: bool,
@@ -278,11 +340,15 @@ fn derive_auth_origin(
             )));
         }
     }
-    let mut origin = format!(
-        "{}://{}",
-        parsed.scheme(),
-        parsed.host_str().unwrap_or_default()
-    );
+    let host = parsed.host_str().ok_or_else(|| {
+        DomainError::CloudflareAuthFailed("Access auth domain is missing host".into())
+    })?;
+    if !is_allowed_access_domain(host, allow_insecure_loopback) {
+        return Err(DomainError::CloudflareAuthFailed(format!(
+            "refusing untrusted Access auth domain '{host}'"
+        )));
+    }
+    let mut origin = format!("{}://{host}", parsed.scheme());
     if let Some(port) = parsed.port() {
         origin.push(':');
         origin.push_str(&port.to_string());
@@ -292,6 +358,21 @@ fn derive_auth_origin(
 
 fn is_loopback_host(host: Option<&str>) -> bool {
     matches!(host, Some("127.0.0.1" | "localhost" | "[::1]" | "::1"))
+}
+
+fn origins_match(claim_value: Option<&str>, expected_origin: &str) -> bool {
+    let Some(raw) = claim_value else {
+        return false;
+    };
+    let trimmed = raw.trim().trim_end_matches('/');
+    let expected = expected_origin.trim().trim_end_matches('/');
+    if trimmed.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    if !trimmed.contains("://") {
+        return format!("https://{trimmed}").eq_ignore_ascii_case(expected);
+    }
+    false
 }
 
 async fn fetch_jwks(client: &reqwest::Client, auth_origin: &str) -> DomainResult<JwkSet> {
@@ -340,9 +421,21 @@ async fn poll_transfer_endpoint(
         tokio::select! {
             _ = cancel.cancelled() => return Err(DomainError::Cancelled),
             response = client.get(transfer_url).send() => {
-                let response = response.map_err(|err| {
-                    DomainError::CloudflareAuthFailed(format!("edge transfer poll failed: {err}"))
-                })?;
+                let response = match response {
+                    Ok(resp) => resp,
+                    Err(err) if err.is_timeout() => {
+                        // Retry per-request long-poll timeouts inside the outer SSO budget.
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(DomainError::Cancelled),
+                            _ = tokio::time::sleep(poll_interval) => continue,
+                        }
+                    }
+                    Err(err) => {
+                        return Err(DomainError::CloudflareAuthFailed(format!(
+                            "edge transfer poll failed: {err}"
+                        )));
+                    }
+                };
                 match response.status() {
                     StatusCode::OK => {
                         let service_key = response
@@ -368,7 +461,11 @@ async fn poll_transfer_endpoint(
                         })?;
                         return Ok((body, service_key));
                     }
-                    StatusCode::NO_CONTENT | StatusCode::ACCEPTED | StatusCode::NOT_FOUND => {
+                    StatusCode::NO_CONTENT
+                    | StatusCode::ACCEPTED
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::GATEWAY_TIMEOUT => {
                         tokio::select! {
                             _ = cancel.cancelled() => return Err(DomainError::Cancelled),
                             _ = tokio::time::sleep(poll_interval) => continue,
@@ -443,13 +540,14 @@ pub fn encrypt_edge_token_envelope(
         app_token: app_token.to_string(),
         org_token: org_token.map(ToOwned::to_owned),
     };
-    let plaintext = serde_json::to_vec(&envelope)
+    let mut plaintext = serde_json::to_vec(&envelope)
         .map_err(|err| DomainError::CloudflareAuthFailed(format!("serialize envelope: {err}")))?;
 
     let salsa_box = SalsaBox::new(&client_public, service_secret);
     let ciphertext = salsa_box
         .encrypt(nonce, plaintext.as_slice())
         .map_err(|_| DomainError::CloudflareAuthFailed("encrypt edge token envelope".into()))?;
+    plaintext.zeroize();
 
     let mut combined = Vec::with_capacity(NACL_NONCE_LEN + ciphertext.len());
     combined.extend_from_slice(&nonce_bytes);
@@ -488,10 +586,17 @@ fn decode_unverified_payload<T: for<'de> Deserialize<'de>>(jwt: &str) -> DomainR
 fn verify_jwt_with_jwks<T: for<'de> Deserialize<'de>>(
     jwt: &str,
     jwks: &JwkSet,
-    validate_exp: bool,
+    require_exp: bool,
 ) -> DomainResult<T> {
     let header = decode_header(jwt)
         .map_err(|err| DomainError::CloudflareAuthFailed(format!("invalid JWT header: {err}")))?;
+    let allowed_algs = allowed_jwt_algorithms();
+    if !allowed_algs.contains(&header.alg) {
+        return Err(DomainError::CloudflareAuthFailed(format!(
+            "unsupported JWT signing algorithm '{:?}'",
+            header.alg
+        )));
+    }
     let kid = header
         .kid
         .as_deref()
@@ -499,20 +604,89 @@ fn verify_jwt_with_jwks<T: for<'de> Deserialize<'de>>(
     let jwk = jwks.find(kid).ok_or_else(|| {
         DomainError::CloudflareAuthFailed(format!("matching JWK not found for kid '{kid}'"))
     })?;
+    if let Some(key_use) = &jwk.common.public_key_use
+        && *key_use != PublicKeyUse::Signature
+    {
+        return Err(DomainError::CloudflareAuthFailed(format!(
+            "JWK '{kid}' is not valid for signature verification"
+        )));
+    }
     let decoding_key = DecodingKey::try_from(jwk).map_err(|err| {
         DomainError::CloudflareAuthFailed(format!("failed to construct decoding key: {err}"))
     })?;
     let mut validation = Validation::new(header.alg);
+    // Keep only the verified allowlisted algorithm for this token's key type.
+    validation.algorithms = vec![header.alg];
     validation.validate_aud = false;
-    validation.validate_exp = validate_exp;
+    validation.validate_nbf = true;
+    validation.leeway = CLOCK_SKEW_SECS;
+    if require_exp {
+        validation.validate_exp = true;
+        validation.required_spec_claims = HashSet::from(["exp".to_string()]);
+    } else {
+        // Cloudflare metadata JWTs may omit `exp` and carry only `iat`.
+        validation.validate_exp = false;
+        validation.required_spec_claims.clear();
+    }
     let token_data = decode::<T>(jwt, &decoding_key, &validation).map_err(|err| {
         DomainError::CloudflareAuthFailed(format!("JWT verification failed: {err}"))
     })?;
     Ok(token_data.claims)
 }
 
-fn verify_app_token(jwt: &str, jwks: &JwkSet, expected_aud: &str) -> DomainResult<AppTokenClaims> {
+fn verify_metadata_jwt(
+    jwt: &str,
+    jwks: &JwkSet,
+    auth_origin: &str,
+) -> DomainResult<MetadataClaims> {
+    let claims: MetadataClaims = verify_jwt_with_jwks(jwt, jwks, false)?;
+    if !origins_match(
+        claims.iss.as_deref().or(claims.auth_domain.as_deref()),
+        auth_origin,
+    ) {
+        return Err(DomainError::CloudflareAuthFailed(
+            "metadata JWT 'iss'/'auth_domain' does not match verified Access origin".into(),
+        ));
+    }
+    let now = now_epoch_secs();
+    if let Some(exp) = claims.exp
+        && exp.saturating_add(CLOCK_SKEW_SECS) < now
+    {
+        return Err(DomainError::CloudflareAuthFailed(
+            "metadata JWT is expired".into(),
+        ));
+    }
+    if let Some(iat) = claims.iat {
+        if iat > now.saturating_add(CLOCK_SKEW_SECS) {
+            return Err(DomainError::CloudflareAuthFailed(
+                "metadata JWT 'iat' is in the future".into(),
+            ));
+        }
+        if now.saturating_sub(iat) > METADATA_MAX_AGE_SECS {
+            return Err(DomainError::CloudflareAuthFailed(
+                "metadata JWT 'iat' is too old".into(),
+            ));
+        }
+    } else if claims.exp.is_none() {
+        return Err(DomainError::CloudflareAuthFailed(
+            "metadata JWT must include 'iat' or 'exp'".into(),
+        ));
+    }
+    Ok(claims)
+}
+
+fn verify_app_token(
+    jwt: &str,
+    jwks: &JwkSet,
+    auth_origin: &str,
+    expected_aud: &str,
+) -> DomainResult<AppTokenClaims> {
     let claims: AppTokenClaims = verify_jwt_with_jwks(jwt, jwks, true)?;
+    if !origins_match(claims.iss.as_deref(), auth_origin) {
+        return Err(DomainError::CloudflareAuthFailed(
+            "app_token 'iss' claim does not match verified Access origin".into(),
+        ));
+    }
     let aud_matches = match &claims.aud {
         Some(AudienceClaim::Single(value)) => value == expected_aud,
         Some(AudienceClaim::Multiple(values)) => values.iter().any(|item| item == expected_aud),

@@ -23,6 +23,6 @@ pub use transport::cloudflare_ws::{
 };
 pub use transport::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL,
-    DEFAULT_KEEPALIVE_MAX_MISSED, ToriiClientHandler, build_client_config, connect_direct_tcp,
+    DEFAULT_KEEPALIVE_MAX_MISSED, SshClientHandler, build_client_config, connect_direct_tcp,
     handshake_and_auth,
 };

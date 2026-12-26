@@ -13,7 +13,7 @@ use domain::{DomainError, DomainResult, SecretString};
 use russh::client::Handle;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, decode_secret_key};
 
-use crate::transport::ToriiClientHandler;
+use crate::transport::SshClientHandler;
 
 /// In-memory resolved credentials for authenticating one SSH handshake.
 #[derive(Clone)]
@@ -94,7 +94,7 @@ pub async fn resolve_credentials(
 
 /// Authenticate an already key-verified SSH handle using resolved credentials.
 pub async fn authenticate_session(
-    handle: &mut Handle<ToriiClientHandler>,
+    handle: &mut Handle<SshClientHandler>,
     credentials: &ResolvedCredentials,
 ) -> DomainResult<()> {
     match &credentials.auth {

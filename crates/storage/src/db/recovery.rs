@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{DomainError, DomainResult};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, Error as SqliteError, ErrorCode, OpenFlags};
 
 use crate::db::migrations::run_migrations;
 
@@ -30,12 +30,31 @@ pub fn configure_connection(connection: &Connection, enable_wal: bool) -> rusqli
     Ok(())
 }
 
+enum OpenCheckError {
+    Corrupted(String),
+    Fatal(String),
+}
+
+fn classify_sqlite_error(err: SqliteError) -> OpenCheckError {
+    match &err {
+        SqliteError::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ) =>
+        {
+            OpenCheckError::Corrupted(err.to_string())
+        }
+        _ => OpenCheckError::Fatal(err.to_string()),
+    }
+}
+
 /// Open, configure, integrity-check, and migrate a file-backed SQLite database.
 ///
-/// If an existing database fails to open or fails `PRAGMA quick_check`, its main
-/// file and any `-wal`/`-shm` sidecars are moved to distinct quarantine filenames
-/// (`<name>.corrupt.<utc_timestamp>`, `...-wal`, `...-shm`) before a fresh database
-/// is initialized.
+/// Only quarantines an existing database when actual corruption is confirmed
+/// (truncated or invalid SQLite header magic, `SQLITE_CORRUPT`/`SQLITE_NOTADB`,
+/// or `PRAGMA quick_check` reporting errors). Lock, permission, and I/O errors
+/// are returned directly without moving user files.
 pub fn open_and_verify(path: &Path) -> DomainResult<(Connection, Option<DatabaseRecoveryNotice>)> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -54,32 +73,39 @@ pub fn open_and_verify(path: &Path) -> DomainResult<(Connection, Option<Database
             run_migrations(&mut connection)?;
             Ok((connection, None))
         }
-        Err(err) if existed => {
+        Err(OpenCheckError::Corrupted(err)) if existed => {
             let notice = quarantine_artifacts(path, &err)?;
             let mut connection = open_fresh_file(path)?;
             run_migrations(&mut connection)?;
             Ok((connection, Some(notice)))
         }
-        Err(err) => Err(DomainError::Storage(format!(
-            "failed to open database '{}': {err}",
-            path.display()
-        ))),
+        Err(OpenCheckError::Corrupted(err)) | Err(OpenCheckError::Fatal(err)) => {
+            Err(DomainError::Storage(format!(
+                "failed to open database '{}': {err}",
+                path.display()
+            )))
+        }
     }
 }
 
-fn try_open_checked(path: &Path) -> Result<Connection, String> {
+fn try_open_checked(path: &Path) -> Result<Connection, OpenCheckError> {
     if path.exists() {
-        let metadata = fs::metadata(path).map_err(|err| err.to_string())?;
+        let metadata = fs::metadata(path).map_err(|err| OpenCheckError::Fatal(err.to_string()))?;
         if metadata.len() > 0 {
             if metadata.len() < 16 {
-                return Err("database file is truncated below SQLite header size".into());
+                return Err(OpenCheckError::Corrupted(
+                    "database file is truncated below SQLite header size".into(),
+                ));
             }
             let mut header = [0u8; 16];
-            let mut file = File::open(path).map_err(|err| err.to_string())?;
+            let mut file =
+                File::open(path).map_err(|err| OpenCheckError::Fatal(err.to_string()))?;
             file.read_exact(&mut header)
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| OpenCheckError::Fatal(err.to_string()))?;
             if &header != SQLITE_MAGIC_HEADER {
-                return Err("database file does not start with SQLite magic header".into());
+                return Err(OpenCheckError::Corrupted(
+                    "database file does not start with SQLite magic header".into(),
+                ));
             }
             drop(file);
         }
@@ -88,26 +114,26 @@ fn try_open_checked(path: &Path) -> Result<Connection, String> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_URI;
-    let connection = Connection::open_with_flags(path, flags).map_err(|err| err.to_string())?;
-    configure_connection(&connection, true).map_err(|err| err.to_string())?;
+    let connection = Connection::open_with_flags(path, flags).map_err(classify_sqlite_error)?;
+    configure_connection(&connection, true).map_err(classify_sqlite_error)?;
 
     let mut statement = connection
         .prepare("PRAGMA quick_check;")
-        .map_err(|err| err.to_string())?;
+        .map_err(classify_sqlite_error)?;
     let results: Vec<String> = statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|err| err.to_string())?
+        .map_err(classify_sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| err.to_string())?;
+        .map_err(classify_sqlite_error)?;
     drop(statement);
 
     if results.len() == 1 && results[0].eq_ignore_ascii_case("ok") {
         Ok(connection)
     } else {
-        Err(format!(
+        Err(OpenCheckError::Corrupted(format!(
             "PRAGMA quick_check reported: {}",
             results.join("; ")
-        ))
+        )))
     }
 }
 
@@ -138,13 +164,12 @@ fn quarantine_artifacts(path: &Path, reason: &str) -> DomainResult<DatabaseRecov
     let mut base_name = file_name.clone();
     base_name.push(format!(".corrupt.{timestamp}"));
     let mut quarantine_path = parent.join(&base_name);
-    if quarantine_path.exists() {
+    let mut collision_suffix = 1u32;
+    while quarantine_path.exists() {
         let mut unique_name = file_name.clone();
-        unique_name.push(format!(
-            ".corrupt.{timestamp}.{}",
-            domain::model::HostKeyId::generate()
-        ));
+        unique_name.push(format!(".corrupt.{timestamp}.{collision_suffix}"));
         quarantine_path = parent.join(unique_name);
+        collision_suffix = collision_suffix.saturating_add(1);
     }
 
     fs::rename(path, &quarantine_path).map_err(|err| {
@@ -155,7 +180,7 @@ fn quarantine_artifacts(path: &Path, reason: &str) -> DomainResult<DatabaseRecov
     })?;
 
     let mut sidecar_paths = Vec::new();
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar_source_name = path.as_os_str().to_os_string();
         sidecar_source_name.push(suffix);
         let sidecar_source = PathBuf::from(sidecar_source_name);

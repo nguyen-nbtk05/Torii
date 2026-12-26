@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use domain::model::ServerProfile;
 use domain::{DomainError, DomainResult};
-use russh::client::{self, Handle};
+use russh::client::{self, ChannelOpenHandle, DisconnectReason, Handle, Msg, Session};
 use russh::keys::PublicKeyOrCertificate;
+use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -29,18 +30,19 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Default consecutive missed keepalive replies before closing a session.
 pub const DEFAULT_KEEPALIVE_MAX_MISSED: usize = 3;
 
-/// `russh` client handler delegating host-key verification to [`HostKeyChecker`].
-pub struct ToriiClientHandler {
+/// `russh` client handler delegating host-key verification to [`HostKeyChecker`]
+/// and rejecting unsolicited server-initiated channels by default.
+pub struct SshClientHandler {
     checker: Arc<HostKeyChecker>,
 }
 
-impl ToriiClientHandler {
+impl SshClientHandler {
     pub fn new(checker: Arc<HostKeyChecker>) -> Self {
         Self { checker }
     }
 }
 
-impl client::Handler for ToriiClientHandler {
+impl client::Handler for SshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
@@ -54,6 +56,113 @@ impl client::Handler for ToriiClientHandler {
                 tracing::warn!(error = %err, "SSH host-key verification rejected server key");
                 Ok(false)
             }
+        }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        _channel: Channel<Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _channel: Channel<Msg>,
+        _socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _channel: Channel<Msg>,
+        _host_to_connect: &str,
+        _port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _channel: Channel<Msg>,
+        _socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        _channel: Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        tracing::debug!(?reason, "SSH client transport disconnected");
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::Error(err) => Err(err),
         }
     }
 }
@@ -100,12 +209,12 @@ pub async fn handshake_and_auth<S>(
     checker: Arc<HostKeyChecker>,
     handshake_timeout: Duration,
     cancel: CancellationToken,
-) -> DomainResult<Handle<ToriiClientHandler>>
+) -> DomainResult<Handle<SshClientHandler>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let config = build_client_config(server);
-    let handler = ToriiClientHandler::new(checker.clone());
+    let handler = SshClientHandler::new(checker.clone());
 
     let mut handle = tokio::select! {
         _ = cancel.cancelled() => return Err(DomainError::Cancelled),

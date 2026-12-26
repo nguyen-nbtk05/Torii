@@ -92,10 +92,19 @@ fn parse_exact_host_token(token: &str) -> Option<(String, u16)> {
         }
         Some((normalized, port))
     } else {
-        if token.contains('[') || token.contains(']') || token.contains(':') {
+        if token.contains('[') || token.contains(']') {
             return None;
         }
-        Some((token.trim().to_ascii_lowercase(), 22))
+        let normalized = token.trim().to_ascii_lowercase();
+        if normalized.contains(':') {
+            // Accept bare IPv6 literals for default port 22 (e.g., `::1`, `2001:db8::1`).
+            return normalized
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .filter(std::net::IpAddr::is_ipv6)
+                .map(|_| (normalized, 22));
+        }
+        Some((normalized, 22))
     }
 }
 
@@ -178,7 +187,7 @@ pub(crate) fn import_known_hosts_on_connection(
             continue;
         };
 
-        if first_token == "@revoked" {
+        if first_token.eq_ignore_ascii_case("@revoked") {
             let hosts_field = fields.next().ok_or_else(|| {
                 DomainError::Validation(format!(
                     "known_hosts line {line_number}: @revoked entry is missing host list"
@@ -248,7 +257,15 @@ pub(crate) fn import_known_hosts_on_connection(
         }
         let fingerprint = compute_sha256_fingerprint(&blob);
 
-        for host_token in first_token.split(',') {
+        let tokens: Vec<&str> = first_token.split(',').collect();
+        if tokens.iter().any(|token| token.starts_with('!')) {
+            // OpenSSH negated patterns apply to the entire host list on the line;
+            // skip the line instead of importing positive siblings as trusted.
+            summary.skipped_unsupported += 1;
+            continue;
+        }
+
+        for host_token in tokens {
             let Some(target) = parse_host_token(host_token) else {
                 summary.skipped_unsupported += 1;
                 continue;

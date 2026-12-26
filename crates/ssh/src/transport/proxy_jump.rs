@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{ResolvedCredentials, host_key::HostKeyChecker};
 use crate::pool::SessionPool;
-use crate::transport::{ToriiClientHandler, handshake_and_auth};
+use crate::transport::{SshClientHandler, handshake_and_auth};
 
 /// Connection context passed when tunneling through a `ProxyJump` bastion.
 pub struct ProxyJumpRequest<'a> {
@@ -33,7 +33,7 @@ pub async fn connect_via_proxy_jump(
     pool: &SessionPool,
     request: ProxyJumpRequest<'_>,
     visited: &mut HashSet<ServerId>,
-) -> DomainResult<(Handle<ToriiClientHandler>, CancellationToken)> {
+) -> DomainResult<(Handle<SshClientHandler>, CancellationToken)> {
     if !visited.insert(request.target.id) {
         return Err(DomainError::ProxyJumpCycle(format!(
             "server '{}' appears twice in ProxyJump chain",

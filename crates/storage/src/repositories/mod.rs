@@ -752,6 +752,12 @@ impl HostKeyRepository for SqliteHostKeyRepository {
             record.validate()?;
             if record.host_pattern_kind == HostPatternKind::Exact {
                 record.host = normalize_exact_host(&record.host);
+            } else if crate::repositories::known_hosts::parse_hashed_host_token(&record.host)
+                .is_none()
+            {
+                return Err(DomainError::Validation(
+                    "revoked hashed host entry must be a valid '|1|<salt>|<hash>' token".into(),
+                ));
             }
             record.trust_state = TrustState::Revoked;
             handle
@@ -774,54 +780,57 @@ impl HostKeyRepository for SqliteHostKeyRepository {
                             ],
                         )
                         .map_err(|err| map_sql_err("upgrade host key to revoked", err))?;
-                    if updated == 0 {
-                        if record.host_pattern_kind == HostPatternKind::Exact {
-                            let canonical = canonical_openssh_host(&record.host, record.port);
-                            let hashed_ids = find_matching_hashed_ids(
-                                &transaction,
-                                &record.algorithm,
-                                Some(&record.fingerprint_sha256),
-                                Some(TrustState::Trusted),
-                                &canonical,
-                            )?;
-                            for row_id in hashed_ids {
+
+                    // Always upgrade matching opposite-representation trusted rows so
+                    // exact and hashed records never diverge with one left trusted.
+                    if record.host_pattern_kind == HostPatternKind::Exact {
+                        let canonical = canonical_openssh_host(&record.host, record.port);
+                        let hashed_ids = find_matching_hashed_ids(
+                            &transaction,
+                            &record.algorithm,
+                            Some(&record.fingerprint_sha256),
+                            Some(TrustState::Trusted),
+                            &canonical,
+                        )?;
+                        for row_id in hashed_ids {
+                            transaction
+                                .execute(
+                                    "UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = ?1 WHERE id = ?2",
+                                    params![record.last_seen_ms, row_id],
+                                )
+                                .map_err(|err| map_sql_err("revoke matching hashed key", err))?;
+                        }
+                    } else {
+                        let mut stmt = transaction
+                            .prepare(
+                                "SELECT id, host, port FROM host_keys
+                                 WHERE host_pattern_kind = 'exact' AND algorithm = ?1
+                                   AND fingerprint_sha256 = ?2 AND trust_state = 'trusted'",
+                            )
+                            .map_err(|err| map_sql_err("prepare exact revocation scan", err))?;
+                        let candidates: Vec<(String, String, u16)> = stmt
+                            .query_map(
+                                params![record.algorithm, record.fingerprint_sha256],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u16)),
+                            )
+                            .map_err(|err| map_sql_err("query exact revocation scan", err))?
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(|err| map_sql_err("collect exact revocation scan", err))?;
+                        drop(stmt);
+                        for (row_id, exact_host, exact_port) in candidates {
+                            let canonical = canonical_openssh_host(&exact_host, exact_port);
+                            if matches_hashed_host(&record.host, &canonical)? {
                                 transaction
                                     .execute(
                                         "UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = ?1 WHERE id = ?2",
                                         params![record.last_seen_ms, row_id],
                                     )
-                                    .map_err(|err| map_sql_err("revoke matching hashed key", err))?;
-                            }
-                        } else {
-                            let mut stmt = transaction
-                                .prepare(
-                                    "SELECT id, host, port FROM host_keys
-                                     WHERE host_pattern_kind = 'exact' AND algorithm = ?1
-                                       AND fingerprint_sha256 = ?2 AND trust_state = 'trusted'",
-                                )
-                                .map_err(|err| map_sql_err("prepare exact revocation scan", err))?;
-                            let candidates: Vec<(String, String, u16)> = stmt
-                                .query_map(
-                                    params![record.algorithm, record.fingerprint_sha256],
-                                    |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u16)),
-                                )
-                                .map_err(|err| map_sql_err("query exact revocation scan", err))?
-                                .collect::<rusqlite::Result<Vec<_>>>()
-                                .map_err(|err| map_sql_err("collect exact revocation scan", err))?;
-                            drop(stmt);
-                            for (row_id, exact_host, exact_port) in candidates {
-                                let canonical = canonical_openssh_host(&exact_host, exact_port);
-                                if matches_hashed_host(&record.host, &canonical)? {
-                                    transaction
-                                        .execute(
-                                            "UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = ?1 WHERE id = ?2",
-                                            params![record.last_seen_ms, row_id],
-                                        )
-                                        .map_err(|err| map_sql_err("revoke exact key via hashed entry", err))?;
-                                }
+                                    .map_err(|err| map_sql_err("revoke exact key via hashed entry", err))?;
                             }
                         }
+                    }
 
+                    if updated == 0 {
                         transaction
                             .execute(
                                 "INSERT INTO host_keys (

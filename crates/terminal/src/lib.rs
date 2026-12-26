@@ -86,6 +86,10 @@ mod tests {
 
         let wrapped = encode_paste_bytes("hi\x1b[201~evil", true);
         assert_eq!(wrapped, b"\x1b[200~hievil\x1b[201~");
+
+        // Nested bracketed-paste breakout payload must converge to zero embedded markers.
+        let nested = encode_paste_bytes("a\x1b[20\x1b[201~1~b\x1b[20\x1b[200~0~c", true);
+        assert_eq!(nested, b"\x1b[200~abc\x1b[201~");
     }
 
     #[test]

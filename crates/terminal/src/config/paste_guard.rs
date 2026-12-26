@@ -40,9 +40,10 @@ pub fn evaluate_paste(text: &str, protection_enabled: bool) -> PasteDecision {
 }
 
 /// Encode pasted text for shell delivery, wrapping in bracketed paste markers when active
-/// and stripping embedded end-bracket escape sequences to prevent paste breakout.
+/// and repeatedly stripping bracketed-paste escape sequences until convergence to prevent
+/// nested breakout payloads (such as `\x1b[20\x1b[201~1~`).
 pub fn encode_paste_bytes(text: &str, bracketed_paste_mode: bool) -> Vec<u8> {
-    let sanitized = text.replace("\x1b[201~", "");
+    let sanitized = strip_bracketed_paste_markers(text);
     if bracketed_paste_mode {
         let mut bytes = Vec::with_capacity(sanitized.len() + 12);
         bytes.extend_from_slice(b"\x1b[200~");
@@ -54,5 +55,16 @@ pub fn encode_paste_bytes(text: &str, bracketed_paste_mode: bool) -> Vec<u8> {
             .replace("\r\n", "\r")
             .replace('\n', "\r")
             .into_bytes()
+    }
+}
+
+fn strip_bracketed_paste_markers(text: &str) -> String {
+    let mut current = text.to_string();
+    loop {
+        let next = current.replace("\x1b[201~", "").replace("\x1b[200~", "");
+        if next.len() == current.len() {
+            return next;
+        }
+        current = next;
     }
 }

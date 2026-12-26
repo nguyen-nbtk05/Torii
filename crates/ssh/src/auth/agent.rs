@@ -6,7 +6,7 @@ use russh::keys::HashAlg;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 
-use crate::transport::ToriiClientHandler;
+use crate::transport::SshClientHandler;
 
 /// Default Windows OpenSSH authentication agent named pipe path.
 #[cfg(windows)]
@@ -14,7 +14,7 @@ pub const WINDOWS_SSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
 /// Attempt SSH agent public-key authentication without ever extracting private keys.
 pub async fn authenticate_with_system_agent(
-    handle: &mut Handle<ToriiClientHandler>,
+    handle: &mut Handle<SshClientHandler>,
     username: &str,
 ) -> DomainResult<()> {
     let mut agent = connect_system_agent().await?;

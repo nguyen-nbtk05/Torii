@@ -349,7 +349,10 @@ struct TestClaims<'a> {
     auth_domain: &'a str,
     iss: &'a str,
     aud: &'a str,
-    exp: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iat: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exp: Option<u64>,
 }
 
 struct MockLauncher {
@@ -407,15 +410,18 @@ fn sign_test_jwt(
     encoding_key: &EncodingKey,
     kid: &str,
     auth_domain: &str,
+    iss: &str,
     aud: &str,
-    exp: u64,
+    iat: Option<u64>,
+    exp: Option<u64>,
 ) -> String {
     let mut header = Header::new(JwtAlgorithm::EdDSA);
     header.kid = Some(kid.to_string());
     let claims = TestClaims {
         auth_domain,
-        iss: auth_domain,
+        iss,
         aud,
+        iat,
         exp,
     };
     encode(&header, &claims, encoding_key).expect("sign jwt")
@@ -433,12 +439,15 @@ async fn spawn_sso_mock_server(
         .duration_since(UNIX_EPOCH)
         .expect("epoch")
         .as_secs();
+    // Real Cloudflare Access metadata JWTs omit `exp` and rely on `iat`.
     let metadata_jwt = sign_test_jwt(
         &encoding_key,
         "torii-test-kid",
         &origin,
+        &origin,
         "aud-torii-ssh",
-        now_secs + 600,
+        Some(now_secs),
+        None,
     );
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
@@ -555,15 +564,28 @@ async fn interactive_sso_edge_token_transfer_validates_jwt_and_rejects_expired()
         &encoding_key,
         "torii-test-kid",
         &origin,
+        &origin,
         "aud-torii-ssh",
-        now_secs + 600,
+        Some(now_secs),
+        Some(now_secs + 600),
     );
     let expired_app_jwt = sign_test_jwt(
         &encoding_key,
         "torii-test-kid",
         &origin,
+        &origin,
         "aud-torii-ssh",
-        now_secs.saturating_sub(120),
+        Some(now_secs.saturating_sub(300)),
+        Some(now_secs.saturating_sub(120)),
+    );
+    let wrong_iss_app_jwt = sign_test_jwt(
+        &encoding_key,
+        "torii-test-kid",
+        &origin,
+        "https://evil.cloudflareaccess.com",
+        "aud-torii-ssh",
+        Some(now_secs),
+        Some(now_secs + 600),
     );
 
     let launched_url = Arc::new(Mutex::new(None));
@@ -654,15 +676,31 @@ async fn interactive_sso_edge_token_transfer_validates_jwt_and_rejects_expired()
 
     // Expired app_token must be rejected.
     let expired_launcher = MockLauncher {
-        service_secret,
+        service_secret: service_secret.clone(),
         app_jwt: expired_app_jwt,
-        transfer_payload,
+        transfer_payload: transfer_payload.clone(),
         launched_url: Arc::new(Mutex::new(None)),
     };
     let expired_err = acquire_sso_token(&sso_config, &expired_launcher, CancellationToken::new())
         .await
         .expect_err("expired jwt must fail");
     assert!(matches!(expired_err, DomainError::CloudflareAuthFailed(_)));
+
+    // Mismatched app_token issuer must be rejected.
+    let wrong_iss_launcher = MockLauncher {
+        service_secret: service_secret.clone(),
+        app_jwt: wrong_iss_app_jwt,
+        transfer_payload,
+        launched_url: Arc::new(Mutex::new(None)),
+    };
+    let wrong_iss_err =
+        acquire_sso_token(&sso_config, &wrong_iss_launcher, CancellationToken::new())
+            .await
+            .expect_err("wrong issuer jwt must fail");
+    assert!(matches!(
+        wrong_iss_err,
+        DomainError::CloudflareAuthFailed(_)
+    ));
 
     // Cancelled token aborts cleanly.
     let cancelled = CancellationToken::new();
@@ -673,4 +711,43 @@ async fn interactive_sso_edge_token_transfer_validates_jwt_and_rejects_expired()
     assert_eq!(cancel_err, DomainError::Cancelled);
 
     sso_cancel.cancel();
+
+    // Untrusted auth_domain (non-Cloudflare suffix) must be rejected before JWKS fetch.
+    let evil_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind evil");
+    let evil_addr = evil_listener.local_addr().expect("evil addr");
+    let evil_origin = format!("http://127.0.0.1:{}", evil_addr.port());
+    let evil_meta = sign_test_jwt(
+        &encoding_key,
+        "torii-test-kid",
+        "https://attacker.example",
+        "https://attacker.example",
+        "aud-torii-ssh",
+        Some(now_secs),
+        None,
+    );
+    let evil_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = evil_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            drop(stream.read(&mut buf).await);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[("cf-access-metadata", &evil_meta)],
+                "",
+            )
+            .await;
+        }
+    });
+    let evil_config = CloudflareSsoConfig {
+        target_origin: evil_origin,
+        transfer_origin_override: None,
+        allow_insecure_loopback: true,
+        timeout: Duration::from_secs(5),
+        poll_interval: Duration::from_millis(20),
+    };
+    let evil_err = acquire_sso_token(&evil_config, &expired_launcher, CancellationToken::new())
+        .await
+        .expect_err("untrusted auth_domain must fail");
+    assert!(matches!(evil_err, DomainError::CloudflareAuthFailed(_)));
+    drop(evil_task);
 }
