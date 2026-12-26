@@ -1,4 +1,10 @@
+<div align="center">
+
+<img src="assets/icons/app-icon.svg" alt="Torii" width="112" height="112" />
+
 # Torii
+
+</div>
 
 **English** · [Tiếng Việt](README.vi.md)
 
