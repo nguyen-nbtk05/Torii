@@ -85,7 +85,26 @@ fn is_standard_segment(seg: &str) -> bool {
     {
         return true;
     }
+    if let Some(rest) = seg.strip_prefix("com").or_else(|| seg.strip_prefix("lpt"))
+        && rest.len() == 1
+        && matches!(rest.as_bytes()[0], b'1'..=b'9')
+    {
+        return true;
+    }
     false
+}
+
+/// Extract the final CamelCase word (lowercased) from an underscore-free segment.
+/// For example, `DynamicSocks5` yields `"socks5"`, while `Client2` yields `"client2"`.
+fn trailing_camel_word(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut start = 0;
+    for idx in 1..bytes.len() {
+        if bytes[idx - 1].is_ascii_lowercase() && bytes[idx].is_ascii_uppercase() {
+            start = idx;
+        }
+    }
+    segment[start..].to_ascii_lowercase()
 }
 
 /// Detect temporary revision/work markers like `v1`, `r2`, `rev3`, `cp1`, `d01`,
@@ -201,13 +220,12 @@ pub fn candidate_reason(identifier: &str) -> Option<&'static str> {
     }
 
     if identifier.ends_with(|ch: char| ch.is_ascii_digit()) {
-        // Allow trailing standard segment (e.g., `parse_ipv6`, `encode_base64`).
-        let last_seg = identifier
-            .rsplit('_')
-            .next()
-            .unwrap_or(identifier)
-            .to_ascii_lowercase();
-        if !is_standard_segment(&last_seg) {
+        // Allow trailing standard segment in snake_case or CamelCase
+        // (e.g., `parse_ipv6`, `encode_base64`, `DynamicSocks5`).
+        let last_raw = identifier.rsplit('_').next().unwrap_or(identifier);
+        let last_seg = last_raw.to_ascii_lowercase();
+        let last_camel = trailing_camel_word(last_raw);
+        if !is_standard_segment(&last_seg) && !is_standard_segment(&last_camel) {
             return Some("replace an arbitrary numeric suffix with the component's role");
         }
     }
@@ -721,10 +739,16 @@ mod tests {
         assert_eq!(candidate_reason("parse_ipv6"), None);
         assert_eq!(candidate_reason("ssh2_transport"), None);
         assert_eq!(candidate_reason("socks5_proxy"), None);
+        assert_eq!(candidate_reason("DynamicSocks5"), None);
+        assert_eq!(candidate_reason("ParseIpv6"), None);
+        assert_eq!(candidate_reason("COM1"), None);
+        assert_eq!(candidate_reason("LPT9"), None);
         assert_eq!(candidate_reason("sha256_digest"), None);
         assert_eq!(candidate_reason("ed25519_key"), None);
         assert_eq!(candidate_reason("rfc4253_banner"), None);
         assert_eq!(candidate_reason("returns_http_404"), None);
+        assert!(candidate_reason("DynamicProxy2").is_some());
+        assert!(candidate_reason("Client2").is_some());
     }
 
     #[test]
