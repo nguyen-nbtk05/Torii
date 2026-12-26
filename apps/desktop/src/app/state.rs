@@ -1,5 +1,6 @@
 //! Pure desktop application state, tab lifecycle, and dialog state definitions.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use domain::model::{
@@ -66,6 +67,16 @@ pub struct PendingPasteDialog {
     pub text: String,
     pub line_count: usize,
     pub preview: String,
+    pub contains_control_chars: bool,
+}
+
+/// Filter applied to the server list on the Servers view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FolderFilter {
+    #[default]
+    All,
+    Ungrouped,
+    Folder(domain::model::FolderId),
 }
 
 /// Global UI-facing state reduced exclusively on the GPUI main thread.
@@ -84,9 +95,10 @@ pub struct AppState {
     pub keyring_unavailable_notice: bool,
     pub toast_message: Option<String>,
     pub last_import_summary: Option<KnownHostsImportSummary>,
-    pub pending_host_key: Option<PendingHostKeyDialog>,
-    pub pending_paste: Option<PendingPasteDialog>,
-    pub selected_folder_id: Option<domain::model::FolderId>,
+    pub pending_host_keys: VecDeque<PendingHostKeyDialog>,
+    pub pending_pastes: VecDeque<PendingPasteDialog>,
+    pub folder_filter: FolderFilter,
+    pub editing_server_id: Option<ServerId>,
 }
 
 impl AppState {
@@ -142,9 +154,9 @@ impl AppState {
         self.tabs.iter_mut().find(|tab| tab.id == active_id)
     }
 
-    /// Reply to a pending host-key dialog and dismiss it.
+    /// Reply to the front pending host-key dialog without dropping queued prompts.
     pub fn resolve_host_key(&mut self, decision: HostKeyDecision) {
-        if let Some(mut dialog) = self.pending_host_key.take()
+        if let Some(mut dialog) = self.pending_host_keys.pop_front()
             && let Some(responder) = dialog.responder.take()
             && responder.send(decision).is_err()
         {
@@ -206,20 +218,26 @@ mod tests {
     #[test]
     fn host_key_dialog_delivers_user_decision_once() {
         let mut state = AppState::default();
-        let (tx, mut rx) = oneshot::channel();
-        state.pending_host_key = Some(PendingHostKeyDialog {
-            prompt: HostKeyPrompt {
-                host: "example.internal".into(),
-                port: 22,
-                algorithm: "ssh-ed25519".into(),
-                public_key_blob: vec![1, 2, 3],
-                fingerprint_sha256: "SHA256:abc".into(),
-                check_result: domain::model::HostKeyCheckResult::Unknown,
-            },
-            responder: Some(tx),
-        });
+        let (tx_first, mut rx_first) = oneshot::channel();
+        let (tx_second, mut rx_second) = oneshot::channel();
+        for tx in [tx_first, tx_second] {
+            state.pending_host_keys.push_back(PendingHostKeyDialog {
+                prompt: HostKeyPrompt {
+                    host: "example.internal".into(),
+                    port: 22,
+                    algorithm: "ssh-ed25519".into(),
+                    public_key_blob: vec![1, 2, 3],
+                    fingerprint_sha256: "SHA256:abc".into(),
+                    check_result: domain::model::HostKeyCheckResult::Unknown,
+                },
+                responder: Some(tx),
+            });
+        }
         state.resolve_host_key(HostKeyDecision::TrustAndSave);
-        assert!(state.pending_host_key.is_none());
-        assert_eq!(rx.try_recv(), Ok(HostKeyDecision::TrustAndSave));
+        assert_eq!(state.pending_host_keys.len(), 1);
+        assert_eq!(rx_first.try_recv(), Ok(HostKeyDecision::TrustAndSave));
+        state.resolve_host_key(HostKeyDecision::Reject);
+        assert!(state.pending_host_keys.is_empty());
+        assert_eq!(rx_second.try_recv(), Ok(HostKeyDecision::Reject));
     }
 }

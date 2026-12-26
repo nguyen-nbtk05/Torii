@@ -2,6 +2,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, IntoElement, ParentElement, Styled, div, hsla, px, rems, rgb};
 
 use crate::app::i18n::I18n;
@@ -44,6 +45,15 @@ pub fn render_paste_confirm_dialog(
                         .child(i18n.text("terminal", "paste_title").to_string()),
                 )
                 .child(div().text_sm().text_color(theme.foreground).child(message))
+                .when(dialog.contains_control_chars, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xD42F1A))
+                            .child(i18n.text("terminal", "paste_control_warning").to_string()),
+                    )
+                })
                 .child(
                     div()
                         .p(rems(0.75))

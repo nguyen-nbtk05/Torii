@@ -3,6 +3,7 @@
 use domain::model::{AuthMethod, Identity, IdentityId, KnownHostsImportSummary};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems};
 
@@ -206,5 +207,7 @@ pub fn render_identities_view(
         ),
     );
 
-    root.child(form_card).child(list_view)
+    root.child(form_card)
+        .child(list_view)
+        .overflow_y_scrollbar()
 }

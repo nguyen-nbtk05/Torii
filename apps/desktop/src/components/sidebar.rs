@@ -1,7 +1,7 @@
 //! Collapsible left navigation rail for Torii desktop views.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
@@ -40,35 +40,48 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement {
     let width = if collapsed { px(64.0) } else { px(216.0) };
 
     let items = [
-        (NavSection::Home, "H", i18n.text("nav", "home"), None),
-        (NavSection::Servers, "S", i18n.text("nav", "servers"), None),
+        (
+            NavSection::Home,
+            "icons/house.svg",
+            "home",
+            i18n.text("nav", "home"),
+            None,
+        ),
+        (
+            NavSection::Servers,
+            "icons/server.svg",
+            "servers",
+            i18n.text("nav", "servers"),
+            None,
+        ),
         (
             NavSection::Identities,
-            "K",
+            "icons/key-round.svg",
+            "identities",
             i18n.text("nav", "identities"),
             None,
         ),
         (
             NavSection::Workspace,
-            "T",
+            "icons/terminal.svg",
+            "workspace",
             i18n.text("nav", "workspace"),
             (active_tab_count > 0).then_some(active_tab_count),
         ),
         (
             NavSection::Settings,
-            "G",
+            "icons/settings.svg",
+            "settings",
             i18n.text("nav", "settings"),
             None,
         ),
     ];
 
     let mut nav_list = v_flex().gap(rems(0.25)).w_full();
-    for (section, glyph, label, badge) in items {
+    for (section, icon_path, id_slug, label, badge) in items {
         let is_active = section == active;
         let select_cb = on_select.clone();
-        let label_text = if collapsed {
-            glyph.to_string()
-        } else if let Some(count) = badge {
+        let label_text = if let Some(count) = badge {
             format!("{label} ({count})")
         } else {
             label.to_string()
@@ -76,13 +89,14 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement {
 
         let row = h_flex()
             .id(gpui_kit::ElementId::Name(
-                format!("nav-item-{glyph}").into(),
+                format!("nav-item-{id_slug}").into(),
             ))
             .w_full()
             .h(px(36.0))
             .px(rems(0.5))
             .gap(rems(0.5))
             .items_center()
+            .when(collapsed, |el| el.justify_center())
             .rounded(px(6.0))
             .cursor_pointer()
             .when(is_active, |el| {
@@ -92,17 +106,14 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement {
                 select_cb(section, window, cx);
             })
             .child(
-                div()
-                    .w(px(20.0))
-                    .flex_none()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::BOLD)
+                Icon::empty()
+                    .path(icon_path)
+                    .size(px(16.0))
                     .text_color(if is_active {
                         accent
                     } else {
                         theme.muted_foreground
-                    })
-                    .child(glyph),
+                    }),
             )
             .when(!collapsed, |el| {
                 el.child(
@@ -143,7 +154,35 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement {
                     h_flex()
                         .gap(rems(0.5))
                         .items_center()
-                        .child(div().w(px(10.0)).h(px(20.0)).rounded(px(2.0)).bg(accent))
+                        .child(
+                            v_flex()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .items_center()
+                                .justify_between()
+                                .child(div().w(px(20.0)).h(px(3.5)).rounded(px(1.0)).bg(accent))
+                                .child(div().w(px(15.0)).h(px(2.5)).rounded(px(1.0)).bg(accent))
+                                .child(
+                                    h_flex()
+                                        .w(px(12.0))
+                                        .h(px(12.0))
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .w(px(3.0))
+                                                .h(px(12.0))
+                                                .rounded(px(1.0))
+                                                .bg(accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(3.0))
+                                                .h(px(12.0))
+                                                .rounded(px(1.0))
+                                                .bg(accent),
+                                        ),
+                                ),
+                        )
                         .when(!collapsed, |el| {
                             el.child(
                                 div()

@@ -66,6 +66,14 @@ pub struct TerminalFrameSnapshot {
     pub selection_text: Option<String>,
 }
 
+fn scale_dim(color: RgbColor) -> RgbColor {
+    RgbColor::new(
+        ((color.r as u16 * 2) / 3) as u8,
+        ((color.g as u16 * 2) / 3) as u8,
+        ((color.b as u16 * 2) / 3) as u8,
+    )
+}
+
 /// Resolve an `alacritty_terminal` color descriptor into a concrete 24-bit RGB color.
 pub fn resolve_color(
     color: Color,
@@ -97,15 +105,24 @@ pub fn resolve_color(
                 NamedColor::Magenta => palette.ansi_colors[5],
                 NamedColor::Cyan => palette.ansi_colors[6],
                 NamedColor::White => palette.ansi_colors[7],
-                NamedColor::BrightBlack | NamedColor::DimBlack => palette.ansi_colors[8],
-                NamedColor::BrightRed | NamedColor::DimRed => palette.ansi_colors[9],
-                NamedColor::BrightGreen | NamedColor::DimGreen => palette.ansi_colors[10],
-                NamedColor::BrightYellow | NamedColor::DimYellow => palette.ansi_colors[11],
-                NamedColor::BrightBlue | NamedColor::DimBlue => palette.ansi_colors[12],
-                NamedColor::BrightMagenta | NamedColor::DimMagenta => palette.ansi_colors[13],
-                NamedColor::BrightCyan | NamedColor::DimCyan => palette.ansi_colors[14],
-                NamedColor::BrightWhite | NamedColor::DimWhite => palette.ansi_colors[15],
-                NamedColor::BrightForeground | NamedColor::DimForeground => palette.foreground,
+                NamedColor::BrightBlack => palette.ansi_colors[8],
+                NamedColor::BrightRed => palette.ansi_colors[9],
+                NamedColor::BrightGreen => palette.ansi_colors[10],
+                NamedColor::BrightYellow => palette.ansi_colors[11],
+                NamedColor::BrightBlue => palette.ansi_colors[12],
+                NamedColor::BrightMagenta => palette.ansi_colors[13],
+                NamedColor::BrightCyan => palette.ansi_colors[14],
+                NamedColor::BrightWhite => palette.ansi_colors[15],
+                NamedColor::DimBlack => scale_dim(palette.ansi_colors[0]),
+                NamedColor::DimRed => scale_dim(palette.ansi_colors[1]),
+                NamedColor::DimGreen => scale_dim(palette.ansi_colors[2]),
+                NamedColor::DimYellow => scale_dim(palette.ansi_colors[3]),
+                NamedColor::DimBlue => scale_dim(palette.ansi_colors[4]),
+                NamedColor::DimMagenta => scale_dim(palette.ansi_colors[5]),
+                NamedColor::DimCyan => scale_dim(palette.ansi_colors[6]),
+                NamedColor::DimWhite => scale_dim(palette.ansi_colors[7]),
+                NamedColor::BrightForeground => palette.foreground,
+                NamedColor::DimForeground => scale_dim(palette.foreground),
             }
         }
     }
@@ -146,6 +163,9 @@ pub fn build_frame_snapshot<T: alacritty_terminal::event::EventListener>(
             let inverse = cell.flags.contains(Flags::INVERSE);
             if inverse {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.flags.contains(Flags::HIDDEN) {
+                fg = bg;
             }
             let selected = selection
                 .as_ref()

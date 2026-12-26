@@ -3,6 +3,7 @@
 use domain::model::{ServerId, ServerProfile, TransportKind};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems};
 
@@ -37,6 +38,7 @@ pub fn render_home_view(
     i18n: &I18n,
     is_dark: bool,
     on_select_mode: ValueCallback<QuickTransportMode>,
+    on_select_jump: ValueCallback<Option<ServerId>>,
     on_quick_connect: ActionCallback,
     on_connect_server: ValueCallback<ServerId>,
     cx: &App,
@@ -123,6 +125,27 @@ pub fn render_home_view(
                         .on_click(move |_event, window, cx| quick_connect_cb(window, cx)),
                 ),
         );
+
+    if form.mode == QuickTransportMode::ProxyJump {
+        let mut bastion_row = h_flex().gap(rems(0.5)).items_center().flex_wrap().child(
+            div()
+                .w(px(200.0))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(i18n.text("servers", "jump_server").to_string()),
+        );
+        for server in servers {
+            let sid = server.id;
+            let cb = on_select_jump.clone();
+            let active = form.selected_jump_server == Some(sid);
+            let btn = Button::new(gpui_kit::ElementId::Name(format!("qc-jump-{sid}").into()))
+                .label(server.name.clone());
+            let btn = if active { btn.primary() } else { btn.ghost() };
+            bastion_row = bastion_row
+                .child(btn.on_click(move |_event, window, cx| cb(Some(sid), window, cx)));
+        }
+        quick_card = quick_card.child(bastion_row);
+    }
 
     if form.mode == QuickTransportMode::CloudflareAccessWs {
         quick_card = quick_card.child(
@@ -229,4 +252,5 @@ pub fn render_home_view(
                 )
                 .child(recent_list),
         )
+        .overflow_y_scrollbar()
 }

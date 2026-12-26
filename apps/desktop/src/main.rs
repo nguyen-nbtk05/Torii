@@ -64,6 +64,10 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
             let options = WindowOptions {
+                titlebar: Some(gpui_kit::TitlebarOptions {
+                    title: Some("Torii".into()),
+                    ..Default::default()
+                }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(Size::new(px(860.0), px(540.0))),
                 ..Default::default()

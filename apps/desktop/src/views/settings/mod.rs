@@ -3,6 +3,7 @@
 use domain::model::{AppSettings, Osc52Policy, UiLocale, UiThemeMode};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems};
@@ -82,15 +83,22 @@ pub fn render_settings_view(
         theme_row = theme_row.child(btn.on_click(move |_event, window, cx| cb(mode, window, cx)));
     }
 
-    let mut scheme_row = h_flex().gap(rems(0.5));
+    let mut scheme_row = h_flex().gap(rems(0.5)).flex_wrap();
     for (slug, _) in BUNDLED_THEMES {
         let slug_owned = (*slug).to_string();
+        let display_label = match *slug {
+            "torii-dark" => i18n.text("settings", "scheme_torii_dark"),
+            "torii-light" => i18n.text("settings", "scheme_torii_light"),
+            "tokyo-night" => i18n.text("settings", "scheme_tokyo_night"),
+            "catppuccin-mocha" => i18n.text("settings", "scheme_catppuccin_mocha"),
+            other => other,
+        };
         let cb = callbacks.on_set_terminal_theme.clone();
         let active = settings.terminal.theme_name == *slug;
         let btn = Button::new(gpui_kit::ElementId::Name(
             format!("term-scheme-{slug}").into(),
         ))
-        .label(*slug);
+        .label(display_label);
         let btn = if active { btn.primary() } else { btn.ghost() };
         scheme_row = scheme_row
             .child(btn.on_click(move |_event, window, cx| cb(slug_owned.clone(), window, cx)));
@@ -248,4 +256,5 @@ pub fn render_settings_view(
                     ),
                 ),
         )
+        .overflow_y_scrollbar()
 }

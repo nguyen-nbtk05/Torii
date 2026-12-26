@@ -1,13 +1,17 @@
 //! Servers and folder hierarchy management view with keyring fallback support.
 
-use domain::model::{AuthMethod, Folder, FolderId, ServerId, ServerProfile, TransportKind};
+use domain::model::{
+    AuthMethod, Folder, FolderId, Identity, IdentityId, ServerId, ServerProfile, TransportKind,
+};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems, rgb};
 
 use crate::app::i18n::I18n;
+use crate::app::state::FolderFilter;
 use crate::components::{ActionCallback, ValueCallback};
 
 /// Transport selector inside the Add Server form.
@@ -27,9 +31,11 @@ pub struct ServerEditorForm {
     pub port: Entity<InputState>,
     pub username: Entity<InputState>,
     pub secret: Entity<InputState>,
+    pub passphrase: Entity<InputState>,
     pub cf_hostname: Entity<InputState>,
     pub cf_client_id: Entity<InputState>,
     pub cf_client_secret: Entity<InputState>,
+    pub selected_identity_id: Option<IdentityId>,
     pub auth_method: AuthMethod,
     pub transport_choice: ServerTransportChoice,
     pub jump_server_id: Option<ServerId>,
@@ -38,22 +44,29 @@ pub struct ServerEditorForm {
 
 /// Callbacks injected by `ToriiApp` into the Servers view.
 pub struct ServersViewCallbacks {
-    pub on_select_folder: ValueCallback<Option<FolderId>>,
+    pub on_select_filter: ValueCallback<FolderFilter>,
     pub on_add_folder: ActionCallback,
+    pub on_delete_folder: ValueCallback<FolderId>,
+    pub on_set_identity: ValueCallback<Option<IdentityId>>,
     pub on_set_auth: ValueCallback<AuthMethod>,
     pub on_set_transport: ValueCallback<ServerTransportChoice>,
+    pub on_set_jump_server: ValueCallback<Option<ServerId>>,
     pub on_toggle_session_only: ActionCallback,
     pub on_save_server: ActionCallback,
+    pub on_cancel_edit: ActionCallback,
+    pub on_edit_server: ValueCallback<ServerId>,
     pub on_connect_server: ValueCallback<ServerId>,
     pub on_delete_server: ValueCallback<ServerId>,
 }
 
-/// Render the Folders tree, Server list, and Add Server form.
+/// Render the Folders tree, Server list, and Add/Edit Server form.
 #[allow(clippy::too_many_arguments)]
 pub fn render_servers_view(
     folders: &[Folder],
     servers: &[ServerProfile],
-    selected_folder: Option<FolderId>,
+    identities: &[Identity],
+    folder_filter: FolderFilter,
+    editing_server_id: Option<ServerId>,
     form: &ServerEditorForm,
     keyring_unavailable: bool,
     i18n: &I18n,
@@ -62,9 +75,10 @@ pub fn render_servers_view(
 ) -> impl IntoElement {
     let theme = cx.theme();
 
-    let all_cb = callbacks.on_select_folder.clone();
+    let all_cb = callbacks.on_select_filter.clone();
+    let ungrouped_cb = callbacks.on_select_filter.clone();
     let mut folder_list = v_flex()
-        .w(px(220.0))
+        .w(px(236.0))
         .flex_none()
         .gap(rems(0.5))
         .p(rems(0.75))
@@ -74,23 +88,59 @@ pub fn render_servers_view(
         .border_color(theme.border)
         .child(
             Button::new("folder-all")
+                .label(i18n.text("servers", "all_servers"))
+                .when(folder_filter == FolderFilter::All, ButtonVariants::primary)
+                .when(folder_filter != FolderFilter::All, ButtonVariants::ghost)
+                .on_click(move |_event, window, cx| all_cb(FolderFilter::All, window, cx)),
+        )
+        .child(
+            Button::new("folder-ungrouped")
                 .label(i18n.text("servers", "ungrouped"))
-                .when(selected_folder.is_none(), ButtonVariants::primary)
-                .when(selected_folder.is_some(), ButtonVariants::ghost)
-                .on_click(move |_event, window, cx| all_cb(None, window, cx)),
+                .when(
+                    folder_filter == FolderFilter::Ungrouped,
+                    ButtonVariants::primary,
+                )
+                .when(
+                    folder_filter != FolderFilter::Ungrouped,
+                    ButtonVariants::ghost,
+                )
+                .on_click(move |_event, window, cx| {
+                    ungrouped_cb(FolderFilter::Ungrouped, window, cx)
+                }),
         );
 
     for folder in folders {
         let folder_id = folder.id;
-        let cb = callbacks.on_select_folder.clone();
-        let active = selected_folder == Some(folder_id);
+        let cb = callbacks.on_select_filter.clone();
+        let del_cb = callbacks.on_delete_folder.clone();
+        let active = folder_filter == FolderFilter::Folder(folder_id);
         let btn = Button::new(gpui_kit::ElementId::Name(
             format!("folder-{folder_id}").into(),
         ))
         .label(folder.name.clone());
         let btn = if active { btn.primary() } else { btn.ghost() };
-        folder_list = folder_list
-            .child(btn.on_click(move |_event, window, cx| cb(Some(folder_id), window, cx)));
+        folder_list = folder_list.child(
+            h_flex()
+                .gap(rems(0.25))
+                .items_center()
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .child(btn.on_click(move |_event, window, cx| {
+                            cb(FolderFilter::Folder(folder_id), window, cx)
+                        })),
+                )
+                .child(
+                    Button::new(gpui_kit::ElementId::Name(
+                        format!("folder-del-{folder_id}").into(),
+                    ))
+                    .ghost()
+                    .label("×")
+                    .on_click(move |_event, window, cx| del_cb(folder_id, window, cx)),
+                ),
+        );
     }
 
     let add_folder_cb = callbacks.on_add_folder.clone();
@@ -102,9 +152,10 @@ pub fn render_servers_view(
 
     let filtered_servers: Vec<&ServerProfile> = servers
         .iter()
-        .filter(|server| match selected_folder {
-            Some(fid) => server.folder_id == Some(fid),
-            None => true,
+        .filter(|server| match folder_filter {
+            FolderFilter::All => true,
+            FolderFilter::Ungrouped => server.folder_id.is_none(),
+            FolderFilter::Folder(fid) => server.folder_id == Some(fid),
         })
         .collect();
 
@@ -128,6 +179,7 @@ pub fn render_servers_view(
         for server in filtered_servers {
             let sid = server.id;
             let connect_cb = callbacks.on_connect_server.clone();
+            let edit_cb = callbacks.on_edit_server.clone();
             let delete_cb = callbacks.on_delete_server.clone();
             let transport_label = match &server.transport {
                 TransportKind::DirectTcp => i18n.text("home", "transport_direct"),
@@ -170,6 +222,14 @@ pub fn render_servers_view(
                                 .primary()
                                 .label(i18n.text("common", "connect"))
                                 .on_click(move |_event, window, cx| connect_cb(sid, window, cx)),
+                            )
+                            .child(
+                                Button::new(gpui_kit::ElementId::Name(
+                                    format!("srv-edit-{sid}").into(),
+                                ))
+                                .ghost()
+                                .label(i18n.text("common", "edit"))
+                                .on_click(move |_event, window, cx| edit_cb(sid, window, cx)),
                             )
                             .child(
                                 Button::new(gpui_kit::ElementId::Name(
@@ -242,6 +302,42 @@ pub fn render_servers_view(
 
     let toggle_session_cb = callbacks.on_toggle_session_only.clone();
     let save_cb = callbacks.on_save_server.clone();
+    let cancel_edit_cb = callbacks.on_cancel_edit.clone();
+
+    let card_title = if editing_server_id.is_some() {
+        i18n.text("servers", "edit_server").to_string()
+    } else {
+        i18n.text("servers", "add_server").to_string()
+    };
+
+    let none_identity_cb = callbacks.on_set_identity.clone();
+    let mut identity_row = h_flex()
+        .gap(rems(0.5))
+        .items_center()
+        .flex_wrap()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(i18n.text("servers", "identity").to_string()),
+        )
+        .child(
+            Button::new("srv-id-none")
+                .label(i18n.text("servers", "no_identity"))
+                .when(form.selected_identity_id.is_none(), ButtonVariants::primary)
+                .when(form.selected_identity_id.is_some(), ButtonVariants::ghost)
+                .on_click(move |_event, window, cx| none_identity_cb(None, window, cx)),
+        );
+    for identity in identities {
+        let id = identity.id;
+        let cb = callbacks.on_set_identity.clone();
+        let active = form.selected_identity_id == Some(id);
+        let btn = Button::new(gpui_kit::ElementId::Name(format!("srv-id-{id}").into()))
+            .label(identity.name.clone());
+        let btn = if active { btn.primary() } else { btn.ghost() };
+        identity_row =
+            identity_row.child(btn.on_click(move |_event, window, cx| cb(Some(id), window, cx)));
+    }
 
     let mut editor_card = v_flex()
         .w_full()
@@ -256,35 +352,98 @@ pub fn render_servers_view(
                 .text_base()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
-                .child(i18n.text("servers", "add_server").to_string()),
+                .child(card_title),
         )
         .child(
             h_flex()
                 .gap(rems(0.5))
                 .child(
-                    div()
+                    v_flex()
                         .flex_grow(1.0)
                         .flex_shrink(1.0)
                         .flex_basis(relative(0.0))
+                        .gap(rems(0.25))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("servers", "server_name").to_string()),
+                        )
                         .child(Input::new(&form.name)),
                 )
                 .child(
-                    div()
+                    v_flex()
                         .flex_grow(1.0)
                         .flex_shrink(1.0)
                         .flex_basis(relative(0.0))
+                        .gap(rems(0.25))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("servers", "host").to_string()),
+                        )
                         .child(Input::new(&form.host)),
                 )
-                .child(div().w(px(90.0)).child(Input::new(&form.port)))
-                .child(div().w(px(150.0)).child(Input::new(&form.username))),
+                .child(
+                    v_flex()
+                        .w(px(90.0))
+                        .gap(rems(0.25))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("servers", "port").to_string()),
+                        )
+                        .child(Input::new(&form.port)),
+                )
+                .child(
+                    v_flex()
+                        .w(px(150.0))
+                        .gap(rems(0.25))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("servers", "username").to_string()),
+                        )
+                        .child(Input::new(&form.username)),
+                ),
         )
+        .child(identity_row)
         .child(auth_row);
 
-    if form.auth_method != AuthMethod::SshAgent {
+    if form.auth_method == AuthMethod::Password {
         editor_card = editor_card.child(Input::new(&form.secret).mask_toggle());
+    } else if form.auth_method == AuthMethod::PrivateKey {
+        editor_card = editor_card
+            .child(Input::new(&form.secret).mask_toggle())
+            .child(Input::new(&form.passphrase).mask_toggle());
     }
 
     editor_card = editor_card.child(transport_row);
+    if form.transport_choice == ServerTransportChoice::ProxyJump {
+        let mut bastion_row = h_flex().gap(rems(0.5)).items_center().flex_wrap().child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(i18n.text("servers", "jump_server").to_string()),
+        );
+        for server in servers {
+            if editing_server_id == Some(server.id) {
+                continue;
+            }
+            let sid = server.id;
+            let cb = callbacks.on_set_jump_server.clone();
+            let active = form.jump_server_id == Some(sid);
+            let btn = Button::new(gpui_kit::ElementId::Name(format!("srv-jump-{sid}").into()))
+                .label(server.name.clone());
+            let btn = if active { btn.primary() } else { btn.ghost() };
+            bastion_row = bastion_row
+                .child(btn.on_click(move |_event, window, cx| cb(Some(sid), window, cx)));
+        }
+        editor_card = editor_card.child(bastion_row);
+    }
     if matches!(
         form.transport_choice,
         ServerTransportChoice::CloudflareServiceToken
@@ -335,12 +494,23 @@ pub fn render_servers_view(
     }
 
     editor_card = editor_card.child(
-        h_flex().justify_end().child(
-            Button::new("srv-save-btn")
-                .primary()
-                .label(i18n.text("common", "save"))
-                .on_click(move |_event, window, cx| save_cb(window, cx)),
-        ),
+        h_flex()
+            .gap(rems(0.5))
+            .justify_end()
+            .when(editing_server_id.is_some(), |el| {
+                el.child(
+                    Button::new("srv-cancel-edit-btn")
+                        .ghost()
+                        .label(i18n.text("common", "cancel"))
+                        .on_click(move |_event, window, cx| cancel_edit_cb(window, cx)),
+                )
+            })
+            .child(
+                Button::new("srv-save-btn")
+                    .primary()
+                    .label(i18n.text("common", "save"))
+                    .on_click(move |_event, window, cx| save_cb(window, cx)),
+            ),
     );
 
     v_flex()
@@ -365,4 +535,5 @@ pub fn render_servers_view(
                 .child(folder_list)
                 .child(server_list),
         )
+        .overflow_y_scrollbar()
 }

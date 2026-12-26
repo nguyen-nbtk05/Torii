@@ -194,4 +194,52 @@ mod tests {
         assert_eq!(second_batch[0].as_ref(), b"abcdefghij");
         assert_eq!(sender.queued_bytes(), 0);
     }
+
+    #[test]
+    fn osc52_read_write_mode_emits_clipboard_read_and_selection_clamps() {
+        let theme = resolve_bundled_theme("torii-dark");
+        let mut engine = TerminalEngine::new(20, 4, 50, theme, Osc52Policy::ReadWrite);
+        let read_actions = engine.feed_bytes(b"\x1b]52;c;?\x07");
+        assert!(read_actions.clipboard_read_requested);
+        assert_eq!(
+            engine.format_osc52_read_response("hello"),
+            Some(b"\x1b]52;c;aGVsbG8=\x1b\\".to_vec())
+        );
+
+        engine.set_osc52_policy(Osc52Policy::WriteOnly);
+        let blocked = engine.feed_bytes(b"\x1b]52;c;?\x07");
+        assert!(!blocked.clipboard_read_requested);
+        assert_eq!(engine.format_osc52_read_response("hello"), None);
+
+        // Out-of-bounds selection drag coordinates clamp safely inside the grid.
+        engine.feed_bytes(b"hello world");
+        engine.set_selection((0, 0), (999, 999));
+        let selected = engine.selection_text().unwrap_or_default();
+        assert!(selected.contains("hello world"));
+
+        // Ctrl+Space encodes NUL (0x00).
+        assert_eq!(
+            engine.encode_key(TerminalKeyEvent {
+                key: TerminalKey::Char(' '),
+                ctrl: true,
+                alt: false,
+                shift: false,
+            }),
+            Some(vec![0x00])
+        );
+
+        // Unicode case-folding with byte expansion (`İ` -> `i\u{307}`) preserves column indices.
+        let mut fold_engine = TerminalEngine::new(
+            32,
+            4,
+            50,
+            resolve_bundled_theme("torii-dark"),
+            Osc52Policy::Disabled,
+        );
+        fold_engine.feed_bytes("\x1b[2J\x1b[H\u{0130} ok".as_bytes());
+        let matches = fold_engine.search(&SearchQuery::new("ok", false));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start_col, 2);
+        assert_eq!(matches[0].end_col, 4);
+    }
 }

@@ -15,18 +15,25 @@ use crate::app::state::{TabStatus, TerminalTab};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::views::terminal::TerminalView;
 
+/// Callbacks injected into the Workspace view.
+pub struct WorkspaceCallbacks {
+    pub on_select_tab: ValueCallback<u64>,
+    pub on_close_tab: ValueCallback<u64>,
+    pub on_reconnect_tab: ValueCallback<u64>,
+    pub on_run_search: ActionCallback,
+    pub on_prev_match: ActionCallback,
+    pub on_next_match: ActionCallback,
+    pub on_close_search: ActionCallback,
+}
+
 /// Render the multi-tab SSH workspace and active terminal viewport.
-#[allow(clippy::too_many_arguments)]
 pub fn render_workspace_view(
     tabs: &[TerminalTab],
     active_tab_id: Option<u64>,
     terminal_views: &HashMap<u64, Entity<TerminalView>>,
     search_input: &Entity<InputState>,
     i18n: &I18n,
-    on_select_tab: ValueCallback<u64>,
-    on_close_tab: ValueCallback<u64>,
-    on_run_search: ActionCallback,
-    on_close_search: ActionCallback,
+    callbacks: &WorkspaceCallbacks,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -59,8 +66,8 @@ pub fn render_workspace_view(
     for tab in tabs {
         let tab_id = tab.id;
         let active = active_tab_id == Some(tab_id);
-        let select_cb = on_select_tab.clone();
-        let close_cb = on_close_tab.clone();
+        let select_cb = callbacks.on_select_tab.clone();
+        let close_cb = callbacks.on_close_tab.clone();
         let dot_color = match &tab.status {
             TabStatus::Connected => rgb(0x2E7D4F),
             TabStatus::Connecting => rgb(0xE5B567),
@@ -117,12 +124,85 @@ pub fn render_workspace_view(
     let active_tab = active_tab_id.and_then(|id| tabs.iter().find(|tab| tab.id == id));
     let mut body = v_flex().size_full().child(tab_bar);
 
+    if let Some(tab) = active_tab {
+        match &tab.status {
+            TabStatus::Error(message) => {
+                let reconnect_cb = callbacks.on_reconnect_tab.clone();
+                let tab_id = tab.id;
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .px(rems(0.75))
+                        .py(rems(0.5))
+                        .gap(rems(0.5))
+                        .items_center()
+                        .justify_between()
+                        .bg(rgb(0xC23320))
+                        .child(div().text_xs().text_color(rgb(0xFFFFFF)).child(format!(
+                            "{}: {message}",
+                            i18n.text("common", "status_error")
+                        )))
+                        .child(
+                            Button::new("tab-reconnect-err")
+                                .label(i18n.text("common", "reconnect"))
+                                .on_click(move |_event, window, cx| {
+                                    reconnect_cb(tab_id, window, cx)
+                                }),
+                        ),
+                );
+            }
+            TabStatus::Disconnected => {
+                let reconnect_cb = callbacks.on_reconnect_tab.clone();
+                let tab_id = tab.id;
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .px(rems(0.75))
+                        .py(rems(0.5))
+                        .gap(rems(0.5))
+                        .items_center()
+                        .justify_between()
+                        .bg(theme.muted)
+                        .border_b(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("common", "status_disconnected").to_string()),
+                        )
+                        .child(
+                            Button::new("tab-reconnect-disc")
+                                .primary()
+                                .label(i18n.text("common", "reconnect"))
+                                .on_click(move |_event, window, cx| {
+                                    reconnect_cb(tab_id, window, cx)
+                                }),
+                        ),
+                );
+            }
+            TabStatus::Connected | TabStatus::Connecting => {}
+        }
+    }
+
     if let Some(tab) = active_tab
         && tab.search_open
     {
-        let match_label = format!("{} matches", tab.search_matches.len());
-        let search_cb = on_run_search;
-        let close_search_cb = on_close_search;
+        let match_label = if tab.search_matches.is_empty() {
+            i18n.text("terminal", "no_matches").to_string()
+        } else {
+            let current = (tab.search_index + 1).to_string();
+            let total = tab.search_matches.len().to_string();
+            i18n.format(
+                "terminal",
+                "matches_count",
+                &[("current", &current), ("total", &total)],
+            )
+        };
+        let search_cb = callbacks.on_run_search.clone();
+        let prev_cb = callbacks.on_prev_match.clone();
+        let next_cb = callbacks.on_next_match.clone();
+        let close_search_cb = callbacks.on_close_search.clone();
         body = body.child(
             h_flex()
                 .w_full()
@@ -145,6 +225,18 @@ pub fn render_workspace_view(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(match_label),
+                )
+                .child(
+                    Button::new("term-search-prev")
+                        .ghost()
+                        .label(i18n.text("terminal", "prev_match"))
+                        .on_click(move |_event, window, cx| prev_cb(window, cx)),
+                )
+                .child(
+                    Button::new("term-search-next")
+                        .ghost()
+                        .label(i18n.text("terminal", "next_match"))
+                        .on_click(move |_event, window, cx| next_cb(window, cx)),
                 )
                 .child(
                     Button::new("term-search-run")

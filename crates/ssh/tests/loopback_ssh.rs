@@ -872,3 +872,88 @@ async fn proxy_jump_forwards_detects_cycles_and_cascades_teardown() {
     bastion_cancel.cancel();
     target_cancel.cancel();
 }
+
+#[tokio::test]
+async fn concurrent_acquire_single_flight_and_hashed_host_key_verification() {
+    let host_key = generate_ed25519_key();
+    let (addr, _resize, server_cancel) = spawn_mock_server(host_key.clone(), None, false).await;
+
+    let stores = Arc::new(MemoryStores::default());
+    let password_ref = SecretKeyRef::generate(SecretKind::Password);
+    stores
+        .set(&password_ref, SecretString::new("lab-password"))
+        .await
+        .expect("store password");
+    let server = make_password_server(
+        "127.0.0.1",
+        addr.port(),
+        password_ref,
+        TransportKind::DirectTcp,
+    );
+    ServerRepository::save(stores.as_ref(), &server)
+        .await
+        .expect("save server");
+
+    // Pre-seed a hashed HMAC-SHA1 trusted host key for `[127.0.0.1]:<port>`.
+    let canonical = domain::model::canonical_openssh_host("127.0.0.1", addr.port());
+    let hashed_host = {
+        use base64::Engine as _;
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha1::Sha1;
+        let salt = b"0123456789abcdef0123";
+        let mut mac = Hmac::<Sha1>::new_from_slice(salt).expect("hmac");
+        mac.update(canonical.as_bytes());
+        format!(
+            "|1|{}|{}",
+            base64::engine::general_purpose::STANDARD.encode(salt),
+            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+        )
+    };
+    let blob = host_key.public_key().to_bytes().expect("blob");
+    HostKeyRepository::save_trusted(
+        stores.as_ref(),
+        &HostKeyRecord {
+            id: HostKeyId::generate(),
+            host_pattern_kind: HostPatternKind::HashedHmac,
+            host: hashed_host,
+            port: 0,
+            algorithm: host_key.public_key().algorithm().as_str().to_string(),
+            public_key_blob: blob.clone(),
+            fingerprint_sha256: compute_sha256_fingerprint(&blob),
+            trust_state: TrustState::Trusted,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+        },
+    )
+    .await
+    .expect("save hashed key");
+
+    let verifier = RecordingVerifier::new(HostKeyDecision::Reject);
+    let pool = SessionPool::new(PoolDependencies::new(
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        verifier.clone(),
+    ));
+
+    // Three concurrent acquires must serialize via single-flight and cache a single session.
+    let (res_a, res_b, res_c) = tokio::join!(
+        pool.acquire(server.id, CancellationToken::new()),
+        pool.acquire(server.id, CancellationToken::new()),
+        pool.acquire(server.id, CancellationToken::new()),
+    );
+    let session_a = res_a.expect("acquire a");
+    let _session_b = res_b.expect("acquire b");
+    let _session_c = res_c.expect("acquire c");
+    assert_eq!(pool.active_count().await, 1);
+    assert_eq!(verifier.prompt_count(), 0); // Matched hashed trusted entry without prompt!
+
+    // Disconnect evicts and cancels cleanly.
+    pool.disconnect(server.id).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!session_a.is_alive());
+    assert_eq!(pool.active_count().await, 0);
+
+    server_cancel.cancel();
+}

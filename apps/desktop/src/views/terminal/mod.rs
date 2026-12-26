@@ -43,6 +43,7 @@ pub struct TerminalView {
     selection_anchor: Option<(usize, usize)>,
     on_paste: PasteHandler,
     on_toggle_search: ToggleSearchHandler,
+    active_search_match: Option<terminal::SearchMatch>,
 }
 
 impl TerminalView {
@@ -74,7 +75,31 @@ impl TerminalView {
             selection_anchor: None,
             on_paste,
             on_toggle_search,
+            active_search_match: None,
         }
+    }
+
+    /// Focus this terminal view so keyboard and IME input go directly to the shell.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Highlight and scroll to the requested scrollback search match.
+    pub fn focus_search_match(
+        &mut self,
+        target: Option<terminal::SearchMatch>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_search_match = target.clone();
+        if let Some(matched) = target
+            && let Ok(mut guard) = self.engine.lock()
+        {
+            guard.scroll_to_bottom();
+            if matched.line < 0 {
+                guard.scroll_display((-matched.line).saturating_sub(1));
+            }
+        }
+        cx.notify();
     }
 
     /// Update terminal font settings live without dropping the SSH session.
@@ -406,6 +431,7 @@ impl Render for TerminalView {
         let font_family = self.font_family.clone();
         let font_size = self.font_size;
         let marked_text = self.marked_text.clone();
+        let active_search_match = self.active_search_match.clone();
 
         InteractiveElement::id(
             gpui_kit::div(),
@@ -427,6 +453,7 @@ impl Render for TerminalView {
             font_family,
             font_size,
             marked_text,
+            active_search_match,
         })
     }
 }
@@ -439,6 +466,7 @@ struct TerminalCanvasElement {
     font_family: SharedString,
     font_size: f32,
     marked_text: Option<String>,
+    active_search_match: Option<terminal::SearchMatch>,
 }
 
 struct TerminalPrepaintState {
@@ -505,10 +533,12 @@ impl Element for TerminalCanvasElement {
         let cell_height = (self.font_size * 1.38).ceil().max(12.0);
         let cell_size = size(px(cell_width), px(cell_height));
 
-        let cols = (f32::from(bounds.size.width) / cell_width).floor().max(2.0) as u16;
-        let rows = (f32::from(bounds.size.height) / cell_height)
-            .floor()
-            .max(1.0) as u16;
+        let pad = px(8.0);
+        let inner_width = (f32::from(bounds.size.width) - 16.0).max(16.0);
+        let inner_height = (f32::from(bounds.size.height) - 16.0).max(16.0);
+        let cols = (inner_width / cell_width).floor().max(2.0) as u16;
+        let rows = (inner_height / cell_height).floor().max(1.0) as u16;
+        let _ = pad;
 
         let snapshot = if let Ok(mut guard) = self.engine.lock() {
             let (current_cols, current_rows) = guard.dimensions();
@@ -557,16 +587,24 @@ impl Element for TerminalCanvasElement {
         let snapshot = &prepaint.snapshot;
         let font_size_px = px(self.font_size);
 
+        let content_bounds = Bounds::new(
+            point(bounds.origin.x + px(8.0), bounds.origin.y + px(8.0)),
+            size(
+                (bounds.size.width - px(16.0)).max(px(0.0)),
+                (bounds.size.height - px(16.0)).max(px(0.0)),
+            ),
+        );
+
         // Keep input handler geometry up to date for IME candidate positioning.
         self.view_entity.update(cx, |view, _| {
-            view.last_bounds = Some(bounds);
+            view.last_bounds = Some(content_bounds);
             view.last_cell_size = cell_size;
             view.last_grid_dims = (snapshot.cols as usize, snapshot.rows as usize);
             view.last_cursor_cell = snapshot.cursor.map(|cursor| (cursor.col, cursor.row));
         });
         window.handle_input(
             &self.focus_handle,
-            ElementInputHandler::new(bounds, self.view_entity.clone()),
+            ElementInputHandler::new(content_bounds, self.view_entity.clone()),
             cx,
         );
 
@@ -574,9 +612,9 @@ impl Element for TerminalCanvasElement {
         window.paint_quad(fill(bounds, default_bg));
 
         for row in &snapshot.rows_data {
-            let row_y = bounds.origin.y + cell_size.height * (row.row as f32);
+            let row_y = content_bounds.origin.y + cell_size.height * (row.row as f32);
             for run in &row.runs {
-                let run_x = bounds.origin.x + cell_size.width * (run.col as f32);
+                let run_x = content_bounds.origin.x + cell_size.width * (run.col as f32);
                 let run_width = cell_size.width * (run.cell_count as f32);
 
                 if run.bg != snapshot.background || run.selected || run.inverse {
@@ -586,7 +624,8 @@ impl Element for TerminalCanvasElement {
                     ));
                 }
 
-                if run.text.chars().all(|ch| ch == ' ') {
+                // Paint underlines even on whitespace-only runs.
+                if run.text.chars().all(|ch| ch == ' ') && !run.underline {
                     continue;
                 }
 
@@ -638,26 +677,78 @@ impl Element for TerminalCanvasElement {
             }
         }
 
+        // Highlight the currently focused scrollback search match.
+        if let Some(matched) = &self.active_search_match {
+            let viewport_row = matched.line + snapshot.display_offset as i32;
+            if viewport_row >= 0 && (viewport_row as u16) < snapshot.rows {
+                let match_x =
+                    content_bounds.origin.x + cell_size.width * (matched.start_col as f32);
+                let match_y = content_bounds.origin.y + cell_size.height * (viewport_row as f32);
+                let match_w = cell_size.width
+                    * (matched.end_col.saturating_sub(matched.start_col).max(1) as f32);
+                window.paint_quad(fill(
+                    Bounds::new(point(match_x, match_y), size(match_w, cell_size.height)),
+                    rgb(0xE5B567),
+                ));
+            }
+        }
+
         // Paint active cursor and inline IME preedit composition text.
         if let Some(cursor) = snapshot.cursor {
-            let cursor_x = bounds.origin.x + cell_size.width * (cursor.col as f32);
-            let cursor_y = bounds.origin.y + cell_size.height * (cursor.row as f32);
+            let cursor_x = content_bounds.origin.x + cell_size.width * (cursor.col as f32);
+            let cursor_y = content_bounds.origin.y + cell_size.height * (cursor.row as f32);
             let cursor_color = hsla_from_rgb(snapshot.cursor_color);
 
-            let cursor_bounds = match cursor.shape {
-                TerminalCursorShape::Underline => Bounds::new(
-                    point(cursor_x, cursor_y + cell_size.height - px(2.0)),
-                    size(cell_size.width, px(2.0)),
-                ),
-                TerminalCursorShape::Beam => {
-                    Bounds::new(point(cursor_x, cursor_y), size(px(2.0), cell_size.height))
+            match cursor.shape {
+                TerminalCursorShape::Underline => {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(cursor_x, cursor_y + cell_size.height - px(2.0)),
+                            size(cell_size.width, px(2.0)),
+                        ),
+                        cursor_color.opacity(0.8),
+                    ));
                 }
-                TerminalCursorShape::Block | TerminalCursorShape::HollowBlock => {
-                    Bounds::new(point(cursor_x, cursor_y), cell_size)
+                TerminalCursorShape::Beam => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(cursor_x, cursor_y), size(px(2.0), cell_size.height)),
+                        cursor_color.opacity(0.8),
+                    ));
+                }
+                TerminalCursorShape::Block => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(cursor_x, cursor_y), cell_size),
+                        cursor_color.opacity(0.55),
+                    ));
+                }
+                TerminalCursorShape::HollowBlock => {
+                    let thickness = px(1.5);
+                    let outline_color = cursor_color.opacity(0.85);
+                    window.paint_quad(fill(
+                        Bounds::new(point(cursor_x, cursor_y), size(cell_size.width, thickness)),
+                        outline_color,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(cursor_x, cursor_y + cell_size.height - thickness),
+                            size(cell_size.width, thickness),
+                        ),
+                        outline_color,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(cursor_x, cursor_y), size(thickness, cell_size.height)),
+                        outline_color,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(cursor_x + cell_size.width - thickness, cursor_y),
+                            size(thickness, cell_size.height),
+                        ),
+                        outline_color,
+                    ));
                 }
                 TerminalCursorShape::Hidden => return,
-            };
-            window.paint_quad(fill(cursor_bounds, cursor_color.opacity(0.6)));
+            }
 
             if let Some(preedit) = &self.marked_text {
                 let preedit_run = TextRun {
