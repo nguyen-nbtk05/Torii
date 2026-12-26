@@ -31,7 +31,8 @@ cargo test --workspace --all-targets
 | Terminal emulation, local PTY, and built-in code editor | [Terminal and editor contract](docs/contracts/terminal-and-editor-contract.md) |
 | VNC and RDP session drivers | [Remote desktop contract](docs/contracts/remote-desktop-contract.md) |
 | Branching, testing, and coding rules | [Project agent instructions](AGENTS.md) |
+| Contributing workflow and pull request checks | [Contributing guide](CONTRIBUTING.md) |
 
 ## License
 
-MIT, as declared in [Cargo.toml](Cargo.toml).
+MIT, see [LICENSE](LICENSE) and [Cargo.toml](Cargo.toml).

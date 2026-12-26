@@ -31,7 +31,8 @@ Lệnh `cargo xtask quality` chạy thuần Rust để kiểm tra quy ước đ�
 | Giả lập terminal, PTY cục bộ và trình sửa mã tích hợp | [Hợp đồng terminal và trình sửa mã](docs/vi/contracts/terminal-and-editor-contract.md) |
 | Trình điều khiển phiên VNC và RDP | [Hợp đồng Remote Desktop](docs/vi/contracts/remote-desktop-contract.md) |
 | Quy tắc nhánh, kiểm thử và viết mã | [Hướng dẫn vận hành dự án](AGENTS.md) |
+| Quy trình đóng góp và kiểm tra pull request | [Hướng dẫn đóng góp](CONTRIBUTING.vi.md) |
 
 ## Giấy phép
 
-Giấy phép MIT, khai báo trong [Cargo.toml](Cargo.toml).
+Giấy phép MIT, xem [LICENSE](LICENSE) và [Cargo.toml](Cargo.toml).
