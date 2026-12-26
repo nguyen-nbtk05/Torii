@@ -4,7 +4,7 @@ use domain::model::{
     AuthMethod, Folder, FolderId, Identity, IdentityId, ServerId, ServerProfile, TransportKind,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -31,6 +31,7 @@ pub struct ServerEditorForm {
     pub port: Entity<InputState>,
     pub username: Entity<InputState>,
     pub secret: Entity<InputState>,
+    pub private_key: Entity<TextareaState>,
     pub passphrase: Entity<InputState>,
     pub cf_hostname: Entity<InputState>,
     pub cf_client_id: Entity<InputState>,
@@ -414,11 +415,41 @@ pub fn render_servers_view(
         .child(auth_row);
 
     if form.auth_method == AuthMethod::Password {
-        editor_card = editor_card.child(Input::new(&form.secret).mask_toggle());
+        editor_card = editor_card.child(
+            v_flex()
+                .gap(rems(0.25))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(i18n.text("servers", "password_label").to_string()),
+                )
+                .child(Input::new(&form.secret).mask_toggle()),
+        );
     } else if form.auth_method == AuthMethod::PrivateKey {
         editor_card = editor_card
-            .child(Input::new(&form.secret).mask_toggle())
-            .child(Input::new(&form.passphrase).mask_toggle());
+            .child(
+                v_flex()
+                    .gap(rems(0.25))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.text("servers", "private_key_label").to_string()),
+                    )
+                    .child(Textarea::new(&form.private_key)),
+            )
+            .child(
+                v_flex()
+                    .gap(rems(0.25))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.text("servers", "passphrase_label").to_string()),
+                    )
+                    .child(Input::new(&form.passphrase).mask_toggle()),
+            );
     }
 
     editor_card = editor_card.child(transport_row);

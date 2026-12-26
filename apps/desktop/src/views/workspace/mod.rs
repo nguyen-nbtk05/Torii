@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px, relative, rems, rgb,
@@ -142,13 +143,15 @@ pub fn render_workspace_view(
                             "{}: {message}",
                             i18n.text("common", "status_error")
                         )))
-                        .child(
-                            Button::new("tab-reconnect-err")
-                                .label(i18n.text("common", "reconnect"))
-                                .on_click(move |_event, window, cx| {
-                                    reconnect_cb(tab_id, window, cx)
-                                }),
-                        ),
+                        .when(!tab.is_ephemeral, |row| {
+                            row.child(
+                                Button::new("tab-reconnect-err")
+                                    .label(i18n.text("common", "reconnect"))
+                                    .on_click(move |_event, window, cx| {
+                                        reconnect_cb(tab_id, window, cx)
+                                    }),
+                            )
+                        }),
                 );
             }
             TabStatus::Disconnected => {
@@ -171,14 +174,16 @@ pub fn render_workspace_view(
                                 .text_color(theme.muted_foreground)
                                 .child(i18n.text("common", "status_disconnected").to_string()),
                         )
-                        .child(
-                            Button::new("tab-reconnect-disc")
-                                .primary()
-                                .label(i18n.text("common", "reconnect"))
-                                .on_click(move |_event, window, cx| {
-                                    reconnect_cb(tab_id, window, cx)
-                                }),
-                        ),
+                        .when(!tab.is_ephemeral, |row| {
+                            row.child(
+                                Button::new("tab-reconnect-disc")
+                                    .primary()
+                                    .label(i18n.text("common", "reconnect"))
+                                    .on_click(move |_event, window, cx| {
+                                        reconnect_cb(tab_id, window, cx)
+                                    }),
+                            )
+                        }),
                 );
             }
             TabStatus::Connected | TabStatus::Connecting => {}

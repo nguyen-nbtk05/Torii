@@ -22,7 +22,7 @@ use domain::traits::{
 };
 use domain::{DomainError, DomainResult, SecretString};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
@@ -64,6 +64,18 @@ use crate::views::workspace::{WorkspaceCallbacks, render_workspace_view};
 /// Events marshaled from background Tokio tasks onto the GPUI main thread.
 pub enum UiEvent {
     DataLoaded {
+        folders: Vec<Folder>,
+        servers: Vec<ServerProfile>,
+        identities: Vec<Identity>,
+        settings: AppSettings,
+    },
+    ServerSaved {
+        folders: Vec<Folder>,
+        servers: Vec<ServerProfile>,
+        identities: Vec<Identity>,
+        settings: AppSettings,
+    },
+    IdentitySaved {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
@@ -259,6 +271,11 @@ impl ToriiApp {
                     .masked(true)
                     .placeholder(i18n.text("servers", "password_label").to_string())
             }),
+            private_key: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(4, 8)
+                    .placeholder(i18n.text("servers", "private_key_label").to_string())
+            }),
             passphrase: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -297,6 +314,16 @@ impl ToriiApp {
                 InputState::new(window, cx)
                     .masked(true)
                     .placeholder(i18n.text("servers", "password_label").to_string())
+            }),
+            private_key: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(4, 8)
+                    .placeholder(i18n.text("servers", "private_key_label").to_string())
+            }),
+            passphrase: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder(i18n.text("servers", "passphrase_label").to_string())
             }),
             auth_method: AuthMethod::Password,
         };
@@ -369,12 +396,47 @@ impl ToriiApp {
     }
 
     fn reload_data(&self) {
-        let services = self.services.clone();
-        self.services.runtime.spawn(async move {
-            let folders = services.folders.list().await.unwrap_or_default();
-            let servers = services.servers.list().await.unwrap_or_default();
-            let identities = services.identities.list().await.unwrap_or_default();
-            let settings = services.settings.load().await.unwrap_or_default();
+        Self::spawn_reload_data(self.services.clone());
+    }
+
+    async fn load_snapshot(
+        services: &AppServices,
+    ) -> (Vec<Folder>, Vec<ServerProfile>, Vec<Identity>, AppSettings) {
+        let folders = match services.folders.list().await {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load folders");
+                Vec::new()
+            }
+        };
+        let servers = match services.servers.list().await {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load servers");
+                Vec::new()
+            }
+        };
+        let identities = match services.identities.list().await {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load identities");
+                Vec::new()
+            }
+        };
+        let settings = match services.settings.load().await {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load settings");
+                AppSettings::default()
+            }
+        };
+        (folders, servers, identities, settings)
+    }
+
+    fn spawn_reload_data(services: AppServices) {
+        let runtime = services.runtime.clone();
+        runtime.spawn(async move {
+            let (folders, servers, identities, settings) = Self::load_snapshot(&services).await;
             drop(services.ui_tx.send(UiEvent::DataLoaded {
                 folders,
                 servers,
@@ -397,6 +459,32 @@ impl ToriiApp {
                 self.state.identities = identities;
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
+            }
+            UiEvent::ServerSaved {
+                folders,
+                servers,
+                identities,
+                settings,
+            } => {
+                self.state.folders = folders;
+                self.state.servers = servers;
+                self.state.identities = identities;
+                self.state.settings = settings;
+                self.i18n.set_locale(self.state.settings.ui_locale);
+                self.state.clear_server_form = true;
+            }
+            UiEvent::IdentitySaved {
+                folders,
+                servers,
+                identities,
+                settings,
+            } => {
+                self.state.folders = folders;
+                self.state.servers = servers;
+                self.state.identities = identities;
+                self.state.settings = settings;
+                self.i18n.set_locale(self.state.settings.ui_locale);
+                self.state.clear_identity_form = true;
             }
             UiEvent::HostKeyPromptRequested { prompt, responder } => {
                 self.state
@@ -425,7 +513,13 @@ impl ToriiApp {
                     .read_from_clipboard()
                     .and_then(|item| item.text())
                     .unwrap_or_default();
-                if let Some(tab) = self.state.tabs.iter().find(|item| item.id == tab_id)
+                if clipboard_text.len() > terminal::MAX_OSC52_DECODED_BYTES {
+                    tracing::debug!(
+                        bytes = clipboard_text.len(),
+                        cap = terminal::MAX_OSC52_DECODED_BYTES,
+                        "ignored oversized clipboard payload for OSC 52 read"
+                    );
+                } else if let Some(tab) = self.state.tabs.iter().find(|item| item.id == tab_id)
                     && let Ok(guard) = tab.engine.lock()
                     && let Some(response) = guard.format_osc52_read_response(&clipboard_text)
                 {
@@ -526,13 +620,19 @@ impl ToriiApp {
                 input_cx,
             );
         });
-        let secret_label = if self.server_form.auth_method == AuthMethod::PrivateKey {
-            i18n.text("servers", "private_key_label")
-        } else {
-            i18n.text("servers", "password_label")
-        };
         self.server_form.secret.update(cx, |input, input_cx| {
-            input.set_placeholder(secret_label.to_string(), window, input_cx);
+            input.set_placeholder(
+                i18n.text("servers", "password_label").to_string(),
+                window,
+                input_cx,
+            );
+        });
+        self.server_form.private_key.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("servers", "private_key_label").to_string(),
+                window,
+                input_cx,
+            );
         });
         self.server_form.passphrase.update(cx, |input, input_cx| {
             input.set_placeholder(
@@ -578,13 +678,28 @@ impl ToriiApp {
                 input_cx,
             );
         });
-        let id_secret_label = if self.identity_form.auth_method == AuthMethod::PrivateKey {
-            i18n.text("servers", "private_key_label")
-        } else {
-            i18n.text("servers", "password_label")
-        };
         self.identity_form.secret.update(cx, |input, input_cx| {
-            input.set_placeholder(id_secret_label.to_string(), window, input_cx);
+            input.set_placeholder(
+                i18n.text("servers", "password_label").to_string(),
+                window,
+                input_cx,
+            );
+        });
+        self.identity_form
+            .private_key
+            .update(cx, |input, input_cx| {
+                input.set_placeholder(
+                    i18n.text("servers", "private_key_label").to_string(),
+                    window,
+                    input_cx,
+                );
+            });
+        self.identity_form.passphrase.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("servers", "passphrase_label").to_string(),
+                window,
+                input_cx,
+            );
         });
         self.search_input.update(cx, |input, input_cx| {
             input.set_placeholder(
@@ -593,6 +708,12 @@ impl ToriiApp {
                 input_cx,
             );
         });
+        let scrolled_up = i18n.text("terminal", "scrolled_up_indicator").to_string();
+        for view in self.terminal_views.values() {
+            view.update(cx, |term_view, term_cx| {
+                term_view.set_scrolled_up_template(scrolled_up.clone(), term_cx);
+            });
+        }
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -763,7 +884,7 @@ impl ToriiApp {
         let is_ephemeral = matches!(target, Some((_, Some(_))));
         let (output_tx, mut output_rx) =
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
-        let render_notify = output_tx.render_notify();
+        let ui_dirty_notify = Arc::new(tokio::sync::Notify::new());
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
         let cancel = CancellationToken::new();
 
@@ -777,8 +898,15 @@ impl ToriiApp {
         let on_toggle_search: crate::views::terminal::ToggleSearchHandler =
             Arc::new(move |_window, cx| {
                 drop(app_weak_for_search.update(cx, |app, app_cx| {
+                    let mut closed = false;
                     if let Some(tab) = app.state.tabs.iter_mut().find(|item| item.id == tab_id) {
                         tab.search_open = !tab.search_open;
+                        closed = !tab.search_open;
+                    }
+                    if closed && let Some(view) = app.terminal_views.get(&tab_id).cloned() {
+                        view.update(app_cx, |term_view, term_cx| {
+                            term_view.focus_search_match(None, term_cx);
+                        });
                     }
                     app_cx.notify();
                 }));
@@ -786,6 +914,10 @@ impl ToriiApp {
 
         let font_family = self.state.settings.terminal.font_family.clone();
         let font_size = self.state.settings.terminal.font_size;
+        let scrolled_up_template = self
+            .i18n
+            .text("terminal", "scrolled_up_indicator")
+            .to_string();
         let term_engine = engine.clone();
         let term_input_tx = input_tx.clone();
         let term_view = cx.new(|term_cx| {
@@ -795,6 +927,7 @@ impl ToriiApp {
                 term_input_tx,
                 font_family,
                 font_size,
+                scrolled_up_template,
                 on_paste,
                 on_toggle_search,
                 term_cx,
@@ -823,6 +956,7 @@ impl ToriiApp {
         let ingest_input_tx = input_tx.clone();
         let dirty_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dirty_for_ingest = dirty_flag.clone();
+        let ingest_notify = ui_dirty_notify.clone();
         let ingest_cancel = cancel.clone();
         services.runtime.spawn(async move {
             while let Some(batch) = output_rx.recv_batch(64).await {
@@ -857,14 +991,15 @@ impl ToriiApp {
                     drop(ingest_ui_tx.send(UiEvent::WriteClipboard(text)));
                 }
                 dirty_for_ingest.store(true, std::sync::atomic::Ordering::Release);
-                render_notify.notify_one();
+                ingest_notify.notify_one();
             }
             drop(ingest_cancel);
         });
 
-        // Coalesce dirty wakeups into at most ~60 Hz UI notifications instead of spamming ui_tx.
+        // Notify immediately on the first dirty frame for zero echo latency, then
+        // coalesce bursts within a ~16 ms (~60 Hz) window.
         let redraw_ui_tx = services.ui_tx.clone();
-        let redraw_notify = output_tx.render_notify();
+        let redraw_notify = ui_dirty_notify;
         let redraw_cancel = cancel.clone();
         services.runtime.spawn(async move {
             loop {
@@ -873,10 +1008,10 @@ impl ToriiApp {
                     _ = redraw_notify.notified() => {
                         if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
                             drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                        if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                            drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                            if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                                drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                            }
                         }
                     }
                 }
@@ -1051,10 +1186,8 @@ impl ToriiApp {
         self.services.runtime.spawn(async move {
             match services.folders.save(&folder).await {
                 Ok(()) => {
-                    let folders = services.folders.list().await.unwrap_or_default();
-                    let servers = services.servers.list().await.unwrap_or_default();
-                    let identities = services.identities.list().await.unwrap_or_default();
-                    let settings = services.settings.load().await.unwrap_or_default();
+                    let (folders, servers, identities, settings) =
+                        Self::load_snapshot(&services).await;
                     drop(services.ui_tx.send(UiEvent::DataLoaded {
                         folders,
                         servers,
@@ -1065,6 +1198,18 @@ impl ToriiApp {
                 Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
             }
         });
+    }
+
+    fn clear_identity_form_fields(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.identity_form
+            .secret
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        self.identity_form
+            .private_key
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        self.identity_form
+            .passphrase
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
     }
 
     fn begin_edit_server(
@@ -1099,20 +1244,48 @@ impl ToriiApp {
             .secret
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.server_form
+            .private_key
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.server_form
             .passphrase
             .update(cx, |i, cx| i.set_value("", window, cx));
+        self.server_form
+            .cf_client_secret
+            .update(cx, |i, cx| i.set_value("", window, cx));
         self.server_form.selected_identity_id = server.identity_id;
-        self.server_form.auth_method = server.auth_method.unwrap_or(AuthMethod::Password);
+        let synced_auth = server.auth_method.or_else(|| {
+            server.identity_id.and_then(|id| {
+                self.state
+                    .identities
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map(|item| item.auth_method)
+            })
+        });
+        self.server_form.auth_method = synced_auth.unwrap_or(AuthMethod::Password);
         match server.transport {
             TransportKind::DirectTcp => {
                 self.server_form.transport_choice = ServerTransportChoice::DirectTcp;
                 self.server_form.jump_server_id = None;
+                self.server_form
+                    .cf_hostname
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.server_form
+                    .cf_client_id
+                    .update(cx, |i, cx| i.set_value("", window, cx));
             }
             TransportKind::ProxyJump { jump_server_id } => {
                 self.server_form.transport_choice = ServerTransportChoice::ProxyJump;
                 self.server_form.jump_server_id = Some(jump_server_id);
+                self.server_form
+                    .cf_hostname
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.server_form
+                    .cf_client_id
+                    .update(cx, |i, cx| i.set_value("", window, cx));
             }
             TransportKind::CloudflareAccessWs { hostname, auth } => {
+                self.server_form.jump_server_id = None;
                 self.server_form
                     .cf_hostname
                     .update(cx, |i, cx| i.set_value(hostname, window, cx));
@@ -1127,6 +1300,9 @@ impl ToriiApp {
                     CloudflareAuthMode::InteractiveSso { .. } => {
                         self.server_form.transport_choice =
                             ServerTransportChoice::CloudflareInteractiveSso;
+                        self.server_form
+                            .cf_client_id
+                            .update(cx, |i, cx| i.set_value("", window, cx));
                     }
                 }
             }
@@ -1153,6 +1329,9 @@ impl ToriiApp {
             .secret
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.server_form
+            .private_key
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.server_form
             .passphrase
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.server_form
@@ -1170,7 +1349,7 @@ impl ToriiApp {
         cx.notify();
     }
 
-    fn handle_save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_save_server(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let name = self.server_form.name.read(cx).value().trim().to_string();
         let host = self.server_form.host.read(cx).value().trim().to_string();
         let port: u16 = self
@@ -1188,8 +1367,17 @@ impl ToriiApp {
             .value()
             .trim()
             .to_string();
-        let raw_secret = self.server_form.secret.read(cx).value().to_string();
-        let raw_passphrase = self.server_form.passphrase.read(cx).value().to_string();
+        let auth_method = self.server_form.auth_method;
+        let raw_secret = match auth_method {
+            AuthMethod::Password => self.server_form.secret.read(cx).value().to_string(),
+            AuthMethod::PrivateKey => self.server_form.private_key.read(cx).value().to_string(),
+            AuthMethod::SshAgent => String::new(),
+        };
+        let raw_passphrase = if auth_method == AuthMethod::PrivateKey {
+            self.server_form.passphrase.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         let cf_hostname = self
             .server_form
             .cf_hostname
@@ -1225,26 +1413,63 @@ impl ToriiApp {
                 .find(|item| item.id == edit_id)
                 .cloned()
         });
-        let auth_method = self.server_form.auth_method;
         let session_only = self.server_form.session_only_secret;
-        let new_secret_ref = match (auth_method, raw_secret.is_empty()) {
-            (AuthMethod::Password, false) => Some(SecretKeyRef::generate(SecretKind::Password)),
-            (AuthMethod::PrivateKey, false) => {
-                Some(SecretKeyRef::generate(SecretKind::PrivateKeyPem))
-            }
-            _ => None,
-        };
-        let secret_ref = new_secret_ref
-            .clone()
-            .or_else(|| existing.as_ref().and_then(|item| item.secret_ref.clone()));
-        let new_passphrase_ref = (auth_method == AuthMethod::PrivateKey
-            && !raw_passphrase.is_empty())
-        .then(|| SecretKeyRef::generate(SecretKind::KeyPassphrase));
-        let passphrase_ref = new_passphrase_ref.clone().or_else(|| {
-            existing
-                .as_ref()
-                .and_then(|item| item.passphrase_ref.clone())
+        let selected_identity_id = self.server_form.selected_identity_id;
+        let same_existing_identity = existing
+            .as_ref()
+            .is_some_and(|item| item.identity_id == selected_identity_id);
+        let keeps_existing_inline_override = existing.as_ref().is_some_and(|item| {
+            same_existing_identity
+                && item.auth_method == Some(auth_method)
+                && item.secret_ref.is_some()
+                && auth_method != AuthMethod::SshAgent
         });
+        let use_identity_auth = selected_identity_id.is_some()
+            && raw_secret.is_empty()
+            && !keeps_existing_inline_override;
+
+        let (effective_auth_method, new_secret_ref, secret_ref, new_passphrase_ref, passphrase_ref) =
+            if use_identity_auth {
+                (None, None, None, None, None)
+            } else {
+                let new_secret = match (auth_method, raw_secret.is_empty()) {
+                    (AuthMethod::Password, false) => {
+                        Some(SecretKeyRef::generate(SecretKind::Password))
+                    }
+                    (AuthMethod::PrivateKey, false) => {
+                        Some(SecretKeyRef::generate(SecretKind::PrivateKeyPem))
+                    }
+                    _ => None,
+                };
+                let inherited_secret = existing.as_ref().and_then(|item| {
+                    if item.auth_method == Some(auth_method) && auth_method != AuthMethod::SshAgent
+                    {
+                        item.secret_ref.clone()
+                    } else {
+                        None
+                    }
+                });
+                let new_passphrase = (auth_method == AuthMethod::PrivateKey
+                    && !raw_passphrase.is_empty())
+                .then(|| SecretKeyRef::generate(SecretKind::KeyPassphrase));
+                let inherited_passphrase = existing.as_ref().and_then(|item| {
+                    if auth_method == AuthMethod::PrivateKey
+                        && item.auth_method == Some(AuthMethod::PrivateKey)
+                    {
+                        item.passphrase_ref.clone()
+                    } else {
+                        None
+                    }
+                });
+                (
+                    Some(auth_method),
+                    new_secret.clone(),
+                    new_secret.or(inherited_secret),
+                    new_passphrase.clone(),
+                    new_passphrase.or(inherited_passphrase),
+                )
+            };
+
         let new_cf_secret_ref = (self.server_form.transport_choice
             == ServerTransportChoice::CloudflareServiceToken
             && !cf_client_secret.is_empty())
@@ -1288,18 +1513,81 @@ impl ToriiApp {
                     return;
                 }
             },
-            ServerTransportChoice::CloudflareInteractiveSso => TransportKind::CloudflareAccessWs {
-                hostname: if cf_hostname.is_empty() {
+            ServerTransportChoice::CloudflareInteractiveSso => {
+                let effective_hostname = if cf_hostname.is_empty() {
                     host.clone()
                 } else {
                     cf_hostname
-                },
-                auth: CloudflareAuthMode::InteractiveSso {
-                    jwt_ref: None,
-                    jwt_expires_at_ms: None,
-                },
-            },
+                };
+                // Preserve cached SSO JWT only when keeping Interactive SSO for the same hostname.
+                let (jwt_ref, jwt_expires_at_ms) = existing
+                    .as_ref()
+                    .and_then(|item| match &item.transport {
+                        TransportKind::CloudflareAccessWs {
+                            hostname: prev_hostname,
+                            auth:
+                                CloudflareAuthMode::InteractiveSso {
+                                    jwt_ref,
+                                    jwt_expires_at_ms,
+                                },
+                        } if prev_hostname.eq_ignore_ascii_case(&effective_hostname) => {
+                            Some((jwt_ref.clone(), *jwt_expires_at_ms))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or((None, None));
+                TransportKind::CloudflareAccessWs {
+                    hostname: effective_hostname,
+                    auth: CloudflareAuthMode::InteractiveSso {
+                        jwt_ref,
+                        jwt_expires_at_ms,
+                    },
+                }
+            }
         };
+
+        let retained_refs: Vec<String> = [
+            secret_ref.as_ref(),
+            passphrase_ref.as_ref(),
+            match &transport {
+                TransportKind::CloudflareAccessWs {
+                    auth: CloudflareAuthMode::ServiceToken { secret_ref, .. },
+                    ..
+                } => Some(secret_ref),
+                TransportKind::CloudflareAccessWs {
+                    auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+                    ..
+                } => jwt_ref.as_ref(),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .map(SecretKeyRef::as_key_string)
+        .collect();
+        let superseded_refs: Vec<SecretKeyRef> = existing
+            .as_ref()
+            .into_iter()
+            .flat_map(|item| {
+                [
+                    item.secret_ref.clone(),
+                    item.passphrase_ref.clone(),
+                    match &item.transport {
+                        TransportKind::CloudflareAccessWs {
+                            auth: CloudflareAuthMode::ServiceToken { secret_ref, .. },
+                            ..
+                        } => Some(secret_ref.clone()),
+                        TransportKind::CloudflareAccessWs {
+                            auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+                            ..
+                        } => jwt_ref.clone(),
+                        _ => None,
+                    },
+                ]
+            })
+            .flatten()
+            .filter(|old_ref| !retained_refs.contains(&old_ref.as_key_string()))
+            .collect();
 
         let now_ms = current_epoch_ms();
         let folder_id = match self.state.folder_filter {
@@ -1317,8 +1605,8 @@ impl ToriiApp {
             host,
             port,
             username: (!username.is_empty()).then_some(username),
-            identity_id: self.server_form.selected_identity_id,
-            auth_method: Some(auth_method),
+            identity_id: selected_identity_id,
+            auth_method: effective_auth_method,
             secret_ref,
             passphrase_ref,
             transport,
@@ -1338,22 +1626,13 @@ impl ToriiApp {
             .i18n
             .text("app", "keyring_unavailable_notice")
             .to_string();
-        self.state.editing_server_id = None;
-        self.server_form
-            .secret
-            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-        self.server_form
-            .passphrase
-            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-        self.server_form
-            .cf_client_secret
-            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
         self.services.runtime.spawn(async move {
             let secrets_to_save = [
                 (new_secret_ref, raw_secret),
                 (new_passphrase_ref, raw_passphrase),
                 (new_cf_secret_ref, cf_client_secret),
             ];
+            let mut saved_refs = Vec::new();
             for (reference_opt, raw_value) in secrets_to_save {
                 if let Some(reference) = reference_opt {
                     let value = SecretString::new(raw_value);
@@ -1363,6 +1642,11 @@ impl ToriiApp {
                         services.secrets.set_persistent(&reference, value).await
                     };
                     if let Err(err) = result {
+                        for rollback_ref in saved_refs {
+                            if let Err(del_err) = services.secrets.delete(&rollback_ref).await {
+                                tracing::debug!(error = %del_err, "failed to roll back unsaved server secret");
+                            }
+                        }
                         if err == DomainError::KeyringUnavailable {
                             drop(
                                 services
@@ -1374,27 +1658,38 @@ impl ToriiApp {
                         }
                         return;
                     }
+                    saved_refs.push(reference);
                 }
             }
             match services.servers.save(&profile).await {
                 Ok(()) => {
-                    let folders = services.folders.list().await.unwrap_or_default();
-                    let servers = services.servers.list().await.unwrap_or_default();
-                    let identities = services.identities.list().await.unwrap_or_default();
-                    let settings = services.settings.load().await.unwrap_or_default();
-                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                    for old_ref in superseded_refs {
+                        if let Err(err) = services.secrets.delete(&old_ref).await {
+                            tracing::debug!(error = %err, "failed to delete superseded server secret");
+                        }
+                    }
+                    let (folders, servers, identities, settings) =
+                        Self::load_snapshot(&services).await;
+                    drop(services.ui_tx.send(UiEvent::ServerSaved {
                         folders,
                         servers,
                         identities,
                         settings,
                     }));
                 }
-                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+                Err(err) => {
+                    for rollback_ref in saved_refs {
+                        if let Err(del_err) = services.secrets.delete(&rollback_ref).await {
+                            tracing::debug!(error = %del_err, "failed to roll back server secret after save error");
+                        }
+                    }
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                }
             }
         });
     }
 
-    fn handle_save_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_save_identity(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let name = self.identity_form.name.read(cx).value().trim().to_string();
         let username = self
             .identity_form
@@ -1403,11 +1698,20 @@ impl ToriiApp {
             .value()
             .trim()
             .to_string();
-        let raw_secret = self.identity_form.secret.read(cx).value().to_string();
+        let auth_method = self.identity_form.auth_method;
+        let raw_secret = match auth_method {
+            AuthMethod::Password => self.identity_form.secret.read(cx).value().to_string(),
+            AuthMethod::PrivateKey => self.identity_form.private_key.read(cx).value().to_string(),
+            AuthMethod::SshAgent => String::new(),
+        };
+        let raw_passphrase = if auth_method == AuthMethod::PrivateKey {
+            self.identity_form.passphrase.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         if name.is_empty() || username.is_empty() {
             return;
         }
-        let auth_method = self.identity_form.auth_method;
         let secret_ref = match (auth_method, raw_secret.is_empty()) {
             (AuthMethod::Password, false) => Some(SecretKeyRef::generate(SecretKind::Password)),
             (AuthMethod::PrivateKey, false) => {
@@ -1415,6 +1719,8 @@ impl ToriiApp {
             }
             _ => None,
         };
+        let passphrase_ref = (auth_method == AuthMethod::PrivateKey && !raw_passphrase.is_empty())
+            .then(|| SecretKeyRef::generate(SecretKind::KeyPassphrase));
         let now_ms = current_epoch_ms();
         let identity = Identity {
             id: IdentityId::generate(),
@@ -1422,7 +1728,7 @@ impl ToriiApp {
             username,
             auth_method,
             secret_ref: secret_ref.clone(),
-            passphrase_ref: None,
+            passphrase_ref: passphrase_ref.clone(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -1432,44 +1738,58 @@ impl ToriiApp {
             .i18n
             .text("app", "keyring_unavailable_notice")
             .to_string();
-        self.identity_form
-            .secret
-            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
         self.services.runtime.spawn(async move {
-            if let Some(reference) = &secret_ref {
-                let value = SecretString::new(raw_secret);
-                let result = if session_only {
-                    services.secrets.set_session_only(reference, value)
-                } else {
-                    services.secrets.set_persistent(reference, value).await
-                };
-                if let Err(err) = result {
-                    if err == DomainError::KeyringUnavailable {
-                        drop(
-                            services
-                                .ui_tx
-                                .send(UiEvent::KeyringUnavailable(keyring_notice)),
-                        );
+            let mut saved_refs = Vec::new();
+            for (reference_opt, raw_value) in [
+                (secret_ref, raw_secret),
+                (passphrase_ref, raw_passphrase),
+            ] {
+                if let Some(reference) = reference_opt {
+                    let value = SecretString::new(raw_value);
+                    let result = if session_only {
+                        services.secrets.set_session_only(&reference, value)
                     } else {
-                        drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                        services.secrets.set_persistent(&reference, value).await
+                    };
+                    if let Err(err) = result {
+                        for rollback_ref in saved_refs {
+                            if let Err(del_err) = services.secrets.delete(&rollback_ref).await {
+                                tracing::debug!(error = %del_err, "failed to roll back unsaved identity secret");
+                            }
+                        }
+                        if err == DomainError::KeyringUnavailable {
+                            drop(
+                                services
+                                    .ui_tx
+                                    .send(UiEvent::KeyringUnavailable(keyring_notice)),
+                            );
+                        } else {
+                            drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                        }
+                        return;
                     }
-                    return;
+                    saved_refs.push(reference);
                 }
             }
             match services.identities.save(&identity).await {
                 Ok(()) => {
-                    let folders = services.folders.list().await.unwrap_or_default();
-                    let servers = services.servers.list().await.unwrap_or_default();
-                    let identities = services.identities.list().await.unwrap_or_default();
-                    let settings = services.settings.load().await.unwrap_or_default();
-                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                    let (folders, servers, identities, settings) =
+                        Self::load_snapshot(&services).await;
+                    drop(services.ui_tx.send(UiEvent::IdentitySaved {
                         folders,
                         servers,
                         identities,
                         settings,
                     }));
                 }
-                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+                Err(err) => {
+                    for rollback_ref in saved_refs {
+                        if let Err(del_err) = services.secrets.delete(&rollback_ref).await {
+                            tracing::debug!(error = %del_err, "failed to roll back identity secret after save error");
+                        }
+                    }
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                }
             }
         });
     }
@@ -1493,7 +1813,25 @@ impl ToriiApp {
 }
 
 impl Render for ToriiApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.clear_server_form {
+            self.state.clear_server_form = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.cancel_edit_server(window, app_cx);
+                }));
+            });
+        }
+        if self.state.clear_identity_form {
+            self.state.clear_identity_form = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.clear_identity_form_fields(window, app_cx);
+                }));
+            });
+        }
         let is_dark = cx.theme().is_dark();
         let app_weak = cx.entity().downgrade();
 
@@ -1613,29 +1951,28 @@ impl Render for ToriiApp {
                                     app.state.folder_filter = FolderFilter::All;
                                 }
                                 let services = app.services.clone();
-                                services.runtime.spawn(async move {
-                                    drop(services.folders.delete(folder_id).await);
-                                    let folders = services.folders.list().await.unwrap_or_default();
-                                    let servers = services.servers.list().await.unwrap_or_default();
-                                    let identities =
-                                        services.identities.list().await.unwrap_or_default();
-                                    let settings =
-                                        services.settings.load().await.unwrap_or_default();
-                                    drop(services.ui_tx.send(UiEvent::DataLoaded {
-                                        folders,
-                                        servers,
-                                        identities,
-                                        settings,
-                                    }));
+                                let runtime = services.runtime.clone();
+                                runtime.spawn(async move {
+                                    if let Err(err) = services.folders.delete(folder_id).await {
+                                        drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                                    }
+                                    Self::spawn_reload_data(services);
                                 });
                             }));
                         })
                     },
                     on_set_identity: {
                         let weak = app_weak.clone();
-                        Rc::new(move |identity_id, _window, cx| {
+                        Rc::new(move |identity_id, window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.server_form.selected_identity_id = identity_id;
+                                if let Some(id) = identity_id
+                                    && let Some(identity) =
+                                        app.state.identities.iter().find(|item| item.id == id)
+                                {
+                                    app.server_form.auth_method = identity.auth_method;
+                                }
+                                app.refresh_input_placeholders(window, app_cx);
                                 app_cx.notify();
                             }));
                         })
@@ -1721,7 +2058,12 @@ impl Render for ToriiApp {
                                     .find(|item| item.id == server_id)
                                     .cloned();
                                 let services = app.services.clone();
-                                services.runtime.spawn(async move {
+                                let runtime = services.runtime.clone();
+                                runtime.spawn(async move {
+                                    if let Err(err) = services.servers.delete(server_id).await {
+                                        drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                                        return;
+                                    }
                                     if let Some(profile) = removed_profile {
                                         for secret_ref in [
                                             profile.secret_ref,
@@ -1735,6 +2077,14 @@ impl Render for ToriiApp {
                                                         },
                                                     ..
                                                 } => Some(secret_ref),
+                                                TransportKind::CloudflareAccessWs {
+                                                    auth:
+                                                        CloudflareAuthMode::InteractiveSso {
+                                                            jwt_ref,
+                                                            ..
+                                                        },
+                                                    ..
+                                                } => jwt_ref,
                                                 _ => None,
                                             },
                                         ]
@@ -1748,19 +2098,7 @@ impl Render for ToriiApp {
                                             }
                                         }
                                     }
-                                    drop(services.servers.delete(server_id).await);
-                                    let folders = services.folders.list().await.unwrap_or_default();
-                                    let servers = services.servers.list().await.unwrap_or_default();
-                                    let identities =
-                                        services.identities.list().await.unwrap_or_default();
-                                    let settings =
-                                        services.settings.load().await.unwrap_or_default();
-                                    drop(services.ui_tx.send(UiEvent::DataLoaded {
-                                        folders,
-                                        servers,
-                                        identities,
-                                        settings,
-                                    }));
+                                    Self::spawn_reload_data(services);
                                 });
                             }));
                         })
@@ -1787,9 +2125,10 @@ impl Render for ToriiApp {
                 &self.i18n,
                 {
                     let weak = app_weak.clone();
-                    Rc::new(move |method, _window, cx| {
+                    Rc::new(move |method, window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
                             app.identity_form.auth_method = method;
+                            app.refresh_input_placeholders(window, app_cx);
                             app_cx.notify();
                         }));
                     })
@@ -1813,7 +2152,12 @@ impl Render for ToriiApp {
                                 .find(|item| item.id == identity_id)
                                 .cloned();
                             let services = app.services.clone();
-                            services.runtime.spawn(async move {
+                            let runtime = services.runtime.clone();
+                            runtime.spawn(async move {
+                                if let Err(err) = services.identities.delete(identity_id).await {
+                                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                                    return;
+                                }
                                 if let Some(identity) = removed {
                                     for secret_ref in
                                         [identity.secret_ref, identity.passphrase_ref]
@@ -1826,18 +2170,7 @@ impl Render for ToriiApp {
                                         }
                                     }
                                 }
-                                drop(services.identities.delete(identity_id).await);
-                                let folders = services.folders.list().await.unwrap_or_default();
-                                let servers = services.servers.list().await.unwrap_or_default();
-                                let identities =
-                                    services.identities.list().await.unwrap_or_default();
-                                let settings = services.settings.load().await.unwrap_or_default();
-                                drop(services.ui_tx.send(UiEvent::DataLoaded {
-                                    folders,
-                                    servers,
-                                    identities,
-                                    settings,
-                                }));
+                                Self::spawn_reload_data(services);
                             });
                         }));
                     })

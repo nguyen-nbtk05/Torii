@@ -431,7 +431,7 @@ async fn spawn_sso_mock_server(
     encoding_key: EncodingKey,
     jwks_json: String,
     transfer_payload: Arc<Mutex<Option<(String, String)>>>,
-) -> (String, CancellationToken) {
+) -> (String, Arc<Mutex<bool>>, CancellationToken) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sso");
     let addr = listener.local_addr().expect("sso addr");
     let origin = format!("http://127.0.0.1:{}", addr.port());
@@ -452,6 +452,8 @@ async fn spawn_sso_mock_server(
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let poll_count = Arc::new(Mutex::new(0usize));
+    let saw_metadata_request_header = Arc::new(Mutex::new(false));
+    let saw_flag = saw_metadata_request_header.clone();
 
     tokio::spawn(async move {
         loop {
@@ -465,6 +467,7 @@ async fn spawn_sso_mock_server(
                     let jwks = jwks_json.clone();
                     let payload = transfer_payload.clone();
                     let counter = poll_count.clone();
+                    let saw_header = saw_metadata_request_header.clone();
                     tokio::spawn(async move {
                         let mut buffer = vec![0u8; 4096];
                         let Ok(read_len) = stream.read(&mut buffer).await else {
@@ -475,6 +478,13 @@ async fn spawn_sso_mock_server(
                         let method = parts.next().unwrap_or_default();
                         let path = parts.next().unwrap_or_default();
                         if method == "HEAD" && path == "/" {
+                            let has_header = request.lines().any(|line| {
+                                line.to_ascii_lowercase()
+                                    .starts_with("cf-access-metadata-request: true")
+                            });
+                            if has_header && let Ok(mut guard) = saw_header.lock() {
+                                *guard = true;
+                            }
                             write_http_response(
                                 &mut stream,
                                 "200 OK",
@@ -499,6 +509,12 @@ async fn spawn_sso_mock_server(
                             let maybe_payload = payload.lock().expect("payload lock").clone();
                             if current == 1 {
                                 write_http_response(&mut stream, "204 No Content", &[], "").await;
+                            } else if current == 2 {
+                                write_http_response(&mut stream, "408 Request Timeout", &[], "")
+                                    .await;
+                            } else if current == 3 {
+                                write_http_response(&mut stream, "504 Gateway Timeout", &[], "")
+                                    .await;
                             } else if let Some((ciphertext, service_key)) = maybe_payload {
                                 write_http_response(
                                     &mut stream,
@@ -519,7 +535,7 @@ async fn spawn_sso_mock_server(
         }
     });
 
-    (origin, cancel)
+    (origin, saw_flag, cancel)
 }
 
 #[tokio::test]
@@ -557,7 +573,7 @@ async fn interactive_sso_edge_token_transfer_validates_jwt_and_rejects_expired()
     let service_secret = BoxSecretKey::from(service_secret_bytes);
 
     let transfer_payload = Arc::new(Mutex::new(None));
-    let (origin, sso_cancel) =
+    let (origin, saw_metadata_request_header, sso_cancel) =
         spawn_sso_mock_server(encoding_key.clone(), jwks_json, transfer_payload.clone()).await;
 
     let valid_app_jwt = sign_test_jwt(
@@ -606,6 +622,7 @@ async fn interactive_sso_edge_token_transfer_validates_jwt_and_rejects_expired()
     let bundle = acquire_sso_token(&sso_config, &launcher, CancellationToken::new())
         .await
         .expect("sso happy path");
+    assert!(*saw_metadata_request_header.lock().expect("header lock"));
     assert_eq!(bundle.app_token.expose_secret(), valid_app_jwt);
     assert!(
         launched_url
@@ -750,4 +767,34 @@ async fn interactive_sso_edge_token_transfer_validates_jwt_and_rejects_expired()
         .expect_err("untrusted auth_domain must fail");
     assert!(matches!(evil_err, DomainError::CloudflareAuthFailed(_)));
     drop(evil_task);
+
+    // HTTP 302 login redirect on WebSocket upgrade must classify as CloudflareAuthFailed.
+    let redirect_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect");
+    let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+    let redirect_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = redirect_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            drop(stream.read(&mut buf).await);
+            write_http_response(
+                &mut stream,
+                "302 Found",
+                &[("Location", "https://team.cloudflareaccess.com/login")],
+                "",
+            )
+            .await;
+        }
+    });
+    let redirect_err = connect_ws_url(
+        &format!("ws://127.0.0.1:{}", redirect_addr.port()),
+        &[],
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("302 redirect must fail");
+    assert!(matches!(redirect_err, DomainError::CloudflareAuthFailed(_)));
+    drop(redirect_task);
 }

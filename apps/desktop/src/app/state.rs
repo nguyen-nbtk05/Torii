@@ -99,6 +99,8 @@ pub struct AppState {
     pub pending_pastes: VecDeque<PendingPasteDialog>,
     pub folder_filter: FolderFilter,
     pub editing_server_id: Option<ServerId>,
+    pub clear_server_form: bool,
+    pub clear_identity_form: bool,
 }
 
 impl AppState {

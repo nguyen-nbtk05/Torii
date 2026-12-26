@@ -261,6 +261,7 @@ struct MockServer {
     allowed_password: String,
     allowed_public_key: Option<PublicKey>,
     last_resize: Arc<Mutex<Option<(u32, u32)>>>,
+    auth_attempts: Arc<Mutex<usize>>,
     allow_forwarding: bool,
 }
 
@@ -284,6 +285,9 @@ impl server::Handler for MockServerHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if let Ok(mut guard) = self.state.auth_attempts.lock() {
+            *guard += 1;
+        }
         if user == self.state.allowed_user && password == self.state.allowed_password {
             Ok(Auth::Accept)
         } else {
@@ -296,6 +300,9 @@ impl server::Handler for MockServerHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        if let Ok(mut guard) = self.state.auth_attempts.lock() {
+            *guard += 1;
+        }
         if user == self.state.allowed_user
             && let Some(expected) = &self.state.allowed_public_key
             && key.public_key.key_data() == expected.key_data()
@@ -401,18 +408,20 @@ fn generate_ed25519_key() -> PrivateKey {
     PrivateKey::from(keypair)
 }
 
-async fn spawn_mock_server(
+async fn spawn_mock_server_with_metrics(
     host_key: PrivateKey,
     allowed_public_key: Option<PublicKey>,
     allow_forwarding: bool,
 ) -> (
     SocketAddr,
     Arc<Mutex<Option<(u32, u32)>>>,
+    Arc<Mutex<usize>>,
     CancellationToken,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     let last_resize = Arc::new(Mutex::new(None));
+    let auth_attempts = Arc::new(Mutex::new(0));
     let cancel = CancellationToken::new();
 
     let config = Arc::new(server::Config {
@@ -425,6 +434,7 @@ async fn spawn_mock_server(
         allowed_password: "lab-password".into(),
         allowed_public_key,
         last_resize: last_resize.clone(),
+        auth_attempts: auth_attempts.clone(),
         allow_forwarding,
     };
 
@@ -447,6 +457,20 @@ async fn spawn_mock_server(
         }
     });
 
+    (addr, last_resize, auth_attempts, cancel)
+}
+
+async fn spawn_mock_server(
+    host_key: PrivateKey,
+    allowed_public_key: Option<PublicKey>,
+    allow_forwarding: bool,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Option<(u32, u32)>>>,
+    CancellationToken,
+) {
+    let (addr, last_resize, _auth_attempts, cancel) =
+        spawn_mock_server_with_metrics(host_key, allowed_public_key, allow_forwarding).await;
     (addr, last_resize, cancel)
 }
 
@@ -598,8 +622,8 @@ async fn password_key_auth_shell_echo_resize_and_pool_multiplexing() {
 async fn host_key_policies_unknown_mismatch_replace_and_revoked() {
     let initial_key = generate_ed25519_key();
     let rotated_key = generate_ed25519_key();
-    let (addr_initial, _resize_initial, cancel_initial) =
-        spawn_mock_server(initial_key.clone(), None, false).await;
+    let (addr_initial, _resize_initial, auth_attempts_initial, cancel_initial) =
+        spawn_mock_server_with_metrics(initial_key.clone(), None, false).await;
 
     let stores = Arc::new(MemoryStores::default());
     let password_ref = SecretKeyRef::generate(SecretKind::Password);
@@ -632,6 +656,11 @@ async fn host_key_policies_unknown_mismatch_replace_and_revoked() {
         .err()
         .expect("reject unknown");
     assert_eq!(rejected, DomainError::HostKeyRejected);
+    assert_eq!(
+        *auth_attempts_initial.lock().expect("auth counter"),
+        0,
+        "client must never attempt auth when host key is rejected"
+    );
 
     // TrustOnce caches in memory for this run only (DB stays empty).
     verifier.set_decision(HostKeyDecision::TrustOnce);

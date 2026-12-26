@@ -44,7 +44,10 @@ pub struct TerminalView {
     on_paste: PasteHandler,
     on_toggle_search: ToggleSearchHandler,
     active_search_match: Option<terminal::SearchMatch>,
+    scrolled_up_template: String,
 }
+
+const CANVAS_PADDING_PX: f32 = 8.0;
 
 impl TerminalView {
     /// Construct a new GPU terminal view bound to `engine` and `input_tx`.
@@ -55,6 +58,7 @@ impl TerminalView {
         input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
         font_family: String,
         font_size: f32,
+        scrolled_up_template: String,
         on_paste: PasteHandler,
         on_toggle_search: ToggleSearchHandler,
         cx: &mut Context<Self>,
@@ -76,7 +80,14 @@ impl TerminalView {
             on_paste,
             on_toggle_search,
             active_search_match: None,
+            scrolled_up_template,
         }
+    }
+
+    /// Update the localized template shown when scrolled above the bottom of history.
+    pub fn set_scrolled_up_template(&mut self, template: String, cx: &mut Context<Self>) {
+        self.scrolled_up_template = template;
+        cx.notify();
     }
 
     /// Focus this terminal view so keyboard and IME input go directly to the shell.
@@ -96,7 +107,8 @@ impl TerminalView {
         {
             guard.scroll_to_bottom();
             if matched.line < 0 {
-                guard.scroll_display((-matched.line).saturating_sub(1));
+                let (_, rows) = guard.dimensions();
+                guard.scroll_display((-matched.line).saturating_add((rows / 2) as i32));
             }
         }
         cx.notify();
@@ -182,9 +194,11 @@ impl TerminalView {
         }
 
         // Plain printable text with no Ctrl/Alt modifiers flows through EntityInputHandler
-        // so Vietnamese Telex/VNI IME works accurately without duplicate characters.
-        let is_plain_char =
-            !mods.control && !mods.alt && !mods.platform && key_name.chars().count() == 1;
+        // so Vietnamese Telex/VNI IME and Space dead-keys work without duplicate characters.
+        let is_plain_char = !mods.control
+            && !mods.alt
+            && !mods.platform
+            && (key_name.chars().count() == 1 || key_name == "space");
         if is_plain_char {
             return;
         }
@@ -319,8 +333,9 @@ impl EntityInputHandler for TerminalView {
     ) -> Option<String> {
         let marked = self.marked_text.as_deref()?;
         let utf16: Vec<u16> = marked.encode_utf16().collect();
-        let start = range_utf16.start.min(utf16.len());
-        let end = range_utf16.end.min(utf16.len());
+        let raw_start = range_utf16.start.min(utf16.len());
+        let raw_end = range_utf16.end.min(utf16.len());
+        let (start, end) = (raw_start.min(raw_end), raw_start.max(raw_end));
         *adjusted_range = Some(start..end);
         String::from_utf16(&utf16[start..end]).ok()
     }
@@ -385,8 +400,9 @@ impl EntityInputHandler for TerminalView {
         let updated = match (self.marked_text.as_deref(), range) {
             (Some(existing), Some(span)) => {
                 let mut utf16: Vec<u16> = existing.encode_utf16().collect();
-                let start = span.start.min(utf16.len());
-                let end = span.end.min(utf16.len());
+                let raw_start = span.start.min(utf16.len());
+                let raw_end = span.end.min(utf16.len());
+                let (start, end) = (raw_start.min(raw_end), raw_start.max(raw_end));
                 let replacement: Vec<u16> = new_text.encode_utf16().collect();
                 utf16.splice(start..end, replacement);
                 String::from_utf16(&utf16).unwrap_or_else(|_| new_text.to_string())
@@ -432,11 +448,22 @@ impl Render for TerminalView {
         let font_size = self.font_size;
         let marked_text = self.marked_text.clone();
         let active_search_match = self.active_search_match.clone();
+        let scroll_badge = self
+            .engine
+            .lock()
+            .ok()
+            .map(|guard| guard.snapshot().display_offset)
+            .filter(|offset| *offset > 0)
+            .map(|offset| {
+                self.scrolled_up_template
+                    .replace("{lines}", &offset.to_string())
+            });
 
-        InteractiveElement::id(
+        let mut container = InteractiveElement::id(
             gpui_kit::div(),
             ElementId::Name(format!("terminal-pane-{}", self.tab_id).into()),
         )
+        .relative()
         .size_full()
         .overflow_hidden()
         .track_focus(&self.focus_handle)
@@ -454,7 +481,25 @@ impl Render for TerminalView {
             font_size,
             marked_text,
             active_search_match,
-        })
+        });
+
+        if let Some(badge) = scroll_badge {
+            container = container.child(
+                gpui_kit::div()
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(12.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(Hsla::from(rgb(0xFF7645)).opacity(0.9))
+                    .text_xs()
+                    .text_color(rgb(0xFFFFFF))
+                    .child(badge),
+            );
+        }
+
+        container
     }
 }
 
@@ -533,12 +578,10 @@ impl Element for TerminalCanvasElement {
         let cell_height = (self.font_size * 1.38).ceil().max(12.0);
         let cell_size = size(px(cell_width), px(cell_height));
 
-        let pad = px(8.0);
-        let inner_width = (f32::from(bounds.size.width) - 16.0).max(16.0);
-        let inner_height = (f32::from(bounds.size.height) - 16.0).max(16.0);
+        let inner_width = (f32::from(bounds.size.width) - CANVAS_PADDING_PX * 2.0).max(16.0);
+        let inner_height = (f32::from(bounds.size.height) - CANVAS_PADDING_PX * 2.0).max(16.0);
         let cols = (inner_width / cell_width).floor().max(2.0) as u16;
         let rows = (inner_height / cell_height).floor().max(1.0) as u16;
-        let _ = pad;
 
         let snapshot = if let Ok(mut guard) = self.engine.lock() {
             let (current_cols, current_rows) = guard.dimensions();
@@ -588,10 +631,13 @@ impl Element for TerminalCanvasElement {
         let font_size_px = px(self.font_size);
 
         let content_bounds = Bounds::new(
-            point(bounds.origin.x + px(8.0), bounds.origin.y + px(8.0)),
+            point(
+                bounds.origin.x + px(CANVAS_PADDING_PX),
+                bounds.origin.y + px(CANVAS_PADDING_PX),
+            ),
             size(
-                (bounds.size.width - px(16.0)).max(px(0.0)),
-                (bounds.size.height - px(16.0)).max(px(0.0)),
+                (bounds.size.width - px(CANVAS_PADDING_PX * 2.0)).max(px(0.0)),
+                (bounds.size.height - px(CANVAS_PADDING_PX * 2.0)).max(px(0.0)),
             ),
         );
 
@@ -611,18 +657,42 @@ impl Element for TerminalCanvasElement {
         let default_bg = hsla_from_rgb(snapshot.background);
         window.paint_quad(fill(bounds, default_bg));
 
+        // Pass 1: paint non-default cell backgrounds.
         for row in &snapshot.rows_data {
             let row_y = content_bounds.origin.y + cell_size.height * (row.row as f32);
             for run in &row.runs {
-                let run_x = content_bounds.origin.x + cell_size.width * (run.col as f32);
-                let run_width = cell_size.width * (run.cell_count as f32);
-
                 if run.bg != snapshot.background || run.selected || run.inverse {
+                    let run_x = content_bounds.origin.x + cell_size.width * (run.col as f32);
+                    let run_width = cell_size.width * (run.cell_count as f32);
                     window.paint_quad(fill(
                         Bounds::new(point(run_x, row_y), size(run_width, cell_size.height)),
                         hsla_from_rgb(run.bg),
                     ));
                 }
+            }
+        }
+
+        // Paint translucent search highlight behind text so matching glyphs stay crisp.
+        if let Some(matched) = &self.active_search_match {
+            let viewport_row = matched.line + snapshot.display_offset as i32;
+            if viewport_row >= 0 && (viewport_row as u16) < snapshot.rows {
+                let match_x =
+                    content_bounds.origin.x + cell_size.width * (matched.start_col as f32);
+                let match_y = content_bounds.origin.y + cell_size.height * (viewport_row as f32);
+                let match_w = cell_size.width
+                    * (matched.end_col.saturating_sub(matched.start_col).max(1) as f32);
+                window.paint_quad(fill(
+                    Bounds::new(point(match_x, match_y), size(match_w, cell_size.height)),
+                    Hsla::from(rgb(0xE5B567)).opacity(0.45),
+                ));
+            }
+        }
+
+        // Pass 2: paint text runs and underlines on top of backgrounds and highlights.
+        for row in &snapshot.rows_data {
+            let row_y = content_bounds.origin.y + cell_size.height * (row.row as f32);
+            for run in &row.runs {
+                let run_x = content_bounds.origin.x + cell_size.width * (run.col as f32);
 
                 // Paint underlines even on whitespace-only runs.
                 if run.text.chars().all(|ch| ch == ' ') && !run.underline {
@@ -673,22 +743,6 @@ impl Element for TerminalCanvasElement {
                     None,
                     window,
                     cx,
-                ));
-            }
-        }
-
-        // Highlight the currently focused scrollback search match.
-        if let Some(matched) = &self.active_search_match {
-            let viewport_row = matched.line + snapshot.display_offset as i32;
-            if viewport_row >= 0 && (viewport_row as u16) < snapshot.rows {
-                let match_x =
-                    content_bounds.origin.x + cell_size.width * (matched.start_col as f32);
-                let match_y = content_bounds.origin.y + cell_size.height * (viewport_row as f32);
-                let match_w = cell_size.width
-                    * (matched.end_col.saturating_sub(matched.start_col).max(1) as f32);
-                window.paint_quad(fill(
-                    Bounds::new(point(match_x, match_y), size(match_w, cell_size.height)),
-                    rgb(0xE5B567),
                 ));
             }
         }
