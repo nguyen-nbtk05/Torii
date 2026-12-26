@@ -91,6 +91,11 @@ pub fn open_and_verify(path: &Path) -> DomainResult<(Connection, Option<Database
 fn try_open_checked(path: &Path) -> Result<Connection, OpenCheckError> {
     if path.exists() {
         let metadata = fs::metadata(path).map_err(|err| OpenCheckError::Fatal(err.to_string()))?;
+        if !metadata.is_file() {
+            return Err(OpenCheckError::Fatal(
+                "database path is not a regular file".into(),
+            ));
+        }
         if metadata.len() > 0 {
             if metadata.len() < 16 {
                 return Err(OpenCheckError::Corrupted(

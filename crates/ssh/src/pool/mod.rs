@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use domain::model::{CloudflareAuthMode, ServerId, ServerProfile, TransportKind};
+use domain::model::{
+    CloudflareAuthMode, SecretKeyRef, SecretKind, ServerId, ServerProfile, TransportKind,
+};
 use domain::traits::{
     BoxFuture, HostKeyRepository, HostKeyVerifier, IdentityRepository, SecretStore,
     ServerRepository, SshSessionHandle, TerminalResize, UrlLauncher,
@@ -13,7 +15,8 @@ use domain::traits::{
 use domain::{DomainError, DomainResult, SecretString};
 use russh::client::{Handle, Msg};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::cloudflare_sso::{CloudflareSsoConfig, acquire_sso_token};
@@ -104,6 +107,10 @@ impl ShellReader {
                     Some(ChannelMsg::Data { data }) => return Some(ShellEvent::Data(data.to_vec())),
                     Some(ChannelMsg::ExtendedData { data, .. }) => return Some(ShellEvent::Data(data.to_vec())),
                     Some(ChannelMsg::ExitStatus { exit_status }) => return Some(ShellEvent::ExitStatus(exit_status)),
+                    Some(ChannelMsg::Failure) => {
+                        tracing::warn!("remote SSH shell channel reported request failure");
+                        continue;
+                    }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => return Some(ShellEvent::Eof),
                     Some(_) => continue,
                 }
@@ -186,6 +193,10 @@ impl ShellChannel {
                     Some(ChannelMsg::Data { data }) => return Some(ShellEvent::Data(data.to_vec())),
                     Some(ChannelMsg::ExtendedData { data, .. }) => return Some(ShellEvent::Data(data.to_vec())),
                     Some(ChannelMsg::ExitStatus { exit_status }) => return Some(ShellEvent::ExitStatus(exit_status)),
+                    Some(ChannelMsg::Failure) => {
+                        tracing::warn!("remote SSH shell channel reported request failure");
+                        continue;
+                    }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => return Some(ShellEvent::Eof),
                     Some(_) => continue,
                 }
@@ -236,6 +247,40 @@ pub struct PooledSession {
     entry: Arc<PooledSessionEntry>,
 }
 
+async fn await_channel_reply(
+    channel: &mut Channel<Msg>,
+    deadline: Instant,
+    session_cancel: &CancellationToken,
+    caller_cancel: &CancellationToken,
+    action: &str,
+) -> DomainResult<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(DomainError::Timeout(format!("{action} timed out")));
+        }
+        tokio::select! {
+            _ = caller_cancel.cancelled() => return Err(DomainError::Cancelled),
+            _ = session_cancel.cancelled() => {
+                return Err(DomainError::Transport("SSH session closed".into()));
+            }
+            res = tokio::time::timeout(remaining, channel.wait()) => match res {
+                Ok(Some(ChannelMsg::Success)) => return Ok(()),
+                Ok(Some(ChannelMsg::Failure)) => {
+                    return Err(DomainError::Transport(format!("{action} was rejected by server")));
+                }
+                Ok(Some(ChannelMsg::Close | ChannelMsg::Eof) | None) => {
+                    return Err(DomainError::Transport(format!(
+                        "SSH channel closed while waiting for {action}"
+                    )));
+                }
+                Ok(Some(_)) => continue,
+                Err(_) => return Err(DomainError::Timeout(format!("{action} timed out"))),
+            }
+        }
+    }
+}
+
 impl PooledSession {
     /// Return the cancellation token tied to this session's lifetime.
     pub fn cancellation_token(&self) -> CancellationToken {
@@ -270,12 +315,16 @@ impl PooledSession {
             ));
         }
 
-        let channel = tokio::select! {
+        let deadline = Instant::now() + timeout;
+        let mut channel = tokio::select! {
             _ = cancel.cancelled() => return Err(DomainError::Cancelled),
             _ = self.entry.cancel.cancelled() => {
                 return Err(DomainError::Transport("SSH session closed".into()));
             }
-            res = tokio::time::timeout(timeout, self.entry.handle.channel_open_session()) => match res {
+            res = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.entry.handle.channel_open_session(),
+            ) => match res {
                 Ok(Ok(ch)) => ch,
                 Ok(Err(err)) => {
                     return Err(DomainError::Transport(format!("failed to open session channel: {err}")));
@@ -284,13 +333,17 @@ impl PooledSession {
             }
         };
 
+        let pty_remaining = deadline.saturating_duration_since(Instant::now());
         tokio::select! {
             _ = cancel.cancelled() => {
                 drop(channel.close().await);
                 return Err(DomainError::Cancelled);
             }
+            _ = self.entry.cancel.cancelled() => {
+                return Err(DomainError::Transport("SSH session closed".into()));
+            }
             res = tokio::time::timeout(
-                timeout,
+                pty_remaining,
                 channel.request_pty(true, term_name, cols as u32, rows as u32, 0, 0, &[]),
             ) => match res {
                 Ok(Ok(())) => {}
@@ -300,13 +353,25 @@ impl PooledSession {
                 Err(_) => return Err(DomainError::Timeout("PTY allocation timed out".into())),
             }
         }
+        await_channel_reply(
+            &mut channel,
+            deadline,
+            &self.entry.cancel,
+            &cancel,
+            "PTY allocation",
+        )
+        .await?;
 
+        let shell_remaining = deadline.saturating_duration_since(Instant::now());
         tokio::select! {
             _ = cancel.cancelled() => {
                 drop(channel.close().await);
                 return Err(DomainError::Cancelled);
             }
-            res = tokio::time::timeout(timeout, channel.request_shell(true)) => match res {
+            _ = self.entry.cancel.cancelled() => {
+                return Err(DomainError::Transport("SSH session closed".into()));
+            }
+            res = tokio::time::timeout(shell_remaining, channel.request_shell(true)) => match res {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     return Err(DomainError::Transport(format!("failed to start shell: {err}")));
@@ -314,6 +379,14 @@ impl PooledSession {
                 Err(_) => return Err(DomainError::Timeout("starting remote shell timed out".into())),
             }
         }
+        await_channel_reply(
+            &mut channel,
+            deadline,
+            &self.entry.cancel,
+            &cancel,
+            "shell startup",
+        )
+        .await?;
 
         Ok(ShellChannel {
             channel,
@@ -333,12 +406,16 @@ impl PooledSession {
                 "SSH session is no longer alive".into(),
             ));
         }
-        let channel = tokio::select! {
+        let deadline = Instant::now() + timeout;
+        let mut channel = tokio::select! {
             _ = cancel.cancelled() => return Err(DomainError::Cancelled),
             _ = self.entry.cancel.cancelled() => {
                 return Err(DomainError::Transport("SSH session closed".into()));
             }
-            res = tokio::time::timeout(timeout, self.entry.handle.channel_open_session()) => match res {
+            res = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.entry.handle.channel_open_session(),
+            ) => match res {
                 Ok(Ok(ch)) => ch,
                 Ok(Err(err)) => {
                     return Err(DomainError::Transport(format!("failed to open exec channel: {err}")));
@@ -349,14 +426,31 @@ impl PooledSession {
         tokio::select! {
             _ = cancel.cancelled() => {
                 drop(channel.close().await);
-                Err(DomainError::Cancelled)
+                return Err(DomainError::Cancelled);
             }
-            res = tokio::time::timeout(timeout, channel.exec(true, command)) => match res {
-                Ok(Ok(())) => Ok(channel),
-                Ok(Err(err)) => Err(DomainError::Transport(format!("failed to exec command: {err}"))),
-                Err(_) => Err(DomainError::Timeout("remote exec request timed out".into())),
+            _ = self.entry.cancel.cancelled() => {
+                return Err(DomainError::Transport("SSH session closed".into()));
+            }
+            res = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                channel.exec(true, command),
+            ) => match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    return Err(DomainError::Transport(format!("failed to exec command: {err}")));
+                }
+                Err(_) => return Err(DomainError::Timeout("remote exec request timed out".into())),
             }
         }
+        await_channel_reply(
+            &mut channel,
+            deadline,
+            &self.entry.cancel,
+            &cancel,
+            "remote exec request",
+        )
+        .await?;
+        Ok(channel)
     }
 
     /// Open a named SSH subsystem channel (for example `"sftp"`).
@@ -371,12 +465,16 @@ impl PooledSession {
                 "SSH session is no longer alive".into(),
             ));
         }
-        let channel = tokio::select! {
+        let deadline = Instant::now() + timeout;
+        let mut channel = tokio::select! {
             _ = cancel.cancelled() => return Err(DomainError::Cancelled),
             _ = self.entry.cancel.cancelled() => {
                 return Err(DomainError::Transport("SSH session closed".into()));
             }
-            res = tokio::time::timeout(timeout, self.entry.handle.channel_open_session()) => match res {
+            res = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.entry.handle.channel_open_session(),
+            ) => match res {
                 Ok(Ok(ch)) => ch,
                 Ok(Err(err)) => {
                     return Err(DomainError::Transport(format!("failed to open subsystem channel: {err}")));
@@ -387,14 +485,31 @@ impl PooledSession {
         tokio::select! {
             _ = cancel.cancelled() => {
                 drop(channel.close().await);
-                Err(DomainError::Cancelled)
+                return Err(DomainError::Cancelled);
             }
-            res = tokio::time::timeout(timeout, channel.request_subsystem(true, subsystem)) => match res {
-                Ok(Ok(())) => Ok(channel),
-                Ok(Err(err)) => Err(DomainError::Transport(format!("failed to request subsystem '{subsystem}': {err}"))),
-                Err(_) => Err(DomainError::Timeout(format!("subsystem '{subsystem}' request timed out"))),
+            _ = self.entry.cancel.cancelled() => {
+                return Err(DomainError::Transport("SSH session closed".into()));
+            }
+            res = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                channel.request_subsystem(true, subsystem),
+            ) => match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    return Err(DomainError::Transport(format!("failed to request subsystem '{subsystem}': {err}")));
+                }
+                Err(_) => return Err(DomainError::Timeout(format!("subsystem '{subsystem}' request timed out"))),
             }
         }
+        await_channel_reply(
+            &mut channel,
+            deadline,
+            &self.entry.cancel,
+            &cancel,
+            &format!("subsystem '{subsystem}' request"),
+        )
+        .await?;
+        Ok(channel)
     }
 
     /// Open a `direct-tcpip` forwarding channel (used by `ProxyJump` and port forwarding).
@@ -478,12 +593,64 @@ impl SessionPool {
         }
     }
 
-    async fn server_dial_lock(&self, server_id: ServerId) -> Arc<Mutex<()>> {
+    async fn acquire_dial_guard(
+        &self,
+        server_id: ServerId,
+        cancel: &CancellationToken,
+    ) -> DomainResult<OwnedMutexGuard<()>> {
+        let lock = {
+            let mut locks = self.dial_locks.lock().await;
+            locks
+                .entry(server_id)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => Err(DomainError::Cancelled),
+            guard = lock.lock_owned() => Ok(guard),
+        }
+    }
+
+    async fn release_idle_dial_lock(&self, server_id: ServerId, guard: OwnedMutexGuard<()>) {
+        drop(guard);
         let mut locks = self.dial_locks.lock().await;
-        locks
-            .entry(server_id)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        if let Some(entry) = locks.get(&server_id)
+            && Arc::strong_count(entry) == 1
+        {
+            locks.remove(&server_id);
+        }
+    }
+
+    /// Resolve a `ProxyJump` chain iteratively from target up to its root bastion,
+    /// returning hops ordered `[root_bastion, ..., target]`. Rejects cycles before
+    /// acquiring any per-server dial lock, preventing AB-BA deadlocks under concurrent calls.
+    async fn resolve_proxy_chain(&self, target_id: ServerId) -> DomainResult<Vec<ServerProfile>> {
+        let mut visited = HashSet::new();
+        let mut chain = Vec::new();
+        let mut current_id = target_id;
+        loop {
+            if !visited.insert(current_id) {
+                return Err(DomainError::ProxyJumpCycle(format!(
+                    "ProxyJump cycle detected involving server '{current_id}'"
+                )));
+            }
+            let profile =
+                self.deps.servers.get(current_id).await?.ok_or_else(|| {
+                    DomainError::NotFound(format!("server {current_id} not found"))
+                })?;
+            profile.validate()?;
+            let next_jump = match &profile.transport {
+                TransportKind::ProxyJump { jump_server_id } => Some(*jump_server_id),
+                TransportKind::DirectTcp | TransportKind::CloudflareAccessWs { .. } => None,
+            };
+            chain.push(profile);
+            match next_jump {
+                Some(jump_id) => current_id = jump_id,
+                None => break,
+            }
+        }
+        chain.reverse();
+        Ok(chain)
     }
 
     /// Borrow an existing healthy session for `server_id`, or establish and cache one.
@@ -492,55 +659,50 @@ impl SessionPool {
         server_id: ServerId,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
-        let mut visited = HashSet::new();
-        self.acquire_with_visited(server_id, &mut visited, cancel)
-            .await
-    }
+        if cancel.is_cancelled() {
+            return Err(DomainError::Cancelled);
+        }
+        if let Some(existing) = self.live_cached_session(server_id).await {
+            return Ok(existing);
+        }
 
-    pub(crate) fn acquire_with_visited<'a>(
-        &'a self,
-        server_id: ServerId,
-        visited: &'a mut HashSet<ServerId>,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, DomainResult<PooledSession>> {
-        Box::pin(async move {
+        // Pre-validate the full ProxyJump DAG without holding any dial lock, then acquire
+        // hops strictly in topological bastion-to-target order so AB-BA deadlock cannot occur.
+        let chain = self.resolve_proxy_chain(server_id).await?;
+        let mut bastion_session: Option<PooledSession> = None;
+        for hop in chain {
             if cancel.is_cancelled() {
                 return Err(DomainError::Cancelled);
             }
-
-            if let Some(existing) = self.live_cached_session(server_id).await {
-                return Ok(existing);
-            }
-
-            // Serialize concurrent dials for the same ServerId so only one transport opens.
-            let dial_lock = self.server_dial_lock(server_id).await;
-            let _dial_guard = tokio::select! {
-                _ = cancel.cancelled() => return Err(DomainError::Cancelled),
-                guard = dial_lock.lock() => guard,
+            let guard = self.acquire_dial_guard(hop.id, &cancel).await?;
+            let result = if let Some(existing) = self.live_cached_session(hop.id).await {
+                Ok(existing)
+            } else {
+                let creds_result = resolve_credentials(
+                    &hop,
+                    self.deps.identities.as_ref(),
+                    self.deps.secrets.as_ref(),
+                )
+                .await;
+                match creds_result {
+                    Ok(credentials) => {
+                        self.connect_single_hop(
+                            &hop,
+                            &credentials,
+                            bastion_session.as_ref(),
+                            cancel.clone(),
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
             };
+            self.release_idle_dial_lock(hop.id, guard).await;
+            bastion_session = Some(result?);
+        }
 
-            if cancel.is_cancelled() {
-                return Err(DomainError::Cancelled);
-            }
-            if let Some(existing) = self.live_cached_session(server_id).await {
-                return Ok(existing);
-            }
-
-            let server =
-                self.deps.servers.get(server_id).await?.ok_or_else(|| {
-                    DomainError::NotFound(format!("server {server_id} not found"))
-                })?;
-            server.validate()?;
-            let credentials = resolve_credentials(
-                &server,
-                self.deps.identities.as_ref(),
-                self.deps.secrets.as_ref(),
-            )
-            .await?;
-
-            self.connect_and_cache(&server, &credentials, visited, cancel)
-                .await
-        })
+        bastion_session
+            .ok_or_else(|| DomainError::NotFound(format!("server {server_id} not found")))
     }
 
     async fn live_cached_session(&self, server_id: ServerId) -> Option<PooledSession> {
@@ -560,32 +722,62 @@ impl SessionPool {
         credentials: &ResolvedCredentials,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
+        if cancel.is_cancelled() {
+            return Err(DomainError::Cancelled);
+        }
         server.validate()?;
-        let mut visited = HashSet::new();
-        self.connect_and_cache(server, credentials, &mut visited, cancel)
-            .await
+        let bastion = match &server.transport {
+            TransportKind::ProxyJump { jump_server_id } => {
+                Some(self.acquire(*jump_server_id, cancel.clone()).await?)
+            }
+            TransportKind::DirectTcp | TransportKind::CloudflareAccessWs { .. } => None,
+        };
+        let guard = self.acquire_dial_guard(server.id, &cancel).await?;
+        let result = self
+            .connect_single_hop(server, credentials, bastion.as_ref(), cancel)
+            .await;
+        self.release_idle_dial_lock(server.id, guard).await;
+        result
     }
 
-    async fn connect_and_cache(
+    async fn connect_single_hop(
         &self,
         server: &ServerProfile,
         credentials: &ResolvedCredentials,
-        visited: &mut HashSet<ServerId>,
+        bastion: Option<&PooledSession>,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
+        if cancel.is_cancelled() {
+            return Err(DomainError::Cancelled);
+        }
         let base_cancel = CancellationToken::new();
         let (handle, lifecycle, session_cancel) = self
-            .open_transport(server, credentials, visited, cancel, base_cancel)
+            .open_transport(server, credentials, bastion, cancel, base_cancel)
             .await?;
         let entry = self.build_entry(server, handle, lifecycle, session_cancel);
-        self.sessions.write().await.insert(server.id, entry.clone());
+        let displaced = self.sessions.write().await.insert(server.id, entry.clone());
+        if let Some(old) = displaced
+            && !Arc::ptr_eq(&old, &entry)
+        {
+            old.lifecycle.mark_disconnected();
+            old.cancel.cancel();
+            if !old.handle.is_closed() {
+                tokio::spawn(async move {
+                    drop(
+                        old.handle
+                            .disconnect(Disconnect::ByApplication, "replaced by new session", "en")
+                            .await,
+                    );
+                });
+            }
+        }
         Ok(PooledSession { entry })
     }
 
     async fn lookup_cached_cf_jwt(
         &self,
         hostname: &str,
-        jwt_ref: Option<&domain::model::SecretKeyRef>,
+        jwt_ref: Option<&SecretKeyRef>,
         jwt_expires_at_ms: Option<i64>,
     ) -> Option<SecretString> {
         let now_ms = current_epoch_ms();
@@ -616,8 +808,9 @@ impl SessionPool {
 
     async fn store_cached_cf_jwt(
         &self,
+        server_id: ServerId,
         hostname: &str,
-        jwt_ref: Option<&domain::model::SecretKeyRef>,
+        existing_jwt_ref: Option<&SecretKeyRef>,
         token: SecretString,
         expires_at_ms: i64,
     ) {
@@ -626,24 +819,60 @@ impl SessionPool {
             .write()
             .await
             .insert(key, (token.clone(), expires_at_ms));
-        if let Some(reference) = jwt_ref
-            && let Err(err) = self.deps.secrets.set(reference, token).await
-        {
+        let reference = existing_jwt_ref
+            .cloned()
+            .unwrap_or_else(|| SecretKeyRef::generate(SecretKind::CloudflareJwt));
+        if let Err(err) = self.deps.secrets.set(&reference, token).await {
             tracing::debug!(error = %err, "failed to persist Cloudflare JWT to secret store");
+            return;
+        }
+        // Persist updated jwt_ref and expiration on the saved server profile so restarts reuse it.
+        if let Ok(Some(mut profile)) = self.deps.servers.get(server_id).await
+            && let TransportKind::CloudflareAccessWs {
+                auth:
+                    CloudflareAuthMode::InteractiveSso {
+                        jwt_ref,
+                        jwt_expires_at_ms,
+                    },
+                ..
+            } = &mut profile.transport
+        {
+            *jwt_ref = Some(reference);
+            *jwt_expires_at_ms = Some(expires_at_ms);
+            if let Err(err) = self.deps.servers.save(&profile).await {
+                tracing::debug!(error = %err, "failed to persist Cloudflare JWT metadata");
+            }
         }
     }
 
     async fn evict_cached_cf_jwt(
         &self,
+        server_id: ServerId,
         hostname: &str,
-        jwt_ref: Option<&domain::model::SecretKeyRef>,
+        existing_jwt_ref: Option<&SecretKeyRef>,
     ) {
         let key = hostname.trim().to_ascii_lowercase();
         self.cf_jwt_cache.write().await.remove(&key);
-        if let Some(reference) = jwt_ref
+        if let Some(reference) = existing_jwt_ref
             && let Err(err) = self.deps.secrets.delete(reference).await
         {
             tracing::debug!(error = %err, "failed to delete evicted Cloudflare JWT");
+        }
+        if let Ok(Some(mut profile)) = self.deps.servers.get(server_id).await
+            && let TransportKind::CloudflareAccessWs {
+                auth:
+                    CloudflareAuthMode::InteractiveSso {
+                        jwt_ref,
+                        jwt_expires_at_ms,
+                    },
+                ..
+            } = &mut profile.transport
+        {
+            *jwt_ref = None;
+            *jwt_expires_at_ms = None;
+            if let Err(err) = self.deps.servers.save(&profile).await {
+                tracing::debug!(error = %err, "failed to clear evicted Cloudflare JWT metadata");
+            }
         }
     }
 
@@ -651,7 +880,7 @@ impl SessionPool {
         &self,
         server: &ServerProfile,
         credentials: &ResolvedCredentials,
-        visited: &mut HashSet<ServerId>,
+        bastion: Option<&PooledSession>,
         connect_cancel: CancellationToken,
         base_cancel: CancellationToken,
     ) -> DomainResult<(
@@ -689,30 +918,32 @@ impl SessionPool {
                 .await?;
                 Ok((handle, lifecycle, base_cancel))
             }
-            TransportKind::ProxyJump { jump_server_id } => {
-                // Establish jump hop first so lifecycle cancels cleanly when bastion dies.
-                let placeholder_lifecycle = Arc::new(SessionLifecycle::new(base_cancel.clone()));
-                let request = proxy_jump::ProxyJumpRequest {
-                    target: server,
-                    jump_server_id: *jump_server_id,
+            TransportKind::ProxyJump { .. } => {
+                let bastion = bastion.ok_or_else(|| {
+                    DomainError::Transport("missing resolved bastion session for ProxyJump".into())
+                })?;
+                let lifecycle = Arc::new(SessionLifecycle::new(base_cancel.clone()));
+                let handle = proxy_jump::connect_over_bastion(
+                    bastion,
+                    server,
                     credentials,
-                    host_key_checker: checker,
-                    lifecycle: Some(placeholder_lifecycle.clone()),
-                    handshake_timeout: self.deps.handshake_timeout,
-                    cancel: connect_cancel,
-                };
-                let (handle, parent_cancel) =
-                    proxy_jump::connect_via_proxy_jump(self, request, visited).await?;
+                    checker,
+                    Some(lifecycle.clone()),
+                    self.deps.connect_timeout,
+                    self.deps.handshake_timeout,
+                    connect_cancel,
+                )
+                .await?;
+                let parent_cancel = bastion.cancellation_token();
                 let linked_cancel = parent_cancel.child_token();
-                // Link bastion cancellation to this transport's lifecycle immediately.
-                let linked_lifecycle = placeholder_lifecycle.clone();
+                let linked_lifecycle = lifecycle.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = parent_cancel.cancelled() => linked_lifecycle.mark_disconnected(),
                         _ = base_cancel.cancelled() => linked_lifecycle.mark_disconnected(),
                     }
                 });
-                Ok((handle, placeholder_lifecycle, linked_cancel))
+                Ok((handle, lifecycle, linked_cancel))
             }
             TransportKind::CloudflareAccessWs { hostname, auth } => {
                 let lifecycle = Arc::new(SessionLifecycle::new(base_cancel.clone()));
@@ -746,6 +977,7 @@ impl SessionPool {
                                     .run_interactive_sso(hostname, connect_cancel.clone())
                                     .await?;
                                 self.store_cached_cf_jwt(
+                                    server.id,
                                     hostname,
                                     jwt_ref.as_ref(),
                                     bundle.app_token.clone(),
@@ -766,12 +998,13 @@ impl SessionPool {
                         {
                             Ok(ws) => ws,
                             Err(DomainError::CloudflareAuthFailed(_)) if used_cached => {
-                                // Cached JWT was rejected by Cloudflare Access; evict and re-auth once.
-                                self.evict_cached_cf_jwt(hostname, jwt_ref.as_ref()).await;
+                                self.evict_cached_cf_jwt(server.id, hostname, jwt_ref.as_ref())
+                                    .await;
                                 let bundle = self
                                     .run_interactive_sso(hostname, connect_cancel.clone())
                                     .await?;
                                 self.store_cached_cf_jwt(
+                                    server.id,
                                     hostname,
                                     jwt_ref.as_ref(),
                                     bundle.app_token.clone(),

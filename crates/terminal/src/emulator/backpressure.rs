@@ -61,12 +61,30 @@ pub fn bounded_output_channel(
     )
 }
 
+struct ReservationGuard<'a> {
+    budget: &'a ByteBudget,
+    len: usize,
+    active: bool,
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.budget
+                .queued_bytes
+                .fetch_sub(self.len, Ordering::AcqRel);
+            self.budget.freed.notify_waiters();
+        }
+    }
+}
+
 impl OutputSender {
     /// Push a chunk while waiting asynchronously whenever the chunk or byte bound is full.
     ///
     /// Registers the wakeup notification before re-checking `queued_bytes` to prevent
-    /// lost-wakeup deadlocks when the receiver drains concurrently, and uses CAS to keep
-    /// concurrent senders within the configured byte ceiling.
+    /// lost-wakeup deadlocks when the receiver drains concurrently, uses CAS to keep
+    /// concurrent senders within the configured byte ceiling, and refunds reserved bytes
+    /// if the caller cancels `send_chunk` mid-flight.
     pub async fn send_chunk(&self, chunk: Bytes) -> DomainResult<()> {
         let len = chunk.len();
         loop {
@@ -107,13 +125,17 @@ impl OutputSender {
             notified.await;
         }
 
+        let mut guard = ReservationGuard {
+            budget: &self.budget,
+            len,
+            active: true,
+        };
         if self.tx.send(chunk).await.is_err() {
-            self.budget.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-            self.budget.freed.notify_waiters();
             return Err(DomainError::Terminal(
                 "terminal output channel closed".into(),
             ));
         }
+        guard.active = false;
         self.render_notify.notify_one();
         Ok(())
     }
@@ -131,6 +153,9 @@ impl OutputSender {
 
 impl Drop for OutputReceiver {
     fn drop(&mut self) {
+        // Close the underlying channel before waking waiting producers so woken tasks
+        // always observe `is_closed() == true` instead of sleeping forever.
+        self.rx.close();
         self.budget.freed.notify_waiters();
     }
 }

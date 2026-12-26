@@ -468,4 +468,98 @@ mod tests {
             .await
             .expect("deleting session-only secret succeeds without keyring");
     }
+
+    #[test]
+    fn keyring_chunking_preserves_old_secret_on_failure_and_handles_prefix_collision() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use zeroize::Zeroizing;
+
+        struct FakeRawBackend {
+            entries: Mutex<HashMap<String, Vec<u8>>>,
+            fail_on_write_contains: Mutex<Option<String>>,
+        }
+
+        impl keyring::RawKeyringBackend for FakeRawBackend {
+            fn read_bytes(&self, key: &str) -> DomainResult<Option<Vec<u8>>> {
+                Ok(self.entries.lock().expect("lock").get(key).cloned())
+            }
+
+            fn write_bytes(&self, key: &str, bytes: &[u8]) -> DomainResult<()> {
+                if let Some(needle) = self.fail_on_write_contains.lock().expect("lock").as_deref()
+                    && key.contains(needle)
+                {
+                    return Err(DomainError::KeyringUnavailable);
+                }
+                self.entries
+                    .lock()
+                    .expect("lock")
+                    .insert(key.to_string(), bytes.to_vec());
+                Ok(())
+            }
+
+            fn delete_key(&self, key: &str) -> DomainResult<()> {
+                self.entries.lock().expect("lock").remove(key);
+                Ok(())
+            }
+        }
+
+        let backend = FakeRawBackend {
+            entries: Mutex::new(HashMap::new()),
+            fail_on_write_contains: Mutex::new(None),
+        };
+        let key = "private_key_pem:test-rsa";
+
+        // Large payload (> 2048 bytes) round-trips across multiple chunks.
+        let original = "A".repeat(4500);
+        keyring::write_chunked_secret_with_backend(
+            &backend,
+            key,
+            Zeroizing::new(original.as_bytes().to_vec()),
+        )
+        .expect("write initial chunked secret");
+        assert_eq!(
+            keyring::read_chunked_secret_with_backend(&backend, key)
+                .expect("read initial secret")
+                .expose_secret(),
+            original
+        );
+
+        // Simulated mid-overwrite failure must NOT destroy the previous generation.
+        *backend.fail_on_write_contains.lock().expect("lock") = Some(":1".into());
+        let replacement = "B".repeat(4500);
+        let overwrite_err = keyring::write_chunked_secret_with_backend(
+            &backend,
+            key,
+            Zeroizing::new(replacement.as_bytes().to_vec()),
+        )
+        .expect_err("simulated failure");
+        assert_eq!(overwrite_err, DomainError::KeyringUnavailable);
+        assert_eq!(
+            keyring::read_chunked_secret_with_backend(&backend, key)
+                .expect("old secret preserved")
+                .expose_secret(),
+            original
+        );
+        *backend.fail_on_write_contains.lock().expect("lock") = None;
+
+        // Short plaintext starting with the manifest prefix must round-trip without error.
+        let tricky = "__torii_chunked__:gen:fake:99";
+        keyring::write_chunked_secret_with_backend(
+            &backend,
+            key,
+            Zeroizing::new(tricky.as_bytes().to_vec()),
+        )
+        .expect("write prefix-colliding secret");
+        assert_eq!(
+            keyring::read_chunked_secret_with_backend(&backend, key)
+                .expect("read prefix-colliding secret")
+                .expose_secret(),
+            tricky
+        );
+
+        // Delete removes base manifest and all chunk entries.
+        keyring::delete_chunked_secret_with_backend(&backend, key).expect("delete secret");
+        assert!(backend.entries.lock().expect("lock").is_empty());
+    }
 }

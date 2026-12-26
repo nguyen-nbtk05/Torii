@@ -955,5 +955,37 @@ async fn concurrent_acquire_single_flight_and_hashed_host_key_verification() {
     assert!(!session_a.is_alive());
     assert_eq!(pool.active_count().await, 0);
 
+    // Concurrent acquires on a mutual ProxyJump cycle (A <-> B) must return ProxyJumpCycle
+    // without AB-BA deadlock.
+    let cycle_a_id = ServerId::generate();
+    let cycle_b_id = ServerId::generate();
+    let mut cycle_a = server.clone();
+    cycle_a.id = cycle_a_id;
+    cycle_a.transport = TransportKind::ProxyJump {
+        jump_server_id: cycle_b_id,
+    };
+    let mut cycle_b = server;
+    cycle_b.id = cycle_b_id;
+    cycle_b.transport = TransportKind::ProxyJump {
+        jump_server_id: cycle_a_id,
+    };
+    ServerRepository::save(stores.as_ref(), &cycle_a)
+        .await
+        .expect("save cycle a");
+    ServerRepository::save(stores.as_ref(), &cycle_b)
+        .await
+        .expect("save cycle b");
+
+    let (cycle_res_a, cycle_res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            pool.acquire(cycle_a_id, CancellationToken::new()),
+            pool.acquire(cycle_b_id, CancellationToken::new()),
+        )
+    })
+    .await
+    .expect("concurrent cycle acquires must not deadlock");
+    assert!(matches!(cycle_res_a, Err(DomainError::ProxyJumpCycle(_))));
+    assert!(matches!(cycle_res_b, Err(DomainError::ProxyJumpCycle(_))));
+
     server_cancel.cancel();
 }

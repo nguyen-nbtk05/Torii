@@ -60,7 +60,14 @@ pub async fn connect_cloudflare_ws(
     cancel: CancellationToken,
 ) -> DomainResult<WebSocketStreamAdapter<MaybeTlsStream<TcpStream>>> {
     let trimmed = hostname.trim();
-    if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
         return Err(DomainError::Validation(
             "Cloudflare Access hostname must be a bare host name".into(),
         ));
@@ -124,7 +131,6 @@ pub struct WebSocketStreamAdapter<S> {
     read_buffer: Vec<u8>,
     read_offset: usize,
     needs_flush: bool,
-    pending_pong: Option<Vec<u8>>,
     eof: bool,
 }
 
@@ -135,7 +141,6 @@ impl<S> WebSocketStreamAdapter<S> {
             read_buffer: Vec::new(),
             read_offset: 0,
             needs_flush: false,
-            pending_pong: None,
             eof: false,
         }
     }
@@ -146,23 +151,6 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn drive_pending_outbound(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> io::Result<bool> {
-        if let Some(payload) = self.pending_pong.take() {
-            match Pin::new(&mut self.ws).poll_ready(cx) {
-                Poll::Ready(Ok(())) => {
-                    Pin::new(&mut self.ws)
-                        .start_send(Message::Pong(payload.into()))
-                        .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
-                    self.needs_flush = true;
-                }
-                Poll::Ready(Err(err)) => {
-                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, err));
-                }
-                Poll::Pending => {
-                    self.pending_pong = Some(payload);
-                    return Ok(false);
-                }
-            }
-        }
         if self.needs_flush {
             match Pin::new(&mut self.ws).poll_flush(cx) {
                 Poll::Ready(Ok(())) => self.needs_flush = false,
@@ -213,8 +201,10 @@ where
                     self.read_buffer = payload.to_vec();
                     self.read_offset = 0;
                 }
-                Poll::Ready(Some(Ok(Message::Ping(payload)))) => {
-                    self.pending_pong = Some(payload.to_vec());
+                Poll::Ready(Some(Ok(Message::Ping(_)))) => {
+                    // `tungstenite` automatically queues the Pong frame internally; flush it
+                    // instead of enqueueing a duplicate Pong.
+                    self.needs_flush = true;
                     if let Err(err) = self.as_mut().drive_pending_outbound(cx) {
                         return Poll::Ready(Err(err));
                     }
@@ -285,18 +275,10 @@ where
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match Pin::new(&mut self.ws).poll_flush(cx) {
-            Poll::Ready(Ok(())) => {
-                self.needs_flush = false;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(err)) => {
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, err)))
-            }
-            Poll::Pending => {
-                self.needs_flush = true;
-                Poll::Pending
-            }
+        match self.as_mut().drive_pending_outbound(cx) {
+            Ok(true) => Poll::Ready(Ok(())),
+            Ok(false) => Poll::Pending,
+            Err(err) => Poll::Ready(Err(err)),
         }
     }
 

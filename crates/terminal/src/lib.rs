@@ -242,4 +242,30 @@ mod tests {
         assert_eq!(matches[0].start_col, 2);
         assert_eq!(matches[0].end_col, 4);
     }
+
+    #[tokio::test]
+    async fn dropping_receiver_unblocks_waiting_senders_immediately() {
+        let (sender, receiver) = bounded_output_channel(1, 8);
+        sender
+            .send_chunk(Bytes::from_static(b"12345678"))
+            .await
+            .expect("fill ceiling");
+
+        let waiting_sender = sender.clone();
+        let blocked = tokio::spawn(async move {
+            waiting_sender
+                .send_chunk(Bytes::from_static(b"overflow"))
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished());
+
+        drop(receiver);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), blocked)
+            .await
+            .expect("sender must unblock on receiver drop")
+            .expect("join ok");
+        assert!(result.is_err());
+    }
 }

@@ -7,7 +7,7 @@ use domain::model::SecretKeyRef;
 use domain::traits::{BoxFuture, SecretStore};
 use domain::{DomainError, DomainResult, SecretString};
 use keyring::{Entry, Error as KeyringError};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Service namespace used for all Torii OS keyring entries.
 pub const KEYRING_SERVICE_NAME: &str = "torii";
@@ -16,8 +16,10 @@ pub const KEYRING_SERVICE_NAME: &str = "torii";
 /// `CRED_MAX_CREDENTIAL_BLOB_SIZE` limit so RSA-2048/4096 keys and long JWTs round-trip.
 const MAX_KEYRING_CHUNK_BYTES: usize = 2048;
 
-/// Prefix written to the base entry when a secret spans multiple chunk entries.
-const CHUNK_MANIFEST_PREFIX: &[u8] = b"__torii_chunked__:";
+/// Prefix written to the base entry when a secret spans generation-versioned chunk entries.
+/// Any short plaintext secret starting with this prefix is also routed through chunked storage
+/// so it can never be mistaken for a manifest.
+const CHUNK_MANIFEST_PREFIX: &[u8] = b"__torii_chunked__:gen:";
 
 /// Maximum chunks accepted when reading a manifest to guard against corrupt counts.
 const MAX_KEYRING_CHUNKS: usize = 64;
@@ -39,17 +41,78 @@ impl OsKeyringSecretStore {
     }
 }
 
-fn chunk_entry_key(base_key: &str, index: usize) -> String {
-    format!("{base_key}:chunk:{index}")
+/// Abstract raw-byte entry backend enabling deterministic unit tests for chunking
+/// and atomic generation swaps without mutating the host OS credential manager.
+pub(crate) trait RawKeyringBackend {
+    fn read_bytes(&self, key: &str) -> DomainResult<Option<Vec<u8>>>;
+    fn write_bytes(&self, key: &str, bytes: &[u8]) -> DomainResult<()>;
+    fn delete_key(&self, key: &str) -> DomainResult<()>;
 }
 
-fn parse_chunk_manifest(bytes: &[u8]) -> DomainResult<Option<usize>> {
+struct NativeKeyringBackend;
+
+impl RawKeyringBackend for NativeKeyringBackend {
+    fn read_bytes(&self, key: &str) -> DomainResult<Option<Vec<u8>>> {
+        let entry = Entry::new(KEYRING_SERVICE_NAME, key).map_err(map_keyring_error)?;
+        match entry.get_secret() {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(KeyringError::NoEntry) => Ok(None),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn write_bytes(&self, key: &str, bytes: &[u8]) -> DomainResult<()> {
+        let entry = Entry::new(KEYRING_SERVICE_NAME, key).map_err(map_keyring_error)?;
+        entry.set_secret(bytes).map_err(map_keyring_error)
+    }
+
+    fn delete_key(&self, key: &str) -> DomainResult<()> {
+        let entry = Entry::new(KEYRING_SERVICE_NAME, key).map_err(map_keyring_error)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChunkManifest {
+    generation: String,
+    count: usize,
+}
+
+fn chunk_entry_key(base_key: &str, generation: &str, index: usize) -> String {
+    format!("{base_key}:chunk:{generation}:{index}")
+}
+
+fn next_chunk_generation() -> DomainResult<String> {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| DomainError::Storage(format!("failed to generate chunk tag: {err}")))?;
+    let mut hex = String::with_capacity(16);
+    for byte in bytes {
+        hex.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+        hex.push(HEX_DIGITS[(byte & 0x0F) as usize] as char);
+    }
+    Ok(hex)
+}
+
+fn parse_chunk_manifest(bytes: &[u8]) -> DomainResult<Option<ChunkManifest>> {
     let Some(rest) = bytes.strip_prefix(CHUNK_MANIFEST_PREFIX) else {
         return Ok(None);
     };
     let text = std::str::from_utf8(rest)
         .map_err(|_| DomainError::Storage("corrupt keyring chunk manifest encoding".into()))?;
-    let count: usize = text
+    let (generation, count_text) = text
+        .split_once(':')
+        .ok_or_else(|| DomainError::Storage("corrupt keyring chunk manifest format".into()))?;
+    if generation.is_empty() || !generation.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(DomainError::Storage(
+            "corrupt keyring chunk generation tag".into(),
+        ));
+    }
+    let count: usize = count_text
         .parse()
         .map_err(|_| DomainError::Storage("corrupt keyring chunk manifest count".into()))?;
     if count == 0 || count > MAX_KEYRING_CHUNKS {
@@ -57,132 +120,144 @@ fn parse_chunk_manifest(bytes: &[u8]) -> DomainResult<Option<usize>> {
             "keyring chunk manifest count {count} out of range"
         )));
     }
-    Ok(Some(count))
+    Ok(Some(ChunkManifest {
+        generation: generation.to_string(),
+        count,
+    }))
 }
 
-fn cleanup_stale_chunks(base_key: &str, start_index: usize) {
-    for index in start_index..MAX_KEYRING_CHUNKS {
-        let key = chunk_entry_key(base_key, index);
-        let Ok(entry) = Entry::new(KEYRING_SERVICE_NAME, &key) else {
-            break;
-        };
-        match entry.delete_credential() {
-            Ok(()) => continue,
-            Err(KeyringError::NoEntry) => break,
-            Err(err) => {
-                tracing::debug!(error = %err, key = %key, "failed to clean stale keyring chunk");
-                break;
-            }
+fn cleanup_generation_chunks(
+    backend: &dyn RawKeyringBackend,
+    base_key: &str,
+    manifest: &ChunkManifest,
+) {
+    for index in 0..manifest.count {
+        let key = chunk_entry_key(base_key, &manifest.generation, index);
+        if let Err(err) = backend.delete_key(&key) {
+            tracing::debug!(error = %err, key = %key, "failed to clean keyring chunk");
         }
     }
 }
 
-fn write_chunked_secret(base_key: &str, mut raw_bytes: Vec<u8>) -> DomainResult<()> {
-    let base_entry = Entry::new(KEYRING_SERVICE_NAME, base_key).map_err(map_keyring_error)?;
-    let write_result = if raw_bytes.len() <= MAX_KEYRING_CHUNK_BYTES {
-        let result = base_entry.set_secret(&raw_bytes).map_err(map_keyring_error);
-        if result.is_ok() {
-            cleanup_stale_chunks(base_key, 0);
-        }
-        result
-    } else {
-        let chunks: Vec<&[u8]> = raw_bytes.chunks(MAX_KEYRING_CHUNK_BYTES).collect();
-        let count = chunks.len();
-        if count > MAX_KEYRING_CHUNKS {
-            raw_bytes.zeroize();
-            return Err(DomainError::Validation(
-                "secret exceeds maximum supported keyring size".into(),
-            ));
-        }
-        for (index, chunk) in chunks.iter().enumerate() {
-            let chunk_key = chunk_entry_key(base_key, index);
-            let chunk_entry =
-                Entry::new(KEYRING_SERVICE_NAME, &chunk_key).map_err(map_keyring_error)?;
-            if let Err(err) = chunk_entry.set_secret(chunk).map_err(map_keyring_error) {
-                cleanup_stale_chunks(base_key, 0);
-                raw_bytes.zeroize();
-                return Err(err);
-            }
-        }
-        let mut manifest = Vec::with_capacity(CHUNK_MANIFEST_PREFIX.len() + 4);
-        manifest.extend_from_slice(CHUNK_MANIFEST_PREFIX);
-        manifest.extend_from_slice(count.to_string().as_bytes());
-        let result = base_entry.set_secret(&manifest).map_err(map_keyring_error);
-        if result.is_ok() {
-            cleanup_stale_chunks(base_key, count);
-        } else {
-            cleanup_stale_chunks(base_key, 0);
-        }
-        result
-    };
-    raw_bytes.zeroize();
-    write_result
-}
-
-fn read_chunked_secret(base_key: &str) -> DomainResult<SecretString> {
-    let base_entry = Entry::new(KEYRING_SERVICE_NAME, base_key).map_err(map_keyring_error)?;
-    let mut base_bytes = base_entry.get_secret().map_err(map_keyring_error)?;
-    let result = match parse_chunk_manifest(&base_bytes) {
-        Ok(None) => String::from_utf8(base_bytes.clone())
-            .map(SecretString::new)
-            .map_err(|_| DomainError::Storage("stored keyring secret is not valid UTF-8".into())),
-        Ok(Some(count)) => {
-            let mut combined = Vec::new();
-            for index in 0..count {
-                let chunk_key = chunk_entry_key(base_key, index);
-                let chunk_entry =
-                    Entry::new(KEYRING_SERVICE_NAME, &chunk_key).map_err(map_keyring_error)?;
-                let mut part = match chunk_entry.get_secret().map_err(map_keyring_error) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        combined.zeroize();
-                        base_bytes.zeroize();
-                        return Err(err);
-                    }
-                };
-                combined.extend_from_slice(&part);
-                part.zeroize();
-            }
-            let text_result = String::from_utf8(combined.clone())
-                .map(SecretString::new)
-                .map_err(|_| {
-                    DomainError::Storage("stored keyring secret is not valid UTF-8".into())
-                });
-            combined.zeroize();
-            text_result
-        }
-        Err(err) => Err(err),
-    };
-    base_bytes.zeroize();
-    result
-}
-
-fn delete_chunked_secret(base_key: &str) -> DomainResult<()> {
-    let base_entry = Entry::new(KEYRING_SERVICE_NAME, base_key).map_err(map_keyring_error)?;
-    let maybe_count = match base_entry.get_secret() {
-        Ok(mut bytes) => {
-            let count = parse_chunk_manifest(&bytes).ok().flatten();
+pub(crate) fn write_chunked_secret_with_backend(
+    backend: &dyn RawKeyringBackend,
+    base_key: &str,
+    raw_bytes: Zeroizing<Vec<u8>>,
+) -> DomainResult<()> {
+    let previous_manifest = match backend.read_bytes(base_key)? {
+        Some(mut bytes) => {
+            let parsed = parse_chunk_manifest(&bytes).ok().flatten();
             bytes.zeroize();
-            count
+            parsed
         }
-        Err(KeyringError::NoEntry) => None,
-        Err(other) => return Err(map_keyring_error(other)),
+        None => None,
     };
-    if let Some(count) = maybe_count {
-        for index in 0..count {
-            let chunk_key = chunk_entry_key(base_key, index);
-            let chunk_entry =
-                Entry::new(KEYRING_SERVICE_NAME, &chunk_key).map_err(map_keyring_error)?;
-            match chunk_entry.delete_credential() {
-                Ok(()) | Err(KeyringError::NoEntry) => {}
-                Err(other) => return Err(map_keyring_error(other)),
-            }
+
+    // Route any secret exceeding chunk size OR colliding with the manifest prefix through
+    // generation-versioned chunks so short plaintext values never corrupt manifest decoding.
+    let needs_chunking =
+        raw_bytes.len() > MAX_KEYRING_CHUNK_BYTES || raw_bytes.starts_with(CHUNK_MANIFEST_PREFIX);
+    if !needs_chunking {
+        backend.write_bytes(base_key, &raw_bytes)?;
+        if let Some(old_manifest) = previous_manifest {
+            cleanup_generation_chunks(backend, base_key, &old_manifest);
+        }
+        return Ok(());
+    }
+
+    let chunks: Vec<&[u8]> = raw_bytes.chunks(MAX_KEYRING_CHUNK_BYTES).collect();
+    let count = chunks.len();
+    if count > MAX_KEYRING_CHUNKS {
+        return Err(DomainError::Validation(
+            "secret exceeds maximum supported keyring size".into(),
+        ));
+    }
+
+    let generation = next_chunk_generation()?;
+    let new_manifest = ChunkManifest {
+        generation: generation.clone(),
+        count,
+    };
+    for (index, chunk) in chunks.iter().enumerate() {
+        let chunk_key = chunk_entry_key(base_key, &generation, index);
+        if let Err(err) = backend.write_bytes(&chunk_key, chunk) {
+            // Only remove the new incomplete generation; keep previous secret intact.
+            cleanup_generation_chunks(backend, base_key, &new_manifest);
+            return Err(err);
         }
     }
-    match base_entry.delete_credential() {
-        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(other) => Err(map_keyring_error(other)),
+
+    let manifest_text = format!(
+        "{}{}:{}",
+        std::str::from_utf8(CHUNK_MANIFEST_PREFIX).unwrap_or("__torii_chunked__:gen:"),
+        generation,
+        count
+    );
+    if let Err(err) = backend.write_bytes(base_key, manifest_text.as_bytes()) {
+        cleanup_generation_chunks(backend, base_key, &new_manifest);
+        return Err(err);
     }
+
+    // Delete the previous generation only after the new manifest commits cleanly.
+    if let Some(old_manifest) = previous_manifest {
+        cleanup_generation_chunks(backend, base_key, &old_manifest);
+    }
+    Ok(())
+}
+
+pub(crate) fn read_chunked_secret_with_backend(
+    backend: &dyn RawKeyringBackend,
+    base_key: &str,
+) -> DomainResult<SecretString> {
+    let base_bytes = Zeroizing::new(
+        backend
+            .read_bytes(base_key)?
+            .ok_or(DomainError::SecretNotFound)?,
+    );
+    match parse_chunk_manifest(&base_bytes)? {
+        None => {
+            let text = std::str::from_utf8(&base_bytes).map_err(|_| {
+                DomainError::Storage("stored keyring secret is not valid UTF-8".into())
+            })?;
+            Ok(SecretString::new(text.to_string()))
+        }
+        Some(manifest) => {
+            let mut combined = Zeroizing::new(Vec::new());
+            for index in 0..manifest.count {
+                let chunk_key = chunk_entry_key(base_key, &manifest.generation, index);
+                let part = Zeroizing::new(
+                    backend
+                        .read_bytes(&chunk_key)?
+                        .ok_or(DomainError::SecretNotFound)?,
+                );
+                combined.extend_from_slice(&part);
+            }
+            let text = std::str::from_utf8(&combined).map_err(|_| {
+                DomainError::Storage("stored keyring secret is not valid UTF-8".into())
+            })?;
+            Ok(SecretString::new(text.to_string()))
+        }
+    }
+}
+
+pub(crate) fn delete_chunked_secret_with_backend(
+    backend: &dyn RawKeyringBackend,
+    base_key: &str,
+) -> DomainResult<()> {
+    let maybe_manifest = match backend.read_bytes(base_key)? {
+        Some(mut bytes) => {
+            let parsed = parse_chunk_manifest(&bytes).ok().flatten();
+            bytes.zeroize();
+            parsed
+        }
+        None => None,
+    };
+    // Remove the base manifest entry first so concurrent readers never observe half-deleted chunks.
+    backend.delete_key(base_key)?;
+    if let Some(manifest) = maybe_manifest {
+        cleanup_generation_chunks(backend, base_key, &manifest);
+    }
+    Ok(())
 }
 
 fn map_keyring_error(error: KeyringError) -> DomainError {
@@ -215,9 +290,11 @@ impl SecretStore for OsKeyringSecretStore {
     fn get<'a>(&'a self, reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<SecretString>> {
         let key = reference.as_key_string();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || read_chunked_secret(&key))
-                .await
-                .map_err(|err| DomainError::Storage(format!("keyring worker task failed: {err}")))?
+            tokio::task::spawn_blocking(move || {
+                read_chunked_secret_with_backend(&NativeKeyringBackend, &key)
+            })
+            .await
+            .map_err(|err| DomainError::Storage(format!("keyring worker task failed: {err}")))?
         })
     }
 
@@ -229,8 +306,8 @@ impl SecretStore for OsKeyringSecretStore {
         let key = reference.as_key_string();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let raw_bytes = value.expose_secret().as_bytes().to_vec();
-                write_chunked_secret(&key, raw_bytes)
+                let raw_bytes = Zeroizing::new(value.expose_secret().as_bytes().to_vec());
+                write_chunked_secret_with_backend(&NativeKeyringBackend, &key, raw_bytes)
             })
             .await
             .map_err(|err| DomainError::Storage(format!("keyring worker task failed: {err}")))?
@@ -240,9 +317,11 @@ impl SecretStore for OsKeyringSecretStore {
     fn delete<'a>(&'a self, reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<()>> {
         let key = reference.as_key_string();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || delete_chunked_secret(&key))
-                .await
-                .map_err(|err| DomainError::Storage(format!("keyring worker task failed: {err}")))?
+            tokio::task::spawn_blocking(move || {
+                delete_chunked_secret_with_backend(&NativeKeyringBackend, &key)
+            })
+            .await
+            .map_err(|err| DomainError::Storage(format!("keyring worker task failed: {err}")))?
         })
     }
 

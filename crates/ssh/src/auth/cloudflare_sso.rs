@@ -611,6 +611,15 @@ fn verify_jwt_with_jwks<T: for<'de> Deserialize<'de>>(
             "JWK '{kid}' is not valid for signature verification"
         )));
     }
+    if let Some(key_alg) = jwk.common.key_algorithm {
+        let header_alg_name = format!("{:?}", header.alg);
+        let jwk_alg_name = format!("{key_alg:?}");
+        if header_alg_name != jwk_alg_name {
+            return Err(DomainError::CloudflareAuthFailed(format!(
+                "JWT alg '{header_alg_name}' does not match JWK alg '{jwk_alg_name}'"
+            )));
+        }
+    }
     let decoding_key = DecodingKey::try_from(jwk).map_err(|err| {
         DomainError::CloudflareAuthFailed(format!("failed to construct decoding key: {err}"))
     })?;
