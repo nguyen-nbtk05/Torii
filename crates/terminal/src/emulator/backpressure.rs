@@ -63,12 +63,40 @@ pub fn bounded_output_channel(
 
 impl OutputSender {
     /// Push a chunk while waiting asynchronously whenever the chunk or byte bound is full.
+    ///
+    /// Registers the wakeup notification before re-checking `queued_bytes` to prevent
+    /// lost-wakeup deadlocks when the receiver drains concurrently, and uses CAS to keep
+    /// concurrent senders within the configured byte ceiling.
     pub async fn send_chunk(&self, chunk: Bytes) -> DomainResult<()> {
         let len = chunk.len();
         loop {
-            let current = self.budget.queued_bytes.load(Ordering::Acquire);
-            if current == 0 || current.saturating_add(len) <= self.budget.ceiling {
-                self.budget.queued_bytes.fetch_add(len, Ordering::AcqRel);
+            let notified = self.budget.freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.tx.is_closed() {
+                return Err(DomainError::Terminal(
+                    "terminal output channel closed".into(),
+                ));
+            }
+
+            let mut current = self.budget.queued_bytes.load(Ordering::Acquire);
+            let mut reserved = false;
+            while current == 0 || current.saturating_add(len) <= self.budget.ceiling {
+                match self.budget.queued_bytes.compare_exchange_weak(
+                    current,
+                    current.saturating_add(len),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        reserved = true;
+                        break;
+                    }
+                    Err(observed) => current = observed,
+                }
+            }
+            if reserved {
                 break;
             }
             if self.tx.is_closed() {
@@ -76,7 +104,7 @@ impl OutputSender {
                     "terminal output channel closed".into(),
                 ));
             }
-            self.budget.freed.notified().await;
+            notified.await;
         }
 
         if self.tx.send(chunk).await.is_err() {
@@ -98,6 +126,12 @@ impl OutputSender {
     /// Return the coalesced wakeup handle observed by the UI layer.
     pub fn render_notify(&self) -> Arc<Notify> {
         self.render_notify.clone()
+    }
+}
+
+impl Drop for OutputReceiver {
+    fn drop(&mut self) {
+        self.budget.freed.notify_waiters();
     }
 }
 

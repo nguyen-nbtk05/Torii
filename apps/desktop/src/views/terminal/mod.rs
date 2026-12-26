@@ -37,6 +37,8 @@ pub struct TerminalView {
     marked_text: Option<String>,
     last_bounds: Option<Bounds<Pixels>>,
     last_cell_size: Size<Pixels>,
+    last_grid_dims: (usize, usize),
+    last_cursor_cell: Option<(usize, usize)>,
     selecting: bool,
     selection_anchor: Option<(usize, usize)>,
     on_paste: PasteHandler,
@@ -66,6 +68,8 @@ impl TerminalView {
             marked_text: None,
             last_bounds: None,
             last_cell_size: size(px(8.0), px(18.0)),
+            last_grid_dims: (100, 30),
+            last_cursor_cell: None,
             selecting: false,
             selection_anchor: None,
             on_paste,
@@ -102,7 +106,12 @@ impl TerminalView {
         let cell_h = f32::from(self.last_cell_size.height).max(1.0);
         let rel_x = (f32::from(position.x) - f32::from(bounds.origin.x)).max(0.0);
         let rel_y = (f32::from(position.y) - f32::from(bounds.origin.y)).max(0.0);
-        ((rel_x / cell_w) as usize, (rel_y / cell_h) as usize)
+        let max_col = self.last_grid_dims.0.saturating_sub(1);
+        let max_row = self.last_grid_dims.1.saturating_sub(1);
+        (
+            ((rel_x / cell_w) as usize).min(max_col),
+            ((rel_y / cell_h) as usize).min(max_row),
+        )
     }
 
     fn handle_key_down(
@@ -156,6 +165,7 @@ impl TerminalView {
         }
 
         let logical_key = match key_name {
+            "space" => Some(TerminalKey::Char(' ')),
             "enter" => Some(TerminalKey::Enter),
             "backspace" => Some(TerminalKey::Backspace),
             "tab" => Some(TerminalKey::Tab),
@@ -277,12 +287,17 @@ impl Focusable for TerminalView {
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
-        _range: Range<usize>,
-        _adjusted_range: &mut Option<Range<usize>>,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        self.marked_text.clone()
+        let marked = self.marked_text.as_deref()?;
+        let utf16: Vec<u16> = marked.encode_utf16().collect();
+        let start = range_utf16.start.min(utf16.len());
+        let end = range_utf16.end.min(utf16.len());
+        *adjusted_range = Some(start..end);
+        String::from_utf16(&utf16[start..end]).ok()
     }
 
     fn selected_text_range(
@@ -336,13 +351,24 @@ impl EntityInputHandler for TerminalView {
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _range: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         new_text: &str,
         _new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+        let updated = match (self.marked_text.as_deref(), range) {
+            (Some(existing), Some(span)) => {
+                let mut utf16: Vec<u16> = existing.encode_utf16().collect();
+                let start = span.start.min(utf16.len());
+                let end = span.end.min(utf16.len());
+                let replacement: Vec<u16> = new_text.encode_utf16().collect();
+                utf16.splice(start..end, replacement);
+                String::from_utf16(&utf16).unwrap_or_else(|_| new_text.to_string())
+            }
+            _ => new_text.to_string(),
+        };
+        self.marked_text = (!updated.is_empty()).then_some(updated);
         cx.notify();
     }
 
@@ -353,10 +379,10 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let cursor = self.engine.lock().ok()?.snapshot().cursor?;
+        let (col, row) = self.last_cursor_cell?;
         let origin = point(
-            element_bounds.origin.x + self.last_cell_size.width * (cursor.col as f32),
-            element_bounds.origin.y + self.last_cell_size.height * (cursor.row as f32),
+            element_bounds.origin.x + self.last_cell_size.width * (col as f32),
+            element_bounds.origin.y + self.last_cell_size.height * (row as f32),
         );
         Some(Bounds::new(origin, self.last_cell_size))
     }
@@ -535,6 +561,8 @@ impl Element for TerminalCanvasElement {
         self.view_entity.update(cx, |view, _| {
             view.last_bounds = Some(bounds);
             view.last_cell_size = cell_size;
+            view.last_grid_dims = (snapshot.cols as usize, snapshot.rows as usize);
+            view.last_cursor_cell = snapshot.cursor.map(|cursor| (cursor.col, cursor.row));
         });
         window.handle_input(
             &self.focus_handle,

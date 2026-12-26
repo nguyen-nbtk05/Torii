@@ -78,6 +78,13 @@ impl TrustOnceCache {
             map.insert(key, fingerprint);
         }
     }
+
+    pub fn remove(&self, host: &str, port: u16, algorithm: &str) {
+        let key = (normalize_host(host), port, algorithm.to_string());
+        if let Ok(mut map) = self.entries.write() {
+            map.remove(&key);
+        }
+    }
 }
 
 fn normalize_host(host: &str) -> String {
@@ -161,8 +168,10 @@ impl HostKeyChecker {
 
         let mut matching_rows = exact_rows;
         for row in hashed_candidates {
-            if matches_hashed_host(&row.host, &canonical)? {
-                matching_rows.push(row);
+            match matches_hashed_host(&row.host, &canonical) {
+                Ok(true) => matching_rows.push(row),
+                Ok(false) => {}
+                Err(err) => return Err(self.record_error(err)),
             }
         }
 
@@ -282,8 +291,8 @@ impl HostKeyChecker {
                     .replace_trusted_for_target(&record)
                     .await
                     .map_err(|err| self.record_error(err))?;
-                self.trust_once
-                    .insert(&self.host, self.port, &algorithm, fingerprint);
+                // Drop any stale TrustOnce entry so deleting the stored key truly untrusts it.
+                self.trust_once.remove(&self.host, self.port, &algorithm);
                 Ok(())
             }
             HostKeyDecision::Reject => Err(self.record_error(match check_result {

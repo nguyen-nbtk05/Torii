@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use domain::model::{
     AppSettings, Folder, HostKeyDecision, HostKeyPrompt, Identity, KnownHostsImportSummary,
-    ServerProfile,
+    ServerId, ServerProfile,
 };
 use terminal::{SearchMatch, TerminalEngine};
 use tokio::sync::{mpsc, oneshot};
@@ -41,6 +41,8 @@ pub enum TerminalInputCommand {
 /// State owned by one open SSH terminal tab in the workspace.
 pub struct TerminalTab {
     pub id: u64,
+    pub server_id: ServerId,
+    pub is_ephemeral: bool,
     pub title: String,
     pub status: TabStatus,
     pub engine: Arc<Mutex<TerminalEngine>>,
@@ -169,6 +171,8 @@ mod tests {
         );
         TerminalTab {
             id,
+            server_id: ServerId::generate(),
+            is_ephemeral: false,
             title: format!("Tab {id}"),
             status: TabStatus::Connecting,
             engine: Arc::new(Mutex::new(engine)),

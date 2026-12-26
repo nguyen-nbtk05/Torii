@@ -54,6 +54,9 @@ fn main() {
         .block_on(services.settings.load())
         .unwrap_or_default();
 
+    let shutdown_runtime = runtime.clone();
+    let shutdown_pool = services.pool.clone();
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -78,4 +81,6 @@ fn main() {
             })
             .detach_and_log_err(cx);
         });
+
+    shutdown_runtime.block_on(shutdown_pool.shutdown());
 }

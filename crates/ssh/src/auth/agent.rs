@@ -2,10 +2,11 @@
 
 use domain::{DomainError, DomainResult};
 use russh::client::Handle;
-use russh::keys::HashAlg;
 use russh::keys::agent::AgentIdentity;
+#[cfg(any(windows, unix))]
 use russh::keys::agent::client::AgentClient;
 
+use crate::auth::resolve_rsa_hash_alg;
 use crate::transport::SshClientHandler;
 
 /// Default Windows OpenSSH authentication agent named pipe path.
@@ -13,6 +14,7 @@ use crate::transport::SshClientHandler;
 pub const WINDOWS_SSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
 /// Attempt SSH agent public-key authentication without ever extracting private keys.
+#[cfg(any(windows, unix))]
 pub async fn authenticate_with_system_agent(
     handle: &mut Handle<SshClientHandler>,
     username: &str,
@@ -29,19 +31,25 @@ pub async fn authenticate_with_system_agent(
         ));
     }
 
+    let has_rsa = identities.iter().any(|identity| {
+        matches!(
+            identity,
+            AgentIdentity::PublicKey { key, .. } if key.algorithm().is_rsa()
+        )
+    });
+    let cached_rsa_hash = if has_rsa {
+        resolve_rsa_hash_alg(handle).await
+    } else {
+        None
+    };
+
     for identity in identities {
         let public_key = match identity {
             AgentIdentity::PublicKey { key, .. } => key,
             AgentIdentity::Certificate { .. } => continue,
         };
         let hash_alg = if public_key.algorithm().is_rsa() {
-            handle
-                .best_supported_rsa_hash()
-                .await
-                .ok()
-                .flatten()
-                .flatten()
-                .or(Some(HashAlg::Sha256))
+            cached_rsa_hash
         } else {
             None
         };
@@ -52,9 +60,8 @@ pub async fn authenticate_with_system_agent(
             Ok(result) if result.success() => return Ok(()),
             Ok(_) => continue,
             Err(err) => {
-                return Err(DomainError::AuthFailed(format!(
-                    "SSH agent authentication failed: {err}"
-                )));
+                tracing::warn!(error = %err, "SSH agent identity signing failed; trying next key");
+                continue;
             }
         }
     }
@@ -86,7 +93,10 @@ async fn connect_system_agent() -> DomainResult<AgentClient<tokio::net::UnixStre
 }
 
 #[cfg(not(any(windows, unix)))]
-async fn connect_system_agent() -> DomainResult<()> {
+pub async fn authenticate_with_system_agent(
+    _handle: &mut Handle<SshClientHandler>,
+    _username: &str,
+) -> DomainResult<()> {
     Err(DomainError::AuthFailed(
         "SSH agent authentication is not supported on this platform".into(),
     ))

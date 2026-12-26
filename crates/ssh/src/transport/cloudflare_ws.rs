@@ -93,7 +93,10 @@ pub async fn connect_ws_url(
                 Ok(Ok((stream, _response))) => Ok(WebSocketStreamAdapter::new(stream)),
                 Ok(Err(WsError::Http(response))) => {
                     let status = response.status();
-                    if status == http::StatusCode::UNAUTHORIZED || status == http::StatusCode::FORBIDDEN {
+                    if status == http::StatusCode::UNAUTHORIZED
+                        || status == http::StatusCode::FORBIDDEN
+                        || status.is_redirection()
+                    {
                         Err(DomainError::CloudflareAuthFailed(format!(
                             "Cloudflare Access rejected WebSocket upgrade with HTTP {status}"
                         )))
@@ -121,6 +124,8 @@ pub struct WebSocketStreamAdapter<S> {
     read_buffer: Vec<u8>,
     read_offset: usize,
     needs_flush: bool,
+    pending_pong: Option<Vec<u8>>,
+    eof: bool,
 }
 
 impl<S> WebSocketStreamAdapter<S> {
@@ -130,7 +135,44 @@ impl<S> WebSocketStreamAdapter<S> {
             read_buffer: Vec::new(),
             read_offset: 0,
             needs_flush: false,
+            pending_pong: None,
+            eof: false,
         }
+    }
+}
+
+impl<S> WebSocketStreamAdapter<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn drive_pending_outbound(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> io::Result<bool> {
+        if let Some(payload) = self.pending_pong.take() {
+            match Pin::new(&mut self.ws).poll_ready(cx) {
+                Poll::Ready(Ok(())) => {
+                    Pin::new(&mut self.ws)
+                        .start_send(Message::Pong(payload.into()))
+                        .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
+                    self.needs_flush = true;
+                }
+                Poll::Ready(Err(err)) => {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, err));
+                }
+                Poll::Pending => {
+                    self.pending_pong = Some(payload);
+                    return Ok(false);
+                }
+            }
+        }
+        if self.needs_flush {
+            match Pin::new(&mut self.ws).poll_flush(cx) {
+                Poll::Ready(Ok(())) => self.needs_flush = false,
+                Poll::Ready(Err(err)) => {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, err));
+                }
+                Poll::Pending => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -143,14 +185,8 @@ where
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.needs_flush {
-            match Pin::new(&mut self.ws).poll_flush(cx) {
-                Poll::Ready(Ok(())) => self.needs_flush = false,
-                Poll::Ready(Err(err)) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, err)));
-                }
-                Poll::Pending => {}
-            }
+        if let Err(err) = self.as_mut().drive_pending_outbound(cx) {
+            return Poll::Ready(Err(err));
         }
 
         loop {
@@ -165,6 +201,9 @@ where
                 }
                 return Poll::Ready(Ok(()));
             }
+            if self.eof {
+                return Poll::Ready(Ok(()));
+            }
 
             match Pin::new(&mut self.ws).poll_next(cx) {
                 Poll::Ready(Some(Ok(Message::Binary(payload)))) => {
@@ -174,11 +213,18 @@ where
                     self.read_buffer = payload.to_vec();
                     self.read_offset = 0;
                 }
-                Poll::Ready(Some(Ok(Message::Ping(_))))
-                | Poll::Ready(Some(Ok(Message::Pong(_)))) => {
+                Poll::Ready(Some(Ok(Message::Ping(payload)))) => {
+                    self.pending_pong = Some(payload.to_vec());
+                    if let Err(err) = self.as_mut().drive_pending_outbound(cx) {
+                        return Poll::Ready(Err(err));
+                    }
+                    continue;
+                }
+                Poll::Ready(Some(Ok(Message::Pong(_)))) => {
                     continue;
                 }
                 Poll::Ready(Some(Ok(Message::Close(_)))) | Poll::Ready(None) => {
+                    self.eof = true;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Some(Ok(Message::Frame(_)))) => {
@@ -191,6 +237,7 @@ where
                     )));
                 }
                 Poll::Ready(Some(Err(err))) => {
+                    self.eof = true;
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, err)));
                 }
                 Poll::Pending => return Poll::Pending,
@@ -208,6 +255,11 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        match self.as_mut().drive_pending_outbound(cx) {
+            Ok(true) => {}
+            Ok(false) => return Poll::Pending,
+            Err(err) => return Poll::Ready(Err(err)),
+        }
         match Pin::new(&mut self.ws).poll_ready(cx) {
             Poll::Ready(Ok(())) => {
                 let message = Message::Binary(buf.to_vec().into());

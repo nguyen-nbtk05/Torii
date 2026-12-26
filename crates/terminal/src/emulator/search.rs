@@ -49,7 +49,8 @@ pub fn search_scrollback<T>(term: &Term<T>, query: &SearchQuery) -> Vec<SearchMa
     let mut matches = Vec::new();
     for line_index in top_line..=bottom_line {
         let mut line_text = String::with_capacity(cols);
-        let mut byte_to_col = Vec::with_capacity(cols);
+        let mut haystack = String::with_capacity(cols);
+        let mut haystack_byte_to_col = Vec::with_capacity(cols);
         for col_index in 0..cols {
             let cell = &grid[Point::new(Line(line_index), Column(col_index))];
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
@@ -57,15 +58,23 @@ pub fn search_scrollback<T>(term: &Term<T>, query: &SearchQuery) -> Vec<SearchMa
             {
                 continue;
             }
-            let start_byte = line_text.len();
-            line_text.push(cell.c);
+            let mut cell_text = String::new();
+            cell_text.push(cell.c);
             if let Some(extra) = cell.zerowidth() {
                 for combining in extra {
-                    line_text.push(*combining);
+                    cell_text.push(*combining);
                 }
             }
-            for _ in start_byte..line_text.len() {
-                byte_to_col.push(col_index);
+            line_text.push_str(&cell_text);
+            let folded = if query.case_sensitive {
+                cell_text
+            } else {
+                cell_text.to_lowercase()
+            };
+            let folded_start = haystack.len();
+            haystack.push_str(&folded);
+            for _ in folded_start..haystack.len() {
+                haystack_byte_to_col.push(col_index);
             }
         }
 
@@ -73,18 +82,14 @@ pub fn search_scrollback<T>(term: &Term<T>, query: &SearchQuery) -> Vec<SearchMa
         if trimmed.is_empty() {
             continue;
         }
-        let haystack = if query.case_sensitive {
-            trimmed.to_string()
-        } else {
-            trimmed.to_lowercase()
-        };
+        let trimmed_haystack = haystack.trim_end();
 
         let mut search_from = 0usize;
-        while let Some(relative_byte) = haystack[search_from..].find(&needle) {
+        while let Some(relative_byte) = trimmed_haystack[search_from..].find(&needle) {
             let match_start = search_from + relative_byte;
             let match_end = match_start + needle.len();
-            let start_col = byte_to_col.get(match_start).copied().unwrap_or(0);
-            let end_col = byte_to_col
+            let start_col = haystack_byte_to_col.get(match_start).copied().unwrap_or(0);
+            let end_col = haystack_byte_to_col
                 .get(match_end.saturating_sub(1))
                 .copied()
                 .map(|col| col + 1)
@@ -96,7 +101,7 @@ pub fn search_scrollback<T>(term: &Term<T>, query: &SearchQuery) -> Vec<SearchMa
                 snippet: trimmed.to_string(),
             });
             search_from = match_end.max(search_from + 1);
-            if search_from >= haystack.len() {
+            if search_from >= trimmed_haystack.len() {
                 break;
             }
         }

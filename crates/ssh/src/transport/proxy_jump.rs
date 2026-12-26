@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{ResolvedCredentials, host_key::HostKeyChecker};
 use crate::pool::SessionPool;
-use crate::transport::{SshClientHandler, handshake_and_auth};
+use crate::transport::{SessionLifecycle, SshClientHandler, handshake_and_auth_with_lifecycle};
 
 /// Connection context passed when tunneling through a `ProxyJump` bastion.
 pub struct ProxyJumpRequest<'a> {
@@ -20,6 +20,7 @@ pub struct ProxyJumpRequest<'a> {
     pub jump_server_id: ServerId,
     pub credentials: &'a ResolvedCredentials,
     pub host_key_checker: Arc<HostKeyChecker>,
+    pub lifecycle: Option<Arc<SessionLifecycle>>,
     pub handshake_timeout: Duration,
     pub cancel: CancellationToken,
 }
@@ -52,15 +53,21 @@ pub async fn connect_via_proxy_jump(
         .await?;
     let bastion_cancel = bastion.cancellation_token();
     let direct_channel = bastion
-        .open_direct_tcpip(&request.target.host, request.target.port)
+        .open_direct_tcpip_with_cancel(
+            &request.target.host,
+            request.target.port,
+            request.handshake_timeout,
+            request.cancel.clone(),
+        )
         .await?;
     let stream = direct_channel.into_stream();
 
-    let handle = handshake_and_auth(
+    let handle = handshake_and_auth_with_lifecycle(
         stream,
         request.target,
         request.credentials,
         request.host_key_checker,
+        request.lifecycle,
         request.handshake_timeout,
         request.cancel,
     )

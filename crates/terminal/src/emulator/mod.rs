@@ -10,7 +10,7 @@ use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use domain::model::Osc52Policy;
 
@@ -112,6 +112,14 @@ impl Dimensions for GridDimensions {
     }
 }
 
+fn map_osc52_policy(policy: Osc52Policy) -> Osc52 {
+    match policy {
+        Osc52Policy::Disabled => Osc52::Disabled,
+        Osc52Policy::WriteOnly => Osc52::OnlyCopy,
+        Osc52Policy::ReadWrite => Osc52::CopyPaste,
+    }
+}
+
 /// Thread-safe, UI-independent terminal emulator wrapping `alacritty_terminal`.
 pub struct TerminalEngine {
     term: Term<CapturingListener>,
@@ -119,6 +127,7 @@ pub struct TerminalEngine {
     listener: CapturingListener,
     theme: TerminalColorScheme,
     osc52_policy: Osc52Policy,
+    scrollback_lines: usize,
     generation: u64,
     cols: u16,
     rows: u16,
@@ -138,6 +147,7 @@ impl TerminalEngine {
         let listener = CapturingListener::default();
         let config = TermConfig {
             scrolling_history: scrollback_lines,
+            osc52: map_osc52_policy(osc52_policy),
             ..TermConfig::default()
         };
         let dimensions = GridDimensions {
@@ -151,6 +161,7 @@ impl TerminalEngine {
             listener,
             theme,
             osc52_policy,
+            scrollback_lines,
             generation: 0,
             cols: safe_cols,
             rows: safe_rows,
@@ -246,16 +257,31 @@ impl TerminalEngine {
         &self.theme
     }
 
-    /// Update the OSC 52 clipboard access policy.
+    /// Update the OSC 52 clipboard access policy inside both facade and `alacritty_terminal`.
     pub fn set_osc52_policy(&mut self, policy: Osc52Policy) {
         self.osc52_policy = policy;
+        let config = TermConfig {
+            scrolling_history: self.scrollback_lines,
+            osc52: map_osc52_policy(policy),
+            ..TermConfig::default()
+        };
+        self.term.set_options(config);
+        // Drain the synthetic title event emitted by `Term::set_options`.
+        let _ignored = self.listener.drain();
     }
 
-    /// Begin or replace a viewport text selection using zero-based `(col, row)` coordinates.
+    /// Begin or replace a viewport text selection using zero-based `(col, row)` coordinates
+    /// clamped safely inside the active grid dimensions.
     pub fn set_selection(&mut self, start: (usize, usize), end: (usize, usize)) {
+        let max_col = (self.cols as usize).saturating_sub(1);
+        let max_row = (self.rows as usize).saturating_sub(1);
+        let start_col = start.0.min(max_col);
+        let start_row = start.1.min(max_row);
+        let end_col = end.0.min(max_col);
+        let end_row = end.1.min(max_row);
         let offset = self.term.grid().display_offset() as i32;
-        let start_point = Point::new(Line(start.1 as i32 - offset), Column(start.0));
-        let end_point = Point::new(Line(end.1 as i32 - offset), Column(end.0));
+        let start_point = Point::new(Line(start_row as i32 - offset), Column(start_col));
+        let end_point = Point::new(Line(end_row as i32 - offset), Column(end_col));
         let mut selection = Selection::new(SelectionType::Simple, start_point, Side::Left);
         selection.update(end_point, Side::Right);
         self.term.selection = Some(selection);

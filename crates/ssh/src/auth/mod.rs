@@ -40,10 +40,13 @@ pub async fn resolve_credentials(
     identities: &dyn IdentityRepository,
     secrets: &dyn SecretStore,
 ) -> DomainResult<ResolvedCredentials> {
-    let identity = match server.identity_id {
-        Some(id) => identities.get(id).await?,
-        None => None,
-    };
+    let identity =
+        match server.identity_id {
+            Some(id) => Some(identities.get(id).await?.ok_or_else(|| {
+                DomainError::NotFound(format!("referenced identity {id} not found"))
+            })?),
+            None => None,
+        };
 
     let username = server
         .username
@@ -61,15 +64,20 @@ pub async fn resolve_credentials(
         .or_else(|| identity.as_ref().map(|item| item.auth_method))
         .unwrap_or(AuthMethod::SshAgent);
 
+    let using_inline_secret = server.secret_ref.is_some();
     let secret_ref = server
         .secret_ref
         .clone()
         .or_else(|| identity.as_ref().and_then(|item| item.secret_ref.clone()));
-    let passphrase_ref = server.passphrase_ref.clone().or_else(|| {
-        identity
-            .as_ref()
-            .and_then(|item| item.passphrase_ref.clone())
-    });
+    let passphrase_ref = if using_inline_secret {
+        server.passphrase_ref.clone()
+    } else {
+        server.passphrase_ref.clone().or_else(|| {
+            identity
+                .as_ref()
+                .and_then(|item| item.passphrase_ref.clone())
+        })
+    };
 
     let auth = match auth_method {
         AuthMethod::Password => {
@@ -120,13 +128,7 @@ pub async fn authenticate_session(
                 DomainError::AuthFailed(format!("failed to decode private key: {err}"))
             })?;
             let hash_alg = if key.algorithm().is_rsa() {
-                handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .ok()
-                    .flatten()
-                    .flatten()
-                    .or(Some(HashAlg::Sha256))
+                resolve_rsa_hash_alg(handle).await
             } else {
                 None
             };
@@ -145,6 +147,19 @@ pub async fn authenticate_session(
         }
         ResolvedAuth::SshAgent => {
             agent::authenticate_with_system_agent(handle, &credentials.username).await
+        }
+    }
+}
+
+/// Resolve the server-negotiated RSA signature hash algorithm without overriding
+/// an explicit legacy `ssh-rsa` (`Ok(Some(None))`) response.
+pub(crate) async fn resolve_rsa_hash_alg(handle: &mut Handle<SshClientHandler>) -> Option<HashAlg> {
+    match handle.best_supported_rsa_hash().await {
+        Ok(Some(server_choice)) => server_choice,
+        Ok(None) => Some(HashAlg::Sha256),
+        Err(err) => {
+            tracing::debug!(error = %err, "failed to negotiate RSA hash algorithm");
+            Some(HashAlg::Sha256)
         }
     }
 }

@@ -85,7 +85,11 @@ pub enum UiEvent {
         tab_id: u64,
     },
     WriteClipboard(String),
+    ReadClipboardForTerminal {
+        tab_id: u64,
+    },
     KnownHostsImported(KnownHostsImportSummary),
+    KeyringStatus(bool),
     KeyringUnavailable(String),
     Toast(String),
 }
@@ -271,7 +275,7 @@ impl ToriiApp {
             auth_method: AuthMethod::Password,
             transport_choice: ServerTransportChoice::DirectTcp,
             jump_server_id: None,
-            session_only_secret: !OsKeyringSecretStore::is_available(),
+            session_only_secret: false,
         };
 
         let identity_form = IdentityEditorForm {
@@ -311,18 +315,24 @@ impl ToriiApp {
                 .placeholder(i18n.text("terminal", "search_placeholder").to_string())
         });
 
-        let mut state = AppState {
+        let state = AppState {
             settings: initial_settings,
             db_recovery_path: services
                 .recovery_notice
                 .as_ref()
                 .map(|notice| notice.quarantine_path.display().to_string()),
-            keyring_unavailable_notice: !OsKeyringSecretStore::is_available(),
+            keyring_unavailable_notice: false,
             ..AppState::default()
         };
-        if state.keyring_unavailable_notice {
-            state.toast_message = Some(i18n.text("app", "keyring_unavailable_notice").to_string());
-        }
+
+        // Probe OS keyring availability off the UI thread so startup never blocks on D-Bus/CredMan.
+        let probe_tx = services.ui_tx.clone();
+        services.runtime.spawn(async move {
+            let available = tokio::task::spawn_blocking(OsKeyringSecretStore::is_available)
+                .await
+                .unwrap_or(false);
+            drop(probe_tx.send(UiEvent::KeyringStatus(available)));
+        });
 
         // Start background UI event consumer on GPUI's foreground executor.
         cx.spawn(async move |this, cx| {
@@ -402,8 +412,33 @@ impl ToriiApp {
             UiEvent::WriteClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            UiEvent::ReadClipboardForTerminal { tab_id } => {
+                let clipboard_text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap_or_default();
+                if let Some(tab) = self.state.tabs.iter().find(|item| item.id == tab_id)
+                    && let Ok(guard) = tab.engine.lock()
+                    && let Some(response) = guard.format_osc52_read_response(&clipboard_text)
+                {
+                    drop(tab.input_tx.send(TerminalInputCommand::Bytes(response)));
+                }
+            }
             UiEvent::KnownHostsImported(summary) => {
                 self.state.last_import_summary = Some(summary);
+            }
+            UiEvent::KeyringStatus(available) => {
+                self.state.keyring_unavailable_notice = !available;
+                if !available {
+                    self.server_form.session_only_secret = true;
+                    if self.state.toast_message.is_none() {
+                        self.state.toast_message = Some(
+                            self.i18n
+                                .text("app", "keyring_unavailable_notice")
+                                .to_string(),
+                        );
+                    }
+                }
             }
             UiEvent::KeyringUnavailable(message) => {
                 self.state.keyring_unavailable_notice = true;
@@ -585,8 +620,10 @@ impl ToriiApp {
             theme,
             self.state.settings.terminal.osc52_policy,
         )));
+        let is_ephemeral = matches!(target, Some((_, Some(_))));
         let (output_tx, mut output_rx) =
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        let render_notify = output_tx.render_notify();
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
         let cancel = CancellationToken::new();
 
@@ -627,10 +664,12 @@ impl ToriiApp {
 
         self.state.open_tab(TerminalTab {
             id: tab_id,
+            server_id,
+            is_ephemeral,
             title,
             status: TabStatus::Connecting,
             engine: engine.clone(),
-            input_tx,
+            input_tx: input_tx.clone(),
             cancel: cancel.clone(),
             search_open: false,
             search_matches: Vec::new(),
@@ -640,10 +679,16 @@ impl ToriiApp {
         let services = self.services.clone();
         let ingest_engine = engine.clone();
         let ingest_ui_tx = services.ui_tx.clone();
+        let ingest_input_tx = input_tx.clone();
+        let dirty_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dirty_for_ingest = dirty_flag.clone();
+        let ingest_cancel = cancel.clone();
         services.runtime.spawn(async move {
             while let Some(batch) = output_rx.recv_batch(64).await {
                 let mut actions_title = None;
                 let mut clipboard_writes = Vec::new();
+                let mut pty_writes = Vec::new();
+                let mut clipboard_read_requested = false;
                 if let Ok(mut guard) = ingest_engine.lock() {
                     for chunk in batch {
                         let actions = guard.feed_bytes(&chunk);
@@ -651,7 +696,15 @@ impl ToriiApp {
                             actions_title = Some(new_title);
                         }
                         clipboard_writes.extend(actions.clipboard_writes);
+                        pty_writes.extend(actions.pty_writes);
+                        clipboard_read_requested |= actions.clipboard_read_requested;
                     }
+                }
+                for reply in pty_writes {
+                    drop(ingest_input_tx.send(TerminalInputCommand::Bytes(reply)));
+                }
+                if clipboard_read_requested {
+                    drop(ingest_ui_tx.send(UiEvent::ReadClipboardForTerminal { tab_id }));
                 }
                 if let Some(new_title) = actions_title {
                     drop(ingest_ui_tx.send(UiEvent::TabTitleChanged {
@@ -662,7 +715,30 @@ impl ToriiApp {
                 for text in clipboard_writes {
                     drop(ingest_ui_tx.send(UiEvent::WriteClipboard(text)));
                 }
-                drop(ingest_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                dirty_for_ingest.store(true, std::sync::atomic::Ordering::Release);
+                render_notify.notify_one();
+            }
+            drop(ingest_cancel);
+        });
+
+        // Coalesce dirty wakeups into at most ~60 Hz UI notifications instead of spamming ui_tx.
+        let redraw_ui_tx = services.ui_tx.clone();
+        let redraw_notify = output_tx.render_notify();
+        let redraw_cancel = cancel.clone();
+        services.runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = redraw_cancel.cancelled() => break,
+                    _ = redraw_notify.notified() => {
+                        if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                        if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                        }
+                    }
+                }
             }
         });
 
@@ -692,7 +768,7 @@ impl ToriiApp {
                 }
             };
 
-            let mut shell = match session.open_shell(100, 30, "xterm-256color").await {
+            let shell = match session.open_shell(100, 30, "xterm-256color").await {
                 Ok(shell) => shell,
                 Err(err) => {
                     let message = err.to_string();
@@ -710,36 +786,62 @@ impl ToriiApp {
                 status: TabStatus::Connected,
             }));
 
+            // Split reader and writer into independent tasks so full output backpressure
+            // never blocks `Ctrl+C`, PTY resize, or channel close.
+            let (mut reader, writer) = shell.split();
+            let writer_cancel = io_cancel.clone();
+            let writer_ui_tx = io_services.ui_tx.clone();
+            let writer_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = writer_cancel.cancelled() => {
+                            drop(writer.close().await);
+                            break;
+                        }
+                        cmd = input_rx.recv() => match cmd {
+                            Some(TerminalInputCommand::Bytes(bytes)) => {
+                                if let Err(err) = writer.write_input(&bytes).await {
+                                    drop(writer_ui_tx.send(UiEvent::Toast(err.to_string())));
+                                    drop(writer.close().await);
+                                    break;
+                                }
+                            }
+                            Some(TerminalInputCommand::Resize { cols, rows }) => {
+                                if let Err(err) = writer.resize_pty(cols, rows).await {
+                                    tracing::debug!(error = %err, "PTY resize failed");
+                                }
+                            }
+                            Some(TerminalInputCommand::Close) | None => {
+                                drop(writer.close().await);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
             loop {
                 tokio::select! {
                     _ = io_cancel.cancelled() => break,
-                    event = shell.read_event() => match event {
+                    event = reader.read_event() => match event {
                         Some(ShellEvent::Data(data)) => {
-                            if output_tx.send_chunk(Bytes::from(data)).await.is_err() {
-                                break;
+                            tokio::select! {
+                                _ = io_cancel.cancelled() => break,
+                                res = output_tx.send_chunk(Bytes::from(data)) => {
+                                    if res.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some(ShellEvent::ExitStatus(_)) => {}
                         Some(ShellEvent::Eof) | None => break,
                     },
-                    cmd = input_rx.recv() => match cmd {
-                        Some(TerminalInputCommand::Bytes(bytes)) => {
-                            if let Err(err) = shell.write_input(&bytes).await {
-                                drop(io_services.ui_tx.send(UiEvent::Toast(err.to_string())));
-                                break;
-                            }
-                        }
-                        Some(TerminalInputCommand::Resize { cols, rows }) => {
-                            drop(shell.resize_pty(cols, rows).await);
-                        }
-                        Some(TerminalInputCommand::Close) | None => {
-                            drop(shell.close().await);
-                            break;
-                        }
-                    }
                 }
             }
 
+            io_cancel.cancel();
+            drop(writer_task.await);
             drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
                 tab_id,
                 status: TabStatus::Disconnected,
@@ -1371,7 +1473,20 @@ impl Render for ToriiApp {
                     let weak = app_weak.clone();
                     Rc::new(move |tab_id, _window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
-                            app.state.close_tab(tab_id);
+                            if let Some(removed) = app.state.close_tab(tab_id)
+                                && removed.is_ephemeral
+                                && !app
+                                    .state
+                                    .tabs
+                                    .iter()
+                                    .any(|item| item.server_id == removed.server_id)
+                            {
+                                let pool = app.services.pool.clone();
+                                let server_id = removed.server_id;
+                                app.services.runtime.spawn(async move {
+                                    pool.disconnect(server_id).await;
+                                });
+                            }
                             app.terminal_views.remove(&tab_id);
                             app_cx.notify();
                         }));
