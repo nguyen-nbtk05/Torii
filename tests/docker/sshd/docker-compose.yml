@@ -1,0 +1,19 @@
+services:
+  bastion:
+    build: .
+    container_name: torii-lab-bastion
+    ports:
+      - "127.0.0.1:2221:22"
+    networks:
+      - ssh-lab
+
+  target:
+    build: .
+    container_name: torii-lab-target
+    networks:
+      - ssh-lab
+
+networks:
+  ssh-lab:
+    driver: bridge
+    internal: false
