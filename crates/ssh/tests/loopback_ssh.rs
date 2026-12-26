@@ -186,12 +186,22 @@ impl HostKeyRepository for MemoryStores {
     ) -> BoxFuture<'a, DomainResult<()>> {
         let record = record.clone();
         Box::pin(async move {
+            let canonical = domain::model::canonical_openssh_host(&record.host, record.port);
             let mut guard = self.host_keys.write().await;
             guard.retain(|existing| {
-                !(existing.host == record.host
-                    && existing.port == record.port
-                    && existing.algorithm == record.algorithm
-                    && existing.trust_state == TrustState::Trusted)
+                if existing.trust_state != TrustState::Trusted
+                    || existing.algorithm != record.algorithm
+                {
+                    return true;
+                }
+                match existing.host_pattern_kind {
+                    HostPatternKind::Exact => {
+                        !(existing.host == record.host && existing.port == record.port)
+                    }
+                    HostPatternKind::HashedHmac => {
+                        !ssh::matches_hashed_host(&existing.host, &canonical).unwrap_or(false)
+                    }
+                }
             });
             guard.push(record);
             Ok(())
@@ -259,7 +269,7 @@ impl HostKeyVerifier for RecordingVerifier {
 struct MockServer {
     allowed_user: String,
     allowed_password: String,
-    allowed_public_key: Option<PublicKey>,
+    allowed_public_keys: Vec<PublicKey>,
     last_resize: Arc<Mutex<Option<(u32, u32)>>>,
     auth_attempts: Arc<Mutex<usize>>,
     allow_forwarding: bool,
@@ -304,8 +314,11 @@ impl server::Handler for MockServerHandler {
             *guard += 1;
         }
         if user == self.state.allowed_user
-            && let Some(expected) = &self.state.allowed_public_key
-            && key.public_key.key_data() == expected.key_data()
+            && self
+                .state
+                .allowed_public_keys
+                .iter()
+                .any(|expected| key.public_key.key_data() == expected.key_data())
         {
             return Ok(Auth::Accept);
         }
@@ -394,6 +407,14 @@ impl server::Handler for MockServerHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if data == b"__DISCONNECT__" {
+            session.disconnect(
+                russh::Disconnect::ByApplication,
+                "server initiated disconnect",
+                "en",
+            )?;
+            return Ok(());
+        }
         if self.shell_channels.contains(&channel) {
             session.data(channel, data.to_vec())?;
         }
@@ -408,9 +429,9 @@ fn generate_ed25519_key() -> PrivateKey {
     PrivateKey::from(keypair)
 }
 
-async fn spawn_mock_server_with_metrics(
+async fn spawn_mock_server_with_keys(
     host_key: PrivateKey,
-    allowed_public_key: Option<PublicKey>,
+    allowed_public_keys: Vec<PublicKey>,
     allow_forwarding: bool,
 ) -> (
     SocketAddr,
@@ -432,7 +453,7 @@ async fn spawn_mock_server_with_metrics(
     let mut mock_server = MockServer {
         allowed_user: "tester".into(),
         allowed_password: "lab-password".into(),
-        allowed_public_key,
+        allowed_public_keys,
         last_resize: last_resize.clone(),
         auth_attempts: auth_attempts.clone(),
         allow_forwarding,
@@ -458,6 +479,24 @@ async fn spawn_mock_server_with_metrics(
     });
 
     (addr, last_resize, auth_attempts, cancel)
+}
+
+async fn spawn_mock_server_with_metrics(
+    host_key: PrivateKey,
+    allowed_public_key: Option<PublicKey>,
+    allow_forwarding: bool,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Option<(u32, u32)>>>,
+    Arc<Mutex<usize>>,
+    CancellationToken,
+) {
+    spawn_mock_server_with_keys(
+        host_key,
+        allowed_public_key.into_iter().collect(),
+        allow_forwarding,
+    )
+    .await
 }
 
 async fn spawn_mock_server(
@@ -1015,6 +1054,394 @@ async fn concurrent_acquire_single_flight_and_hashed_host_key_verification() {
     .expect("concurrent cycle acquires must not deadlock");
     assert!(matches!(cycle_res_a, Err(DomainError::ProxyJumpCycle(_))));
     assert!(matches!(cycle_res_b, Err(DomainError::ProxyJumpCycle(_))));
+
+    server_cancel.cancel();
+}
+
+struct TestOsRng;
+
+impl russh::keys::ssh_key::rand_core::TryRng for TestOsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        getrandom::fill(&mut bytes).expect("os entropy");
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("os entropy");
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dst).expect("os entropy");
+        Ok(())
+    }
+}
+
+impl russh::keys::ssh_key::rand_core::TryCryptoRng for TestOsRng {}
+
+#[derive(Clone)]
+struct InMemoryTestAgent;
+
+impl russh::keys::agent::server::Agent for InMemoryTestAgent {
+    fn confirm(
+        self,
+        _pk: Arc<PrivateKey>,
+    ) -> Box<dyn std::future::Future<Output = (Self, bool)> + Unpin + Send> {
+        Box::new(futures_util::future::ready((self, true)))
+    }
+}
+
+fn make_hashed_record(
+    host: &str,
+    port: u16,
+    key: &PrivateKey,
+    trust_state: TrustState,
+) -> HostKeyRecord {
+    use base64::Engine as _;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha1::Sha1;
+    let canonical = domain::model::canonical_openssh_host(host, port);
+    let mut salt = [0u8; 20];
+    getrandom::fill(&mut salt).expect("salt entropy");
+    let mut mac = Hmac::<Sha1>::new_from_slice(&salt).expect("hmac");
+    mac.update(canonical.as_bytes());
+    let hashed_host = format!(
+        "|1|{}|{}",
+        base64::engine::general_purpose::STANDARD.encode(salt),
+        base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    );
+    let blob = key.public_key().to_bytes().expect("blob");
+    HostKeyRecord {
+        id: HostKeyId::generate(),
+        host_pattern_kind: HostPatternKind::HashedHmac,
+        host: hashed_host,
+        port: 0,
+        algorithm: key.public_key().algorithm().as_str().to_string(),
+        public_key_blob: blob.clone(),
+        fingerprint_sha256: compute_sha256_fingerprint(&blob),
+        trust_state,
+        first_seen_ms: 0,
+        last_seen_ms: 0,
+    }
+}
+
+#[tokio::test]
+async fn rsa_passphrase_key_and_ssh_agent_auth_succeed() {
+    let host_key = generate_ed25519_key();
+    let mut rng = TestOsRng;
+    let rsa_key = PrivateKey::random(&mut rng, russh::keys::Algorithm::Rsa { hash: None })
+        .expect("generate rsa key");
+    let encrypted_source = generate_ed25519_key();
+    let encrypted_key = encrypted_source
+        .encrypt(&mut rng, "torii-passphrase")
+        .expect("encrypt ed25519 key");
+    let agent_key = generate_ed25519_key();
+    let unauthorized_agent_key = generate_ed25519_key();
+
+    let (addr, _resize, _auth_attempts, server_cancel) = spawn_mock_server_with_keys(
+        host_key,
+        vec![
+            rsa_key.public_key().clone(),
+            encrypted_source.public_key().clone(),
+            agent_key.public_key().clone(),
+        ],
+        false,
+    )
+    .await;
+
+    let stores = Arc::new(MemoryStores::default());
+    let verifier = RecordingVerifier::new(HostKeyDecision::TrustAndSave);
+    let pool = SessionPool::new(PoolDependencies::new(
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        verifier.clone(),
+    ));
+
+    let base_server = ServerProfile {
+        id: ServerId::generate(),
+        folder_id: None,
+        name: "Key Auth Test".into(),
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        username: Some("tester".into()),
+        identity_id: None,
+        auth_method: None,
+        secret_ref: None,
+        passphrase_ref: None,
+        transport: TransportKind::DirectTcp,
+        keepalive: KeepalivePolicy::default(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    // 1) RSA OpenSSH PEM authentication.
+    let rsa_pem = rsa_key
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .expect("rsa pem")
+        .to_string();
+    let rsa_creds = ResolvedCredentials {
+        username: "tester".into(),
+        auth: ResolvedAuth::PrivateKey {
+            pem: SecretString::new(rsa_pem),
+            passphrase: None,
+        },
+    };
+    let rsa_session = pool
+        .connect_ephemeral(&base_server, &rsa_creds, CancellationToken::new())
+        .await
+        .expect("rsa key auth must succeed");
+    assert!(rsa_session.is_alive());
+
+    // 2) Passphrase-encrypted Ed25519 key: valid passphrase succeeds, wrong passphrase fails.
+    let encrypted_pem = encrypted_key
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .expect("encrypted pem")
+        .to_string();
+    let enc_ok_server = ServerProfile {
+        id: ServerId::generate(),
+        ..base_server.clone()
+    };
+    let enc_ok_creds = ResolvedCredentials {
+        username: "tester".into(),
+        auth: ResolvedAuth::PrivateKey {
+            pem: SecretString::new(encrypted_pem.clone()),
+            passphrase: Some(SecretString::new("torii-passphrase")),
+        },
+    };
+    let enc_session = pool
+        .connect_ephemeral(&enc_ok_server, &enc_ok_creds, CancellationToken::new())
+        .await
+        .expect("passphrase-protected key auth must succeed");
+    assert!(enc_session.is_alive());
+
+    let enc_bad_server = ServerProfile {
+        id: ServerId::generate(),
+        ..base_server.clone()
+    };
+    let enc_bad_creds = ResolvedCredentials {
+        username: "tester".into(),
+        auth: ResolvedAuth::PrivateKey {
+            pem: SecretString::new(encrypted_pem),
+            passphrase: Some(SecretString::new("wrong-passphrase")),
+        },
+    };
+    let enc_err = pool
+        .connect_ephemeral(&enc_bad_server, &enc_bad_creds, CancellationToken::new())
+        .await
+        .err()
+        .expect("wrong passphrase must fail");
+    assert!(matches!(enc_err, DomainError::AuthFailed(_)));
+
+    // 3) SSH agent authentication via in-process agent server over duplex stream.
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let agent_server = tokio::spawn(async move {
+        let listener = futures_util::stream::iter(std::iter::once(Ok(server_stream)));
+        drop(russh::keys::agent::server::serve(listener, InMemoryTestAgent).await);
+    });
+    let mut agent_client = russh::keys::agent::client::AgentClient::connect(client_stream);
+    agent_client
+        .add_identity(&unauthorized_agent_key, &[])
+        .await
+        .expect("load unauthorized key");
+    agent_client
+        .add_identity(&agent_key, &[])
+        .await
+        .expect("load authorized key");
+
+    let tcp = ssh::connect_direct_tcp(
+        "127.0.0.1",
+        addr.port(),
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("tcp connect");
+    let config = ssh::build_client_config(&base_server);
+    let checker = Arc::new(ssh::HostKeyChecker::new(
+        "127.0.0.1",
+        addr.port(),
+        stores.clone(),
+        verifier,
+        ssh::TrustOnceCache::new(),
+    ));
+    let handler = ssh::SshClientHandler::new(checker);
+    let mut handle = russh::client::connect_stream(config, tcp, handler)
+        .await
+        .expect("ssh handshake");
+    ssh::auth::agent::authenticate_with_agent_client(&mut handle, "tester", &mut agent_client)
+        .await
+        .expect("ssh agent auth must skip unauthorized key and succeed with authorized key");
+    drop(handle);
+    drop(agent_client);
+    drop(agent_server);
+
+    pool.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn hashed_host_key_mismatch_replace_and_revoked_block_auth() {
+    let old_key = generate_ed25519_key();
+    let new_key = generate_ed25519_key();
+    let (addr, _resize, auth_attempts, server_cancel) =
+        spawn_mock_server_with_metrics(new_key.clone(), None, false).await;
+
+    let stores = Arc::new(MemoryStores::default());
+    let password_ref = SecretKeyRef::generate(SecretKind::Password);
+    stores
+        .set(&password_ref, SecretString::new("lab-password"))
+        .await
+        .expect("store password");
+    let server = make_password_server(
+        "127.0.0.1",
+        addr.port(),
+        password_ref.clone(),
+        TransportKind::DirectTcp,
+    );
+    ServerRepository::save(stores.as_ref(), &server)
+        .await
+        .expect("save server");
+
+    // Seed hashed HMAC-SHA1 record for old_key while server presents new_key.
+    HostKeyRepository::save_trusted(
+        stores.as_ref(),
+        &make_hashed_record("127.0.0.1", addr.port(), &old_key, TrustState::Trusted),
+    )
+    .await
+    .expect("seed old hashed key");
+
+    let verifier = RecordingVerifier::new(HostKeyDecision::TrustAndSave);
+    let pool = SessionPool::new(PoolDependencies::new(
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        verifier.clone(),
+    ));
+
+    // TrustAndSave must never override a hashed mismatch, and zero auth attempts may occur.
+    let mismatch_err = pool
+        .acquire(server.id, CancellationToken::new())
+        .await
+        .err()
+        .expect("hashed mismatch must fail");
+    assert!(matches!(mismatch_err, DomainError::HostKeyMismatch { .. }));
+    assert_eq!(*auth_attempts.lock().expect("auth lock"), 0);
+
+    // ReplaceStored replaces the hashed entry so subsequent connects skip prompts.
+    verifier.set_decision(HostKeyDecision::ReplaceStored);
+    pool.acquire(server.id, CancellationToken::new())
+        .await
+        .expect("replace hashed key succeeds");
+    pool.disconnect(server.id).await;
+
+    let prompts_after_replace = verifier.prompt_count();
+    verifier.set_decision(HostKeyDecision::Reject);
+    pool.acquire(server.id, CancellationToken::new())
+        .await
+        .expect("reused replaced key succeeds without prompt");
+    assert_eq!(verifier.prompt_count(), prompts_after_replace);
+    pool.shutdown().await;
+
+    // Hashed revoked entry blocks unconditionally before prompt or auth.
+    let (revoked_addr, _revoked_resize, revoked_auth_attempts, revoked_cancel) =
+        spawn_mock_server_with_metrics(new_key.clone(), None, false).await;
+    let revoked_server = make_password_server(
+        "127.0.0.1",
+        revoked_addr.port(),
+        password_ref,
+        TransportKind::DirectTcp,
+    );
+    ServerRepository::save(stores.as_ref(), &revoked_server)
+        .await
+        .expect("save revoked server");
+    HostKeyRepository::save_revoked(
+        stores.as_ref(),
+        &make_hashed_record(
+            "127.0.0.1",
+            revoked_addr.port(),
+            &new_key,
+            TrustState::Revoked,
+        ),
+    )
+    .await
+    .expect("seed hashed revoked key");
+
+    let prompts_before_revoked = verifier.prompt_count();
+    let revoked_err = pool
+        .acquire(revoked_server.id, CancellationToken::new())
+        .await
+        .err()
+        .expect("hashed revoked key must fail");
+    assert_eq!(revoked_err, DomainError::HostKeyRevoked);
+    assert_eq!(verifier.prompt_count(), prompts_before_revoked);
+    assert_eq!(*revoked_auth_attempts.lock().expect("revoked auth lock"), 0);
+
+    server_cancel.cancel();
+    revoked_cancel.cancel();
+}
+
+#[tokio::test]
+async fn server_initiated_disconnect_evicts_pooled_session() {
+    let host_key = generate_ed25519_key();
+    let (addr, _resize, server_cancel) = spawn_mock_server(host_key, None, false).await;
+
+    let stores = Arc::new(MemoryStores::default());
+    let password_ref = SecretKeyRef::generate(SecretKind::Password);
+    stores
+        .set(&password_ref, SecretString::new("lab-password"))
+        .await
+        .expect("store password");
+    let server = make_password_server(
+        "127.0.0.1",
+        addr.port(),
+        password_ref,
+        TransportKind::DirectTcp,
+    );
+    ServerRepository::save(stores.as_ref(), &server)
+        .await
+        .expect("save server");
+
+    let verifier = RecordingVerifier::new(HostKeyDecision::TrustAndSave);
+    let pool = SessionPool::new(PoolDependencies::new(
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        verifier,
+    ));
+
+    let session = pool
+        .acquire(server.id, CancellationToken::new())
+        .await
+        .expect("acquire");
+    assert_eq!(pool.active_count().await, 1);
+
+    let shell = session
+        .open_shell(80, 24, "xterm-256color")
+        .await
+        .expect("open shell");
+    shell
+        .write_input(b"__DISCONNECT__")
+        .await
+        .expect("trigger server disconnect");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !session.is_alive() && pool.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server disconnect must mark session dead and evict pool entry");
 
     server_cancel.cancel();
 }

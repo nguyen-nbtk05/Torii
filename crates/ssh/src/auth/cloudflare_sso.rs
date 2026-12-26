@@ -708,3 +708,203 @@ fn verify_app_token(
     }
     Ok(claims)
 }
+
+#[cfg(test)]
+mod tests {
+    use jsonwebtoken::{Algorithm as JwtAlgorithm, EncodingKey, Header, encode};
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use serde::Serialize;
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Serialize)]
+    struct TestJwtClaims<'a> {
+        auth_domain: &'a str,
+        iss: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aud: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iat: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nbf: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exp: Option<u64>,
+    }
+
+    fn make_ed25519_signer(kid: &str) -> (EncodingKey, JwkSet) {
+        const ED25519_PKCS8_PREFIX: &[u8] = &[
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("entropy");
+        let keypair = Ed25519Keypair::from_seed(&seed);
+        let mut pkcs8_der = Vec::with_capacity(ED25519_PKCS8_PREFIX.len() + 32);
+        pkcs8_der.extend_from_slice(ED25519_PKCS8_PREFIX);
+        pkcs8_der.extend_from_slice(&keypair.private.to_bytes());
+        let encoding_key = EncodingKey::from_ed_der(&pkcs8_der);
+        let public_x = URL_SAFE_NO_PAD.encode(keypair.public.as_ref());
+        let jwks: JwkSet = serde_json::from_value(json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": kid,
+                "alg": "EdDSA",
+                "use": "sig",
+                "x": public_x
+            }]
+        }))
+        .expect("parse jwks");
+        (encoding_key, jwks)
+    }
+
+    fn sign(encoding_key: &EncodingKey, kid: &str, claims: &TestJwtClaims<'_>) -> String {
+        let mut header = Header::new(JwtAlgorithm::EdDSA);
+        header.kid = Some(kid.to_string());
+        encode(&header, claims, encoding_key).expect("sign jwt")
+    }
+
+    #[test]
+    fn metadata_jwt_rejects_stale_future_missing_timestamps_and_bad_signature() {
+        let (key, jwks) = make_ed25519_signer("meta-kid");
+        let origin = "https://team.cloudflareaccess.com";
+        let now = now_epoch_secs();
+
+        let stale = sign(
+            &key,
+            "meta-kid",
+            &TestJwtClaims {
+                auth_domain: origin,
+                iss: origin,
+                aud: Some("aud-1"),
+                iat: Some(now.saturating_sub(METADATA_MAX_AGE_SECS + 120)),
+                nbf: None,
+                exp: None,
+            },
+        );
+        assert!(matches!(
+            verify_metadata_jwt(&stale, &jwks, origin),
+            Err(DomainError::CloudflareAuthFailed(_))
+        ));
+
+        let future = sign(
+            &key,
+            "meta-kid",
+            &TestJwtClaims {
+                auth_domain: origin,
+                iss: origin,
+                aud: Some("aud-1"),
+                iat: Some(now + CLOCK_SKEW_SECS + 120),
+                nbf: None,
+                exp: None,
+            },
+        );
+        assert!(matches!(
+            verify_metadata_jwt(&future, &jwks, origin),
+            Err(DomainError::CloudflareAuthFailed(_))
+        ));
+
+        let missing = sign(
+            &key,
+            "meta-kid",
+            &TestJwtClaims {
+                auth_domain: origin,
+                iss: origin,
+                aud: Some("aud-1"),
+                iat: None,
+                nbf: None,
+                exp: None,
+            },
+        );
+        assert!(matches!(
+            verify_metadata_jwt(&missing, &jwks, origin),
+            Err(DomainError::CloudflareAuthFailed(_))
+        ));
+
+        let valid = sign(
+            &key,
+            "meta-kid",
+            &TestJwtClaims {
+                auth_domain: origin,
+                iss: origin,
+                aud: Some("aud-1"),
+                iat: Some(now),
+                nbf: None,
+                exp: None,
+            },
+        );
+        assert!(verify_metadata_jwt(&valid, &jwks, origin).is_ok());
+
+        let mut tampered_chars: Vec<char> = valid.chars().collect();
+        if let Some(last) = tampered_chars.last_mut() {
+            *last = if *last == 'A' { 'B' } else { 'A' };
+        }
+        let tampered: String = tampered_chars.into_iter().collect();
+        assert!(matches!(
+            verify_metadata_jwt(&tampered, &jwks, origin),
+            Err(DomainError::CloudflareAuthFailed(_))
+        ));
+    }
+
+    #[test]
+    fn app_token_rejects_wrong_aud_future_nbf_and_bad_nacl_payload() {
+        let (key, jwks) = make_ed25519_signer("app-kid");
+        let origin = "https://team.cloudflareaccess.com";
+        let now = now_epoch_secs();
+
+        let wrong_aud = sign(
+            &key,
+            "app-kid",
+            &TestJwtClaims {
+                auth_domain: origin,
+                iss: origin,
+                aud: Some("aud-other"),
+                iat: Some(now),
+                nbf: Some(now.saturating_sub(10)),
+                exp: Some(now + 600),
+            },
+        );
+        assert!(matches!(
+            verify_app_token(&wrong_aud, &jwks, origin, "aud-expected"),
+            Err(DomainError::CloudflareAuthFailed(_))
+        ));
+
+        let future_nbf = sign(
+            &key,
+            "app-kid",
+            &TestJwtClaims {
+                auth_domain: origin,
+                iss: origin,
+                aud: Some("aud-expected"),
+                iat: Some(now),
+                nbf: Some(now + CLOCK_SKEW_SECS + 120),
+                exp: Some(now + 600),
+            },
+        );
+        assert!(matches!(
+            verify_app_token(&future_nbf, &jwks, origin, "aud-expected"),
+            Err(DomainError::CloudflareAuthFailed(_))
+        ));
+
+        // Corrupted NaCl ciphertext and mismatched service key must fail decryption cleanly.
+        let mut client_bytes = [0u8; NACL_KEY_LEN];
+        let mut service_bytes = [0u8; NACL_KEY_LEN];
+        let mut wrong_service_bytes = [0u8; NACL_KEY_LEN];
+        getrandom::fill(&mut client_bytes).expect("entropy");
+        getrandom::fill(&mut service_bytes).expect("entropy");
+        getrandom::fill(&mut wrong_service_bytes).expect("entropy");
+        let client_secret = BoxSecretKey::from(client_bytes);
+        let service_secret = BoxSecretKey::from(service_bytes);
+        let wrong_service_secret = BoxSecretKey::from(wrong_service_bytes);
+        let client_pub = URL_SAFE_NO_PAD.encode(BoxPublicKey::from(&client_secret).as_bytes());
+        let (ciphertext, service_pub) =
+            encrypt_edge_token_envelope(&service_secret, &client_pub, "token-val", None)
+                .expect("encrypt");
+        let wrong_pub =
+            URL_SAFE_NO_PAD.encode(BoxPublicKey::from(&wrong_service_secret).as_bytes());
+
+        assert!(decrypt_edge_token_payload(&client_secret, &wrong_pub, &ciphertext).is_err());
+        assert!(decrypt_edge_token_payload(&client_secret, &service_pub, "AAAA").is_err());
+    }
+}

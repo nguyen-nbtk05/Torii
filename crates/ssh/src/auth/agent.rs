@@ -20,6 +20,18 @@ pub async fn authenticate_with_system_agent(
     username: &str,
 ) -> DomainResult<()> {
     let mut agent = connect_system_agent().await?;
+    authenticate_with_agent_client(handle, username, &mut agent).await
+}
+
+/// Attempt SSH agent authentication over an already connected `AgentClient` stream.
+pub async fn authenticate_with_agent_client<S>(
+    handle: &mut Handle<SshClientHandler>,
+    username: &str,
+    agent: &mut russh::keys::agent::client::AgentClient<S>,
+) -> DomainResult<()>
+where
+    S: russh::keys::agent::client::AgentStream + Send + Unpin,
+{
     let identities = agent
         .request_identities()
         .await
@@ -54,7 +66,7 @@ pub async fn authenticate_with_system_agent(
             None
         };
         match handle
-            .authenticate_publickey_with(username, public_key, hash_alg, &mut agent)
+            .authenticate_publickey_with(username, public_key, hash_alg, agent)
             .await
         {
             Ok(result) if result.success() => return Ok(()),

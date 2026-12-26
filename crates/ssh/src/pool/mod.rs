@@ -1138,3 +1138,289 @@ impl SessionPool {
             .count()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use domain::model::{
+        HostKeyDecision, HostKeyId, HostKeyPrompt, HostKeyRecord, Identity, IdentityId,
+        KeepalivePolicy,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryPoolStores {
+        servers: RwLock<HashMap<ServerId, ServerProfile>>,
+        secrets: RwLock<HashMap<String, SecretString>>,
+    }
+
+    impl ServerRepository for MemoryPoolStores {
+        fn list(&self) -> BoxFuture<'_, DomainResult<Vec<ServerProfile>>> {
+            Box::pin(async move { Ok(self.servers.read().await.values().cloned().collect()) })
+        }
+
+        fn get<'a>(&'a self, id: ServerId) -> BoxFuture<'a, DomainResult<Option<ServerProfile>>> {
+            Box::pin(async move { Ok(self.servers.read().await.get(&id).cloned()) })
+        }
+
+        fn save<'a>(&'a self, server: &'a ServerProfile) -> BoxFuture<'a, DomainResult<()>> {
+            let server = server.clone();
+            Box::pin(async move {
+                self.servers.write().await.insert(server.id, server);
+                Ok(())
+            })
+        }
+
+        fn delete<'a>(&'a self, id: ServerId) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async move {
+                self.servers.write().await.remove(&id);
+                Ok(())
+            })
+        }
+    }
+
+    impl IdentityRepository for MemoryPoolStores {
+        fn list(&self) -> BoxFuture<'_, DomainResult<Vec<Identity>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn get<'a>(&'a self, _id: IdentityId) -> BoxFuture<'a, DomainResult<Option<Identity>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn save<'a>(&'a self, _identity: &'a Identity) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete<'a>(&'a self, _id: IdentityId) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl SecretStore for MemoryPoolStores {
+        fn get<'a>(
+            &'a self,
+            reference: &'a SecretKeyRef,
+        ) -> BoxFuture<'a, DomainResult<SecretString>> {
+            let key = reference.as_key_string();
+            Box::pin(async move {
+                self.secrets
+                    .read()
+                    .await
+                    .get(&key)
+                    .cloned()
+                    .ok_or(DomainError::SecretNotFound)
+            })
+        }
+
+        fn set<'a>(
+            &'a self,
+            reference: &'a SecretKeyRef,
+            value: SecretString,
+        ) -> BoxFuture<'a, DomainResult<()>> {
+            let key = reference.as_key_string();
+            Box::pin(async move {
+                self.secrets.write().await.insert(key, value);
+                Ok(())
+            })
+        }
+
+        fn delete<'a>(&'a self, reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<()>> {
+            let key = reference.as_key_string();
+            Box::pin(async move {
+                self.secrets.write().await.remove(&key);
+                Ok(())
+            })
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+    }
+
+    impl HostKeyRepository for MemoryPoolStores {
+        fn list(&self) -> BoxFuture<'_, DomainResult<Vec<HostKeyRecord>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn find_exact<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _algorithm: &'a str,
+        ) -> BoxFuture<'a, DomainResult<Vec<HostKeyRecord>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_hashed_by_algorithm<'a>(
+            &'a self,
+            _algorithm: &'a str,
+        ) -> BoxFuture<'a, DomainResult<Vec<HostKeyRecord>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn save_trusted<'a>(
+            &'a self,
+            _record: &'a HostKeyRecord,
+        ) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn replace_trusted_for_target<'a>(
+            &'a self,
+            _record: &'a HostKeyRecord,
+        ) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn save_revoked<'a>(
+            &'a self,
+            _record: &'a HostKeyRecord,
+        ) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete<'a>(&'a self, _id: HostKeyId) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct RejectVerifier;
+
+    impl HostKeyVerifier for RejectVerifier {
+        fn verify<'a>(
+            &'a self,
+            _prompt: HostKeyPrompt,
+        ) -> BoxFuture<'a, DomainResult<HostKeyDecision>> {
+            Box::pin(async { Ok(HostKeyDecision::Reject) })
+        }
+    }
+
+    fn make_pool(stores: &Arc<MemoryPoolStores>) -> SessionPool {
+        SessionPool::new(PoolDependencies::new(
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            stores.clone(),
+            Arc::new(RejectVerifier),
+        ))
+    }
+
+    #[tokio::test]
+    async fn cloudflare_jwt_persists_across_pool_restart_and_evicts_cleanly() {
+        let stores = Arc::new(MemoryPoolStores::default());
+        let server_id = ServerId::generate();
+        let hostname = "ssh.example.test";
+        let server = ServerProfile {
+            id: server_id,
+            folder_id: None,
+            name: "CF SSO Server".into(),
+            host: hostname.into(),
+            port: 22,
+            username: Some("tester".into()),
+            identity_id: None,
+            auth_method: Some(domain::model::AuthMethod::SshAgent),
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::CloudflareAccessWs {
+                hostname: hostname.into(),
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: None,
+                    jwt_expires_at_ms: None,
+                },
+            },
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        ServerRepository::save(stores.as_ref(), &server)
+            .await
+            .expect("save server");
+
+        let pool_initial = make_pool(&stores);
+        let future_expiry = current_epoch_ms() + 600_000;
+        pool_initial
+            .store_cached_cf_jwt(
+                server_id,
+                hostname,
+                None,
+                SecretString::new("jwt-token-alpha"),
+                future_expiry,
+            )
+            .await;
+
+        let reloaded = ServerRepository::get(stores.as_ref(), server_id)
+            .await
+            .expect("get server")
+            .expect("server exists");
+        let (persisted_ref, persisted_expiry) = match &reloaded.transport {
+            TransportKind::CloudflareAccessWs {
+                auth:
+                    CloudflareAuthMode::InteractiveSso {
+                        jwt_ref: Some(reference),
+                        jwt_expires_at_ms: Some(expiry),
+                    },
+                ..
+            } => (reference.clone(), *expiry),
+            other => panic!("expected persisted jwt_ref and expiry, got {other:?}"),
+        };
+        assert_eq!(persisted_expiry, future_expiry);
+        assert_eq!(
+            SecretStore::get(stores.as_ref(), &persisted_ref)
+                .await
+                .expect("secret persisted")
+                .expose_secret(),
+            "jwt-token-alpha"
+        );
+
+        // A brand-new pool simulates an application restart with empty in-memory cache.
+        let pool_restarted = make_pool(&stores);
+        let hit = pool_restarted
+            .lookup_cached_cf_jwt(hostname, Some(&persisted_ref), Some(persisted_expiry))
+            .await
+            .expect("restart must reuse persisted JWT");
+        assert_eq!(hit.expose_secret(), "jwt-token-alpha");
+
+        // An expired timestamp must be ignored even if the secret still exists.
+        let pool_expired = make_pool(&stores);
+        let expired_hit = pool_expired
+            .lookup_cached_cf_jwt(
+                hostname,
+                Some(&persisted_ref),
+                Some(current_epoch_ms() - 10_000),
+            )
+            .await;
+        assert!(expired_hit.is_none());
+
+        // Eviction clears RAM cache, SecretStore entry, and persisted server metadata.
+        pool_restarted
+            .evict_cached_cf_jwt(server_id, hostname, Some(&persisted_ref))
+            .await;
+        assert!(
+            pool_restarted
+                .lookup_cached_cf_jwt(hostname, Some(&persisted_ref), Some(persisted_expiry))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            SecretStore::get(stores.as_ref(), &persisted_ref)
+                .await
+                .err(),
+            Some(DomainError::SecretNotFound)
+        );
+        let after_evict = ServerRepository::get(stores.as_ref(), server_id)
+            .await
+            .expect("get after evict")
+            .expect("server exists");
+        assert!(matches!(
+            after_evict.transport,
+            TransportKind::CloudflareAccessWs {
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: None,
+                    jwt_expires_at_ms: None,
+                },
+                ..
+            }
+        ));
+    }
+}

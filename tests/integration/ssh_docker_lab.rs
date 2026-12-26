@@ -243,13 +243,107 @@ async fn connects_through_docker_bastion_to_target_openssh() {
         .expect("run command");
 
     let mut transcript = String::new();
-    while let Some(event) = shell.read_event().await {
-        match event {
-            ShellEvent::Data(bytes) => transcript.push_str(&String::from_utf8_lossy(&bytes)),
-            ShellEvent::Eof => break,
-            ShellEvent::ExitStatus(_) => {}
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(event) = shell.read_event().await {
+            match event {
+                ShellEvent::Data(bytes) => transcript.push_str(&String::from_utf8_lossy(&bytes)),
+                ShellEvent::Eof => break,
+                ShellEvent::ExitStatus(_) => {}
+            }
         }
-    }
+    })
+    .await
+    .expect("Docker shell read timed out");
     assert!(transcript.contains("torii-lab-ok"));
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker OpenSSH lab with authorized key (set TORII_DOCKER_SSH=1 and TORII_DOCKER_SSH_KEY_FILE)"]
+async fn authenticates_to_docker_openssh_with_public_key() {
+    if std::env::var("TORII_DOCKER_SSH").as_deref() != Ok("1") {
+        return;
+    }
+    let Ok(key_path) = std::env::var("TORII_DOCKER_SSH_KEY_FILE") else {
+        eprintln!("skipping public-key Docker check: TORII_DOCKER_SSH_KEY_FILE not set");
+        return;
+    };
+    let pem = std::fs::read_to_string(&key_path).expect("read lab private key file");
+    let passphrase = std::env::var("TORII_DOCKER_SSH_KEY_PASSPHRASE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(SecretString::new);
+
+    let stores = Arc::new(LabStores::default());
+    let key_ref = SecretKeyRef::generate(SecretKind::PrivateKeyPem);
+    stores
+        .set(&key_ref, SecretString::new(pem))
+        .await
+        .expect("store lab private key");
+    let passphrase_ref = if let Some(secret) = passphrase {
+        let reference = SecretKeyRef::generate(SecretKind::KeyPassphrase);
+        stores
+            .set(&reference, secret)
+            .await
+            .expect("store lab passphrase");
+        Some(reference)
+    } else {
+        None
+    };
+
+    let bastion = ServerProfile {
+        id: ServerId::generate(),
+        folder_id: None,
+        name: "Lab Bastion Key Auth".into(),
+        host: "127.0.0.1".into(),
+        port: 2221,
+        username: Some("labuser".into()),
+        identity_id: None,
+        auth_method: Some(AuthMethod::PrivateKey),
+        secret_ref: Some(key_ref),
+        passphrase_ref,
+        transport: TransportKind::DirectTcp,
+        keepalive: KeepalivePolicy::default(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    ServerRepository::save(stores.as_ref(), &bastion)
+        .await
+        .expect("save bastion");
+
+    let pool = SessionPool::new(PoolDependencies::new(
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        stores.clone(),
+        Arc::new(TrustOnceVerifier),
+    ));
+
+    let session = pool
+        .acquire(bastion.id, CancellationToken::new())
+        .await
+        .expect("connect to Docker OpenSSH bastion with public key");
+    let mut shell = session
+        .open_shell(80, 24, "xterm-256color")
+        .await
+        .expect("open remote shell");
+    shell
+        .write_input(b"echo torii-lab-key-ok\nexit\n")
+        .await
+        .expect("run command");
+
+    let mut transcript = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(event) = shell.read_event().await {
+            match event {
+                ShellEvent::Data(bytes) => transcript.push_str(&String::from_utf8_lossy(&bytes)),
+                ShellEvent::Eof => break,
+                ShellEvent::ExitStatus(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("Docker key-auth shell read timed out");
+    assert!(transcript.contains("torii-lab-key-ok"));
     pool.shutdown().await;
 }
