@@ -2,7 +2,7 @@
 
 [English](../../contracts/ssh-transport-contract.md) · **Tiếng Việt**
 
-Trạng thái: Đã phê duyệt cho M1 (kích thước khối SFTP, chuyển tiếp cổng và hạn mức batch snippet giữ trạng thái Bản nháp cho tới M2).
+Trạng thái: Đã phê duyệt cho M1 và M2.
 
 ## 1. Phạm vi
 
@@ -41,7 +41,24 @@ Hợp đồng này quy định kết nối máy khách SSH, phương thức xác
 - Chế độ Service Token gắn cặp header `CF-Access-Client-Id` và `CF-Access-Client-Secret` (lấy từ `SecretStore`) vào yêu cầu nâng cấp HTTP WebSocket.
 - Chế độ Interactive Browser SSO dùng giao thức CLI edge token transfer của Cloudflare Access: client gửi yêu cầu `HEAD` không chuyển hướng tới `https://<hostname>` kèm header `cf-access-metadata-request: true`, xác minh JWT trong header `cf-access-metadata` qua JWKS của Cloudflare Access (`https://<auth_domain>/cdn-cgi/access/certs`) để lấy miền xác thực Access, `aud` và cờ FedRAMP, sinh cặp khóa tạm NaCl box (X25519) từ CSPRNG của hệ điều hành (không bao giờ lưu ra đĩa), mã hóa khóa công khai 32 byte bằng `base64url`, gọi mở trình duyệt hệ thống qua trait `UrlLauncher` tới `/cdn-cgi/access/cli?edge_token_transfer=true&send_org_token=true&aud=<aud>&token=<base64url_client_pub>&redirect_url=<...>`, long-poll tới `GET https://login.cloudflareaccess.org/transfer/<base64url_client_pub>` (hoặc `https://login.fed.cloudflareaccess.org/transfer/<base64url_client_pub>` với miền FedRAMP) trong giới hạn timeout và `CancellationToken` cho tới khi HTTP 200 trả về thân bản mã hóa standard base64 (gồm 24 byte nonce đứng đầu kèm bản mã NaCl box) cùng khóa công khai 32 byte mã hóa `base64url` của dịch vụ trong header phản hồi `service-public-key`, giải mã base64 cả hai giá trị, kiểm tra độ dài khóa và nonce, giải mã cục bộ bằng NaCl box với khóa bí mật tạm và `service-public-key`, phân tích JSON envelope sau giải mã (`{"app_token": "...", "org_token": "..."}`), chọn trường `app_token` khác rỗng (bỏ qua `org_token` trong M1), xác minh chữ ký của `app_token` qua JWKS của Access cùng các claim `aud` khớp ứng dụng và `exp` còn hạn, bọc `app_token` trong `SecretString` (lưu đệm trong RAM hoặc OS Keyring dưới loại `cloudflare_jwt` kèm thời hạn) và gửi trong yêu cầu nâng cấp WebSocket `wss://<hostname>` qua `Cf-Access-Token: <jwt>` cùng `Cookie: CF_Authorization=<jwt>`.
 
-## 4. Các mục thiết kế mở cho M2
+## 4. Đặc tả SFTP, chuyển tiếp cổng và chạy batch snippet cho M2
 
-- Kích thước khối SFTP cụ thể, giới hạn cửa sổ yêu cầu song song và giới hạn độ sâu đệ quy thư mục.
-- Vòng đời cổng lắng nghe cho chuyển tiếp cổng Local (`-L`), Remote (`-R`), Dynamic SOCKS5 (`-D`) và giới hạn đồng thời khi chạy batch snippet.
+### SFTP dạng pipeline, an toàn đường dẫn và chính sách symlink
+
+`crates/ssh` triển khai `domain::traits::RemoteFileStore` trên `PooledSession::open_subsystem("sftp")` bằng `russh-sftp` để mọi tác vụ SFTP dùng chung kết nối SSH trong bể và `crates/editor` chỉ phụ thuộc vào `crates/domain`.
+
+- Quá trình truyền tệp dạng pipeline dùng kích thước khối `64 KiB`, tối đa `32` yêu cầu khối song song cho mỗi tệp, tối đa `3` tệp truyền đồng thời trong hàng đợi và độ sâu đệ quy thư mục tối đa `64`. Mọi tác vụ truyền đều kiểm tra `CancellationToken` giữa từng khối và xóa sạch tệp tạm dở dang khi lỗi hoặc khi hủy.
+- Bộ kiểm tra đường dẫn tải về từ chối tên tệp rỗng, `.`, `..`, ký tự `/` hoặc `\` nhúng bên trong, byte NUL, tên thiết bị dành riêng của Windows (`CON`, `PRN`, `AUX`, `NUL`, `COM1` đến `COM9`, `LPT1` đến `LPT9`, và dấu chấm hoặc khoảng trắng ở cuối) cùng mọi đường dẫn ghép thoát khỏi thư mục gốc đích chuẩn hóa (`CVE-2019-6111`).
+- Các thao tác đệ quy kiểm tra mục bằng `lstat` và không bao giờ đi theo liên kết tượng trưng (symlink): tải xuống và tải lên đệ quy bỏ qua symlink và ghi nhận `symlinks_skipped` trong báo cáo truyền, xóa đệ quy chỉ gỡ bản thân mục symlink mà không đi vào đích, còn trình duyệt SFTP hiển thị đích symlink để người dùng chủ động điều hướng thủ công.
+- Ghi tệp từ xa nguyên tử tạo tệp tạm cùng thư mục (`.torii-tmp-<uuid>`), ghi trọn dữ liệu, giữ nguyên quyền POSIX gốc qua `setstat`, hoán đổi bằng `posix-rename@openssh.com` khi thay thế đích đã tồn tại (chỉ dùng rename SFTP chuẩn khi tạo đường dẫn đích mới; nếu đích đã tồn tại mà máy chủ không hỗ trợ `posix-rename@openssh.com`, hệ thống xóa tệp tạm và trả về `DomainError::AtomicWriteUnavailable` để giao diện hỏi xác nhận ghi tại chỗ), đồng thời dọn tệp tạm khi gặp lỗi hoặc bị hủy. Ghi đè tại chỗ (`write_file_in_place`) chỉ chạy khi bên gọi bật tường minh sau xác nhận của người dùng.
+
+### Chuyển tiếp cổng (-L, -R, -D)
+
+- Mọi quy tắc chuyển tiếp cổng lưu trữ và đang chạy đều mặc định lắng nghe trên `127.0.0.1`; lắng nghe ngoài loopback (như `0.0.0.0` hoặc `::`) bắt buộc có xác nhận tường minh cùng cảnh báo bảo mật nổi bật trên giao diện vì cổng mở không xác thực sẽ phơi bày mạng nội bộ qua SSH ra mạng LAN.
+- Chuyển tiếp cục bộ (`-L`) mở cổng TCP cục bộ và tạo một kênh `direct-tcpip` cho mỗi kết nối tới; chuyển tiếp từ xa (`-R`) đăng ký tuyến đến trên bộ phân phối `forwarded-tcpip` của `SshClientHandler`, gửi `tcpip_forward` tới máy chủ, nối kênh từ xa về đích cục bộ và gửi `cancel_tcpip_forward` khi dừng hoặc hủy; chuyển tiếp động (`-D`) chạy máy chủ SOCKS5 `CONNECT` theo RFC 1928 (`NO AUTH`) hỗ trợ địa chỉ IPv4, IPv6 và `DOMAINNAME` qua `direct-tcpip` để phân giải DNS ngay trên máy chủ SSH từ xa.
+- `ForwardManager` đăng ký lắng nghe tín hiệu ngắt kết nối của phiên trong bể: khi kết nối SSH nền bị đứt, toàn bộ cổng lắng nghe và luồng đang chạy bị đóng ngay lập tức, chuyển quy tắc sang `Disconnected { reason }`, và chỉ tự khởi động lại các quy tắc bật `auto_start_on_connect` sau khi máy chủ kết nối lại.
+
+### Chạy batch snippet đồng thời
+
+- Mẫu lệnh snippet hỗ trợ biến thay thế `{{var}}` khớp `[A-Za-z0-9_]+` theo một lượt duy nhất; mọi biến đều phải có giá trị trước khi chạy và giá trị thay thế không bao giờ bị quét lại để tránh mở rộng lồng nhau.
+- `BatchSnippetRunner` chạy lệnh đã kết xuất trên nhiều máy chủ qua `PooledSession::open_exec` với giới hạn đồng thời mặc định `8`, timeout mặc định `60` giây cho mỗi máy chủ, giới hạn thu thập stdout/stderr `1 MiB` mỗi máy chủ (bật `truncated = true` khi vượt trần) và `CancellationToken` độc lập cho từng máy chủ lẫn cả đợt chạy.

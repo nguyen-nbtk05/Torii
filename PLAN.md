@@ -1,27 +1,29 @@
-# Milestone M1 execution plan
+# Milestone M2 execution plan
 
-**English** · [Tiếng Việt](PLAN.vi.md)
+**English** · [Tiếng Việt](PLAN.vi.md) · [Atomic task ledger](TASKS.md)
 
-This file tracks the implementation sequence, crate choices, and verification status for the active milestone (closing M0 and completing M1). Authoritative specifications live in [system architecture](docs/architecture.md), [development roadmap](docs/roadmap.md), and the three approved M1 contracts: [storage and secrets](docs/contracts/storage-and-secrets-contract.md), [SSH transport](docs/contracts/ssh-transport-contract.md), and [terminal and editor](docs/contracts/terminal-and-editor-contract.md). Once M1 passes on Windows and Linux CI, this file will be replaced with the M2 plan.
+This file tracks the implementation sequence, locked architectural choices, and checkpoint status for Milestone M2 (daily workflow tools). Authoritative specifications live in [system architecture](docs/architecture.md), [development roadmap](docs/roadmap.md), and the three approved M1/M2 contracts: [storage and secrets](docs/contracts/storage-and-secrets-contract.md), [SSH transport](docs/contracts/ssh-transport-contract.md), and [terminal and editor](docs/contracts/terminal-and-editor-contract.md). Detailed per-task invariants, edge cases, and mandatory acceptance tests live in [TASKS.md](TASKS.md); once M2 passes on Windows and Linux CI, both `PLAN.md` and `TASKS.md` will be replaced for M3.
 
-## Locked decisions for M1
+## Locked decisions for M2
 
-- Core crate stack: `gpui-kit` (GPUI + `gpui-component`), `russh` + `tokio-tungstenite`, `alacritty_terminal`, `rusqlite` (`bundled`), and `keyring`.
-- Missing OS keyring fallback on minimal Linux: return `DomainError::KeyringUnavailable` on persistent writes, never write plaintext secrets to disk, and allow ephemeral in-memory session credentials or system SSH agent auth.
-- Host-key management: store keys in the SQLite `host_keys` table with `exact` and `hashed_hmac_sha1` host patterns plus `trusted` and `revoked` states (prompt on unknown, block with MITM warning on mismatch, unconditionally reject revoked keys), plus one-way import from `~/.ssh/known_hosts` with monotonic revocation for supported exact and `|1|` hashed entries and fail-closed rollback on any unsupported `@revoked` pattern (including wildcard `*`/`?`, negated `!`, or malformed hashes).
-- Cloudflare Access WebSocket TLS: ship both Service Token headers and Interactive Browser SSO (Cloudflare Access CLI edge token transfer with `cf-access-metadata-request: true`, JWKS verification, long-polling `login.cloudflareaccess.org/transfer/<pub>` with `service-public-key` NaCl box decryption, and `Cf-Access-Token` + `Cookie: CF_Authorization=...` WebSocket headers) in M1.
-- Desktop UI scope for M1: left navigation sidebar (`Home`/Quick Connect, `Servers`/Folders, `Identities`, `Settings`) and a multi-tab SSH workspace with `en` and `vi` localization from `assets/locales/` plus Vietnamese IME support. Split panes are deferred to early M2.
-- Two-layer SSH tests: default tests run against in-process loopback `russh::server` and WebSocket-to-SSH mocks inside `cargo test --workspace` on both Windows and Linux CI; opt-in tests use `tests/docker/sshd/` to verify real OpenSSH interoperability.
+- SFTP subsystem stack: use `russh-sftp` over `PooledSession::open_subsystem("sftp")` implementing `domain::traits::RemoteFileStore`, keeping `crates/editor` decoupled from `crates/ssh`. Pipeline transfers at `64 KiB` chunks with `32` max in-flight requests per transfer, `3` max concurrent queued transfers, and `64` max recursive depth.
+- Path traversal and symlink safety: reject `.`, `..`, embedded `/` or `\`, NUL bytes, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, trailing dots/spaces), and any target escaping the canonical local root (`CVE-2019-6111`). Inspect recursive operations via `lstat` without following symlinks (skip with `symlinks_skipped` count on recursive upload/download; unlink only the symlink on recursive delete; show symlink target badge for manual browsing).
+- Built-in code editor boundary: `crates/editor` owns UI-independent buffers, `2 MiB` soft open guard, binary/NUL detection, UTF-8 + `Lf`/`Crlf` preservation, language/shebang mapping, search/replace models, and verified SFTP save-back (`mtime`/`size` + SHA-256 conflict detection, atomic sibling `.torii-tmp-<uuid>` write with POSIX mode preservation and `posix-rename@openssh.com`, returning `AtomicWriteUnavailable` for existing destinations when atomic replace is unsupported so the UI prompts explicit confirmation before `write_file_in_place` on symlinks, non-writable parent directories, or servers without `posix-rename@openssh.com`). `apps/desktop` hosts `gpui-kit`'s native `InputState::code_editor` and `highlighter` widgets (enabling the required `tree-sitter` / `tree-sitter-*` / `syntect` features on `gpui-kit`).
+- Port forwarding (`-L`, `-R`, `-D`): default bind host `127.0.0.1` with explicit opt-in and security warning badge for non-loopback addresses (`0.0.0.0`/`::`); RFC 1928 SOCKS5 `CONNECT` (`NO AUTH`) supporting IPv4, IPv6, and `DOMAINNAME` remote DNS resolution; immediate listener teardown and `Disconnected { reason }` status on pooled SSH disconnect, plus optional persisted `auto_start_on_connect`.
+- Concurrent batch snippets: single-pass `{{var}}` placeholder substitution (`[A-Za-z0-9_]+`, prompted once with rendered preview before execution), concurrent multi-server `exec` runner (`8` default concurrency, `60s` default timeout, `1 MiB` per-server stdout/stderr cap with `truncated` flag, per-server and batch `CancellationToken`), plus "Send to active terminal" honoring M1 `paste_protection`.
+- Workspace UI and split panes: upgrade `apps/desktop/src/views/workspace/` to flexible horizontal/vertical split panes (`gpui-kit` `dock`/`resizable`) with per-server tool switcher (**Terminal / SFTP / Editor**, reserving slots for M3 Monitor and M4 Remote Desktop), collapsible bottom Transfer Queue drawer, double-click SFTP-to-Editor flow, and global sidebar views for **Port Forwards** and **Snippets** with 100% `en`/`vi` localization parity.
 
 ## Implementation checklist
 
-- [x] 1. Close M0 and publish M1 plan: approve M1 slices of the three bilingual contracts, mark M0 completed and M1 in progress on the roadmap, and add `PLAN.md` and `PLAN.vi.md`.
-- [x] 2. Build `crates/domain`: domain models (`ServerProfile`, `Folder`, `Identity`, `HostKeyRecord`, `AppSettings`, `TerminalSettings`), zeroizing redacted `SecretString`, `DomainError` hierarchy, and cross-crate traits (`SecretStore`, repositories, `HostKeyVerifier`, SSH session handles).
-- [x] 3. Build `crates/storage`: `rusqlite` (`bundled`) on a dedicated background worker thread, `PRAGMA user_version = 1` migration with typed non-secret JSON columns, corruption quarantine into distinct `torii.db.corrupt.<utc_timestamp>` (`-wal`, `-shm`) files, `OsKeyringSecretStore` + `SessionSecretCache`, CRUD repositories (including atomic `ReplaceStored` across exact and hashed rows), and one-way `~/.ssh/known_hosts` importer enforcing monotonic revocation and fail-closed rejection of any unsupported `@revoked` pattern (wildcard, negated, or malformed).
-- [x] 4. Build `crates/ssh` (TCP, ProxyJump, Agent, Pool, and tests): direct TCP, recursive `ProxyJump` over `direct-tcpip` with cycle detection, password/OpenSSH key/SSH agent auth (Windows named pipe and Unix `SSH_AUTH_SOCK`), pre-auth host-key verification matching exact and hashed entries with revocation enforcement, `SessionPool` + keepalive, loopback `russh::server` tests, and `tests/docker/sshd/` lab.
-- [x] 5. Build `crates/ssh` (Cloudflare Access WebSocket TLS): `WebSocketStreamAdapter` over `tokio-tungstenite`, Service Token auth, Interactive Browser SSO via Cloudflare Access CLI edge token transfer (metadata `HEAD` + JWKS verification + `login.cloudflareaccess.org/transfer/<pub>` long-poll + `service-public-key` NaCl box decryption + `Cf-Access-Token` and `Cookie: CF_Authorization=...`), and loopback WebSocket-to-SSH tests.
-- [x] 6. Build `crates/terminal`: headless `alacritty_terminal` engine, immutable 24-bit RGB `TerminalFrameSnapshot`, bounded backpressure channel, scrollback search, multi-line paste protection, OSC 52 policy, and bundled TOML themes in `assets/themes/`.
-- [x] 7. Build `apps/desktop` and CI updates: install Linux native dependencies for `gpui-kit` in `.github/workflows/test.yml`, load `assets/locales/{en,vi}.toml`, wire the Tokio async bridge, build `home`, `servers`, `identities`, `workspace`, `terminal` (with Vietnamese IME), `settings`, host-key/paste dialogs, and verify on Windows and Linux.
+Every checkpoint below maps to granular acceptance tasks in [TASKS.md](TASKS.md); do not mark a checkpoint complete until all of its atomic tasks and required tests pass.
+
+- [x] 1. Close M1 and publish M2 plan: verify M1 green on Windows and Linux CI, update `docs/roadmap.md`, `docs/architecture.md`, and the three bilingual contracts to approve M2 scope, and publish `PLAN.md`, `PLAN.vi.md`, and `TASKS.md`.
+- [ ] 2. Build `crates/domain` M2 contracts and `crates/storage` schema version 2: add M2 domain models (`Snippet`, `PortForwardRule`, SFTP types), `RemoteFileStore`/`SnippetRepository`/`PortForwardRepository` traits, M2 `DomainError` variants, forward SQLite migration `PRAGMA user_version = 2` (`snippets`, `port_forwards`), typed repositories, and clean up small M1 polish items listed in `TASKS.md`.
+- [ ] 3. Build `crates/ssh/src/sftp`: implement `RemoteFileStore` over `russh-sftp` with `path_guard` (`CVE-2019-6111` + Windows reserved names), pipelined chunk transfer (`64 KiB` / `32` in-flight), bounded transfer queue (`3` concurrent), `lstat` depth-bounded recursive ops, atomic sibling temp-file save-back, and loopback SFTP tests.
+- [ ] 4. Build `crates/editor`: implement headless buffer (`Lf`/`Crlf`, `2 MiB` soft limit, binary/NUL guard), filename/shebang language classifier, search/replace model, `RemoteDocumentSession` conflict detection + atomic/in-place save-back state machine, and deterministic fake-store tests.
+- [ ] 5. Build `crates/ssh/src/forward`: add `forwarded-tcpip` inbound router to `SshClientHandler` and `tcpip_forward`/`cancel_tcpip_forward` to `PooledSession`, implement `-L` local forward, `-R` remote forward, `-D` RFC 1928 SOCKS5 proxy, `ForwardManager` disconnect teardown + `auto_start_on_connect`, and loopback forwarding tests.
+- [ ] 6. Build `crates/ssh/src/snippet`: implement single-pass `{{var}}` template parser/renderer, concurrent `BatchSnippetRunner` (`8` concurrency, `60s` timeout, `1 MiB` output cap, individual/batch cancel), and unit + loopback `exec` tests.
+- [ ] 7. Build `apps/desktop` M2 views and Docker lab extensions: enable `gpui-kit` syntax-highlighting features, update `assets/locales/{en,vi}.toml`, build split-pane workspace, SFTP browser + transfer queue drawer, built-in code editor view + conflict/fallback modals, Port Forwards and Snippets views, extend `tests/docker/sshd/` + `tests/integration/ssh_docker_lab.rs`, and verify on Windows and Linux CI.
 
 ## Verification gate per checkpoint
 
@@ -34,10 +36,10 @@ cargo xtask quality
 cargo test --workspace --all-targets
 ```
 
-Run the optional real OpenSSH Docker lab when verifying OpenSSH interoperability (from step 4 onward):
+Run the optional real OpenSSH Docker lab when verifying OpenSSH SFTP, forwarding, and `exec` interoperability:
 
 ```bash
 docker compose -f tests/docker/sshd/docker-compose.yml up -d --build
-TORII_DOCKER_SSH=1 cargo test --test ssh_docker_lab -- --ignored
+TORII_DOCKER_SSH=1 cargo test -p ssh --test ssh_docker_lab -- --ignored
 docker compose -f tests/docker/sshd/docker-compose.yml down -v
 ```

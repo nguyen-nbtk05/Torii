@@ -9,8 +9,8 @@ Torii is organized into five milestones from workspace setup to remote desktop a
 | Milestone | Focus | Status | Deliverable |
 | --- | --- | --- | --- |
 | M0 | Workspace foundations, rules, CI, and architecture planning | Completed | Root Cargo workspace, `AGENTS.md`, skills, `xtask` quality/CI checks, GitHub Actions workflow, crate layout skeleton, and approved M1 contracts |
-| M1 | Core storage, SSH engine, and GPUI terminal MVP | In progress | SQLite + OS keyring persistence, server/folder/identity management, SSH client (TCP, ProxyJump, Cloudflare Access WS, SSH agent), and GPU SSH terminal |
-| M2 | Daily workflow tools | Planned | SFTP file manager with traversal protection, lightweight built-in code editor with save-back, port forwarding (`-L`/`-R`/`-D`), and batch snippets |
+| M1 | Core storage, SSH engine, and GPUI terminal MVP | Completed | SQLite + OS keyring persistence, server/folder/identity management, SSH client (TCP, ProxyJump, Cloudflare Access WS, SSH agent), and GPU SSH terminal |
+| M2 | Daily workflow tools | In progress | SFTP file manager with traversal protection, lightweight built-in code editor with save-back, port forwarding (`-L`/`-R`/`-D`), and batch snippets |
 | M3 | Agentless monitoring and local shells | Planned | Agentless Linux/macOS/NVIDIA GPU monitoring over SSH with native charts, plus local shell support via Windows ConPTY and Unix PTY |
 | M4 | Remote desktop and E2EE sync | Planned | Native VNC and RDP sessions rendered on GPUI canvas, backup/restore, and cross-device end-to-end encrypted sync (WebDAV/S3/Git) |
 
@@ -18,7 +18,7 @@ Torii is organized into five milestones from workspace setup to remote desktop a
 
 - "In progress" means work is underway in the repository; only checked-in code with passing tests counts as done.
 - "Planned" means scope and dependencies are outlined, waiting on detailed design and implementation.
-- "Completed" means every acceptance criterion passes on both Linux and Windows CI, and the docs match current behavior.
+- "Completed" means automated build, lint, quality, unit, and loopback protocol suites pass on both Linux and Windows CI, interactive desktop GPU views and optional local Docker labs are verified outside headless CI runners, and the docs match current behavior.
 
 ## 3. Milestone acceptance criteria
 
