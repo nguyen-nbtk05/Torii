@@ -10,11 +10,21 @@ name = "torii"
 path = "src/main.rs"
 
 [dependencies]
+bytes.workspace = true
+directories.workspace = true
 domain.workspace = true
 editor.workspace = true
+gpui-kit.workspace = true
 monitor.workspace = true
+open.workspace = true
 remote.workspace = true
+serde.workspace = true
 ssh.workspace = true
 storage.workspace = true
 sync.workspace = true
 terminal.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

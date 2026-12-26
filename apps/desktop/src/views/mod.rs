@@ -1,4 +1,4 @@
-//! Top-level feature views of the desktop application.
+//! Desktop feature views (M1 views active; M2-M4 module stubs preserved).
 
 pub mod editor;
 pub mod file_transfer;

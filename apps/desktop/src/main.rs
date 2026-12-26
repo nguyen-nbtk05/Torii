@@ -1,9 +1,6 @@
 //! Native GPU desktop application composition root (GPUI + `gpui-kit`).
 
-use {
-    domain as _, editor as _, monitor as _, remote as _, ssh as _, storage as _, sync as _,
-    terminal as _,
-};
+use {editor as _, monitor as _, remote as _, sync as _};
 
 mod app;
 mod components;
@@ -11,4 +8,74 @@ mod platform;
 mod theme;
 mod views;
 
-fn main() {}
+use domain::traits::SettingsRepository;
+use gpui_kit::{AppContext, Bounds, Size, TaskExt, WindowBounds, WindowOptions, px, size};
+use storage::StorageHandle;
+
+use crate::app::runtime::AsyncRuntime;
+use crate::app::{AppServices, ToriiApp};
+use crate::platform::database_path;
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let runtime = match AsyncRuntime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize Tokio runtime");
+            return;
+        }
+    };
+
+    let db_path = database_path();
+    let (storage, recovery_notice) = match StorageHandle::open(&db_path) {
+        Ok(result) => result,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to open Torii SQLite database");
+            return;
+        }
+    };
+
+    if let Some(notice) = &recovery_notice {
+        tracing::warn!(
+            quarantine = %notice.quarantine_path.display(),
+            "corrupted SQLite database quarantined and recreated"
+        );
+    }
+
+    let (services, ui_rx) = AppServices::build(runtime.clone(), storage, recovery_notice);
+    let initial_settings = runtime
+        .block_on(services.settings.load())
+        .unwrap_or_default();
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+
+            let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(Size::new(px(860.0), px(540.0))),
+                ..Default::default()
+            };
+
+            let app_services = services.clone();
+            let app_settings = initial_settings.clone();
+            let mut receiver_slot = Some(ui_rx);
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                let ui_rx = receiver_slot.take().unwrap_or_else(|| {
+                    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    rx
+                });
+                cx.new(|cx| ToriiApp::new(app_services, ui_rx, app_settings, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}

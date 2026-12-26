@@ -1,1 +1,667 @@
-//! Native GPU terminal view.
+//! Custom GPU-rendered terminal view with Vietnamese/Unicode IME composition,
+//! mouse selection, copy/paste protection, scrollback wheel, and dynamic PTY resize.
+
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::{
+    App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, fill, point, px, rgb, size,
+};
+use terminal::{
+    RgbColor, SearchQuery, TerminalCursorShape, TerminalEngine, TerminalFrameSnapshot, TerminalKey,
+    TerminalKeyEvent,
+};
+use tokio::sync::mpsc;
+
+use crate::app::state::TerminalInputCommand;
+
+/// Callback invoked when the user pastes clipboard text that requires guard checking.
+pub type PasteHandler = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
+
+/// Callback invoked when `Ctrl+Shift+F` toggles the scrollback search bar.
+pub type ToggleSearchHandler = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
+
+/// Interactive GPUI entity rendering one terminal tab on the GPU.
+pub struct TerminalView {
+    pub tab_id: u64,
+    engine: Arc<Mutex<TerminalEngine>>,
+    input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+    font_family: SharedString,
+    font_size: f32,
+    focus_handle: FocusHandle,
+    marked_text: Option<String>,
+    last_bounds: Option<Bounds<Pixels>>,
+    last_cell_size: Size<Pixels>,
+    selecting: bool,
+    selection_anchor: Option<(usize, usize)>,
+    on_paste: PasteHandler,
+    on_toggle_search: ToggleSearchHandler,
+}
+
+impl TerminalView {
+    /// Construct a new GPU terminal view bound to `engine` and `input_tx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tab_id: u64,
+        engine: Arc<Mutex<TerminalEngine>>,
+        input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+        font_family: String,
+        font_size: f32,
+        on_paste: PasteHandler,
+        on_toggle_search: ToggleSearchHandler,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            tab_id,
+            engine,
+            input_tx,
+            font_family: SharedString::from(font_family),
+            font_size,
+            focus_handle: cx.focus_handle(),
+            marked_text: None,
+            last_bounds: None,
+            last_cell_size: size(px(8.0), px(18.0)),
+            selecting: false,
+            selection_anchor: None,
+            on_paste,
+            on_toggle_search,
+        }
+    }
+
+    /// Update terminal font settings live without dropping the SSH session.
+    pub fn update_font(&mut self, font_family: String, font_size: f32, cx: &mut Context<Self>) {
+        self.font_family = SharedString::from(font_family);
+        self.font_size = font_size;
+        cx.notify();
+    }
+
+    /// Run a scrollback search directly against the backing engine.
+    pub fn search(&self, query: &str) -> Vec<terminal::SearchMatch> {
+        self.engine
+            .lock()
+            .map(|guard| guard.search(&SearchQuery::new(query, false)))
+            .unwrap_or_default()
+    }
+
+    fn send_bytes(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            drop(self.input_tx.send(TerminalInputCommand::Bytes(bytes)));
+        }
+    }
+
+    fn point_to_cell(&self, position: Point<Pixels>) -> (usize, usize) {
+        let Some(bounds) = self.last_bounds else {
+            return (0, 0);
+        };
+        let cell_w = f32::from(self.last_cell_size.width).max(1.0);
+        let cell_h = f32::from(self.last_cell_size.height).max(1.0);
+        let rel_x = (f32::from(position.x) - f32::from(bounds.origin.x)).max(0.0);
+        let rel_y = (f32::from(position.y) - f32::from(bounds.origin.y)).max(0.0);
+        ((rel_x / cell_w) as usize, (rel_y / cell_h) as usize)
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // When an IME composition is active, let the OS input handler commit marked text.
+        if self.marked_text.is_some() {
+            return;
+        }
+
+        let mods = &event.keystroke.modifiers;
+        let key_name = event.keystroke.key.as_str();
+
+        // Terminal shortcuts: Ctrl+Shift+C (copy), Ctrl+Shift+V (paste), Ctrl+Shift+F (search).
+        if mods.control && mods.shift {
+            match key_name {
+                "c" | "C" => {
+                    if let Ok(guard) = self.engine.lock()
+                        && let Some(text) = guard.selection_text()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" | "V" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        (self.on_paste)(text, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "f" | "F" => {
+                    (self.on_toggle_search)(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Plain printable text with no Ctrl/Alt modifiers flows through EntityInputHandler
+        // so Vietnamese Telex/VNI IME works accurately without duplicate characters.
+        let is_plain_char =
+            !mods.control && !mods.alt && !mods.platform && key_name.chars().count() == 1;
+        if is_plain_char {
+            return;
+        }
+
+        let logical_key = match key_name {
+            "enter" => Some(TerminalKey::Enter),
+            "backspace" => Some(TerminalKey::Backspace),
+            "tab" => Some(TerminalKey::Tab),
+            "escape" => Some(TerminalKey::Escape),
+            "up" => Some(TerminalKey::Up),
+            "down" => Some(TerminalKey::Down),
+            "left" => Some(TerminalKey::Left),
+            "right" => Some(TerminalKey::Right),
+            "home" => Some(TerminalKey::Home),
+            "end" => Some(TerminalKey::End),
+            "pageup" => Some(TerminalKey::PageUp),
+            "pagedown" => Some(TerminalKey::PageDown),
+            "insert" => Some(TerminalKey::Insert),
+            "delete" => Some(TerminalKey::Delete),
+            name if name.starts_with('f') && name.len() <= 3 => name[1..]
+                .parse::<u8>()
+                .ok()
+                .filter(|num| (1..=12).contains(num))
+                .map(TerminalKey::Function),
+            single if single.chars().count() == 1 => single.chars().next().map(TerminalKey::Char),
+            _ => None,
+        };
+
+        if let Some(key) = logical_key {
+            let encoded = self.engine.lock().ok().and_then(|guard| {
+                guard.encode_key(TerminalKeyEvent {
+                    key,
+                    ctrl: mods.control,
+                    alt: mods.alt,
+                    shift: mods.shift,
+                })
+            });
+            if let Some(bytes) = encoded {
+                self.send_bytes(bytes);
+                if let Ok(mut guard) = self.engine.lock() {
+                    guard.scroll_to_bottom();
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        let cell = self.point_to_cell(event.position);
+        self.selecting = true;
+        self.selection_anchor = Some(cell);
+        if let Ok(mut guard) = self.engine.lock() {
+            guard.clear_selection();
+        }
+        cx.notify();
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting {
+            return;
+        }
+        if let Some(anchor) = self.selection_anchor {
+            let current = self.point_to_cell(event.position);
+            if let Ok(mut guard) = self.engine.lock() {
+                guard.set_selection(anchor, current);
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selecting = false;
+        cx.notify();
+    }
+
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_lines = match event.delta {
+            ScrollDelta::Lines(offset) => offset.y.round() as i32,
+            ScrollDelta::Pixels(offset) => {
+                let cell_h = f32::from(self.last_cell_size.height).max(1.0);
+                (f32::from(offset.y) / cell_h).round() as i32
+            }
+        };
+        if delta_lines != 0 {
+            if let Ok(mut guard) = self.engine.lock() {
+                guard.scroll_display(delta_lines);
+            }
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.marked_text.clone()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .marked_text
+            .as_ref()
+            .map(|text| text.encode_utf16().count())
+            .unwrap_or(0);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked_text
+            .as_ref()
+            .map(|text| 0..text.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_text = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = None;
+        if !text.is_empty() {
+            self.send_bytes(text.as_bytes().to_vec());
+            if let Ok(mut guard) = self.engine.lock() {
+                guard.scroll_to_bottom();
+            }
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cursor = self.engine.lock().ok()?.snapshot().cursor?;
+        let origin = point(
+            element_bounds.origin.x + self.last_cell_size.width * (cursor.col as f32),
+            element_bounds.origin.y + self.last_cell_size.height * (cursor.row as f32),
+        );
+        Some(Bounds::new(origin, self.last_cell_size))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view_entity = cx.entity().clone();
+        let engine = self.engine.clone();
+        let input_tx = self.input_tx.clone();
+        let focus_handle = self.focus_handle.clone();
+        let font_family = self.font_family.clone();
+        let font_size = self.font_size;
+        let marked_text = self.marked_text.clone();
+
+        InteractiveElement::id(
+            gpui_kit::div(),
+            ElementId::Name(format!("terminal-pane-{}", self.tab_id).into()),
+        )
+        .size_full()
+        .overflow_hidden()
+        .track_focus(&self.focus_handle)
+        .on_key_down(cx.listener(Self::handle_key_down))
+        .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+        .on_mouse_move(cx.listener(Self::handle_mouse_move))
+        .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+        .on_scroll(cx.listener(Self::handle_scroll_wheel))
+        .child(TerminalCanvasElement {
+            view_entity,
+            engine,
+            input_tx,
+            focus_handle,
+            font_family,
+            font_size,
+            marked_text,
+        })
+    }
+}
+
+struct TerminalCanvasElement {
+    view_entity: gpui_kit::Entity<TerminalView>,
+    engine: Arc<Mutex<TerminalEngine>>,
+    input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+    focus_handle: FocusHandle,
+    font_family: SharedString,
+    font_size: f32,
+    marked_text: Option<String>,
+}
+
+struct TerminalPrepaintState {
+    snapshot: TerminalFrameSnapshot,
+    cell_size: Size<Pixels>,
+}
+
+fn hsla_from_rgb(color: RgbColor) -> Hsla {
+    rgb(((color.r as u32) << 16) | ((color.g as u32) << 8) | (color.b as u32)).into()
+}
+
+impl Element for TerminalCanvasElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TerminalPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui_kit::relative(1.0).into();
+        style.size.height = gpui_kit::relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let font = Font {
+            family: self.font_family.clone(),
+            ..Default::default()
+        };
+        let font_size_px = px(self.font_size);
+        let probe_run = TextRun {
+            len: 1,
+            font,
+            color: rgb(0xFFFFFF).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let probe_line =
+            window
+                .text_system()
+                .shape_line("M".into(), font_size_px, &[probe_run], None);
+        let cell_width = f32::from(probe_line.width).max(6.0);
+        let cell_height = (self.font_size * 1.38).ceil().max(12.0);
+        let cell_size = size(px(cell_width), px(cell_height));
+
+        let cols = (f32::from(bounds.size.width) / cell_width).floor().max(2.0) as u16;
+        let rows = (f32::from(bounds.size.height) / cell_height)
+            .floor()
+            .max(1.0) as u16;
+
+        let snapshot = if let Ok(mut guard) = self.engine.lock() {
+            let (current_cols, current_rows) = guard.dimensions();
+            if current_cols != cols || current_rows != rows {
+                guard.resize(cols, rows);
+                drop(
+                    self.input_tx
+                        .send(TerminalInputCommand::Resize { cols, rows }),
+                );
+            }
+            guard.snapshot()
+        } else {
+            let fallback = terminal::resolve_bundled_theme("torii-dark");
+            TerminalFrameSnapshot {
+                cols,
+                rows,
+                display_offset: 0,
+                history_lines: 0,
+                generation: 0,
+                foreground: fallback.foreground,
+                background: fallback.background,
+                cursor_color: fallback.cursor,
+                cursor: None,
+                rows_data: Vec::new(),
+                selection_text: None,
+            }
+        };
+
+        TerminalPrepaintState {
+            snapshot,
+            cell_size,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let cell_size = prepaint.cell_size;
+        let snapshot = &prepaint.snapshot;
+        let font_size_px = px(self.font_size);
+
+        // Keep input handler geometry up to date for IME candidate positioning.
+        self.view_entity.update(cx, |view, _| {
+            view.last_bounds = Some(bounds);
+            view.last_cell_size = cell_size;
+        });
+        window.handle_input(
+            &self.focus_handle,
+            ElementInputHandler::new(bounds, self.view_entity.clone()),
+            cx,
+        );
+
+        let default_bg = hsla_from_rgb(snapshot.background);
+        window.paint_quad(fill(bounds, default_bg));
+
+        for row in &snapshot.rows_data {
+            let row_y = bounds.origin.y + cell_size.height * (row.row as f32);
+            for run in &row.runs {
+                let run_x = bounds.origin.x + cell_size.width * (run.col as f32);
+                let run_width = cell_size.width * (run.cell_count as f32);
+
+                if run.bg != snapshot.background || run.selected || run.inverse {
+                    window.paint_quad(fill(
+                        Bounds::new(point(run_x, row_y), size(run_width, cell_size.height)),
+                        hsla_from_rgb(run.bg),
+                    ));
+                }
+
+                if run.text.chars().all(|ch| ch == ' ') {
+                    continue;
+                }
+
+                let text_color = if run.dim {
+                    hsla_from_rgb(run.fg).opacity(0.65)
+                } else {
+                    hsla_from_rgb(run.fg)
+                };
+                let font = Font {
+                    family: self.font_family.clone(),
+                    weight: if run.bold {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    style: if run.italic {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    },
+                    ..Default::default()
+                };
+                let text_run = TextRun {
+                    len: run.text.len(),
+                    font,
+                    color: text_color,
+                    background_color: None,
+                    underline: run.underline.then_some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(text_color),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(run.text.clone()),
+                    font_size_px,
+                    &[text_run],
+                    None,
+                );
+                drop(shaped.paint(
+                    point(run_x, row_y),
+                    cell_size.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        // Paint active cursor and inline IME preedit composition text.
+        if let Some(cursor) = snapshot.cursor {
+            let cursor_x = bounds.origin.x + cell_size.width * (cursor.col as f32);
+            let cursor_y = bounds.origin.y + cell_size.height * (cursor.row as f32);
+            let cursor_color = hsla_from_rgb(snapshot.cursor_color);
+
+            let cursor_bounds = match cursor.shape {
+                TerminalCursorShape::Underline => Bounds::new(
+                    point(cursor_x, cursor_y + cell_size.height - px(2.0)),
+                    size(cell_size.width, px(2.0)),
+                ),
+                TerminalCursorShape::Beam => {
+                    Bounds::new(point(cursor_x, cursor_y), size(px(2.0), cell_size.height))
+                }
+                TerminalCursorShape::Block | TerminalCursorShape::HollowBlock => {
+                    Bounds::new(point(cursor_x, cursor_y), cell_size)
+                }
+                TerminalCursorShape::Hidden => return,
+            };
+            window.paint_quad(fill(cursor_bounds, cursor_color.opacity(0.6)));
+
+            if let Some(preedit) = &self.marked_text {
+                let preedit_run = TextRun {
+                    len: preedit.len(),
+                    font: Font {
+                        family: self.font_family.clone(),
+                        ..Default::default()
+                    },
+                    color: hsla_from_rgb(snapshot.foreground),
+                    background_color: Some(default_bg),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(cursor_color),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(preedit.clone()),
+                    font_size_px,
+                    &[preedit_run],
+                    None,
+                );
+                drop(shaped.paint(
+                    point(cursor_x, cursor_y),
+                    cell_size.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                ));
+            }
+        }
+    }
+}

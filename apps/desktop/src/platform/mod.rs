@@ -1,7 +1,60 @@
-//! Minimal OS-specific desktop platform integration.
+//! Minimal OS-specific desktop helpers (data directory, `known_hosts`, browser launch).
 
-#[cfg(target_os = "windows")]
-pub mod windows;
+#[cfg(not(windows))]
+mod linux;
+#[cfg(windows)]
+mod windows;
 
-#[cfg(target_os = "linux")]
-pub mod linux;
+use std::path::PathBuf;
+
+use directories::ProjectDirs;
+use domain::traits::{BoxFuture, UrlLauncher};
+use domain::{DomainError, DomainResult};
+
+/// Resolve Torii's per-user local data directory for SQLite persistence.
+pub fn app_data_dir() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("", "Torii", "Torii") {
+        return dirs.data_local_dir().to_path_buf();
+    }
+    PathBuf::from(".torii-data")
+}
+
+/// Resolve the default SQLite database file path (`torii.db`).
+pub fn database_path() -> PathBuf {
+    app_data_dir().join("torii.db")
+}
+
+/// Return the platform user's `~/.ssh/known_hosts` path if detectable.
+pub fn default_known_hosts_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows::known_hosts_path()
+    }
+    #[cfg(not(windows))]
+    {
+        linux::known_hosts_path()
+    }
+}
+
+/// Browser launcher opening Cloudflare Access SSO URLs in the OS default browser.
+#[derive(Debug, Default, Clone)]
+pub struct OsUrlLauncher;
+
+impl UrlLauncher for OsUrlLauncher {
+    fn open_url<'a>(&'a self, url: &'a str) -> BoxFuture<'a, DomainResult<()>> {
+        let owned = url.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                open::that_detached(&owned).map_err(|err| {
+                    DomainError::CloudflareAuthFailed(format!(
+                        "failed to open default browser: {err}"
+                    ))
+                })
+            })
+            .await
+            .map_err(|err| {
+                DomainError::CloudflareAuthFailed(format!("browser task failed: {err}"))
+            })?
+        })
+    }
+}

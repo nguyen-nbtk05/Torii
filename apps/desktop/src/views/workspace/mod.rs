@@ -1,1 +1,178 @@
-//! Per-server workspace shell with the 5-tool toolbar switcher.
+//! Multi-tab SSH workspace hosting active GPU terminal sessions and scrollback search.
+
+use std::collections::HashMap;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::{
+    App, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px, relative, rems, rgb,
+};
+
+use crate::app::i18n::I18n;
+use crate::app::state::{TabStatus, TerminalTab};
+use crate::components::{ActionCallback, ValueCallback};
+use crate::views::terminal::TerminalView;
+
+/// Render the multi-tab SSH workspace and active terminal viewport.
+#[allow(clippy::too_many_arguments)]
+pub fn render_workspace_view(
+    tabs: &[TerminalTab],
+    active_tab_id: Option<u64>,
+    terminal_views: &HashMap<u64, Entity<TerminalView>>,
+    search_input: &Entity<InputState>,
+    i18n: &I18n,
+    on_select_tab: ValueCallback<u64>,
+    on_close_tab: ValueCallback<u64>,
+    on_run_search: ActionCallback,
+    on_close_search: ActionCallback,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+
+    if tabs.is_empty() {
+        return v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p(rems(1.5))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.text("terminal", "no_tabs").to_string()),
+            )
+            .into_any_element();
+    }
+
+    let mut tab_bar = h_flex()
+        .w_full()
+        .h(px(40.0))
+        .px(rems(0.5))
+        .gap(rems(0.25))
+        .items_center()
+        .bg(theme.sidebar)
+        .border_b(px(1.0))
+        .border_color(theme.border);
+
+    for tab in tabs {
+        let tab_id = tab.id;
+        let active = active_tab_id == Some(tab_id);
+        let select_cb = on_select_tab.clone();
+        let close_cb = on_close_tab.clone();
+        let dot_color = match &tab.status {
+            TabStatus::Connected => rgb(0x2E7D4F),
+            TabStatus::Connecting => rgb(0xE5B567),
+            TabStatus::Disconnected => rgb(0x6E6762),
+            TabStatus::Error(_) => rgb(0xD42F1A),
+        };
+
+        tab_bar = tab_bar.child(
+            h_flex()
+                .id(gpui_kit::ElementId::Name(
+                    format!("workspace-tab-{tab_id}").into(),
+                ))
+                .h(px(30.0))
+                .px(rems(0.75))
+                .gap(rems(0.5))
+                .items_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if active {
+                    theme.background
+                } else {
+                    theme.muted
+                })
+                .border(px(1.0))
+                .border_color(if active {
+                    rgb(0xFF7645).into()
+                } else {
+                    theme.border
+                })
+                .on_click(move |_event, window, cx| select_cb(tab_id, window, cx))
+                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(dot_color))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(theme.foreground)
+                        .child(tab.title.clone()),
+                )
+                .child(
+                    Button::new(gpui_kit::ElementId::Name(
+                        format!("close-tab-{tab_id}").into(),
+                    ))
+                    .ghost()
+                    .label("×")
+                    .on_click(move |_event, window, cx| close_cb(tab_id, window, cx)),
+                ),
+        );
+    }
+
+    let active_tab = active_tab_id.and_then(|id| tabs.iter().find(|tab| tab.id == id));
+    let mut body = v_flex().size_full().child(tab_bar);
+
+    if let Some(tab) = active_tab
+        && tab.search_open
+    {
+        let match_label = format!("{} matches", tab.search_matches.len());
+        let search_cb = on_run_search;
+        let close_search_cb = on_close_search;
+        body = body.child(
+            h_flex()
+                .w_full()
+                .px(rems(0.75))
+                .py(rems(0.5))
+                .gap(rems(0.5))
+                .items_center()
+                .bg(theme.muted)
+                .border_b(px(1.0))
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .child(Input::new(search_input)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(match_label),
+                )
+                .child(
+                    Button::new("term-search-run")
+                        .primary()
+                        .label(i18n.text("common", "search"))
+                        .on_click(move |_event, window, cx| search_cb(window, cx)),
+                )
+                .child(
+                    Button::new("term-search-close")
+                        .ghost()
+                        .label("×")
+                        .on_click(move |_event, window, cx| close_search_cb(window, cx)),
+                ),
+        );
+    }
+
+    if let Some(tab) = active_tab
+        && let Some(view) = terminal_views.get(&tab.id)
+    {
+        body = body.child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .size_full()
+                .child(view.clone()),
+        );
+    }
+
+    body.into_any_element()
+}

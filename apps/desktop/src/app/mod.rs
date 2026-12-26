@@ -1,1 +1,1606 @@
-//! Global desktop application state, keymap actions, and session orchestration.
+//! Root GPUI application composition view wiring storage, SSH pool, terminal tabs,
+//! localization, host-key dialogs, paste confirmation, and async UI event marshaling.
+
+pub mod i18n;
+pub mod runtime;
+pub mod state;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use domain::model::{
+    AppSettings, AuthMethod, CloudflareAuthMode, Folder, FolderId, HostKeyDecision, HostKeyPrompt,
+    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, Osc52Policy, SecretKeyRef,
+    SecretKind, ServerId, ServerProfile, TransportKind, UiLocale, UiThemeMode,
+};
+use domain::traits::{
+    BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, ServerRepository,
+    SettingsRepository,
+};
+use domain::{DomainError, DomainResult, SecretString};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::{
+    App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
+    Window, div, px, relative, rems, rgb,
+};
+use ssh::{PoolDependencies, ResolvedAuth, ResolvedCredentials, SessionPool, ShellEvent};
+use storage::{
+    CompositeSecretStore, DatabaseRecoveryNotice, OsKeyringSecretStore, SessionSecretCache,
+    SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
+    SqliteServerRepository, SqliteSettingsRepository, StorageHandle, import_known_hosts_file,
+};
+use terminal::{
+    DEFAULT_OUTPUT_BYTE_CEILING, DEFAULT_OUTPUT_QUEUE_CAPACITY, PasteDecision, TerminalEngine,
+    bounded_output_channel, evaluate_paste, resolve_bundled_theme,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::app::i18n::I18n;
+use crate::app::runtime::AsyncRuntime;
+use crate::app::state::{
+    AppState, NavSection, PendingHostKeyDialog, PendingPasteDialog, TabStatus,
+    TerminalInputCommand, TerminalTab,
+};
+use crate::components::{
+    SidebarProps, render_host_key_dialog, render_paste_confirm_dialog, render_sidebar,
+};
+use crate::platform::{OsUrlLauncher, default_known_hosts_path};
+use crate::theme::apply_ui_theme;
+use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view};
+use crate::views::identities::{IdentityEditorForm, render_identities_view};
+use crate::views::servers::{
+    ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
+};
+use crate::views::settings::{SettingsCallbacks, SettingsForm, render_settings_view};
+use crate::views::terminal::TerminalView;
+use crate::views::workspace::render_workspace_view;
+
+/// Events marshaled from background Tokio tasks onto the GPUI main thread.
+pub enum UiEvent {
+    DataLoaded {
+        folders: Vec<Folder>,
+        servers: Vec<ServerProfile>,
+        identities: Vec<Identity>,
+        settings: AppSettings,
+    },
+    HostKeyPromptRequested {
+        prompt: HostKeyPrompt,
+        responder: oneshot::Sender<HostKeyDecision>,
+    },
+    TabStatusChanged {
+        tab_id: u64,
+        status: TabStatus,
+    },
+    TabTitleChanged {
+        tab_id: u64,
+        title: String,
+    },
+    TerminalDirty {
+        tab_id: u64,
+    },
+    WriteClipboard(String),
+    KnownHostsImported(KnownHostsImportSummary),
+    KeyringUnavailable(String),
+    Toast(String),
+}
+
+struct UiHostKeyVerifier {
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+}
+
+impl HostKeyVerifier for UiHostKeyVerifier {
+    fn verify<'a>(&'a self, prompt: HostKeyPrompt) -> BoxFuture<'a, DomainResult<HostKeyDecision>> {
+        let ui_tx = self.ui_tx.clone();
+        Box::pin(async move {
+            let (responder, receiver) = oneshot::channel();
+            ui_tx
+                .send(UiEvent::HostKeyPromptRequested { prompt, responder })
+                .map_err(|_| DomainError::HostKeyRejected)?;
+            receiver.await.map_err(|_| DomainError::HostKeyRejected)
+        })
+    }
+}
+
+/// Shared backend services injected into [`ToriiApp`].
+#[derive(Clone)]
+pub struct AppServices {
+    pub runtime: AsyncRuntime,
+    pub storage: StorageHandle,
+    pub folders: SqliteFolderRepository,
+    pub identities: SqliteIdentityRepository,
+    pub servers: SqliteServerRepository,
+    pub settings: SqliteSettingsRepository,
+    pub secrets: CompositeSecretStore,
+    pub pool: SessionPool,
+    pub ui_tx: mpsc::UnboundedSender<UiEvent>,
+    pub recovery_notice: Option<DatabaseRecoveryNotice>,
+}
+
+impl AppServices {
+    /// Construct wired backend services without running any network or blocking UI calls.
+    pub fn build(
+        runtime: AsyncRuntime,
+        storage: StorageHandle,
+        recovery_notice: Option<DatabaseRecoveryNotice>,
+    ) -> (Self, mpsc::UnboundedReceiver<UiEvent>) {
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let folders = SqliteFolderRepository::new(storage.clone());
+        let identities = SqliteIdentityRepository::new(storage.clone());
+        let servers = SqliteServerRepository::new(storage.clone());
+        let host_keys = Arc::new(SqliteHostKeyRepository::new(storage.clone()));
+        let settings = SqliteSettingsRepository::new(storage.clone());
+        let secrets = CompositeSecretStore::new(
+            Arc::new(OsKeyringSecretStore::new()),
+            SessionSecretCache::new(),
+        );
+        let verifier = Arc::new(UiHostKeyVerifier {
+            ui_tx: ui_tx.clone(),
+        });
+        let pool_deps = PoolDependencies::new(
+            Arc::new(servers.clone()),
+            Arc::new(identities.clone()),
+            Arc::new(secrets.clone()),
+            host_keys,
+            verifier,
+        )
+        .with_url_launcher(Arc::new(OsUrlLauncher));
+        let pool = SessionPool::new(pool_deps);
+
+        (
+            Self {
+                runtime,
+                storage,
+                folders,
+                identities,
+                servers,
+                settings,
+                secrets,
+                pool,
+                ui_tx,
+                recovery_notice,
+            },
+            ui_rx,
+        )
+    }
+}
+
+/// Root GPUI view orchestrating navigation, persistence, SSH sessions, and modals.
+pub struct ToriiApp {
+    services: AppServices,
+    state: AppState,
+    i18n: I18n,
+    quick_connect: QuickConnectForm,
+    server_form: ServerEditorForm,
+    identity_form: IdentityEditorForm,
+    settings_form: SettingsForm,
+    search_input: Entity<InputState>,
+    terminal_views: HashMap<u64, Entity<TerminalView>>,
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+impl ToriiApp {
+    /// Initialize the desktop root view, form entities, and background UI event pump.
+    pub fn new(
+        services: AppServices,
+        mut ui_rx: mpsc::UnboundedReceiver<UiEvent>,
+        initial_settings: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        apply_ui_theme(initial_settings.ui_theme, window, cx);
+        let i18n = I18n::new(initial_settings.ui_locale);
+
+        let quick_connect = QuickConnectForm {
+            host: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("home", "host_placeholder").to_string())
+            }),
+            port: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value("22")
+                    .placeholder(i18n.text("home", "port_placeholder").to_string())
+            }),
+            username: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("home", "username_placeholder").to_string())
+            }),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "password_label").to_string())
+            }),
+            cf_hostname: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "cf_hostname").to_string())
+            }),
+            mode: QuickTransportMode::DirectTcp,
+            selected_jump_server: None,
+        };
+
+        let server_form = ServerEditorForm {
+            folder_name: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "folder_name").to_string())
+            }),
+            name: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "server_name").to_string())
+            }),
+            host: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(i18n.text("servers", "host").to_string())
+            }),
+            port: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value("22")
+                    .placeholder(i18n.text("servers", "port").to_string())
+            }),
+            username: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "username").to_string())
+            }),
+            secret: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "password_label").to_string())
+            }),
+            cf_hostname: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "cf_hostname").to_string())
+            }),
+            cf_client_id: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "cf_client_id").to_string())
+            }),
+            cf_client_secret: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "cf_client_secret").to_string())
+            }),
+            auth_method: AuthMethod::Password,
+            transport_choice: ServerTransportChoice::DirectTcp,
+            jump_server_id: None,
+            session_only_secret: !OsKeyringSecretStore::is_available(),
+        };
+
+        let identity_form = IdentityEditorForm {
+            name: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("identities", "identity_name").to_string())
+            }),
+            username: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("identities", "username").to_string())
+            }),
+            secret: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("servers", "password_label").to_string())
+            }),
+            auth_method: AuthMethod::Password,
+        };
+
+        let settings_form = SettingsForm {
+            font_family: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(initial_settings.terminal.font_family.clone())
+            }),
+            font_size: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(format!("{:.1}", initial_settings.terminal.font_size))
+            }),
+            scrollback_lines: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(initial_settings.terminal.scrollback_lines.to_string())
+            }),
+        };
+
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("terminal", "search_placeholder").to_string())
+        });
+
+        let mut state = AppState {
+            settings: initial_settings,
+            db_recovery_path: services
+                .recovery_notice
+                .as_ref()
+                .map(|notice| notice.quarantine_path.display().to_string()),
+            keyring_unavailable_notice: !OsKeyringSecretStore::is_available(),
+            ..AppState::default()
+        };
+        if state.keyring_unavailable_notice {
+            state.toast_message = Some(i18n.text("app", "keyring_unavailable_notice").to_string());
+        }
+
+        // Start background UI event consumer on GPUI's foreground executor.
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = ui_rx.recv().await {
+                let outcome = this.update(cx, |app, cx| {
+                    app.handle_ui_event(event, cx);
+                });
+                if outcome.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let app = Self {
+            services,
+            state,
+            i18n,
+            quick_connect,
+            server_form,
+            identity_form,
+            settings_form,
+            search_input,
+            terminal_views: HashMap::new(),
+        };
+        app.reload_data();
+        app
+    }
+
+    fn reload_data(&self) {
+        let services = self.services.clone();
+        self.services.runtime.spawn(async move {
+            let folders = services.folders.list().await.unwrap_or_default();
+            let servers = services.servers.list().await.unwrap_or_default();
+            let identities = services.identities.list().await.unwrap_or_default();
+            let settings = services.settings.load().await.unwrap_or_default();
+            drop(services.ui_tx.send(UiEvent::DataLoaded {
+                folders,
+                servers,
+                identities,
+                settings,
+            }));
+        });
+    }
+
+    fn handle_ui_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        match event {
+            UiEvent::DataLoaded {
+                folders,
+                servers,
+                identities,
+                settings,
+            } => {
+                self.state.folders = folders;
+                self.state.servers = servers;
+                self.state.identities = identities;
+                self.state.settings = settings;
+                self.i18n.set_locale(self.state.settings.ui_locale);
+            }
+            UiEvent::HostKeyPromptRequested { prompt, responder } => {
+                self.state.pending_host_key = Some(PendingHostKeyDialog {
+                    prompt,
+                    responder: Some(responder),
+                });
+            }
+            UiEvent::TabStatusChanged { tab_id, status } => {
+                self.state.set_tab_status(tab_id, status);
+            }
+            UiEvent::TabTitleChanged { tab_id, title } => {
+                self.state.set_tab_title(tab_id, title);
+            }
+            UiEvent::TerminalDirty { tab_id } => {
+                if let Some(view) = self.terminal_views.get(&tab_id) {
+                    view.update(cx, |_, view_cx| view_cx.notify());
+                }
+            }
+            UiEvent::WriteClipboard(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            UiEvent::KnownHostsImported(summary) => {
+                self.state.last_import_summary = Some(summary);
+            }
+            UiEvent::KeyringUnavailable(message) => {
+                self.state.keyring_unavailable_notice = true;
+                self.server_form.session_only_secret = true;
+                self.state.toast_message = Some(message);
+            }
+            UiEvent::Toast(message) => {
+                self.state.toast_message = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        apply_ui_theme(self.state.settings.ui_theme, window, cx);
+        self.i18n.set_locale(self.state.settings.ui_locale);
+        let settings = self.state.settings.clone();
+        let services = self.services.clone();
+        let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
+        self.services.runtime.spawn(async move {
+            match services.settings.save(&settings).await {
+                Ok(()) => drop(services.ui_tx.send(UiEvent::Toast(saved_msg))),
+                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+            }
+        });
+        // Update live terminal engines with new theme and OSC 52 policy.
+        let scheme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
+        let osc52 = self.state.settings.terminal.osc52_policy;
+        for tab in &self.state.tabs {
+            if let Ok(mut guard) = tab.engine.lock() {
+                guard.set_theme(scheme.clone());
+                guard.set_osc52_policy(osc52);
+            }
+            if let Some(view) = self.terminal_views.get(&tab.id) {
+                view.update(cx, |term_view, term_cx| {
+                    term_view.update_font(
+                        self.state.settings.terminal.font_family.clone(),
+                        self.state.settings.terminal.font_size,
+                        term_cx,
+                    );
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_saved_server(
+        &mut self,
+        server_id: ServerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .state
+            .servers
+            .iter()
+            .find(|item| item.id == server_id)
+            .cloned()
+        else {
+            return;
+        };
+        let title = server.name.clone();
+        self.spawn_terminal_tab(server_id, title, Some((server, None)), window, cx);
+    }
+
+    fn handle_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.quick_connect.host.read(cx).value().trim().to_string();
+        let port: u16 = self
+            .quick_connect
+            .port
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(22);
+        let username = self
+            .quick_connect
+            .username
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let password = self.quick_connect.password.read(cx).value().to_string();
+        let cf_hostname = self
+            .quick_connect
+            .cf_hostname
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        if host.is_empty() || username.is_empty() {
+            self.state.toast_message = Some("Host and username are required.".into());
+            cx.notify();
+            return;
+        }
+
+        let transport = match self.quick_connect.mode {
+            QuickTransportMode::DirectTcp => TransportKind::DirectTcp,
+            QuickTransportMode::ProxyJump => {
+                if let Some(jump_id) = self
+                    .quick_connect
+                    .selected_jump_server
+                    .or_else(|| self.state.servers.first().map(|item| item.id))
+                {
+                    TransportKind::ProxyJump {
+                        jump_server_id: jump_id,
+                    }
+                } else {
+                    self.state.toast_message =
+                        Some("Save at least one bastion server before using ProxyJump.".into());
+                    cx.notify();
+                    return;
+                }
+            }
+            QuickTransportMode::CloudflareAccessWs => TransportKind::CloudflareAccessWs {
+                hostname: if cf_hostname.is_empty() {
+                    host.clone()
+                } else {
+                    cf_hostname
+                },
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: None,
+                    jwt_expires_at_ms: None,
+                },
+            },
+        };
+
+        let server_id = ServerId::generate();
+        let profile = ServerProfile {
+            id: server_id,
+            folder_id: None,
+            name: format!("{username}@{host}"),
+            host,
+            port,
+            username: Some(username.clone()),
+            identity_id: None,
+            auth_method: Some(if password.is_empty() {
+                AuthMethod::SshAgent
+            } else {
+                AuthMethod::Password
+            }),
+            secret_ref: None,
+            passphrase_ref: None,
+            transport,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: current_epoch_ms(),
+            updated_at_ms: current_epoch_ms(),
+        };
+        let creds = ResolvedCredentials {
+            username,
+            auth: if password.is_empty() {
+                ResolvedAuth::SshAgent
+            } else {
+                ResolvedAuth::Password(SecretString::new(password))
+            },
+        };
+        let title = profile.name.clone();
+        self.spawn_terminal_tab(server_id, title, Some((profile, Some(creds))), window, cx);
+    }
+
+    fn spawn_terminal_tab(
+        &mut self,
+        server_id: ServerId,
+        title: String,
+        target: Option<(ServerProfile, Option<ResolvedCredentials>)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.state.allocate_tab_id();
+        let theme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(
+            100,
+            30,
+            self.state.settings.terminal.scrollback_lines,
+            theme,
+            self.state.settings.terminal.osc52_policy,
+        )));
+        let (output_tx, mut output_rx) =
+            bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
+        let cancel = CancellationToken::new();
+
+        let app_weak_for_paste = cx.entity().downgrade();
+        let on_paste: crate::views::terminal::PasteHandler = Arc::new(move |text, _window, cx| {
+            drop(app_weak_for_paste.update(cx, |app, app_cx| {
+                app.handle_paste_request(tab_id, text, app_cx);
+            }));
+        });
+        let app_weak_for_search = cx.entity().downgrade();
+        let on_toggle_search: crate::views::terminal::ToggleSearchHandler =
+            Arc::new(move |_window, cx| {
+                drop(app_weak_for_search.update(cx, |app, app_cx| {
+                    if let Some(tab) = app.state.tabs.iter_mut().find(|item| item.id == tab_id) {
+                        tab.search_open = !tab.search_open;
+                    }
+                    app_cx.notify();
+                }));
+            });
+
+        let font_family = self.state.settings.terminal.font_family.clone();
+        let font_size = self.state.settings.terminal.font_size;
+        let term_engine = engine.clone();
+        let term_input_tx = input_tx.clone();
+        let term_view = cx.new(|term_cx| {
+            TerminalView::new(
+                tab_id,
+                term_engine,
+                term_input_tx,
+                font_family,
+                font_size,
+                on_paste,
+                on_toggle_search,
+                term_cx,
+            )
+        });
+        self.terminal_views.insert(tab_id, term_view);
+
+        self.state.open_tab(TerminalTab {
+            id: tab_id,
+            title,
+            status: TabStatus::Connecting,
+            engine: engine.clone(),
+            input_tx,
+            cancel: cancel.clone(),
+            search_open: false,
+            search_matches: Vec::new(),
+            search_index: 0,
+        });
+
+        let services = self.services.clone();
+        let ingest_engine = engine.clone();
+        let ingest_ui_tx = services.ui_tx.clone();
+        services.runtime.spawn(async move {
+            while let Some(batch) = output_rx.recv_batch(64).await {
+                let mut actions_title = None;
+                let mut clipboard_writes = Vec::new();
+                if let Ok(mut guard) = ingest_engine.lock() {
+                    for chunk in batch {
+                        let actions = guard.feed_bytes(&chunk);
+                        if let Some(new_title) = actions.title_changed {
+                            actions_title = Some(new_title);
+                        }
+                        clipboard_writes.extend(actions.clipboard_writes);
+                    }
+                }
+                if let Some(new_title) = actions_title {
+                    drop(ingest_ui_tx.send(UiEvent::TabTitleChanged {
+                        tab_id,
+                        title: new_title,
+                    }));
+                }
+                for text in clipboard_writes {
+                    drop(ingest_ui_tx.send(UiEvent::WriteClipboard(text)));
+                }
+                drop(ingest_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+            }
+        });
+
+        let io_services = self.services.clone();
+        let io_cancel = cancel.clone();
+        self.services.runtime.spawn(async move {
+            let session_result = match target {
+                Some((profile, Some(creds))) => {
+                    io_services
+                        .pool
+                        .connect_ephemeral(&profile, &creds, io_cancel.clone())
+                        .await
+                }
+                _ => io_services.pool.acquire(server_id, io_cancel.clone()).await,
+            };
+
+            let session = match session_result {
+                Ok(session) => session,
+                Err(err) => {
+                    let message = err.to_string();
+                    drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                        tab_id,
+                        status: TabStatus::Error(message.clone()),
+                    }));
+                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    return;
+                }
+            };
+
+            let mut shell = match session.open_shell(100, 30, "xterm-256color").await {
+                Ok(shell) => shell,
+                Err(err) => {
+                    let message = err.to_string();
+                    drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                        tab_id,
+                        status: TabStatus::Error(message.clone()),
+                    }));
+                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    return;
+                }
+            };
+
+            drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                tab_id,
+                status: TabStatus::Connected,
+            }));
+
+            loop {
+                tokio::select! {
+                    _ = io_cancel.cancelled() => break,
+                    event = shell.read_event() => match event {
+                        Some(ShellEvent::Data(data)) => {
+                            if output_tx.send_chunk(Bytes::from(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(ShellEvent::ExitStatus(_)) => {}
+                        Some(ShellEvent::Eof) | None => break,
+                    },
+                    cmd = input_rx.recv() => match cmd {
+                        Some(TerminalInputCommand::Bytes(bytes)) => {
+                            if let Err(err) = shell.write_input(&bytes).await {
+                                drop(io_services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                                break;
+                            }
+                        }
+                        Some(TerminalInputCommand::Resize { cols, rows }) => {
+                            drop(shell.resize_pty(cols, rows).await);
+                        }
+                        Some(TerminalInputCommand::Close) | None => {
+                            drop(shell.close().await);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                tab_id,
+                status: TabStatus::Disconnected,
+            }));
+        });
+
+        cx.notify();
+    }
+
+    fn handle_paste_request(&mut self, tab_id: u64, text: String, cx: &mut Context<Self>) {
+        match evaluate_paste(&text, self.state.settings.terminal.paste_protection) {
+            PasteDecision::Allow => {
+                self.send_encoded_paste(tab_id, &text);
+            }
+            PasteDecision::PromptRequired {
+                line_count,
+                preview,
+                ..
+            } => {
+                self.state.pending_paste = Some(PendingPasteDialog {
+                    tab_id,
+                    text,
+                    line_count,
+                    preview,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn send_encoded_paste(&self, tab_id: u64, text: &str) {
+        if let Some(tab) = self.state.tabs.iter().find(|item| item.id == tab_id)
+            && let Ok(guard) = tab.engine.lock()
+        {
+            let encoded = guard.encode_paste(text);
+            drop(tab.input_tx.send(TerminalInputCommand::Bytes(encoded)));
+        }
+    }
+
+    fn handle_save_folder(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .server_form
+            .folder_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return;
+        }
+        let now_ms = current_epoch_ms();
+        let folder = Folder {
+            id: FolderId::generate(),
+            name,
+            parent_id: self.state.selected_folder_id,
+            sort_order: self.state.folders.len() as i64,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let services = self.services.clone();
+        self.services.runtime.spawn(async move {
+            match services.folders.save(&folder).await {
+                Ok(()) => {
+                    let folders = services.folders.list().await.unwrap_or_default();
+                    let servers = services.servers.list().await.unwrap_or_default();
+                    let identities = services.identities.list().await.unwrap_or_default();
+                    let settings = services.settings.load().await.unwrap_or_default();
+                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                        folders,
+                        servers,
+                        identities,
+                        settings,
+                    }));
+                }
+                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+            }
+        });
+    }
+
+    fn handle_save_server(&mut self, cx: &mut Context<Self>) {
+        let name = self.server_form.name.read(cx).value().trim().to_string();
+        let host = self.server_form.host.read(cx).value().trim().to_string();
+        let port: u16 = self
+            .server_form
+            .port
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(22);
+        let username = self
+            .server_form
+            .username
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let raw_secret = self.server_form.secret.read(cx).value().to_string();
+        let cf_hostname = self
+            .server_form
+            .cf_hostname
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let cf_client_id = self
+            .server_form
+            .cf_client_id
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let cf_client_secret = self
+            .server_form
+            .cf_client_secret
+            .read(cx)
+            .value()
+            .to_string();
+
+        if name.is_empty() || host.is_empty() {
+            self.state.toast_message = Some("Server name and host are required.".into());
+            cx.notify();
+            return;
+        }
+
+        let auth_method = self.server_form.auth_method;
+        let session_only = self.server_form.session_only_secret;
+        let secret_ref = match (auth_method, raw_secret.is_empty()) {
+            (AuthMethod::Password, false) => Some(SecretKeyRef::generate(SecretKind::Password)),
+            (AuthMethod::PrivateKey, false) => {
+                Some(SecretKeyRef::generate(SecretKind::PrivateKeyPem))
+            }
+            _ => None,
+        };
+        let cf_secret_ref = (self.server_form.transport_choice
+            == ServerTransportChoice::CloudflareServiceToken
+            && !cf_client_secret.is_empty())
+        .then(|| SecretKeyRef::generate(SecretKind::CloudflareServiceTokenSecret));
+
+        let transport = match self.server_form.transport_choice {
+            ServerTransportChoice::DirectTcp => TransportKind::DirectTcp,
+            ServerTransportChoice::ProxyJump => {
+                let jump_server_id = self
+                    .server_form
+                    .jump_server_id
+                    .or_else(|| self.state.servers.first().map(|item| item.id));
+                match jump_server_id {
+                    Some(id) => TransportKind::ProxyJump { jump_server_id: id },
+                    None => {
+                        self.state.toast_message =
+                            Some("Create a bastion server before adding a ProxyJump host.".into());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            ServerTransportChoice::CloudflareServiceToken => match cf_secret_ref.clone() {
+                Some(reference) => TransportKind::CloudflareAccessWs {
+                    hostname: if cf_hostname.is_empty() {
+                        host.clone()
+                    } else {
+                        cf_hostname
+                    },
+                    auth: CloudflareAuthMode::ServiceToken {
+                        client_id: cf_client_id,
+                        secret_ref: reference,
+                    },
+                },
+                None => {
+                    self.state.toast_message =
+                        Some("CF-Access-Client-Secret is required for Service Token mode.".into());
+                    cx.notify();
+                    return;
+                }
+            },
+            ServerTransportChoice::CloudflareInteractiveSso => TransportKind::CloudflareAccessWs {
+                hostname: if cf_hostname.is_empty() {
+                    host.clone()
+                } else {
+                    cf_hostname
+                },
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: None,
+                    jwt_expires_at_ms: None,
+                },
+            },
+        };
+
+        let now_ms = current_epoch_ms();
+        let profile = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: self.state.selected_folder_id,
+            name,
+            host,
+            port,
+            username: (!username.is_empty()).then_some(username),
+            identity_id: None,
+            auth_method: Some(auth_method),
+            secret_ref: secret_ref.clone(),
+            passphrase_ref: None,
+            transport,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+
+        let services = self.services.clone();
+        let keyring_notice = self
+            .i18n
+            .text("app", "keyring_unavailable_notice")
+            .to_string();
+        self.services.runtime.spawn(async move {
+            if let Some(reference) = &secret_ref {
+                let value = SecretString::new(raw_secret);
+                let result = if session_only {
+                    services.secrets.set_session_only(reference, value)
+                } else {
+                    services.secrets.set_persistent(reference, value).await
+                };
+                if let Err(err) = result {
+                    if err == DomainError::KeyringUnavailable {
+                        drop(
+                            services
+                                .ui_tx
+                                .send(UiEvent::KeyringUnavailable(keyring_notice)),
+                        );
+                    } else {
+                        drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    }
+                    return;
+                }
+            }
+            if let Some(reference) = &cf_secret_ref {
+                let value = SecretString::new(cf_client_secret);
+                let result = if session_only {
+                    services.secrets.set_session_only(reference, value)
+                } else {
+                    services.secrets.set_persistent(reference, value).await
+                };
+                if let Err(err) = result {
+                    if err == DomainError::KeyringUnavailable {
+                        drop(
+                            services
+                                .ui_tx
+                                .send(UiEvent::KeyringUnavailable(keyring_notice)),
+                        );
+                    } else {
+                        drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    }
+                    return;
+                }
+            }
+            match services.servers.save(&profile).await {
+                Ok(()) => {
+                    let folders = services.folders.list().await.unwrap_or_default();
+                    let servers = services.servers.list().await.unwrap_or_default();
+                    let identities = services.identities.list().await.unwrap_or_default();
+                    let settings = services.settings.load().await.unwrap_or_default();
+                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                        folders,
+                        servers,
+                        identities,
+                        settings,
+                    }));
+                }
+                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+            }
+        });
+    }
+
+    fn handle_save_identity(&mut self, cx: &mut Context<Self>) {
+        let name = self.identity_form.name.read(cx).value().trim().to_string();
+        let username = self
+            .identity_form
+            .username
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let raw_secret = self.identity_form.secret.read(cx).value().to_string();
+        if name.is_empty() || username.is_empty() {
+            return;
+        }
+        let auth_method = self.identity_form.auth_method;
+        let secret_ref = match (auth_method, raw_secret.is_empty()) {
+            (AuthMethod::Password, false) => Some(SecretKeyRef::generate(SecretKind::Password)),
+            (AuthMethod::PrivateKey, false) => {
+                Some(SecretKeyRef::generate(SecretKind::PrivateKeyPem))
+            }
+            _ => None,
+        };
+        let now_ms = current_epoch_ms();
+        let identity = Identity {
+            id: IdentityId::generate(),
+            name,
+            username,
+            auth_method,
+            secret_ref: secret_ref.clone(),
+            passphrase_ref: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let services = self.services.clone();
+        let session_only = self.server_form.session_only_secret;
+        let keyring_notice = self
+            .i18n
+            .text("app", "keyring_unavailable_notice")
+            .to_string();
+        self.services.runtime.spawn(async move {
+            if let Some(reference) = &secret_ref {
+                let value = SecretString::new(raw_secret);
+                let result = if session_only {
+                    services.secrets.set_session_only(reference, value)
+                } else {
+                    services.secrets.set_persistent(reference, value).await
+                };
+                if let Err(err) = result {
+                    if err == DomainError::KeyringUnavailable {
+                        drop(
+                            services
+                                .ui_tx
+                                .send(UiEvent::KeyringUnavailable(keyring_notice)),
+                        );
+                    } else {
+                        drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    }
+                    return;
+                }
+            }
+            match services.identities.save(&identity).await {
+                Ok(()) => {
+                    let folders = services.folders.list().await.unwrap_or_default();
+                    let servers = services.servers.list().await.unwrap_or_default();
+                    let identities = services.identities.list().await.unwrap_or_default();
+                    let settings = services.settings.load().await.unwrap_or_default();
+                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                        folders,
+                        servers,
+                        identities,
+                        settings,
+                    }));
+                }
+                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+            }
+        });
+    }
+
+    fn handle_import_known_hosts(&self) {
+        let Some(path) = default_known_hosts_path() else {
+            drop(
+                self.services
+                    .ui_tx
+                    .send(UiEvent::Toast("Could not locate ~/.ssh/known_hosts".into())),
+            );
+            return;
+        };
+        let services = self.services.clone();
+        let now_ms = current_epoch_ms();
+        self.services.runtime.spawn(async move {
+            match import_known_hosts_file(&services.storage, &path, now_ms).await {
+                Ok(summary) => drop(services.ui_tx.send(UiEvent::KnownHostsImported(summary))),
+                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+            }
+        });
+    }
+}
+
+impl Render for ToriiApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().is_dark();
+        let app_weak = cx.entity().downgrade();
+
+        let on_select_section = {
+            let weak = app_weak.clone();
+            Rc::new(
+                move |section: NavSection, _window: &mut Window, cx: &mut App| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.state.active_section = section;
+                        app_cx.notify();
+                    }));
+                },
+            )
+        };
+        let on_toggle_collapse = {
+            let weak = app_weak.clone();
+            Rc::new(move |_window: &mut Window, cx: &mut App| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.state.sidebar_collapsed = !app.state.sidebar_collapsed;
+                    app_cx.notify();
+                }));
+            })
+        };
+
+        let sidebar = render_sidebar(
+            SidebarProps {
+                active: self.state.active_section,
+                collapsed: self.state.sidebar_collapsed,
+                active_tab_count: self.state.tabs.len(),
+                i18n: &self.i18n,
+                is_dark,
+                on_select: on_select_section,
+                on_toggle_collapse,
+            },
+            cx,
+        );
+
+        let content = match self.state.active_section {
+            NavSection::Home => {
+                let on_select_mode = {
+                    let weak = app_weak.clone();
+                    Rc::new(
+                        move |mode: QuickTransportMode, _window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.quick_connect.mode = mode;
+                                app_cx.notify();
+                            }));
+                        },
+                    )
+                };
+                let on_quick_connect = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.handle_quick_connect(window, app_cx);
+                        }));
+                    })
+                };
+                let on_connect_server = {
+                    let weak = app_weak.clone();
+                    Rc::new(
+                        move |server_id: ServerId, window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_saved_server(server_id, window, app_cx);
+                            }));
+                        },
+                    )
+                };
+                render_home_view(
+                    &self.quick_connect,
+                    &self.state.servers,
+                    &self.i18n,
+                    is_dark,
+                    on_select_mode,
+                    on_quick_connect,
+                    on_connect_server,
+                    cx,
+                )
+                .into_any_element()
+            }
+            NavSection::Servers => {
+                let callbacks = ServersViewCallbacks {
+                    on_select_folder: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |fid, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.selected_folder_id = fid;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_add_folder: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_save_folder(app_cx);
+                            }));
+                        })
+                    },
+                    on_set_auth: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |method, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.server_form.auth_method = method;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_set_transport: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |choice, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.server_form.transport_choice = choice;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_session_only: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.server_form.session_only_secret =
+                                    !app.server_form.session_only_secret;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_save_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_save_server(app_cx);
+                            }));
+                        })
+                    },
+                    on_connect_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |server_id, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_saved_server(server_id, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_delete_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |server_id, _window, cx| {
+                            drop(weak.update(cx, |app, _app_cx| {
+                                let services = app.services.clone();
+                                services.runtime.spawn(async move {
+                                    drop(services.servers.delete(server_id).await);
+                                    let folders = services.folders.list().await.unwrap_or_default();
+                                    let servers = services.servers.list().await.unwrap_or_default();
+                                    let identities =
+                                        services.identities.list().await.unwrap_or_default();
+                                    let settings =
+                                        services.settings.load().await.unwrap_or_default();
+                                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                                        folders,
+                                        servers,
+                                        identities,
+                                        settings,
+                                    }));
+                                });
+                            }));
+                        })
+                    },
+                };
+                render_servers_view(
+                    &self.state.folders,
+                    &self.state.servers,
+                    self.state.selected_folder_id,
+                    &self.server_form,
+                    self.state.keyring_unavailable_notice,
+                    &self.i18n,
+                    &callbacks,
+                    cx,
+                )
+                .into_any_element()
+            }
+            NavSection::Identities => render_identities_view(
+                &self.state.identities,
+                &self.identity_form,
+                self.state.last_import_summary.as_ref(),
+                &self.i18n,
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |method, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.identity_form.auth_method = method;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.handle_save_identity(app_cx);
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |identity_id, _window, cx| {
+                        drop(weak.update(cx, |app, _app_cx| {
+                            let services = app.services.clone();
+                            services.runtime.spawn(async move {
+                                drop(services.identities.delete(identity_id).await);
+                                let folders = services.folders.list().await.unwrap_or_default();
+                                let servers = services.servers.list().await.unwrap_or_default();
+                                let identities =
+                                    services.identities.list().await.unwrap_or_default();
+                                let settings = services.settings.load().await.unwrap_or_default();
+                                drop(services.ui_tx.send(UiEvent::DataLoaded {
+                                    folders,
+                                    servers,
+                                    identities,
+                                    settings,
+                                }));
+                            });
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, _app_cx| {
+                            app.handle_import_known_hosts();
+                        }));
+                    })
+                },
+                cx,
+            )
+            .into_any_element(),
+            NavSection::Workspace => render_workspace_view(
+                &self.state.tabs,
+                self.state.active_tab_id,
+                &self.terminal_views,
+                &self.search_input,
+                &self.i18n,
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |tab_id, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.active_tab_id = Some(tab_id);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |tab_id, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.close_tab(tab_id);
+                            app.terminal_views.remove(&tab_id);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            let query = app.search_input.read(app_cx).value().to_string();
+                            if let Some(active_id) = app.state.active_tab_id
+                                && let Some(view) = app.terminal_views.get(&active_id)
+                            {
+                                let matches = view.read(app_cx).search(&query);
+                                if let Some(tab) = app.state.active_tab_mut() {
+                                    tab.search_matches = matches;
+                                    tab.search_index = 0;
+                                }
+                            }
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            if let Some(tab) = app.state.active_tab_mut() {
+                                tab.search_open = false;
+                            }
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                cx,
+            )
+            .into_any_element(),
+            NavSection::Settings => {
+                let callbacks = SettingsCallbacks {
+                    on_set_locale: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |locale: UiLocale, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.ui_locale = locale;
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_set_theme_mode: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |mode: UiThemeMode, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.ui_theme = mode;
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_set_terminal_theme: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |slug: String, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.terminal.theme_name = slug;
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_toggle_paste_guard: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.terminal.paste_protection =
+                                    !app.state.settings.terminal.paste_protection;
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_set_osc52_policy: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |policy: Osc52Policy, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.terminal.osc52_policy = policy;
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_save_terminal: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                let family = app
+                                    .settings_form
+                                    .font_family
+                                    .read(app_cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let size_val = app
+                                    .settings_form
+                                    .font_size
+                                    .read(app_cx)
+                                    .value()
+                                    .trim()
+                                    .parse::<f32>()
+                                    .unwrap_or(13.5);
+                                let scrollback = app
+                                    .settings_form
+                                    .scrollback_lines
+                                    .read(app_cx)
+                                    .value()
+                                    .trim()
+                                    .parse::<usize>()
+                                    .unwrap_or(10_000);
+                                if !family.is_empty() {
+                                    app.state.settings.terminal.font_family = family;
+                                }
+                                app.state.settings.terminal.font_size = size_val.clamp(6.0, 72.0);
+                                app.state.settings.terminal.scrollback_lines =
+                                    scrollback.min(1_000_000);
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                };
+                render_settings_view(
+                    &self.state.settings,
+                    &self.settings_form,
+                    &self.i18n,
+                    &callbacks,
+                    cx,
+                )
+                .into_any_element()
+            }
+        };
+
+        let theme = cx.theme();
+        let mut main_area = v_flex()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .flex_basis(relative(0.0))
+            .h_full()
+            .overflow_hidden();
+
+        if let Some(backup_path) = &self.state.db_recovery_path {
+            let banner = self
+                .i18n
+                .format("app", "db_recovered_banner", &[("path", backup_path)]);
+            main_area = main_area.child(
+                div()
+                    .w_full()
+                    .px(rems(1.0))
+                    .py(rems(0.5))
+                    .bg(rgb(0xC23320))
+                    .text_xs()
+                    .text_color(rgb(0xFFFFFF))
+                    .child(banner),
+            );
+        }
+
+        if let Some(toast) = self.state.toast_message.clone() {
+            let dismiss_weak = app_weak.clone();
+            main_area = main_area.child(
+                h_flex()
+                    .w_full()
+                    .px(rems(1.0))
+                    .py(rems(0.5))
+                    .items_center()
+                    .justify_between()
+                    .bg(theme.muted)
+                    .border_b(px(1.0))
+                    .border_color(theme.border)
+                    .child(div().text_xs().text_color(theme.foreground).child(toast))
+                    .child(Button::new("dismiss-toast").ghost().label("×").on_click(
+                        move |_event, _window, cx| {
+                            drop(dismiss_weak.update(cx, |app, app_cx| {
+                                app.state.toast_message = None;
+                                app_cx.notify();
+                            }));
+                        },
+                    )),
+            );
+        }
+
+        main_area = main_area.child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .size_full()
+                .child(content),
+        );
+
+        let mut shell = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(sidebar)
+            .child(main_area);
+
+        if let Some(dialog) = &self.state.pending_host_key {
+            let on_decision = {
+                let weak = app_weak.clone();
+                Rc::new(
+                    move |decision: HostKeyDecision, _window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.resolve_host_key(decision);
+                            app_cx.notify();
+                        }));
+                    },
+                )
+            };
+            shell = shell.child(render_host_key_dialog(
+                &dialog.prompt,
+                &self.i18n,
+                on_decision,
+                cx,
+            ));
+        }
+
+        if let Some(dialog) = &self.state.pending_paste {
+            let confirm_weak = app_weak.clone();
+            let cancel_weak = app_weak;
+            shell = shell.child(render_paste_confirm_dialog(
+                dialog,
+                &self.i18n,
+                Rc::new(move |_window, cx| {
+                    drop(confirm_weak.update(cx, |app, app_cx| {
+                        if let Some(pending) = app.state.pending_paste.take() {
+                            app.send_encoded_paste(pending.tab_id, &pending.text);
+                        }
+                        app_cx.notify();
+                    }));
+                }),
+                Rc::new(move |_window, cx| {
+                    drop(cancel_weak.update(cx, |app, app_cx| {
+                        app.state.pending_paste = None;
+                        app_cx.notify();
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        shell
+    }
+}
