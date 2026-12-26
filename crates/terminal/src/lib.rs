@@ -1,8 +1,193 @@
 //! Terminal emulation state, cross-platform local PTY abstraction,
 //! color themes, keybindings, and clipboard/paste policy.
 
-use domain as _;
-
 pub mod config;
 pub mod emulator;
 pub mod pty;
+
+pub use config::{
+    BUNDLED_THEMES, MAX_OSC52_DECODED_BYTES, Osc52Action, PasteDecision, RgbColor,
+    TerminalColorScheme, encode_osc52_response, encode_paste_bytes, evaluate_osc52, evaluate_paste,
+    load_bundled_themes, resolve_bundled_theme,
+};
+pub use emulator::{
+    DEFAULT_OUTPUT_BYTE_CEILING, DEFAULT_OUTPUT_QUEUE_CAPACITY, OutputReceiver, OutputSender,
+    SearchMatch, SearchQuery, StyledCellRun, TerminalCursorShape, TerminalCursorSnapshot,
+    TerminalEngine, TerminalFrameSnapshot, TerminalKey, TerminalKeyEvent, TerminalOutputActions,
+    TerminalRowSnapshot, bounded_output_channel,
+};
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use bytes::Bytes;
+    use domain::model::Osc52Policy;
+
+    use super::*;
+
+    #[test]
+    fn loads_all_bundled_themes() {
+        let themes = load_bundled_themes().expect("parse bundled themes");
+        assert_eq!(themes.len(), 4);
+        assert!(themes.iter().any(|theme| theme.slug == "torii-dark"));
+        assert!(themes.iter().any(|theme| theme.slug == "torii-light"));
+        assert!(themes.iter().any(|theme| theme.slug == "tokyo-night"));
+        assert!(themes.iter().any(|theme| theme.slug == "catppuccin-mocha"));
+    }
+
+    #[test]
+    fn renders_truecolor_styles_and_vietnamese_utf8() {
+        let theme = resolve_bundled_theme("torii-dark");
+        let mut engine = TerminalEngine::new(40, 6, 100, theme, Osc52Policy::Disabled);
+        engine.feed_bytes("\x1b[1;3;4;38;2;255;118;69mXin chào thế giới!\x1b[0m\r\n".as_bytes());
+        assert_eq!(engine.visible_row_text(0), "Xin chào thế giới!");
+
+        let snapshot = engine.snapshot();
+        let first_run = &snapshot.rows_data[0].runs[0];
+        assert_eq!(first_run.fg, RgbColor::new(255, 118, 69));
+        assert!(first_run.bold);
+        assert!(first_run.italic);
+        assert!(first_run.underline);
+        assert_eq!(first_run.text, "Xin chào thế giới!");
+    }
+
+    #[test]
+    fn searches_scrollback_history_and_viewport_with_unicode() {
+        let theme = resolve_bundled_theme("torii-dark");
+        let mut engine = TerminalEngine::new(32, 3, 200, theme, Osc52Policy::Disabled);
+        for index in 0..10 {
+            let line = if index == 2 {
+                "Kết nối thành công Torii\r\n".to_string()
+            } else {
+                format!("log line {index}\r\n")
+            };
+            engine.feed_bytes(line.as_bytes());
+        }
+        let matches = engine.search(&SearchQuery::new("kết nối", false));
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].line < 0);
+        assert!(matches[0].snippet.contains("Torii"));
+    }
+
+    #[test]
+    fn enforces_paste_protection_and_bracketed_paste_sanitization() {
+        assert_eq!(evaluate_paste("ls -la", true), PasteDecision::Allow);
+        let decision = evaluate_paste("echo one\necho two\n", true);
+        assert!(matches!(
+            decision,
+            PasteDecision::PromptRequired {
+                line_count: 3,
+                contains_control_chars: false,
+                ..
+            }
+        ));
+        assert_eq!(evaluate_paste("a\nb", false), PasteDecision::Allow);
+
+        let wrapped = encode_paste_bytes("hi\x1b[201~evil", true);
+        assert_eq!(wrapped, b"\x1b[200~hievil\x1b[201~");
+    }
+
+    #[test]
+    fn enforces_osc52_policy_and_size_cap() {
+        let payload = STANDARD.encode("copied text");
+        assert_eq!(
+            evaluate_osc52(Osc52Policy::Disabled, b'c', &payload),
+            Osc52Action::Ignore
+        );
+        assert_eq!(
+            evaluate_osc52(Osc52Policy::WriteOnly, b'c', &payload),
+            Osc52Action::WriteClipboard {
+                selection: b'c',
+                text: "copied text".into()
+            }
+        );
+        assert_eq!(
+            evaluate_osc52(Osc52Policy::WriteOnly, b'c', "?"),
+            Osc52Action::Ignore
+        );
+        assert_eq!(
+            evaluate_osc52(Osc52Policy::ReadWrite, b'c', "?"),
+            Osc52Action::ReadClipboard { selection: b'c' }
+        );
+
+        let oversized = STANDARD.encode(vec![b'a'; MAX_OSC52_DECODED_BYTES + 10]);
+        assert!(matches!(
+            evaluate_osc52(Osc52Policy::WriteOnly, b'c', &oversized),
+            Osc52Action::RejectedOversize { .. }
+        ));
+
+        let theme = resolve_bundled_theme("torii-dark");
+        let mut engine = TerminalEngine::new(40, 4, 100, theme, Osc52Policy::Disabled);
+        let seq = format!("\x1b]52;c;{payload}\x07");
+        let disabled_actions = engine.feed_bytes(seq.as_bytes());
+        assert!(disabled_actions.clipboard_writes.is_empty());
+
+        engine.set_osc52_policy(Osc52Policy::WriteOnly);
+        let enabled_actions = engine.feed_bytes(seq.as_bytes());
+        assert_eq!(enabled_actions.clipboard_writes, vec!["copied text"]);
+    }
+
+    #[test]
+    fn encodes_keys_for_normal_and_application_cursor_modes() {
+        let theme = resolve_bundled_theme("torii-dark");
+        let mut engine = TerminalEngine::new(40, 4, 100, theme, Osc52Policy::Disabled);
+        assert_eq!(
+            engine.encode_key(TerminalKeyEvent {
+                key: TerminalKey::Up,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }),
+            Some(b"\x1b[A".to_vec())
+        );
+        engine.feed_bytes(b"\x1b[?1h");
+        assert_eq!(
+            engine.encode_key(TerminalKeyEvent {
+                key: TerminalKey::Up,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            engine.encode_key(TerminalKeyEvent {
+                key: TerminalKey::Char('c'),
+                ctrl: true,
+                alt: false,
+                shift: false,
+            }),
+            Some(vec![0x03])
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_backpressure_queue_blocks_beyond_ceiling_and_coalesces() {
+        let (sender, mut receiver) = bounded_output_channel(4, 16);
+        sender
+            .send_chunk(Bytes::from_static(b"1234567890"))
+            .await
+            .expect("first chunk");
+        assert_eq!(sender.queued_bytes(), 10);
+
+        let sender_clone = sender.clone();
+        let blocked_send = tokio::spawn(async move {
+            sender_clone
+                .send_chunk(Bytes::from_static(b"abcdefghij"))
+                .await
+                .expect("second chunk after drain");
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(!blocked_send.is_finished());
+
+        let first_batch = receiver.recv_batch(4).await.expect("first batch");
+        assert_eq!(first_batch.len(), 1);
+        blocked_send.await.expect("producer unblocked");
+
+        let second_batch = receiver.recv_batch(4).await.expect("second batch");
+        assert_eq!(second_batch[0].as_ref(), b"abcdefghij");
+        assert_eq!(sender.queued_bytes(), 0);
+    }
+}

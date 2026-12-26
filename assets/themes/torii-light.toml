@@ -1,0 +1,28 @@
+name = "Torii Light"
+appearance = "light"
+foreground = "#221E1C"
+background = "#FAF7F2"
+cursor = "#D42F1A"
+cursor_text = "#FAF7F2"
+selection_foreground = "#221E1C"
+selection_background = "#F2CFC6"
+
+[normal]
+black = "#2B2623"
+red = "#C23320"
+green = "#2E7D4F"
+yellow = "#9A6700"
+blue = "#1F5EA8"
+magenta = "#8245B5"
+cyan = "#1B7A8C"
+white = "#CFC8BF"
+
+[bright]
+black = "#6E655E"
+red = "#D42F1A"
+green = "#3B9460"
+yellow = "#B87B00"
+blue = "#2C75C9"
+magenta = "#9B5ED1"
+cyan = "#2494A8"
+white = "#FFFFFF"

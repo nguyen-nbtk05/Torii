@@ -1,0 +1,28 @@
+name = "Torii Dark"
+appearance = "dark"
+foreground = "#E6E4E1"
+background = "#141312"
+cursor = "#FF7645"
+cursor_text = "#141312"
+selection_foreground = "#F5F2EE"
+selection_background = "#4A2A22"
+
+[normal]
+black = "#1F1D1B"
+red = "#E05A47"
+green = "#7EC699"
+yellow = "#E5B567"
+blue = "#6CA6E8"
+magenta = "#C792EA"
+cyan = "#5CC8D7"
+white = "#D6D3CE"
+
+[bright]
+black = "#6E6762"
+red = "#FF7645"
+green = "#99DAA9"
+yellow = "#F2CA85"
+blue = "#8EC0F5"
+magenta = "#D8B0F3"
+cyan = "#80DAE6"
+white = "#F7F5F2"

@@ -1,0 +1,28 @@
+name = "Tokyo Night"
+appearance = "dark"
+foreground = "#C0CAF5"
+background = "#1A1B26"
+cursor = "#C0CAF5"
+cursor_text = "#1A1B26"
+selection_foreground = "#C0CAF5"
+selection_background = "#33467C"
+
+[normal]
+black = "#15161E"
+red = "#F7768E"
+green = "#9ECE6A"
+yellow = "#E0AF68"
+blue = "#7AA2F7"
+magenta = "#BB9AF7"
+cyan = "#7DCFFF"
+white = "#A9B1D6"
+
+[bright]
+black = "#414868"
+red = "#F7768E"
+green = "#9ECE6A"
+yellow = "#E0AF68"
+blue = "#7AA2F7"
+magenta = "#BB9AF7"
+cyan = "#7DCFFF"
+white = "#C0CAF5"
