@@ -1,9 +1,327 @@
 //! Local SQLite persistence, OS keyring secret storage, repositories,
 //! and encrypted backup/restore.
 
-use domain as _;
-
 pub mod backup;
 pub mod db;
 pub mod keyring;
 pub mod repositories;
+
+pub use db::{DatabaseRecoveryNotice, StorageHandle};
+pub use keyring::{
+    CompositeSecretStore, KEYRING_SERVICE_NAME, OsKeyringSecretStore, SessionSecretCache,
+};
+pub use repositories::known_hosts::{
+    compute_sha256_fingerprint, encode_hashed_host, import_known_hosts, import_known_hosts_file,
+    matches_hashed_host, parse_hashed_host_token,
+};
+pub use repositories::{
+    SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
+    SqliteServerRepository, SqliteSettingsRepository,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use domain::model::{
+        AppSettings, AuthMethod, Folder, FolderId, HostKeyId, HostKeyRecord, HostPatternKind,
+        Identity, IdentityId, KeepalivePolicy, Osc52Policy, SecretKeyRef, SecretKind, ServerId,
+        ServerProfile, TerminalSettings, TransportKind, TrustState, UiLocale, UiThemeMode,
+    };
+    use domain::traits::{
+        BoxFuture, FolderRepository, HostKeyRepository, IdentityRepository, SecretStore,
+        ServerRepository, SettingsRepository,
+    };
+    use domain::{DomainError, DomainResult, SecretString};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    struct UnavailableKeyring;
+
+    impl SecretStore for UnavailableKeyring {
+        fn get<'a>(
+            &'a self,
+            _reference: &'a SecretKeyRef,
+        ) -> BoxFuture<'a, DomainResult<SecretString>> {
+            Box::pin(async { Err(DomainError::KeyringUnavailable) })
+        }
+
+        fn set<'a>(
+            &'a self,
+            _reference: &'a SecretKeyRef,
+            _value: SecretString,
+        ) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Err(DomainError::KeyringUnavailable) })
+        }
+
+        fn delete<'a>(&'a self, _reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<()>> {
+            Box::pin(async { Err(DomainError::KeyringUnavailable) })
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn migrates_and_quarantines_corrupted_database_with_sidecars() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("torii.db");
+        let wal_path = dir.path().join("torii.db-wal");
+        let shm_path = dir.path().join("torii.db-shm");
+        fs::write(&db_path, b"not-a-valid-sqlite-database").expect("write corrupt db");
+        fs::write(&wal_path, b"corrupt-wal").expect("write wal");
+        fs::write(&shm_path, b"corrupt-shm").expect("write shm");
+
+        let (handle, notice) = StorageHandle::open(&db_path).expect("recover db");
+        let notice = notice.expect("expected recovery notice");
+        assert!(notice.quarantine_path.exists());
+        assert_eq!(
+            fs::read(&notice.quarantine_path).expect("read quarantine"),
+            b"not-a-valid-sqlite-database"
+        );
+        assert_eq!(notice.sidecar_paths.len(), 2);
+        for sidecar in &notice.sidecar_paths {
+            assert!(sidecar.exists());
+        }
+
+        let version: i64 = handle
+            .with_connection(|conn| {
+                conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
+                    .map_err(|err| DomainError::Storage(err.to_string()))
+            })
+            .await
+            .expect("query user_version");
+        assert_eq!(version, db::migrations::SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn crud_repositories_round_trip_and_reject_corrupt_json() {
+        let handle = StorageHandle::open_in_memory().expect("open memory db");
+        let folders = SqliteFolderRepository::new(handle.clone());
+        let identities = SqliteIdentityRepository::new(handle.clone());
+        let servers = SqliteServerRepository::new(handle.clone());
+        let settings_repo = SqliteSettingsRepository::new(handle.clone());
+
+        let folder = Folder {
+            id: FolderId::generate(),
+            name: "Production".into(),
+            parent_id: None,
+            sort_order: 1,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        };
+        folders.save(&folder).await.expect("save folder");
+        assert_eq!(folders.list().await.expect("list folders").len(), 1);
+
+        let identity = Identity {
+            id: IdentityId::generate(),
+            name: "Deploy Key".into(),
+            username: "deploy".into(),
+            auth_method: AuthMethod::PrivateKey,
+            secret_ref: Some(SecretKeyRef::generate(SecretKind::PrivateKeyPem)),
+            passphrase_ref: Some(SecretKeyRef::generate(SecretKind::KeyPassphrase)),
+            created_at_ms: 20,
+            updated_at_ms: 20,
+        };
+        identities.save(&identity).await.expect("save identity");
+        assert_eq!(
+            identities
+                .get(identity.id)
+                .await
+                .expect("get identity")
+                .expect("present"),
+            identity
+        );
+
+        let server = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: Some(folder.id),
+            name: "Edge Node".into(),
+            host: "edge.internal".into(),
+            port: 2222,
+            username: Some("admin".into()),
+            identity_id: Some(identity.id),
+            auth_method: Some(AuthMethod::Password),
+            secret_ref: Some(SecretKeyRef::generate(SecretKind::Password)),
+            passphrase_ref: None,
+            transport: TransportKind::DirectTcp,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 30,
+            updated_at_ms: 30,
+        };
+        servers.save(&server).await.expect("save server");
+        let loaded = servers
+            .get(server.id)
+            .await
+            .expect("get server")
+            .expect("server present");
+        assert_eq!(loaded, server);
+
+        // Corrupt JSON with an injected secret field must fail deserialization.
+        handle
+            .with_connection(move |conn| {
+                conn.execute(
+                    "UPDATE servers SET transport_config_json = ?1 WHERE id = ?2",
+                    rusqlite::params![
+                        r#"{"kind":"direct_tcp","password":"leaked"}"#,
+                        server.id.as_canonical_string()
+                    ],
+                )
+                .map_err(|err| DomainError::Storage(err.to_string()))?;
+                Ok(())
+            })
+            .await
+            .expect("inject bad json");
+        assert!(servers.list().await.is_err());
+
+        let settings = AppSettings {
+            ui_locale: UiLocale::Vi,
+            ui_theme: UiThemeMode::Dark,
+            terminal: TerminalSettings {
+                osc52_policy: Osc52Policy::WriteOnly,
+                ..TerminalSettings::default()
+            },
+        };
+        settings_repo.save(&settings).await.expect("save settings");
+        assert_eq!(settings_repo.load().await.expect("load settings"), settings);
+    }
+
+    #[tokio::test]
+    async fn composite_secret_store_propagates_keyring_unavailable_without_silent_downgrade() {
+        let store =
+            CompositeSecretStore::new(Arc::new(UnavailableKeyring), SessionSecretCache::new());
+        let secret_ref = SecretKeyRef::generate(SecretKind::Password);
+
+        let persistent_err = store
+            .set_persistent(&secret_ref, SecretString::new("alpha"))
+            .await
+            .expect_err("must surface KeyringUnavailable");
+        assert_eq!(persistent_err, DomainError::KeyringUnavailable);
+
+        store
+            .set_session_only(&secret_ref, SecretString::new("ephemeral"))
+            .expect("session save succeeds");
+        let loaded = store.get(&secret_ref).await.expect("session lookup");
+        assert_eq!(loaded.expose_secret(), "ephemeral");
+    }
+
+    #[tokio::test]
+    async fn known_hosts_import_handles_exact_hashed_revoked_and_fail_closed() {
+        let handle = StorageHandle::open_in_memory().expect("memory db");
+        let host_keys = SqliteHostKeyRepository::new(handle.clone());
+
+        let primary_blob = b"primary-ed25519-key-material";
+        let revoked_blob = b"revoked-ed25519-key-material";
+        let replacement_blob = b"replacement-ed25519-key-material";
+        let hashed_token =
+            encode_hashed_host("[bastion.internal]:2222", b"0123456789abcdef0123").expect("hash");
+
+        let content = format!(
+            "# comment line\n\
+             alpha.internal,beta.internal ssh-ed25519 {}\n\
+             {hashed_token} ssh-ed25519 {}\n\
+             @cert-authority *.internal ssh-ed25519 {}\n\
+             *.wildcard.internal ssh-ed25519 {}\n\
+             @revoked bastion.internal ssh-ed25519 {}\n\
+             @revoked {hashed_token} ssh-ed25519 {}\n\
+             bastion.internal ssh-ed25519 {}\n",
+            STANDARD.encode(primary_blob),
+            STANDARD.encode(primary_blob),
+            STANDARD.encode(primary_blob),
+            STANDARD.encode(primary_blob),
+            STANDARD.encode(revoked_blob),
+            STANDARD.encode(primary_blob),
+            STANDARD.encode(revoked_blob),
+        );
+
+        let summary = import_known_hosts(&handle, &content, 100)
+            .await
+            .expect("import known_hosts");
+        assert_eq!(summary.imported, 3); // alpha, beta, hashed bastion:2222
+        assert_eq!(summary.revoked, 2); // exact bastion + hashed upgrade
+        assert_eq!(summary.skipped_comments, 1);
+        assert_eq!(summary.skipped_unsupported, 2); // @cert-authority + wildcard
+        assert_eq!(summary.skipped_existing, 1); // monotonic: bastion revoked key not downgraded
+
+        // Hashed entry was upgraded monotonically to revoked.
+        let hashed_rows = host_keys
+            .list_hashed_by_algorithm("ssh-ed25519")
+            .await
+            .expect("list hashed");
+        assert_eq!(hashed_rows.len(), 1);
+        assert_eq!(hashed_rows[0].trust_state, TrustState::Revoked);
+
+        // Fail closed on unsupported @revoked wildcard pattern without mutating DB.
+        let count_before = host_keys.list().await.expect("list before").len();
+        let bad_revocation = format!(
+            "gamma.internal ssh-ed25519 {}\n\
+             @revoked *.evil.internal ssh-ed25519 {}\n",
+            STANDARD.encode(replacement_blob),
+            STANDARD.encode(revoked_blob),
+        );
+        let rollback_err = import_known_hosts(&handle, &bad_revocation, 200)
+            .await
+            .expect_err("must fail closed");
+        assert!(matches!(rollback_err, DomainError::Validation(_)));
+        assert_eq!(
+            host_keys.list().await.expect("list after").len(),
+            count_before
+        );
+
+        // ReplaceStored removes both exact and matching hashed trusted rows atomically.
+        let salt = b"fedcba9876543210abcd";
+        let trusted_hash = encode_hashed_host("replace.internal", salt).expect("hash");
+        let trusted_import = format!(
+            "replace.internal ssh-ed25519 {}\n\
+             {trusted_hash} ssh-ed25519 {}\n",
+            STANDARD.encode(primary_blob),
+            STANDARD.encode(primary_blob),
+        );
+        import_known_hosts(&handle, &trusted_import, 300)
+            .await
+            .expect("import trusted pair");
+
+        let replacement = HostKeyRecord {
+            id: HostKeyId::generate(),
+            host_pattern_kind: HostPatternKind::Exact,
+            host: "replace.internal".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            public_key_blob: replacement_blob.to_vec(),
+            fingerprint_sha256: compute_sha256_fingerprint(replacement_blob),
+            trust_state: TrustState::Trusted,
+            first_seen_ms: 400,
+            last_seen_ms: 400,
+        };
+        host_keys
+            .replace_trusted_for_target(&replacement)
+            .await
+            .expect("replace trusted");
+
+        let exact_after = host_keys
+            .find_exact("replace.internal", 22, "ssh-ed25519")
+            .await
+            .expect("find exact");
+        assert_eq!(exact_after.len(), 1);
+        assert_eq!(
+            exact_after[0].fingerprint_sha256,
+            replacement.fingerprint_sha256
+        );
+
+        let hashed_after = host_keys
+            .list_hashed_by_algorithm("ssh-ed25519")
+            .await
+            .expect("list hashed after replace");
+        for row in hashed_after {
+            assert!(
+                !matches_hashed_host(&row.host, "replace.internal").expect("match hash"),
+                "trusted hashed entry must be removed by ReplaceStored"
+            );
+        }
+    }
+}
