@@ -18,7 +18,7 @@ Torii chia thành năm cột mốc từ nền móng workspace đến Remote Desk
 
 - "Đang thực hiện" nghĩa là đang có công việc triển khai trong kho mã nguồn; chỉ mã đã đưa vào kho kèm bài kiểm thử đạt mới được tính là xong.
 - "Dự kiến" nghĩa là đã phác thảo phạm vi và phụ thuộc, đang chờ thiết kế chi tiết và triển khai.
-- "Hoàn thành" nghĩa là toàn bộ tiêu chí nghiệm thu đều đạt trên cả Linux và Windows CI, đồng thời tài liệu khớp với hành vi thực tế.
+- "Hoàn thành" nghĩa là toàn bộ bộ kiểm tra tự động (biên dịch, lint, chất lượng, kiểm thử đơn vị và giao thức loopback) đều đạt trên cả Linux và Windows CI, giao diện GPU desktop tương tác cùng Docker lab cục bộ tùy chọn được xác minh ngoài môi trường CI không màn hình (headless), đồng thời tài liệu khớp với hành vi thực tế.
 
 ## 3. Tiêu chí nghiệm thu từng cột mốc
 

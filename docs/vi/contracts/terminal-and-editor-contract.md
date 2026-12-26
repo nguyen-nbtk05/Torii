@@ -45,9 +45,9 @@ Hợp đồng này quy định phiên terminal render GPU (qua SSH và PTY cục
 
 ### Phát hiện xung đột và lưu ngược SFTP có kiểm chứng
 
-- Khi mở tệp, `RemoteDocumentSession` chụp lại mốc `mtime`, kích thước `size`, mã băm SHA-256, quyền POSIX và cờ `is_symlink` từ `lstat` cùng dữ liệu đọc ban đầu.
-- Trước khi lưu, `RemoteDocumentSession` chạy lại `lstat`. Bất cứ khi nào `mtime` hoặc `size` thay đổi so với mốc mở ban đầu (hoặc `mtime` rơi vào độ mịn dấu thời gian 1 giây của hệ thống tệp), phiên đọc và băm lại tệp từ xa rồi trả về `DomainError::RemoteConflict` trừ khi người dùng chọn tường minh `ForceOverwrite`; giao diện hiển thị ba lựa chọn `Overwrite remote`, `Reload remote` và `Save as new path`.
-- Lệnh lưu mặc định gọi `RemoteFileStore::write_file_atomic` (tệp tạm cùng thư mục `.torii-tmp-<uuid>`, giữ nguyên quyền POSIX, đổi tên nguyên tử). Khi đích mở là liên kết tượng trưng (symlink) hoặc thư mục cha không cho phép tạo tệp tạm kề bên, luồng lưu trả về `DomainError::AtomicWriteUnavailable` để giao diện hỏi xác nhận tường minh trước khi chuyển sang `write_file_in_place`. Sau khi lưu kiểm chứng thành công, ảnh chụp `mtime`, `size` và SHA-256 được làm mới ngay.
+- Khi mở tệp, `RemoteDocumentSession` dùng `lstat` để ghi nhận `is_symlink`, kiểm tra kích thước tệp đích bằng `stat` (và áp ngưỡng `max_bytes` ngay trong lúc đọc `read_file_bytes` để symlink trỏ tới tệp vượt ngưỡng không lọt qua chốt chặn), rồi chụp lại mốc `mtime`, kích thước `size`, mã băm SHA-256 và quyền POSIX.
+- Trước khi lưu, `RemoteDocumentSession` chạy lại `lstat`. Bất cứ khi nào `mtime` hoặc `size` thay đổi so với mốc mở ban đầu (hoặc `mtime` rơi vào độ mịn dấu thời gian 1 giây của hệ thống tệp), phiên đọc và băm lại tệp từ xa rồi chỉ trả về `DomainError::RemoteConflict` khi mã băm SHA-256 thực sự khác trừ khi người dùng chọn tường minh `ForceOverwrite`; giao diện hiển thị ba lựa chọn `Overwrite remote`, `Reload remote` và `Save as new path`.
+- Lệnh lưu mặc định gọi `RemoteFileStore::write_file_atomic` (tệp tạm cùng thư mục `.torii-tmp-<uuid>`, giữ nguyên quyền POSIX, đổi tên nguyên tử qua `posix-rename@openssh.com`). Khi đích mở là liên kết tượng trưng (symlink), thư mục cha không cho phép tạo tệp tạm kề bên, hoặc đích đã tồn tại nằm trên máy chủ thiếu `posix-rename@openssh.com`, luồng lưu trả về `DomainError::AtomicWriteUnavailable` để giao diện hỏi xác nhận tường minh trước khi chuyển sang `write_file_in_place`. Sau khi lưu kiểm chứng thành công, ảnh chụp `mtime`, `size` và SHA-256 được làm mới ngay.
 
 ## 5. Các mục thiết kế mở cho M3
 

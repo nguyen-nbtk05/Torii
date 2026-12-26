@@ -45,9 +45,9 @@ This contract covers GPU-rendered terminal sessions (SSH and local PTY) and the 
 
 ### Conflict detection and verified SFTP save-back
 
-- On open, `RemoteDocumentSession` snapshots remote `mtime`, `size`, SHA-256 digest, POSIX permissions, and `is_symlink` from `lstat` and the initial byte read.
-- Before saving, `RemoteDocumentSession` re-runs `lstat`. Whenever `mtime` or `size` differs from the open baseline (or `mtime` falls within 1-second filesystem timestamp granularity), it re-reads and re-hashes the remote file and returns `DomainError::RemoteConflict` unless the user explicitly selects `ForceOverwrite`; the UI presents `Overwrite remote`, `Reload remote`, and `Save as new path`.
-- Default saves call `RemoteFileStore::write_file_atomic` (sibling `.torii-tmp-<uuid>`, POSIX mode preservation, atomic rename). When the open target is a symbolic link or the parent directory denies sibling temp-file creation, save-back returns `DomainError::AtomicWriteUnavailable` so the UI prompts explicit confirmation before falling back to `write_file_in_place`. On verified save, the stored `mtime`, `size`, and SHA-256 snapshot refresh immediately.
+- On open, `RemoteDocumentSession` uses `lstat` to record `is_symlink`, checks the target size with `stat` (and enforces `max_bytes` while streaming `read_file_bytes` so a symlink to an oversized file cannot bypass the limit), and snapshots remote `mtime`, `size`, SHA-256 digest, and POSIX permissions.
+- Before saving, `RemoteDocumentSession` re-runs `lstat`. Whenever `mtime` or `size` differs from the open baseline (or `mtime` falls within 1-second filesystem timestamp granularity), it re-reads and re-hashes the remote file and returns `DomainError::RemoteConflict` only when the SHA-256 digest differs unless the user explicitly selects `ForceOverwrite`; the UI presents `Overwrite remote`, `Reload remote`, and `Save as new path`.
+- Default saves call `RemoteFileStore::write_file_atomic` (sibling `.torii-tmp-<uuid>`, POSIX mode preservation, atomic rename via `posix-rename@openssh.com`). When the open target is a symbolic link, the parent directory denies sibling temp-file creation, or an existing destination resides on a server without `posix-rename@openssh.com`, save-back returns `DomainError::AtomicWriteUnavailable` so the UI prompts explicit confirmation before falling back to `write_file_in_place`. On verified save, the stored `mtime`, `size`, and SHA-256 snapshot refresh immediately.
 
 ## 5. Open design items for M3
 

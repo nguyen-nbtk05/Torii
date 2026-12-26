@@ -96,7 +96,7 @@ fn is_standard_segment(seg: &str) -> bool {
 
 /// Extract the final CamelCase word (lowercased) from an underscore-free segment.
 /// For example, `DynamicSocks5` yields `"socks5"`, while `Client2` yields `"client2"`.
-fn trailing_camel_word(segment: &str) -> String {
+fn trailing_camel_word(segment: &str) -> (usize, String) {
     let bytes = segment.as_bytes();
     let mut start = 0;
     for idx in 1..bytes.len() {
@@ -104,7 +104,32 @@ fn trailing_camel_word(segment: &str) -> String {
             start = idx;
         }
     }
-    segment[start..].to_ascii_lowercase()
+    (start, segment[start..].to_ascii_lowercase())
+}
+
+/// Check whether the CamelCase prefix before a trailing technical segment
+/// (such as `Stage4Parser` before `Ipv6` in `Stage4ParserIpv6`) contains a
+/// revision/work marker when split on lowercase-to-uppercase or digit-to-uppercase
+/// boundaries.
+fn camel_prefix_has_marker(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let bytes = prefix.as_bytes();
+    let mut start = 0;
+    for idx in 1..bytes.len() {
+        let prev = bytes[idx - 1];
+        let curr = bytes[idx];
+        if (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && curr.is_ascii_uppercase() {
+            let part = prefix[start..idx].to_ascii_lowercase();
+            if !is_standard_segment(&part) && is_single_marker_token(&part) {
+                return true;
+            }
+            start = idx;
+        }
+    }
+    let tail = prefix[start..].to_ascii_lowercase();
+    !is_standard_segment(&tail) && is_single_marker_token(&tail)
 }
 
 /// Detect temporary revision/work markers like `v1`, `r2`, `rev3`, `cp1`, `d01`,
@@ -221,13 +246,21 @@ pub fn candidate_reason(identifier: &str) -> Option<&'static str> {
 
     if identifier.ends_with(|ch: char| ch.is_ascii_digit()) {
         // Allow trailing standard segment in snake_case or CamelCase
-        // (e.g., `parse_ipv6`, `encode_base64`, `DynamicSocks5`).
+        // (e.g., `parse_ipv6`, `encode_base64`, `DynamicSocks5`), while still
+        // rejecting embedded revision markers in the CamelCase prefix (e.g., `Stage4ParserIpv6`).
         let last_raw = identifier.rsplit('_').next().unwrap_or(identifier);
         let last_seg = last_raw.to_ascii_lowercase();
-        let last_camel = trailing_camel_word(last_raw);
-        if !is_standard_segment(&last_seg) && !is_standard_segment(&last_camel) {
-            return Some("replace an arbitrary numeric suffix with the component's role");
+        if is_standard_segment(&last_seg) {
+            return None;
         }
+        let (tail_start, last_camel) = trailing_camel_word(last_raw);
+        if is_standard_segment(&last_camel) {
+            if camel_prefix_has_marker(&last_raw[..tail_start]) {
+                return Some("use a semantic name; keep contract revisions in explicit data");
+            }
+            return None;
+        }
+        return Some("replace an arbitrary numeric suffix with the component's role");
     }
 
     None
@@ -741,12 +774,14 @@ mod tests {
         assert_eq!(candidate_reason("socks5_proxy"), None);
         assert_eq!(candidate_reason("DynamicSocks5"), None);
         assert_eq!(candidate_reason("ParseIpv6"), None);
+        assert_eq!(candidate_reason("V8Engine"), None);
         assert_eq!(candidate_reason("COM1"), None);
         assert_eq!(candidate_reason("LPT9"), None);
         assert_eq!(candidate_reason("sha256_digest"), None);
         assert_eq!(candidate_reason("ed25519_key"), None);
         assert_eq!(candidate_reason("rfc4253_banner"), None);
         assert_eq!(candidate_reason("returns_http_404"), None);
+        assert!(candidate_reason("Stage4ParserIpv6").is_some());
         assert!(candidate_reason("DynamicProxy2").is_some());
         assert!(candidate_reason("Client2").is_some());
     }

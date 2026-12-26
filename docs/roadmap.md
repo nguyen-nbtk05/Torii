@@ -18,7 +18,7 @@ Torii is organized into five milestones from workspace setup to remote desktop a
 
 - "In progress" means work is underway in the repository; only checked-in code with passing tests counts as done.
 - "Planned" means scope and dependencies are outlined, waiting on detailed design and implementation.
-- "Completed" means every acceptance criterion passes on both Linux and Windows CI, and the docs match current behavior.
+- "Completed" means automated build, lint, quality, unit, and loopback protocol suites pass on both Linux and Windows CI, interactive desktop GPU views and optional local Docker labs are verified outside headless CI runners, and the docs match current behavior.
 
 ## 3. Milestone acceptance criteria
 
