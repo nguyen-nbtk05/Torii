@@ -1,5 +1,6 @@
 //! SSH transport connectors, timeout budgets, and `russh` client handler integration.
 
+pub mod cloudflare_ws;
 pub mod proxy_jump;
 
 use std::sync::Arc;

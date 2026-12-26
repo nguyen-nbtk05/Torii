@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use domain::model::{ServerId, ServerProfile, TransportKind};
+use domain::model::{CloudflareAuthMode, ServerId, ServerProfile, TransportKind};
 use domain::traits::{
     BoxFuture, HostKeyRepository, HostKeyVerifier, IdentityRepository, SecretStore,
-    ServerRepository, SshSessionHandle, TerminalResize,
+    ServerRepository, SshSessionHandle, TerminalResize, UrlLauncher,
 };
 use domain::{DomainError, DomainResult};
 use russh::client::{Handle, Msg};
@@ -17,8 +17,12 @@ use russh::{Channel, ChannelMsg, Disconnect};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::cloudflare_sso::{CloudflareSsoConfig, acquire_sso_token};
 use crate::auth::host_key::{HostKeyChecker, TrustOnceCache};
 use crate::auth::{ResolvedCredentials, resolve_credentials};
+use crate::transport::cloudflare_ws::{
+    build_jwt_headers, build_service_token_headers, connect_cloudflare_ws,
+};
 use crate::transport::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, ToriiClientHandler, connect_direct_tcp,
     handshake_and_auth, proxy_jump,
@@ -33,6 +37,7 @@ pub struct PoolDependencies {
     pub host_keys: Arc<dyn HostKeyRepository>,
     pub host_key_verifier: Arc<dyn HostKeyVerifier>,
     pub trust_once: TrustOnceCache,
+    pub url_launcher: Option<Arc<dyn UrlLauncher>>,
     pub connect_timeout: Duration,
     pub handshake_timeout: Duration,
 }
@@ -52,9 +57,16 @@ impl PoolDependencies {
             host_keys,
             host_key_verifier,
             trust_once: TrustOnceCache::new(),
+            url_launcher: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
+    }
+
+    /// Attach an OS browser launcher enabling Cloudflare Access Interactive Browser SSO.
+    pub fn with_url_launcher(mut self, launcher: Arc<dyn UrlLauncher>) -> Self {
+        self.url_launcher = Some(launcher);
+        self
     }
 }
 
@@ -351,9 +363,66 @@ impl SessionPool {
                     proxy_jump::connect_via_proxy_jump(self, request, visited).await?;
                 Ok((handle, Some(parent_cancel)))
             }
-            TransportKind::CloudflareAccessWs { .. } => Err(DomainError::Transport(
-                "Cloudflare Access WebSocket transport is not yet wired into this build".into(),
-            )),
+            TransportKind::CloudflareAccessWs { hostname, auth } => {
+                let headers = match auth {
+                    CloudflareAuthMode::ServiceToken {
+                        client_id,
+                        secret_ref,
+                    } => {
+                        let secret = self.deps.secrets.get(secret_ref).await?;
+                        build_service_token_headers(client_id, &secret)
+                    }
+                    CloudflareAuthMode::InteractiveSso {
+                        jwt_ref,
+                        jwt_expires_at_ms,
+                    } => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let cached = match (jwt_ref, jwt_expires_at_ms) {
+                            (Some(reference), Some(expiry)) if *expiry > now_ms + 30_000 => {
+                                self.deps.secrets.get(reference).await.ok()
+                            }
+                            _ => None,
+                        };
+                        let jwt = match cached {
+                            Some(token) => token,
+                            None => {
+                                let launcher = self.deps.url_launcher.as_deref().ok_or_else(|| {
+                                    DomainError::CloudflareAuthFailed(
+                                        "Interactive Browser SSO requires a configured browser launcher"
+                                            .into(),
+                                    )
+                                })?;
+                                let sso_config = CloudflareSsoConfig::for_hostname(hostname);
+                                let bundle =
+                                    acquire_sso_token(&sso_config, launcher, cancel.clone())
+                                        .await?;
+                                bundle.app_token
+                            }
+                        };
+                        build_jwt_headers(&jwt)
+                    }
+                };
+                let stream = connect_cloudflare_ws(
+                    hostname,
+                    &headers,
+                    self.deps.connect_timeout,
+                    cancel.clone(),
+                )
+                .await?;
+                let handle = handshake_and_auth(
+                    stream,
+                    server,
+                    credentials,
+                    checker,
+                    self.deps.handshake_timeout,
+                    cancel,
+                )
+                .await?;
+                Ok((handle, None))
+            }
         }
     }
 

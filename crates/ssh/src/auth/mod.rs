@@ -2,6 +2,7 @@
 //! and pre-authentication host-key verification.
 
 pub mod agent;
+pub mod cloudflare_sso;
 pub mod host_key;
 
 use std::sync::Arc;
