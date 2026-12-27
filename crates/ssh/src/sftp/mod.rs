@@ -56,7 +56,9 @@ impl SftpFileStore {
             .open_subsystem("sftp", SUBSYSTEM_TIMEOUT, cancel.clone())
             .await?;
         let config = Config {
-            max_packet_len: SFTP_CHUNK_BYTES as u32 + 13,
+            // Keep the default 256 KiB packet ceiling so large OpenSSH directory listings
+            // never terminate the SFTP reader task and 64 KiB write chunks stay unsplit.
+            max_packet_len: Config::default().max_packet_len,
             max_concurrent_reads: SFTP_MAX_IN_FLIGHT,
             max_concurrent_writes: SFTP_MAX_IN_FLIGHT,
             max_write_packet_len: SFTP_CHUNK_BYTES as u32 + 512,
@@ -117,6 +119,15 @@ impl SftpFileStore {
         path: &RemotePath,
         cancel: &dyn CancellationSignal,
     ) -> DomainResult<Vec<RemoteEntry>> {
+        self.list_entries(path, cancel, false).await
+    }
+
+    pub(super) async fn list_entries(
+        &self,
+        path: &RemotePath,
+        cancel: &dyn CancellationSignal,
+        enforce_local_names: bool,
+    ) -> DomainResult<Vec<RemoteEntry>> {
         let entries = self
             .request(cancel, self.session.read_dir(path.as_str()))
             .await?;
@@ -127,19 +138,28 @@ impl SftpFileStore {
                 .file_name()
                 .into_string()
                 .map_err(|_| DomainError::PathTraversalRejected("non-UTF-8 remote entry".into()))?;
-            path_guard::validate_entry_name(&name)?;
+            if enforce_local_names {
+                // Local downloads must reject Windows reserved names and illegal characters
+                // before issuing lstat so malicious readdir entries always fail closed.
+                path_guard::validate_entry_name(&name)?;
+            }
+            // Enforce POSIX single-component rules remotely for browsing and deletion.
             let entry_path = path.join(&name)?;
-            let attrs = self.attributes(&entry_path, cancel).await?;
+            let attrs = match self.attributes(&entry_path, cancel).await {
+                Ok(attrs) => attrs,
+                Err(DomainError::NotFound(_)) => continue,
+                Err(err) => return Err(err),
+            };
             let kind = match attrs.file_type() {
                 FileType::File => RemoteEntryKind::File,
                 FileType::Dir => RemoteEntryKind::Directory,
                 FileType::Symlink => {
                     let target = self
                         .request(cancel, self.session.read_link(entry_path.as_str()))
-                        .await?;
-                    RemoteEntryKind::Symlink {
-                        target: Some(target.to_string_lossy().into_owned()),
-                    }
+                        .await
+                        .ok()
+                        .map(|raw| raw.to_string_lossy().into_owned());
+                    RemoteEntryKind::Symlink { target }
                 }
                 FileType::Other => RemoteEntryKind::Other,
             };

@@ -1201,7 +1201,9 @@ impl ToriiApp {
             if workspace.is_none() && !is_ephemeral {
                 let manager = io_services.forward_manager.clone();
                 let tx = io_services.ui_tx.clone();
-                let forward_cancel = io_cancel.child_token();
+                // Use an independent token so closing this terminal tab does not stop
+                // auto-started port forwards while the pooled SSH session remains live.
+                let forward_cancel = CancellationToken::new();
                 io_services.runtime.spawn(async move {
                     match manager
                         .start_auto_forwards_for_server(server_id, forward_cancel)
@@ -2184,6 +2186,10 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |folder_id, _window, cx| {
                             drop(weak.update(cx, |app, _app_cx| {
+                                if app.state.renaming_folder_id == Some(folder_id) {
+                                    app.state.renaming_folder_id = None;
+                                    app.state.clear_folder_form = true;
+                                }
                                 if app.state.folder_filter == FolderFilter::Folder(folder_id) {
                                     app.state.folder_filter = FolderFilter::All;
                                 }

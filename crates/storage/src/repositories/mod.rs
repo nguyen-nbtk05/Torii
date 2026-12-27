@@ -464,9 +464,12 @@ impl ServerRepository for SqliteServerRepository {
                         .optional()
                         .map_err(|err| map_sql_err("read existing server transport", err))?;
                     let mut effective_transport = server.transport.clone();
-                    if let Some(json) = existing_transport_json
-                        && let Ok(existing_transport) = serde_json::from_str::<TransportKind>(&json)
-                        && let (
+                    if let Some(json) = existing_transport_json {
+                        let existing_transport: TransportKind = serde_json::from_str(&json)
+                            .map_err(|err| {
+                                DomainError::Storage(format!("invalid stored transport: {err}"))
+                            })?;
+                        if let (
                             TransportKind::CloudflareAccessWs {
                                 hostname: existing_host,
                                 auth:
@@ -480,12 +483,19 @@ impl ServerRepository for SqliteServerRepository {
                                 auth: CloudflareAuthMode::InteractiveSso { .. },
                             },
                         ) = (&existing_transport, &effective_transport)
-                        && existing_host
-                            .trim()
-                            .eq_ignore_ascii_case(incoming_host.trim())
-                    {
-                        effective_transport = effective_transport
-                            .with_cloudflare_jwt(existing_ref.clone(), *existing_expiry)?;
+                            && existing_host
+                                .trim()
+                                .eq_ignore_ascii_case(incoming_host.trim())
+                        {
+                            let (jwt_ref, jwt_expires_at_ms) =
+                                if existing_ref.is_some() == existing_expiry.is_some() {
+                                    (existing_ref.clone(), *existing_expiry)
+                                } else {
+                                    (None, None)
+                                };
+                            effective_transport = effective_transport
+                                .with_cloudflare_jwt(jwt_ref, jwt_expires_at_ms)?;
+                        }
                     }
                     let transport_json =
                         serde_json::to_string(&effective_transport).map_err(|err| {

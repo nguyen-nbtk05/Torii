@@ -7,12 +7,13 @@ use editor::search::{SearchDirection, SearchQuery, find_next, replace_all};
 use editor::sync_back::{ConflictPolicy, RemoteDocumentSession, WriteMode};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, Window, div, px, relative, rems, rgb,
+    App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
+    relative, rems, rgb,
 };
 use ssh::sftp::{SftpCancellation, TransferRequest};
 use tokio::sync::mpsc;
@@ -27,12 +28,8 @@ struct OpenDocument {
     session: RemoteDocumentSession,
     editor: Entity<EditorState>,
     saved_text: String,
-}
-
-impl OpenDocument {
-    fn is_dirty(&self, cx: &App) -> bool {
-        is_text_dirty(self.editor.read(cx).value().as_ref(), &self.saved_text)
-    }
+    dirty: bool,
+    _change_sub: Subscription,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +50,7 @@ enum EditorModal {
         doc_id: u64,
         path: RemotePath,
         reason: String,
+        conflict_policy: ConflictPolicy,
     },
     LargeFile {
         path: RemotePath,
@@ -77,6 +75,7 @@ enum ViewEvent {
         doc_id: u64,
         path: RemotePath,
         origin: SaveOrigin,
+        conflict_policy: ConflictPolicy,
         result: DomainResult<RemoteDocumentSession>,
     },
     Reloaded {
@@ -99,6 +98,7 @@ pub struct RemoteEditorView {
     save_as_input: Entity<InputState>,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
+    find_cursor: usize,
     busy: bool,
     status: Option<String>,
     error: Option<String>,
@@ -152,6 +152,7 @@ impl RemoteEditorView {
                 InputState::new(window, cx)
                     .placeholder(i18n.text("editor", "replace_placeholder").to_string())
             }),
+            find_cursor: 0,
             busy: false,
             status: None,
             error: None,
@@ -168,8 +169,8 @@ impl RemoteEditorView {
     }
 
     /// Return true if any open document has unsaved edits.
-    pub fn has_dirty(&self, cx: &App) -> bool {
-        self.documents.iter().any(|doc| doc.is_dirty(cx))
+    pub fn has_dirty(&self, _cx: &App) -> bool {
+        self.documents.iter().any(|doc| doc.dirty)
     }
 
     /// Open a remote text file, enforcing the default 2 MiB soft open guard.
@@ -228,17 +229,37 @@ impl RemoteEditorView {
                         EditorState::new(window, cx)
                             .language(language)
                             .line_number(true)
+                            .searchable(true)
                             .default_value(initial_text)
                     });
                     let id = self.next_doc_id;
                     self.next_doc_id = self.next_doc_id.saturating_add(1);
+                    let change_sub =
+                        cx.subscribe(&editor, move |view, editor_entity, event, cx| {
+                            if matches!(event, InputEvent::Change)
+                                && let Some(doc) =
+                                    view.documents.iter_mut().find(|doc| doc.id == id)
+                            {
+                                let next_dirty = is_text_dirty(
+                                    editor_entity.read(cx).value().as_ref(),
+                                    &doc.saved_text,
+                                );
+                                if doc.dirty != next_dirty {
+                                    doc.dirty = next_dirty;
+                                    cx.notify();
+                                }
+                            }
+                        });
                     self.documents.push(OpenDocument {
                         id,
                         session,
                         editor,
                         saved_text: text,
+                        dirty: false,
+                        _change_sub: change_sub,
                     });
                     self.active_index = Some(self.documents.len() - 1);
+                    self.find_cursor = 0;
                     self.status = None;
                     self.error = None;
                 }
@@ -255,15 +276,25 @@ impl RemoteEditorView {
                 doc_id,
                 path,
                 origin,
+                conflict_policy,
                 result,
             } => match result {
                 Ok(session) => {
                     let saved_text = session.buffer().text().to_owned();
                     let saved_path = session.path().clone();
+                    let new_language = session.language();
                     // Never fall back to active_index: discard completions for closed documents.
                     if let Some(doc) = self.documents.iter_mut().find(|doc| doc.id == doc_id) {
+                        let prev_language = doc.session.language();
                         doc.session = session;
                         doc.saved_text = saved_text;
+                        doc.dirty =
+                            is_text_dirty(doc.editor.read(cx).value().as_ref(), &doc.saved_text);
+                        if new_language != prev_language {
+                            doc.editor.update(cx, |editor, cx| {
+                                editor.set_highlighter(new_language, cx);
+                            });
+                        }
                     }
                     self.error = None;
                     self.status = Some(self.i18n.format(
@@ -274,7 +305,9 @@ impl RemoteEditorView {
                 }
                 Err(err) => match origin {
                     SaveOrigin::Save => {
-                        if let Some(modal) = classify_save_error(doc_id, path, &err) {
+                        if let Some(modal) =
+                            classify_save_error(doc_id, path, conflict_policy, &err)
+                        {
                             self.modal = Some(modal);
                         } else {
                             self.error = Some(err.to_string());
@@ -298,6 +331,7 @@ impl RemoteEditorView {
                         if can_apply_reload(&started_text, &current_text) {
                             doc.session = session;
                             doc.saved_text = reloaded_text.clone();
+                            doc.dirty = false;
                             doc.editor.update(cx, |editor, cx| {
                                 editor.set_value(reloaded_text, window, cx);
                             });
@@ -371,6 +405,7 @@ impl RemoteEditorView {
                     doc_id,
                     path,
                     origin: SaveOrigin::Save,
+                    conflict_policy,
                     result,
                 })
                 .is_err()
@@ -422,6 +457,7 @@ impl RemoteEditorView {
                     origin: SaveOrigin::SaveAs {
                         destination: dest_for_event,
                     },
+                    conflict_policy: ConflictPolicy::Check,
                     result,
                 })
                 .is_err()
@@ -529,9 +565,12 @@ impl RemoteEditorView {
             case_sensitive: false,
             whole_word: false,
         };
-        if let Some(range) = find_next(&text, &query, 0, SearchDirection::Forward) {
+        let start = self.find_cursor.min(text.len());
+        if let Some(range) = find_next(&text, &query, start, SearchDirection::Forward) {
+            self.find_cursor = range.end.min(text.len());
             self.status = Some(format!("{}..{}", range.start, range.end));
         } else {
+            self.find_cursor = 0;
             self.status = Some(self.i18n.text("terminal", "no_matches").to_string());
         }
         cx.notify();
@@ -557,8 +596,13 @@ impl RemoteEditorView {
             doc.editor.update(cx, |editor, cx| {
                 editor.set_value(updated, window, cx);
             });
+            self.find_cursor = 0;
         }
-        self.status = Some(format!("{count} replaced"));
+        let count_text = count.to_string();
+        self.status = Some(
+            self.i18n
+                .format("editor", "replaced_count", &[("count", &count_text)]),
+        );
         cx.notify();
     }
 
@@ -566,8 +610,7 @@ impl RemoteEditorView {
         let Some(doc) = self.documents.get(index) else {
             return;
         };
-        if let Some(modal) = dirty_close_modal(doc.id, doc.session.path().clone(), doc.is_dirty(cx))
-        {
+        if let Some(modal) = dirty_close_modal(doc.id, doc.session.path().clone(), doc.dirty) {
             self.modal = Some(modal);
             cx.notify();
             return;
@@ -605,6 +648,8 @@ impl Render for RemoteEditorView {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "s"
                     && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                    && !view.busy
+                    && view.modal.is_none()
                 {
                     cx.stop_propagation();
                     view.save_active(ConflictPolicy::Check, WriteMode::AtomicDefault, cx);
@@ -629,7 +674,7 @@ impl Render for RemoteEditorView {
                 .file_name()
                 .unwrap_or(doc.session.path().as_str())
                 .to_owned();
-            let dirty_mark = if doc.is_dirty(cx) { " •" } else { "" };
+            let dirty_mark = if doc.dirty { " •" } else { "" };
             tab_bar = tab_bar.child(
                 h_flex()
                     .gap(px(2.0))
@@ -718,6 +763,24 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
+                                    Button::new("ed-conflict-save-as")
+                                        .label(self.i18n.text("editor", "save_as_new_path"))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.modal = None;
+                                            if let Some(idx) = view
+                                                .documents
+                                                .iter()
+                                                .position(|doc| doc.id == target_doc_id)
+                                            {
+                                                view.active_index = Some(idx);
+                                            }
+                                            let handle =
+                                                view.save_as_input.read(cx).focus_handle(cx);
+                                            window.focus(&handle, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     Button::new("ed-conflict-overwrite")
                                         .danger()
                                         .label(self.i18n.text("editor", "overwrite_remote"))
@@ -737,6 +800,7 @@ impl Render for RemoteEditorView {
                     doc_id,
                     path,
                     reason,
+                    conflict_policy,
                 } => {
                     let message = self.i18n.format(
                         "editor",
@@ -744,6 +808,7 @@ impl Render for RemoteEditorView {
                         &[("path", path.as_str()), ("reason", reason)],
                     );
                     let target_doc_id = *doc_id;
+                    let preserved_policy = *conflict_policy;
                     v_flex()
                         .gap(rems(0.4))
                         .child(
@@ -774,7 +839,7 @@ impl Render for RemoteEditorView {
                                             view.modal = None;
                                             view.save_doc(
                                                 target_doc_id,
-                                                ConflictPolicy::Check,
+                                                preserved_policy,
                                                 WriteMode::InPlaceConfirmed,
                                                 cx,
                                             );
@@ -1066,7 +1131,12 @@ fn classify_open_error(path: RemotePath, error: &DomainError) -> Option<EditorMo
     }
 }
 
-fn classify_save_error(doc_id: u64, path: RemotePath, error: &DomainError) -> Option<EditorModal> {
+fn classify_save_error(
+    doc_id: u64,
+    path: RemotePath,
+    conflict_policy: ConflictPolicy,
+    error: &DomainError,
+) -> Option<EditorModal> {
     match error {
         DomainError::RemoteConflict {
             expected_sha256,
@@ -1081,6 +1151,7 @@ fn classify_save_error(doc_id: u64, path: RemotePath, error: &DomainError) -> Op
             doc_id,
             path,
             reason: reason.clone(),
+            conflict_policy,
         }),
         _ => None,
     }
@@ -1137,6 +1208,7 @@ mod tests {
             classify_save_error(
                 42,
                 path.clone(),
+                ConflictPolicy::Check,
                 &DomainError::RemoteConflict {
                     expected_sha256: "aaa".into(),
                     actual_sha256: "bbb".into(),
@@ -1153,6 +1225,7 @@ mod tests {
             classify_save_error(
                 42,
                 path.clone(),
+                ConflictPolicy::ForceOverwrite,
                 &DomainError::AtomicWriteUnavailable {
                     reason: "symlink".into(),
                 }
@@ -1161,10 +1234,16 @@ mod tests {
                 doc_id: 42,
                 path: path.clone(),
                 reason: "symlink".into(),
+                conflict_policy: ConflictPolicy::ForceOverwrite,
             })
         );
         assert_eq!(
-            classify_save_error(42, path, &DomainError::SftpProtocol("io failure".into())),
+            classify_save_error(
+                42,
+                path,
+                ConflictPolicy::Check,
+                &DomainError::SftpProtocol("io failure".into())
+            ),
             None
         );
     }

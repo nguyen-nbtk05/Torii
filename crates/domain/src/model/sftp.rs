@@ -11,6 +11,11 @@ use crate::{DomainError, DomainResult};
 pub struct RemotePath(String);
 
 impl RemotePath {
+    /// Return the POSIX root path (`/`).
+    pub fn root() -> Self {
+        Self("/".into())
+    }
+
     pub fn new(path: impl AsRef<str>) -> DomainResult<Self> {
         let path = path.as_ref();
         if path.is_empty() || path.contains('\0') {

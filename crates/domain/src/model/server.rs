@@ -45,7 +45,16 @@ impl CloudflareAuthMode {
                     ));
                 }
             }
-            Self::InteractiveSso { jwt_ref, .. } => {
+            Self::InteractiveSso {
+                jwt_ref,
+                jwt_expires_at_ms,
+            } => {
+                if jwt_ref.is_some() != jwt_expires_at_ms.is_some() {
+                    return Err(DomainError::Validation(
+                        "Cloudflare JWT reference and expiry must be set or cleared together"
+                            .into(),
+                    ));
+                }
                 if let Some(reference) = jwt_ref
                     && reference.kind() != SecretKind::CloudflareJwt
                 {

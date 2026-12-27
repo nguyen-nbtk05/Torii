@@ -118,7 +118,10 @@ impl ForwardManager {
         if cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
-        let entry = Arc::new(RuleRuntime::new(rule.server_id, cancel.child_token()));
+        // Decouple running listener lifetime from the caller's startup cancellation token so
+        // closing a terminal tab cannot tear down active auto-started port forwards.
+        let runtime_cancel = CancellationToken::new();
+        let entry = Arc::new(RuleRuntime::new(rule.server_id, runtime_cancel));
         {
             let mut rules = self.rules.lock().await;
             if let Some(existing) = rules.get(&rule.id) {
@@ -137,10 +140,17 @@ impl ForwardManager {
         }
         let pool = self.pool.clone();
         let (ready, result) = oneshot::channel();
-        tokio::spawn(run_worker(pool, rule, entry, ready));
-        result.await.map_err(|_| {
-            DomainError::Transport("forwarding worker disappeared during startup".into())
-        })?
+        tokio::spawn(run_worker(pool, rule, entry.clone(), ready));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                entry.cancel.cancel();
+                Err(DomainError::Cancelled)
+            }
+            outcome = result => outcome.map_err(|_| {
+                DomainError::Transport("forwarding worker disappeared during startup".into())
+            })?,
+        }
     }
 
     pub async fn stop(&self, id: PortForwardId) -> DomainResult<()> {

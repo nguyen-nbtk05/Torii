@@ -33,12 +33,9 @@ impl SftpFileStore {
             )
             .await
             .map_err(|error| match error {
-                SftpError::Status(status)
-                    if matches!(
-                        status.status_code,
-                        StatusCode::PermissionDenied | StatusCode::Failure
-                    ) =>
-                {
+                // Only PermissionDenied implies the parent directory forbids temp-file creation;
+                // StatusCode::Failure covers ENOSPC/EDQUOT, where in-place truncate would zero the file.
+                SftpError::Status(status) if status.status_code == StatusCode::PermissionDenied => {
                     DomainError::AtomicWriteUnavailable {
                         reason: "remote directory denied creation of a sibling temporary file"
                             .into(),

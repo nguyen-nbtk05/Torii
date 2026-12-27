@@ -45,6 +45,30 @@ pub fn render_pane_tree(
     i18n: &I18n,
     cx: &App,
 ) -> AnyElement {
+    let can_close = matches!(node, PaneNode::Split { .. });
+    render_pane_node(
+        workspace_id,
+        node,
+        active,
+        can_close,
+        content,
+        on_action,
+        i18n,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pane_node(
+    workspace_id: u64,
+    node: &PaneNode,
+    active: PaneId,
+    can_close: bool,
+    content: &mut dyn FnMut(&WorkspacePane) -> AnyElement,
+    on_action: &ValueCallback<PaneAction>,
+    i18n: &I18n,
+    cx: &App,
+) -> AnyElement {
     match node {
         PaneNode::Split {
             id,
@@ -59,19 +83,21 @@ pub fn render_pane_tree(
                 SplitAxis::Vertical => v_resizable(group_id),
             };
             group
-                .child(resizable_panel().child(render_pane_tree(
+                .child(resizable_panel().child(render_pane_node(
                     workspace_id,
                     first,
                     active,
+                    true,
                     content,
                     on_action,
                     i18n,
                     cx,
                 )))
-                .child(resizable_panel().child(render_pane_tree(
+                .child(resizable_panel().child(render_pane_node(
                     workspace_id,
                     second,
                     active,
+                    true,
                     content,
                     on_action,
                     i18n,
@@ -134,14 +160,16 @@ pub fn render_pane_tree(
                         .on_click(move |_, window, cx| cb(PaneAction::Split(id, axis), window, cx)),
                 );
             }
-            let close = on_action.clone();
             let focus = on_action.clone();
-            tools = tools.child(
-                Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-close").into()))
-                    .ghost()
-                    .label("×")
-                    .on_click(move |_, window, cx| close(PaneAction::Close(id), window, cx)),
-            );
+            if can_close {
+                let close = on_action.clone();
+                tools = tools.child(
+                    Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-close").into()))
+                        .ghost()
+                        .label("×")
+                        .on_click(move |_, window, cx| close(PaneAction::Close(id), window, cx)),
+                );
+            }
             v_flex()
                 .id(gpui_kit::ElementId::Name(
                     format!("workspace-{workspace_id}-pane-{id}").into(),

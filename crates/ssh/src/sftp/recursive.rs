@@ -8,8 +8,8 @@ use domain::{DomainError, DomainResult};
 use russh_sftp::protocol::FileType;
 use tokio::fs;
 
+use super::SftpFileStore;
 use super::pipeline::{TransferContext, guarded_local_path, local_io, target_parent_and_name};
-use super::{SftpFileStore, path_guard};
 
 const MAX_RECURSIVE_DEPTH: usize = 64;
 
@@ -62,8 +62,9 @@ impl SftpFileStore {
             let destination = guarded_local_path(root, &relative_path).await?;
             match attrs.file_type() {
                 FileType::Dir => {
-                    // Validate all untrusted child names before creating this destination directory.
-                    let entries = self.list(&remote_path, cancel).await?;
+                    // Validate all untrusted child names against local filename rules before
+                    // creating this destination directory or running lstat.
+                    let entries = self.list_entries(&remote_path, cancel, true).await?;
                     create_local_directory(&destination).await?;
                     guarded_local_path(root, &relative_path).await?;
                     for entry in entries.into_iter().rev() {
@@ -121,7 +122,6 @@ impl SftpFileStore {
                 let name = child.file_name().into_string().map_err(|_| {
                     DomainError::PathTraversalRejected("non-UTF-8 local entry".into())
                 })?;
-                path_guard::validate_entry_name(&name)?;
                 entries.push((child.path(), remote_path.join(&name)?, depth + 1));
             }
             match self.attributes(&remote_path, cancel).await {

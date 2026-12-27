@@ -1002,13 +1002,9 @@ impl SessionPool {
         if !stored_hostname.trim().eq_ignore_ascii_case(hostname.trim()) {
             return;
         }
-        // Remove expired credentials before replacing their durable reference.
-        // A new reference prevents a rejected metadata update from overwriting a newer token.
-        if let Some(previous) = jwt_ref
-            && !self.delete_cached_jwt(previous).await
-        {
-            return;
-        }
+        // Write and atomically publish the new reference BEFORE deleting the old one so a
+        // keyring or CAS failure never loses the previous credential.
+        let previous = jwt_ref.clone();
         let reference = SecretKeyRef::generate(SecretKind::CloudflareJwt);
         if let Err(err) = self.deps.secrets.set(&reference, token).await {
             tracing::debug!(error = %err, "failed to persist Cloudflare JWT to secret store");
@@ -1025,7 +1021,11 @@ impl SessionPool {
             )
             .await
         {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(old_ref) = previous {
+                    self.delete_cached_jwt(&old_ref).await;
+                }
+            }
             Ok(false) => {
                 tracing::debug!("Cloudflare profile changed during JWT refresh");
                 self.delete_cached_jwt(&reference).await;

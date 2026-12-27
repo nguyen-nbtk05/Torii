@@ -14,7 +14,7 @@ use gpui_kit::{
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
     rgb,
 };
-use ssh::sftp::{SftpCancellation, TransferRequest};
+use ssh::sftp::{SftpCancellation, TransferEvent, TransferRequest};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -89,7 +89,7 @@ impl FileTransferView {
         })
         .detach();
 
-        let initial_path = RemotePath::new("/").expect("POSIX root path is always valid");
+        let initial_path = RemotePath::root();
         let path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value("/")
@@ -279,14 +279,26 @@ impl FileTransferView {
                 let store = services.remote_file_store(server_id, cancel).await?;
                 let (_id, mut rx) = services.transfer_queue.enqueue(store, request)?;
                 let ui_tx = services.ui_tx.clone();
+                let view_events = events.clone();
                 tokio::spawn(async move {
                     while let Some(event) = rx.recv().await {
+                        let refresh_after = matches!(event, TransferEvent::Completed { .. });
                         if ui_tx
                             .send(UiEvent::Transfer {
                                 label: label.clone(),
                                 event,
                             })
                             .is_err()
+                        {
+                            break;
+                        }
+                        if refresh_after
+                            && view_events
+                                .send(ViewEvent::OpDone {
+                                    refresh: true,
+                                    result: Ok(()),
+                                })
+                                .is_err()
                         {
                             break;
                         }
@@ -463,14 +475,26 @@ impl FileTransferView {
                 let store = services.remote_file_store(server_id, cancel).await?;
                 let (_id, mut rx) = services.transfer_queue.enqueue(store, request)?;
                 let ui_tx = services.ui_tx.clone();
+                let view_events = events.clone();
                 tokio::spawn(async move {
                     while let Some(event) = rx.recv().await {
+                        let refresh_after = matches!(event, TransferEvent::Completed { .. });
                         if ui_tx
                             .send(UiEvent::Transfer {
                                 label: label.clone(),
                                 event,
                             })
                             .is_err()
+                        {
+                            break;
+                        }
+                        if refresh_after
+                            && view_events
+                                .send(ViewEvent::OpDone {
+                                    refresh: true,
+                                    result: Ok(()),
+                                })
+                                .is_err()
                         {
                             break;
                         }

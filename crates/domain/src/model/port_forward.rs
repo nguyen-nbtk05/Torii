@@ -66,9 +66,17 @@ pub struct PortForwardRule {
 
 impl PortForwardRule {
     pub fn validate(&self) -> DomainResult<()> {
-        if self.name.trim().is_empty() || self.bind_host.trim().is_empty() || self.bind_port == 0 {
+        if self.name.trim().is_empty()
+            || self.bind_host.trim().is_empty()
+            || self.bind_host != self.bind_host.trim()
+            || self
+                .bind_host
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '[' | ']'))
+            || self.bind_port == 0
+        {
             return Err(DomainError::Validation(
-                "port forwarding name, bind host and nonzero bind port are required".into(),
+                "port forwarding name, clean bind host and nonzero bind port are required".into(),
             ));
         }
         match self.kind {
@@ -97,7 +105,8 @@ impl PortForwardRule {
     }
 
     pub fn is_non_loopback_bind(&self) -> bool {
-        !matches!(self.bind_host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        let host = self.bind_host.trim();
+        !(host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost"))
     }
 }
 

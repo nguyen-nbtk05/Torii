@@ -10,13 +10,13 @@ use domain::model::{
 use domain::traits::SnippetRepository;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    div, px, rems, rgb,
+    AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled,
+    Subscription, Window, div, px, rems, rgb,
 };
 use ssh::snippet::{BatchSnippetControl, BatchSnippetEvent, SnippetOutputStream, render_template};
 use tokio::sync::mpsc;
@@ -37,6 +37,7 @@ struct PendingRun {
     snippet: Snippet,
     send_to_terminal: bool,
     inputs: Vec<(String, Entity<InputState>)>,
+    _subs: Vec<Subscription>,
 }
 
 struct ServerResultCard {
@@ -50,9 +51,18 @@ struct ServerResultCard {
 enum ViewEvent {
     Loaded(DomainResult<Vec<Snippet>>),
     Saved(DomainResult<()>),
-    BatchStarted(BatchSnippetControl),
-    BatchError(String),
-    Batch(BatchSnippetEvent),
+    BatchStarted {
+        run_id: u64,
+        control: BatchSnippetControl,
+    },
+    BatchError {
+        run_id: u64,
+        message: String,
+    },
+    Batch {
+        run_id: u64,
+        event: BatchSnippetEvent,
+    },
 }
 
 /// Manages saved snippets, single-pass placeholder previews, and concurrent batch exec runs.
@@ -68,6 +78,7 @@ pub struct SnippetsView {
     form_open: bool,
     saving: bool,
     pending_run: Option<PendingRun>,
+    active_run_id: u64,
     control: Option<BatchSnippetControl>,
     results: Vec<ServerResultCard>,
     error: Option<String>,
@@ -126,6 +137,7 @@ impl SnippetsView {
             form_open: false,
             saving: false,
             pending_run: None,
+            active_run_id: 0,
             control: None,
             results: Vec::new(),
             error: None,
@@ -147,6 +159,11 @@ impl SnippetsView {
         self.folders = folders.to_vec();
         self.selected_targets
             .retain(|id| servers.iter().any(|server| server.id == *id));
+        if let Some(Some(fid)) = self.folder_filter
+            && !folders.iter().any(|folder| folder.id == fid)
+        {
+            self.folder_filter = None;
+        }
         if self.i18n.text("snippets", "title") != i18n.text("snippets", "title") {
             self.i18n = i18n.clone();
         }
@@ -185,15 +202,18 @@ impl SnippetsView {
                 self.error = None;
                 self.reload(cx);
             }
-            ViewEvent::BatchStarted(control) => {
+            ViewEvent::BatchStarted { run_id, control } if run_id == self.active_run_id => {
                 self.control = Some(control);
                 self.error = None;
             }
-            ViewEvent::BatchError(message) => {
+            ViewEvent::BatchError { run_id, message } if run_id == self.active_run_id => {
                 self.control = None;
                 self.error = Some(message);
             }
-            ViewEvent::Batch(batch_event) => match batch_event {
+            ViewEvent::Batch {
+                run_id,
+                event: batch_event,
+            } if run_id == self.active_run_id => match batch_event {
                 BatchSnippetEvent::Status { server_id, status } => {
                     self.result_card(server_id).status = status;
                 }
@@ -217,6 +237,9 @@ impl SnippetsView {
                     card.truncated = result.truncated;
                 }
             },
+            ViewEvent::BatchStarted { .. }
+            | ViewEvent::BatchError { .. }
+            | ViewEvent::Batch { .. } => {}
         }
         cx.notify();
     }
@@ -370,20 +393,25 @@ impl SnippetsView {
                 return;
             }
         };
-        let inputs = placeholders
-            .iter()
-            .map(|name| {
-                let placeholder =
-                    self.i18n
-                        .format("snippets", "variable_placeholder", &[("name", name)]);
-                let entity = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-                (name.clone(), entity)
-            })
-            .collect();
+        let mut inputs = Vec::with_capacity(placeholders.len());
+        let mut subs = Vec::with_capacity(placeholders.len());
+        for name in &placeholders {
+            let placeholder =
+                self.i18n
+                    .format("snippets", "variable_placeholder", &[("name", name)]);
+            let entity = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            subs.push(cx.subscribe(&entity, |_view, _input, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+            inputs.push((name.clone(), entity));
+        }
         self.pending_run = Some(PendingRun {
             snippet,
             send_to_terminal,
             inputs,
+            _subs: subs,
         });
         self.error = None;
         cx.notify();
@@ -424,8 +452,12 @@ impl SnippetsView {
             cx.notify();
             return;
         }
+        if let Some(previous) = self.control.take() {
+            previous.cancel_all();
+        }
+        self.active_run_id = self.active_run_id.saturating_add(1);
+        let run_id = self.active_run_id;
         self.results.clear();
-        self.control = None;
         self.error = None;
         let runner = self.services.snippet_runner.clone();
         let events = self.events.clone();
@@ -434,17 +466,29 @@ impl SnippetsView {
         self.services.runtime.clone().spawn(async move {
             match runner.run(rendered, targets) {
                 Ok(mut run) => {
-                    if events.send(ViewEvent::BatchStarted(run.control)).is_err() {
+                    if events
+                        .send(ViewEvent::BatchStarted {
+                            run_id,
+                            control: run.control,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                     while let Some(event) = run.events.recv().await {
-                        if events.send(ViewEvent::Batch(event)).is_err() {
+                        if events.send(ViewEvent::Batch { run_id, event }).is_err() {
                             break;
                         }
                     }
                 }
                 Err(err) => {
-                    if events.send(ViewEvent::BatchError(err.to_string())).is_err() {
+                    if events
+                        .send(ViewEvent::BatchError {
+                            run_id,
+                            message: err.to_string(),
+                        })
+                        .is_err()
+                    {
                         tracing::debug!("snippets view closed before batch error surfaced");
                     }
                 }
@@ -692,7 +736,7 @@ impl Render for SnippetsView {
         let all_active = self.folder_filter.is_none();
         filter_row = filter_row.child(
             Button::new("snippet-filter-all")
-                .label(self.i18n.text("servers", "all_servers"))
+                .label(self.i18n.text("snippets", "all_snippets"))
                 .when(all_active, ButtonVariants::primary)
                 .when(!all_active, ButtonVariants::ghost)
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -848,7 +892,13 @@ impl Render for SnippetsView {
         }
 
         if !self.results.is_empty() {
-            let cancel_all_control = self.control.clone();
+            let has_active_cards = self.results.iter().any(|card| {
+                matches!(
+                    card.status,
+                    BatchExecutionStatus::Pending | BatchExecutionStatus::Running
+                )
+            });
+            let can_cancel_all = self.control.is_some() && has_active_cards;
             let mut results_box = v_flex().gap(rems(0.5)).child(
                 h_flex()
                     .items_center()
@@ -863,7 +913,7 @@ impl Render for SnippetsView {
                         Button::new("snippet-cancel-all")
                             .danger()
                             .label(self.i18n.text("snippets", "cancel_all"))
-                            .disabled(cancel_all_control.is_none())
+                            .disabled(!can_cancel_all)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if let Some(ctrl) = &view.control {
                                     ctrl.cancel_all();
@@ -951,18 +1001,31 @@ impl Render for SnippetsView {
                     );
                 }
                 if !card.stdout.is_empty() {
-                    item = item.child(div().text_xs().child(format!(
-                        "{}: {}",
-                        self.i18n.text("snippets", "stdout"),
-                        card.stdout
-                    )));
+                    item = item.child(
+                        div()
+                            .max_h(px(180.0))
+                            .text_xs()
+                            .child(format!(
+                                "{}: {}",
+                                self.i18n.text("snippets", "stdout"),
+                                card.stdout
+                            ))
+                            .overflow_y_scrollbar(),
+                    );
                 }
                 if !card.stderr.is_empty() {
-                    item = item.child(div().text_xs().text_color(rgb(0xC23320)).child(format!(
-                        "{}: {}",
-                        self.i18n.text("snippets", "stderr"),
-                        card.stderr
-                    )));
+                    item = item.child(
+                        div()
+                            .max_h(px(180.0))
+                            .text_xs()
+                            .text_color(rgb(0xC23320))
+                            .child(format!(
+                                "{}: {}",
+                                self.i18n.text("snippets", "stderr"),
+                                card.stderr
+                            ))
+                            .overflow_y_scrollbar(),
+                    );
                 }
                 results_box = results_box.child(item);
             }
