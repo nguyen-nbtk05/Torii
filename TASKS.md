@@ -1,147 +1,155 @@
-# Milestone M3 atomic task ledger
+# Milestone M4 atomic task ledger
 
 Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Every task below defines its exact crate scope, non-negotiable invariants, failure traps to avoid, and mandatory acceptance tests. Do not check off a task until every invariant and test listed under it is implemented and passing.
 
-## Global M3 engineering invariants
+## Global M4 engineering invariants
 
 - Zero `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, `println!`, or silent `let _ =` error swallowing in production code outside `#[cfg(test)]`.
-- Strict downward crate boundaries: `crates/domain` adds zero runtime I/O dependencies; `crates/monitor` depends ONLY on `crates/domain` (+ lightweight `tokio` sync/time/macros, NEVER `crates/ssh` or GPUI); `crates/terminal` stays completely free of GPUI; `apps/desktop` never runs blocking PTY, SQLite, filesystem, or network I/O on the GPUI UI thread.
-- Follow semantic naming strictly (`cargo xtask quality naming`): never end Rust identifiers or inline doc tokens with arbitrary numbers (use `load_one_min`/`load_five_min`/`load_fifteen_min`, `PowerShellCore`, etc.).
-- Every newly added field on persisted `AppSettings` or `TerminalSettings` (which carry `#[serde(deny_unknown_fields)]`) MUST have `#[serde(default)]` so existing M1/M2 SQLite `app_settings` rows load without failure.
-- Propagate explicit cancellation handles through every SSH exec probe, monitor loop sleep/backoff, and local PTY lifecycle; never close a borrowed `PooledSession` transport when stopping a monitor pane.
+- Strict downward crate boundaries: `crates/domain` adds zero runtime I/O dependencies; `crates/remote` depends ONLY on `crates/domain` + protocol/async crates (NEVER `crates/ssh` or GPUI); `crates/sync` depends ONLY on `crates/domain` + crypto/HTTP/async crates (NEVER `crates/storage`, `crates/ssh`, or GPUI); `apps/desktop` never runs blocking SQLite, crypto KDF (`Argon2id`), Git CLI, filesystem, or network I/O on the GPUI UI thread.
+- Follow semantic naming strictly (`cargo xtask quality naming`): keep protocol/standard identifiers (`S3`, `SigV4`, `Bgra8`, `BgrA32`, `Argon2id`, `XChaCha20`, `utf16le`) cleanly aligned with `xtask/src/naming.rs` and avoid arbitrary trailing counters or revision suffixes (use semantic method names such as `list_objects`).
+- Every newly added field on persisted `AppSettings` (which carries `#[serde(deny_unknown_fields)]`) MUST have `#[serde(default)]` so existing M1/M2/M3 SQLite `app_settings` rows load cleanly.
+- Never log, print, serialize, or pass on command-line arguments any raw password, master passphrase, sync passphrase, S3 secret key, WebDAV password, or Git credential; always wrap in `SecretString` / `Zeroizing`.
 - Keep `assets/locales/en.toml` and `assets/locales/vi.toml` at 100% key and placeholder parity using natural Vietnamese technical phrasing.
 - Before committing any checkpoint, pass `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo xtask quality`, and `cargo test --workspace --all-targets`.
 
 ---
 
-## Checkpoint 1 — Close M2 and approve M3 contracts
+## Checkpoint 1 — Close M3 and approve M4 contracts
 
-- [x] **1.1 Sync merged M2, update roadmap/architecture, approve M3 bilingual contracts, and publish M3 `PLAN.md`, `PLAN.vi.md`, and `TASKS.md`**
-  - **Scope:** `docs/roadmap.md`, `docs/vi/roadmap.md`, `docs/architecture.md`, `docs/vi/architecture.md`, `docs/contracts/monitor-contract.md`, `docs/vi/contracts/monitor-contract.md`, `docs/contracts/terminal-and-editor-contract.md`, `docs/vi/contracts/terminal-and-editor-contract.md`, `PLAN.md`, `PLAN.vi.md`, `TASKS.md`.
-  - **Invariants:** M2 marked Completed after merged PR CI pass; single-line Markdown prose rule and symmetric EN-VI heading structure verified by `cargo xtask quality`.
+- [x] **1.1 Sync merged M3, update roadmap/architecture, approve M4 bilingual contracts, update `xtask` naming standards, and publish M4 `PLAN.md`, `PLAN.vi.md`, and `TASKS.md`**
+  - **Scope:** `docs/roadmap.md`, `docs/vi/roadmap.md`, `docs/architecture.md`, `docs/vi/architecture.md`, `docs/contracts/remote-desktop-contract.md`, `docs/vi/contracts/remote-desktop-contract.md`, `docs/contracts/storage-and-secrets-contract.md`, `docs/vi/contracts/storage-and-secrets-contract.md`, `xtask/src/naming.rs`, `PLAN.md`, `PLAN.vi.md`, `TASKS.md`.
+  - **Invariants:** M3 marked Completed after merged CI pass; single-line Markdown prose rule and symmetric EN-VI heading structure verified by `cargo xtask quality`.
   - **Acceptance tests:** `cargo xtask quality`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --all-targets` pass cleanly.
 
 ---
 
-## Checkpoint 2 — `crates/domain` M3 contracts & settings
+## Checkpoint 2 — `crates/domain` M4 contracts & `crates/storage` schema version 3
 
-- [x] **2.1 Add M3 monitor and local PTY domain models, `CommandRunner` trait, and `DomainError` variants**
-  - **Scope:** `crates/domain/src/model/{monitor.rs,pty.rs,mod.rs}`, `crates/domain/src/traits/{command.rs,mod.rs}`, `crates/domain/src/error.rs`, `crates/domain/src/lib.rs`.
+- [ ] **2.1 Add M4 remote desktop, backup, and E2EE sync models, traits, IDs, settings, and errors in `crates/domain`**
+  - **Scope:** `crates/domain/src/model/{ids.rs,remote_desktop.rs,sync.rs,backup.rs,settings.rs,mod.rs}`, `crates/domain/src/traits/{sync.rs,repositories.rs,mod.rs}`, `crates/domain/src/error.rs`, `crates/domain/src/lib.rs`.
   - **Invariants:**
-    - Monitor models: `RemoteOsKind::{Linux, Darwin, Windows, Unknown}`, `MonitorPhase::{Connecting, Connected, Checking { since_ms }, Unavailable { reason }, Failed { message }, Paused, Closed}`, `SystemSummary` (`hostname`, `os_release`, `kernel_name`, `uptime_secs`, `load_one_min`, `load_five_min`, `load_fifteen_min`, `running_procs`, `total_procs`), `CpuUsage` (`total_percent`, `user_percent`, `system_percent`, `iowait_percent`, `nice_percent`, `per_core: Vec<CoreUsage>`), `MemoryUsage` (`total_kib`, `used_kib`, `available_kib`, `cached_kib`, `buffers_kib`, `swap_total_kib`, `swap_used_kib`), `DiskMount`, `NetworkInterfaceRate`, `TopProcess` (`pid: u32`, `user`, `command`, `cpu_percent: Option<f32>`, `memory_percent: Option<f32>`, `resident_kib: Option<u64>`), `TopProcesses { by_cpu, by_memory }`, `GpuMetric`, `GpuStatus::{Probing, Available { driver_version, devices }, Unavailable, Error { message }}`, `MonitorSample`, and `MonitorHistoryPoint`.
-    - Local PTY models: `LocalShellKind::{PowerShellCore, WindowsPowerShell, Cmd, GitBash, Wsl, Bash, Zsh, Fish, Sh, Custom}`, `LocalShellProfile`, and `LocalPtyConfig` with `validate()` rejecting empty `program`, zero `cols` or `rows`, or NUL bytes in `program`, `args`, `working_dir`, or `env`.
-    - `CommandOutput { stdout: Vec<u8>, stderr: Vec<u8>, exit_code: Option<u32>, truncated: bool }` and object-safe `CommandRunner` (`run_command`, `is_alive`) using `BoxFuture` and `&dyn CancellationSignal` (zero `tokio` or `russh` dependencies in `crates/domain`).
-    - Typed `DomainError` variants: `MonitorUnavailable(String)`, `PtySpawnFailed(String)`, `PtyIo(String)`.
-  - **Acceptance tests:** Unit tests in `crates/domain` covering `LocalPtyConfig::validate()` (valid configs, empty program, zero dimensions, NUL in program/arg/env), `Arc<dyn CommandRunner>` object safety, and `cargo xtask quality` boundary check confirming `crates/domain` adds zero runtime I/O deps.
+    - `ids.rs`: add `RemoteDesktopId` and extend `SecretKind` with `RemoteDesktopPassword` (`remote_desktop_password`), `SyncPassphrase` (`sync_passphrase`), and `SyncBackendSecret` (`sync_backend_secret`). Master vault passwords are never stored in `SecretStore` and therefore have no `SecretKind`.
+    - `remote_desktop.rs`: add `RemoteDesktopProtocol::{Vnc, Rdp}`, `RemoteDesktopTransport::{DirectTcp, SshTunnel { server_id: ServerId }}`, `SharedFolderRule { name, local_path, read_only }` with validation (rejecting empty/NUL/path-separator share names and empty/NUL paths), `RemoteDesktopOptions { enable_clipboard, enable_audio, enable_dynamic_resize, shared_folders }` (`#[serde(deny_unknown_fields)]`), `RemoteDesktopProfile` (`validate()` enforcing non-empty name/host and port `1..=65535`), `RemoteDesktopPhase`, `FramebufferFormat::Bgra8`, `DisplayGeometry`, `PointerButton`, `RemoteInputEvent`, `AudioStatus`, `TlsCertificateInfo`, and `TlsTrustDecision`.
+    - `sync.rs`: add `SyncBackendKind::{WebDav, S3, Git}`, `SyncEntityKind::{Folder, Identity, Server, HostKey, Snippet, PortForward, RemoteDesktop, Settings, SecretBundle}`, `SyncConfig` (non-secret backend settings + `SecretKeyRef` pointers only, `#[serde(deny_unknown_fields)]`), `SyncTombstone { entity_kind, entity_id, deleted_at_ms, device_id }`, `SyncObjectMeta`, `SyncRecord`, `SyncSnapshot`, `SyncReport`, and `SyncSettings` (`enabled`, `auto_sync_interval_mins`, `device_id`, `backend: Option<SyncConfig>`).
+    - `backup.rs`: add `BackupRestoreMode::{Merge, Replace}`, `BackupExportOptions { include_secrets: bool }`, and `BackupSummary`.
+    - `settings.rs`: add `#[serde(default)] pub sync: SyncSettings`, `#[serde(default)] pub use_local_vault: bool`, and `#[serde(default)] pub local_vault_auto_lock_mins: u16` to `AppSettings`, plus a helper returning the portable synced subset excluding device-local settings (`local_shell_program`, `use_local_vault`, `device_id`, local Git directory paths).
+    - `traits/sync.rs` & `traits/repositories.rs`: add object-safe `SyncBackend` (`test_connection`, `list_objects`, `get_object`, `put_object`, `delete_object`, `commit_batch`) using `BoxFuture` and `&dyn CancellationSignal`, plus `RemoteDesktopRepository`, `SyncTombstoneRepository`, and `SyncStateRepository`.
+    - `error.rs`: add `RemoteDesktopProtocol(String)`, `RemoteDesktopAuthFailed(String)`, `RemoteDesktopTlsMismatch { expected_fingerprint, presented_fingerprint }`, `BackupFormatInvalid(String)`, `BackupWrongPassphrase`, `VaultLocked`, `SyncBackend(String)`, `SyncConflict(String)`, and `SyncCrypto(String)`.
+  - **Acceptance tests:** Unit tests in `crates/domain` covering `RemoteDesktopProfile::validate()`, `SharedFolderRule::validate()`, `SecretKind` string round-trips, legacy M1/M2/M3 `AppSettings` JSON deserialization with defaults, unknown-field rejection on new settings/options structs, `Arc<dyn SyncBackend>` object safety, and `cargo xtask quality` confirming `crates/domain` adds zero runtime I/O deps.
 
-- [x] **2.2 Extend `AppSettings` and `TerminalSettings` with backward-compatible M3 settings**
-  - **Scope:** `crates/domain/src/model/settings.rs`, `crates/domain/src/lib.rs`.
+- [ ] **2.2 Implement SQLite schema version 3 migration, remote desktop repository, and sync tombstone tracking in `crates/storage`**
+  - **Scope:** `crates/storage/src/db/migrations.rs`, `crates/storage/src/repositories/{remote_desktop.rs,sync_tombstone.rs,sync_state.rs,mod.rs}`, existing delete paths across repositories, `crates/storage/src/lib.rs`.
   - **Invariants:**
-    - Add `MonitorSettings { interval_secs: u16, history_capacity: usize }` (`#[serde(deny_unknown_fields)]`, defaults `interval_secs = 2`, `history_capacity = 120`; `validate()` enforcing `1..=60` seconds and `10..=600` samples) to `AppSettings` with `#[serde(default)]`.
-    - Add `#[serde(default)] pub local_shell_program: Option<String>` to `TerminalSettings` (`validate()` allowing `None` or a non-empty trimmed path without NUL bytes).
-    - Call `self.monitor.validate()` from `AppSettings::validate()`.
-  - **Acceptance tests:** Unit tests verifying: (a) legacy M1/M2 `AppSettings` JSON lacking both `monitor` and `local_shell_program` deserializes with exact defaults (`2s`, `120`, `None`), (b) unknown fields on `AppSettings`, `TerminalSettings`, and `MonitorSettings` are still rejected, and (c) out-of-range `interval_secs` (`0`, `61`), `history_capacity` (`9`, `601`), and blank/NUL `local_shell_program` fail `validate()`.
+    - Forward `BEGIN IMMEDIATE` migration upgrading `PRAGMA user_version = 2` to `3`, creating `remote_desktops` (with `CHECK (protocol IN ('vnc', 'rdp'))` and `CHECK (port BETWEEN 1 AND 65535)`), `sync_tombstones`, `sync_state`, and indexes `idx_remote_desktops_server_id` and `idx_sync_tombstones_deleted_at`.
+    - Deleting any synced entity (`folders`, `identities`, `servers`, `host_keys`, `snippets`, `port_forwards`, `remote_desktops`) atomically records or updates its `(entity_kind, entity_id)` tombstone in `sync_tombstones` within the same transaction when a local `device_id` is present; saving a live entity clears any older tombstone for the same `(entity_kind, entity_id)`.
+    - `SqliteSyncTombstoneRepository::prune_before(cutoff_ms)` removes tombstones older than `90` days (`7_776_000_000 ms`).
+    - Repositories strictly serialize/deserialize closed typed domain structs into `transport_json` and `options_json` without untyped JSON writes.
+  - **Acceptance tests:** Migration tests verifying clean v1 -> v2 -> v3 upgrade preserving all prior rows, CRUD and validation tests for `SqliteRemoteDesktopRepository`, tombstone write-on-delete / clear-on-save / 90-day pruning tests, and `SqliteSyncStateRepository` round-trip tests.
 
 ---
 
-## Checkpoint 3 — `crates/ssh`: `PooledSession` `CommandRunner` adapter
+## Checkpoint 3 — `crates/storage`: Encrypted backup/restore & headless local vault
 
-- [x] **3.1 Implement `PooledCommandRunner` over `PooledSession::open_exec`**
-  - **Scope:** `crates/ssh/src/pool/mod.rs` (or `crates/ssh/src/monitor_runner.rs`), `crates/ssh/src/lib.rs`, `crates/ssh/tests/loopback_ssh.rs`.
+- [ ] **3.1 Implement encrypted `.torii-backup` export and transactional `Merge` / `Replace` restore**
+  - **Scope:** `Cargo.toml`, `crates/storage/Cargo.toml`, `crates/storage/src/backup/{mod.rs,archive.rs}`.
   - **Invariants:**
-    - Implements `domain::traits::CommandRunner` borrowing a `PooledSession` (dropping the runner NEVER closes the underlying SSH transport).
-    - Opens an exec channel with `PooledSession::open_exec`, immediately sends `channel.eof()` so remote probes never stall awaiting stdin, bridges `&dyn CancellationSignal` into a child `CancellationToken` (polling/waking cleanly without busy spinning), and races against `session.cancellation_token()` and the timeout `deadline`.
-    - Enforces `max_output_bytes` strictly across combined `stdout + stderr` so an unbounded remote flood cannot OOM Torii, setting `truncated = true` cleanly while draining or closing the channel.
-    - Distinguishes normal `ChannelMsg::Close` from a dropped SSH session (`!session.is_alive()` or `session_cancel.is_cancelled()` returns `DomainError::Transport`), and closes ONLY the exec channel with a bounded 2-second timeout on error, timeout, or cancellation.
-  - **Acceptance tests:** Loopback `russh::server` tests verifying: (a) two concurrent `run_command` calls on one `PooledSession` run simultaneously without blocking each other (simulating core probe + slow GPU probe), (b) output exceeding `max_output_bytes` sets `truncated = true` with bounded memory, (c) explicit cancellation and timeout abort promptly and leave the pooled SSH session alive for subsequent calls, and (d) server-initiated disconnect returns `DomainError::Transport` rather than empty `Ok`.
+    - Add workspace crypto/compression deps (`argon2` with `zeroize`, `chacha20poly1305` with `zeroize`, `flate2`). Run `Argon2id` KDF strictly inside `tokio::task::spawn_blocking` so async workers and UI never block.
+    - Export requires a non-empty `SecretString` passphrase for every `.torii-backup` archive, compresses payload JSON with gzip, derives a 256-bit key via `Argon2id` (`m_cost_kib = 65_536`, `t_cost = 3`, `p_cost = 1`, random 16-byte salt), and encrypts with `XChaCha20-Poly1305` (random 24-byte nonce) binding the canonical unencrypted header verbatim as AEAD AAD.
+    - When `include_secrets = true`, loads referenced credentials from `SecretStore` and fails closed if `SecretStore` is locked or unavailable rather than silently omitting secrets.
+    - Restore validates KDF bounds (`m_cost_kib` in `16_384..=262_144`, `t_cost` in `1..=16`, `p_cost` in `1..=16`, 16-byte salt, 24-byte nonce), authenticates AAD + ciphertext (mapping authentication failure cleanly to `DomainError::BackupWrongPassphrase` and malformed headers/payloads to `DomainError::BackupFormatInvalid`), caps decompressed gzip output at `64 MiB` (zip-bomb guard), and validates every entity before mutating SQLite or `SecretStore`.
+    - `BackupRestoreMode::Merge` updates only newer `updated_at_ms` records in one `BEGIN IMMEDIATE` transaction while preserving monotonic `HostKeyRecord` revocation (`Revoked` always beats `Trusted`).
+    - `BackupRestoreMode::Replace` writes a pre-restore backup (`torii.db.pre-restore.<utc_timestamp>`) before atomically replacing tables and writing secrets to `SecretStore`.
+  - **Acceptance tests:** Round-trip export/restore tests (with and without secrets), blank passphrase rejection, wrong passphrase -> `BackupWrongPassphrase`, tampered AAD/header/ciphertext -> `BackupFormatInvalid`, out-of-range KDF parameter rejection (both below floor and above ceiling), oversized gzip cap test, `Merge` preserving monotonic `Revoked` host keys, and `Replace` safety-snapshot verification.
+
+- [ ] **3.2 Implement opt-in Master Password `LocalVaultSecretStore` for headless Linux**
+  - **Scope:** `crates/storage/src/keyring/vault.rs`, `crates/storage/src/keyring/mod.rs`, `crates/storage/src/lib.rs`.
+  - **Invariants:**
+    - Implements `domain::traits::SecretStore` strictly as an explicit opt-in fallback (never silently auto-created without user passphrase).
+    - Persists `<data_dir>/vault.enc` with `0o600` Unix permissions via atomic sibling temp-file write + `sync_all` + rename, generating a fresh random 24-byte `XChaCha20-Poly1305` nonce on every write and binding the vault header verbatim as AEAD AAD.
+    - `unlock(passphrase)` derives the key off the UI thread (`spawn_blocking`), `lock()` and `Drop` zeroize derived keys and decrypted entries in memory, idle auto-lock checks elapsed time before serving calls, and all operations while locked fail with `DomainError::VaultLocked`.
+    - Supports changing the master password atomically (new random salt + fresh key + atomic rewrite).
+  - **Acceptance tests:** Lifecycle unit tests covering create/unlock/get/set/delete/reopen persistence, wrong master password rejection, locked-state `VaultLocked` errors, idle auto-lock trigger, master password rotation, tampered `vault.enc` rejection, and `0o600` permission check on Unix.
 
 ---
 
-## Checkpoint 4 — `crates/monitor`: Probes, stateless parsers & counter-delta sampler
+## Checkpoint 4 — `crates/sync`: E2EE crypto, tombstone merge & WebDAV / S3 / Git backends
 
-- [x] **4.1 Build `LC_ALL=C` POSIX core probe, isolated `nvidia-smi` probe, and section splitter**
-  - **Scope:** `crates/monitor/Cargo.toml`, `crates/monitor/src/probes/{mod.rs,posix.rs,nvidia.rs}`, `crates/monitor/src/parsers/{mod.rs,sections.rs}`.
+- [ ] **4.1 Implement E2EE vault crypto, sentinel canary, and deterministic `merge_snapshots` engine**
+  - **Scope:** `crates/sync/Cargo.toml`, `crates/sync/src/{lib.rs,crypto/mod.rs,merge/mod.rs}`.
   - **Invariants:**
-    - `crates/monitor` depends ONLY on `domain` and lightweight `tokio` (`sync`, `time`, `macros`) — zero `ssh`, `russh`, or `gpui`.
-    - Core POSIX probe runs via `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c '...'` with zero `sleep` (so `csh`/`tcsh`, `fish`, and POSIX login shells all execute cleanly), emitting exact full-line markers `===TORII_SECTION:<name>===` for `platform`, `uptime`, `cpu`, `mem`, `loadavg`, `disks`, `net`, `procs-cpu`, `procs-mem` (plus `hostname` and `os-release` only when `include_static == true`).
-    - GPU probe runs independently via `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c '...'`, checking `command -v nvidia-smi` and emitting `===TORII_NO_GPU===` when absent or querying `driver_version,uuid,name,memory.total,memory.used,utilization.gpu,utilization.memory,temperature.gpu,fan.speed` in `csv,noheader,nounits` format.
-    - `split_sections(&str)` splits strictly on exact marker lines, ignoring MOTD/profile noise before the first marker and tolerating `\r\n` line endings cleanly.
-  - **Acceptance tests:** Unit tests verifying `include_static = true` vs `false` probe scripts start with `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c`, contain zero `sleep`, and include all expected markers; `split_sections` tests with MOTD noise, CRLF, missing sections, and empty sections.
+    - `crates/sync` depends ONLY on `domain` + crypto/HTTP/async crates (zero `storage`, `ssh`, or `gpui`).
+    - `crypto`: derives a 256-bit `SyncVaultKey` (`ZeroizeOnDrop`) via `Argon2id` + random 16-byte vault salt (validating safe KDF bounds on open), derives domain-separated subkeys via HKDF-SHA256 (`hmac` + `sha2`), seals/verifies the `vault.meta.json` sentinel canary (failing fast with `DomainError::SyncCrypto` on wrong passphrase), and seals/opens per-entity objects with `XChaCha20-Poly1305` (fresh 24-byte random nonce per write, AAD binding `vault_id`, `entity_kind`, `entity_id`, and envelope version).
+    - `merge`: pure deterministic `merge_snapshots(local, remote, now_ms) -> MergePlan` comparing by `(entity_kind, entity_id)`: higher `updated_at_ms` wins with deterministic lexicographical `device_id` tie-breaker; tombstone with `deleted_at_ms >= updated_at_ms` deletes while `updated_at_ms > deleted_at_ms` preserves newer edits; `HostKeyRecord` with `TrustState::Revoked` ALWAYS beats `TrustState::Trusted` regardless of timestamps; prunes tombstones older than `90` days (`7_776_000_000 ms`); strips device-local settings fields before encrypting or applying remote `Settings`.
+  - **Acceptance tests:** Crypto round-trip, wrong passphrase canary failure, AAD entity-ID swap and cross-vault replay rejection; exhaustive merge tests covering concurrent edits, equal-timestamp `device_id` tie-break, delete vs older edit, delete vs newer edit, revoked host key beating newer trusted key, 90-day tombstone pruning, and device-local settings preservation.
 
-- [x] **4.2 Build pure stateless parsers for Linux `/proc`, BusyBox, macOS `Darwin`, and NVIDIA CSV**
-  - **Scope:** `crates/monitor/src/parsers/{linux.rs,darwin.rs,nvidia.rs}`.
+- [ ] **4.2 Implement WebDAV, S3-compatible (pure-Rust AWS SigV4), and Git CLI backends plus single-flight `SyncEngine`**
+  - **Scope:** `crates/sync/src/backends/{mod.rs,webdav.rs,s3.rs,git.rs}`, `crates/sync/src/engine.rs`, `crates/sync/src/lib.rs`.
   - **Invariants:**
-    - All parsers are pure functions over `&str` with zero panics on malformed, truncated, or unexpected lines.
-    - **Linux (`linux.rs`):** parses `/proc/stat` aggregate + per-core jiffies, `/proc/meminfo` (preferring `MemAvailable` when present and `<= MemTotal`, falling back to `MemFree + Buffers + Cached`, plus `SwapTotal`/`SwapFree`), `/proc/uptime`, `/proc/loadavg` (`load_one_min`, `load_five_min`, `load_fifteen_min`, `running/total` procs), `df -kP` (skipping virtual pseudo-filesystems such as `tmpfs`/`devtmpfs`/`squashfs`/`proc`/`sysfs` and non-root `overlay` mounts while preserving the `/` root filesystem even when backed by `overlay` inside containers, and handling mount points with spaces), `/proc/net/dev` (excluding loopback `lo` from external throughput totals), `/etc/os-release` (`PRETTY_NAME` with unquoting), and GNU + BusyBox `ps` (keeping absent `%CPU`/`%MEM` columns as `None`, never fabricating `0.0`).
-    - **macOS (`darwin.rs`):** parses `sw_vers`, `kern.boottime`, `vm.loadavg`, `vm_stat` reading the dynamic page size (`4096` Intel vs `16384` Apple Silicon) from the header line, `hw.memsize`, `vm.swapusage`, `df -kP`, `netstat -ibn` deduplicating `Link#` interface rows, and BSD `ps`.
-    - **NVIDIA (`nvidia.rs`):** parses `nvidia-smi` CSV rows handling `[N/A]` / `[Not Supported]` for temperature and fan speed as `None`, distinguishing `===TORII_NO_GPU===` (`GpuStatus::Unavailable`) from non-empty failure text (`GpuStatus::Error`).
-  - **Acceptance tests:** Comprehensive fixture-backed unit tests for Ubuntu/Debian `/proc`, Alpine/BusyBox minimal `ps` + `df` (including an `overlay` root `/` mount alongside non-root `overlay`/`tmpfs` mounts), macOS Intel (`4096`) + Apple Silicon (`16384`) `vm_stat`, NVIDIA desktop + datacenter (`[N/A]`) + missing sentinel + runtime failure output, malformed lines, and mount points containing spaces.
-
-- [x] **4.3 Build `MonitorSampler`, `MonitorRingBuffer`, and `MonitorController`**
-  - **Scope:** `crates/monitor/src/{sampler.rs,lib.rs}`.
-  - **Invariants:**
-    - `MonitorSampler` + `MonitorController` run core OS probes independently from an asynchronous GPU probe task (NEVER waiting on GPU completion via `tokio::join!` before publishing core OS metrics; at most one in-flight GPU probe runs at a time, updating the latest `GpuStatus` asynchronously and disabling future GPU probes once `RemoteOsKind::Darwin` or `GpuStatus::Unavailable` is observed); `reset_connection()` clears cached static metadata, counter baselines, and re-enables `probes_graphics = true`.
-    - First valid round returns `SamplerRound::Baseline` without emitting synthetic `0.0` CPU or network rates; subsequent rounds compute counter deltas with saturating subtraction, `0.0..=100.0` clamping, and remote uptime delta preferred over monotonic client clock fallback.
-    - When core probe returns no `platform` section while `runner.is_alive()` is true (non-POSIX host like Windows OpenSSH), emits `SamplerRound::Unavailable` and stops retrying automatically until manual retry.
-    - `MonitorRingBuffer` caps retained history at the configured `capacity` (default `120`, valid `10..=600`), storing only valid `Connected` rounds (never appending zeroes on errors/timeouts).
-    - `MonitorController` runs an async loop obeying live `interval_secs` changes (`1s`/`2s`/`5s`/`10s`), `Pause`/`Resume`, manual `Retry`, `1s` fast follow-up after `Baseline`, `max(10s, interval * 2)` per-channel timeout, `Checking { since_ms }` on a single timeout while link stays alive, linear backoff `min(30s, 5s * failures)` on repeated transient errors, and immediate exit on `CancellationToken`.
-  - **Acceptance tests:** Deterministic fake-`CommandRunner` tests covering: `Baseline` → `Status` delta math, counter reset/wraparound clamping, GPU channel disabled after `===TORII_NO_GPU===` and re-enabled after `reset_connection()`, a hung GPU probe allowing multiple core OS rounds to publish promptly without blocking on the GPU timeout, non-POSIX empty output -> `Unavailable` stopping retries, single timeout -> `Checking` preserving last sample, repeated failures -> `Failed` with capped backoff, Pause/Resume + interval update, and `MonitorRingBuffer` eviction at configured capacity (`120` default and custom capacities within `10..=600`).
+    - **WebDAV (`webdav.rs`):** async `reqwest` supporting `MKCOL`, `PROPFIND` (depth 1 XML parsing), `GET`, `PUT` (optional `If-Match`), and `DELETE` with `set_sensitive(true)` Basic/Bearer auth headers and explicit cancellation.
+    - **S3-compatible (`s3.rs`):** async `reqwest` + pure-Rust AWS Signature Version 4 (`hmac` + `sha2`, zero `aws-sdk-s3`), custom endpoint URL, region, bucket, optional prefix, path-style toggle, XML `list-type=2` pagination (`list_objects`), `GET`, `PUT`, and `DELETE`.
+    - **Git (`git.rs`):** async `tokio::process::Command("git")` inside an isolated `<data_dir>/sync-git/` directory with `GIT_TERMINAL_PROMPT=0` and zero C libgit2 dependency. Commits only encrypted `.enc` blobs and non-secret `vault.meta.json`; handles non-fast-forward remote pushes cleanly by fetching and re-running deterministic E2EE merge before pushing (never `git push --force`), and never passes raw credentials in CLI arguments or logs.
+    - **`SyncEngine` (`engine.rs`):** single-flight guard rejecting overlapping concurrent sync cycles cleanly (`CancellationSignal` support), verifying vault canary before modifying local state, uploading changed encrypted objects + tombstones, downloading newer remote objects, and returning a deterministic `ApplySyncPlan` + `SyncReport`.
+  - **Acceptance tests:** Loopback HTTP mock tests for WebDAV (`MKCOL`/`PROPFIND`/`PUT`/`GET`/`DELETE` + 401/412 error mapping) and S3 (verifying exact AWS SigV4 `Authorization` and `x-amz-content-sha256` headers, pagination, `Put`/`Get`/`Delete`); real local bare-repo Git multi-device sync integration test (`git init --bare` in `tempfile::tempdir()`) proving two simulated devices converge across concurrent edits and deletes with zero plaintext leaked in Git commits; single-flight `SyncEngine` cancellation and error-isolation tests.
 
 ---
 
-## Checkpoint 5 — `crates/terminal/src/pty`: Cross-platform local PTY & shell discovery
+## Checkpoint 5 — `crates/remote`: Unified driver, keymap & native VNC (RFB 3.8)
 
-- [x] **5.1 Add `portable-pty` and implement cross-platform shell discovery**
-  - **Scope:** `Cargo.toml`, `crates/terminal/Cargo.toml`, `crates/terminal/src/pty/{mod.rs,discovery.rs}`.
+- [ ] **5.1 Build `RemoteDesktopDriver`, `LatestFrameMailbox`, cross-platform `keymap.rs`, and native VNC (`RFB 3.8`) driver**
+  - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `crates/remote/src/{lib.rs,driver.rs,keymap.rs,vnc/mod.rs}`.
   - **Invariants:**
-    - Add `portable-pty = "0.9"` without adding any GPUI dependency to `crates/terminal`.
-    - `discover_local_shells(custom_override: Option<&str>)` discovers installed shells without spawning child processes:
-      - Windows: `pwsh.exe` (`PowerShellCore`) → `powershell.exe` (`WindowsPowerShell`) → `cmd.exe` (`Cmd`), plus Git Bash (`GitBash`) and `wsl.exe` (`Wsl`) when present on disk/`PATH`.
-      - Linux/macOS: validated executable `$SHELL` → `/bin/bash` → `/bin/zsh` → `/bin/sh` (deduplicated by canonical path).
-    - A syntactically valid `custom_override` (blank/NUL strings are already rejected earlier by `TerminalSettings::validate()`) becomes the preferred default profile when it exists and is executable; if the configured path is missing or not executable on the current host, discovery falls back cleanly to the OS default and reports a structured fallback status with an actionable notice (never panics or breaks startup).
-  - **Acceptance tests:** Pure unit tests verifying discovery priority ordering, deduplication, custom override precedence, missing custom override fallback, and `TERM=xterm-256color` / `COLORTERM=truecolor` default environment injection.
-
-- [ ] **5.2 Implement split non-blocking `LocalPtySession` (`LocalPtyReader`/`LocalPtyWriter`) with clean reaping**
-  - **Scope:** `crates/terminal/src/pty/session.rs`, `crates/terminal/src/lib.rs`.
-  - **Invariants:**
-    - Spawns PTY via `portable_pty::native_pty_system().openpty(...)` and drops the slave PTY handle immediately in the parent after child spawn so the parent never holds the slave open. Detect shell exit independently via a dedicated child exit watcher (`child.wait()`) rather than relying solely on PTY reader EOF (because a background descendant process may inherit and retain the slave handle after the shell exits), surfacing shell exit cleanly and closing the master handle (terminating remaining holders on explicit close).
-    - Dedicated blocking reader thread pumps chunks (`<= 16 KiB`) into M1's bounded output queue (`bounded_output_channel`, `OutputSender`, `OutputReceiver`); dedicated blocking writer/control thread processes `Write(Bytes)`, `Resize { cols, rows }`, and `Close` so neither GPUI nor Tokio async workers ever block on OS PTY calls.
-    - `close()` and `Drop` cleanly drop master PTY, terminate still-running child processes (`kill()` after short grace window), and reap exit status (`wait()`) on a background thread so zero zombies (Unix) or orphaned shells (Windows) remain.
-  - **Acceptance tests:** Real cross-platform PTY integration tests in `crates/terminal` running on BOTH Windows and Linux CI: (a) spawn OS shell (`cmd.exe /C echo torii-pty-ok` on Windows; `/bin/sh -c 'printf torii-pty-ok'` on Unix), verify echoed bytes and clean exit status, (b) verify shell exit is detected promptly even when a background descendant process retains the slave PTY handle, (c) call `resize(120, 40)` on a live PTY without error, and (d) spawn a long-running shell command and verify `close()` terminates and reaps it cleanly within 2 seconds.
+    - `crates/remote` adds `vnc-rs = "0.6"` + `tokio`/`tokio-util`/`bytes` with ZERO dependency on `crates/ssh` or GPUI.
+    - `driver.rs`: defines `FrameBuffer` (`width`, `height`, `bgra: Vec<u8>`, `generation: u64`, optional dirty rect), bounded single-slot `LatestFrameMailbox` (overwriting unconsumed stale frames and notifying once), `RemoteDesktopEvent`, and `RemoteDesktopSessionHandle` (`send_input`, `send_clipboard`, `send_ctrl_alt_del`, `request_resize`, `set_audio_muted`, `request_refresh`, `disconnect`).
+    - `keymap.rs`: pure translation table mapping logical key names and physical key codes to X11 KeySyms (`u32`) and AT Set 1 / RDP scancodes with extended flag (`(u8, bool)`), covering ASCII, shifted symbols, modifiers, `F1`–`F12`, navigation cluster, `Ctrl+Alt+Del`, and Unicode fallback (`0x0100_0000 | codepoint`).
+    - `vnc/mod.rs`: connects over any caller-provided `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream under connect timeout + `CancellationToken`, negotiates RFB 3.8 (`None` / `VncAuth` via `SecretString`), decodes framebuffer updates off the UI thread directly into packed `Bgra8`, handles resize/refresh, bridges clipboard cut-text with a `1 MiB` cap, and shuts down cleanly on `disconnect()` or cancellation.
+  - **Acceptance tests:** Exhaustive `keymap.rs` unit tests, `LatestFrameMailbox` stale-frame coalescing tests, and in-process loopback RFB 3.8 mock server tests verifying handshake, `VncAuth`, Raw/CopyRect decoding into exact `Bgra8` pixels, mouse/key/clipboard round-trip, and clean cancellation teardown.
 
 ---
 
-## Checkpoint 6 — `apps/desktop` M3 views, localization & Docker lab tests
+## Checkpoint 6 — `crates/remote/src/rdp`: Native IronRDP (NLA, CLIPRDR, Resize, RDPSND, RDPDR)
 
-- [x] **6.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Monitor and Local Shells**
+- [ ] **6.1 Integrate IronRDP stack and add `libasound2-dev` to Linux CI workflow**
+  - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `.github/workflows/test.yml`, `crates/remote/src/rdp/{mod.rs,tls.rs,clipboard.rs,audio.rs,drives.rs}`.
+  - **Invariants:**
+    - Add `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio`, `ironrdp-tls` (`default-features = false, features = ["rustls-ring"]`), `ironrdp-graphics`, `ironrdp-cliprdr`, `ironrdp-displaycontrol`, `ironrdp-rdpsnd`, `ironrdp-rdpsnd-native` (`default-features = false` — pure-Rust PCM/ADPCM over `cpal`, zero C `cmake`/`libopus`), `ironrdp-rdpdr`, and `ironrdp-rdpdr-native`. Add `libasound2-dev` to Linux native apt steps in `.github/workflows/test.yml`.
+    - **`tls.rs`:** computes peer X.509 SHA-256 fingerprint during TLS upgrade, matches against saved `RemoteDesktopProfile.tls_fingerprint_sha256`, prompts explicit TOFU via async verifier callback when unset, and fails closed with `DomainError::RemoteDesktopTlsMismatch` on mismatch.
+    - **`mod.rs`:** runs CredSSP/NLA + TLS over any caller-provided async byte stream, publishes `DecodedImage` (`PixelFormat::BgrA32`) directly into `LatestFrameMailbox`, translates keyboard/mouse/wheel/`Ctrl+Alt+Del` via `keymap.rs` to RDP FastPath events, and hooks `ironrdp-displaycontrol` with `>= 200 ms` debouncing and even-width `200..=8192` clamping.
+    - **`clipboard.rs`:** bridges `ironrdp-cliprdr` `utf16le` / UTF-8 text via `RemoteDesktopEvent::ClipboardReceived` and `send_clipboard` with a strict `1 MiB` decoded-text cap (zero OS clipboard calls in `crates/remote`).
+    - **`audio.rs`:** hooks `ironrdp-rdpsnd` + `ironrdp-rdpsnd-native` honoring live mute toggling; degrades cleanly to `AudioStatus::Unavailable { reason }` when disabled or when no audio output device exists on headless Linux/CI (never failing RDP login).
+    - **`drives.rs`:** attaches only explicit opt-in `SharedFolderRule`s validated for canonical existence and clean share names, surfacing missing folders as explicit per-share warnings and enforcing `read_only` where supported.
+  - **Acceptance tests:** Deterministic unit tests in `crates/remote` covering RDP TLS fingerprint verification (match, TOFU prompt, mismatch rejection), Display Control resize clamping/debouncing, CLIPRDR `utf16le` codec + `1 MiB` cap, RDPSND disabled/headless fallback, and RDPDR shared-folder validation (rejecting empty/NUL/separator names, nonexistent directories, and detecting root paths).
+
+---
+
+## Checkpoint 7 — `apps/desktop`: Remote Desktop canvas, Backup/Vault/Sync UI & Docker labs
+
+- [ ] **7.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Remote Desktop, Backup, Local Vault, and E2EE Sync**
   - **Scope:** `assets/locales/en.toml`, `assets/locales/vi.toml`, `apps/desktop/src/app/i18n.rs`.
   - **Invariants:**
-    - Add natural, idiomatic English and Vietnamese entries for all Monitor cards, intervals, statuses (`Connecting`, `Connected`, `Checking`, `Paused`, `Unavailable`, `Failed`, `No NVIDIA GPU detected`), Local Shell actions (`Local Shell`, `Local Machine`, shell picker labels), and new Settings fields (`Default local shell`, `Default monitor interval`).
-    - Respect the bilingual glossary (`trình quản lý khóa hệ thống (OS Keyring)`, `chuyển tiếp cổng`, `shell`, `bể kết nối dùng chung`).
+    - Complete, natural EN and VI strings for Remote Desktop toolbar, profile editor, RDP TLS TOFU/mismatch prompt, RDPDR root-folder confirmation warning, Backup Export/Import dialogs (`Merge`/`Replace`), Headless Local Vault create/unlock/lock dialogs, and E2EE Sync Settings/status/conflict summary.
+    - Follow the repository bilingual glossary (`trình quản lý khóa hệ thống (OS Keyring)`, `đồng bộ mã hóa đầu cuối (E2EE)`, `bộ đệm khung hình (framebuffer)`, `bể kết nối dùng chung`).
   - **Acceptance tests:** `en_and_vi_catalogs_have_full_key_and_placeholder_parity` passes with zero missing keys or mismatched placeholders.
 
-- [x] **6.2 Build `views/monitor/` native GPU chart dashboard and unlock `PaneTool::Monitor`**
-  - **Scope:** `apps/desktop/src/views/monitor/mod.rs`, `apps/desktop/src/app/{workspace.rs,mod.rs}`, `apps/desktop/src/views/workspace/mod.rs`.
+- [ ] **7.2 Unlock `PaneTool::RemoteDesktop` and build GPUI `RenderImage` canvas view**
+  - **Scope:** `apps/desktop/Cargo.toml`, `apps/desktop/src/views/remote_desktop/mod.rs`, `apps/desktop/src/app/{state.rs,workspace.rs,workflow.rs,mod.rs}`, `apps/desktop/src/views/{workspace,servers}/mod.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
-    - Unlock `PaneTool::Monitor` on remote workspace panes (keep only `Remote Desktop (M4)` disabled).
-    - Render responsive scrollable Monitor dashboard (2 columns at `>= 760px`, 1 column when narrow) with System/Load header, CPU (`AreaChart` `0.0..=100.0` + expandable per-core bars), Memory/Swap (`AreaChart` `0.0..=100.0` + progress bars), Network RX/TX (`LineChart`/`AreaChart` + interface table), Disks (human-readable units + warning highlight `>= 85%`), Top Processes (read-only By CPU / By Memory toggle showing `—` for `None` BusyBox columns), and NVIDIA GPU cards (per-GPU chart + VRAM/temp/fan when `Available`, muted note when `Unavailable`, error banner when `Error`).
-    - Every `gpui-kit` chart MUST use an explicit unique `ElementId` and disable appear-animation replay across live ticks so charts never flicker every 2 seconds.
-    - Toolbar provides interval selector (`1s`/`2s`/`5s`/`10s`), Pause/Resume, and Retry; closing the monitor pane cancels `MonitorController` immediately without disconnecting the pooled SSH session; SSH reconnect resets sampler state cleanly.
-  - **Acceptance tests:** Desktop unit tests for `PaneTool::Monitor` workspace transitions, unit formatting helpers (`B/s`, `KiB/s`, `MiB/s`, `GiB`), and `MonitorView` state transitions (`Connecting` -> `Connected` -> `Checking` -> `Unavailable` / `Failed` / `Paused`).
+    - Unlock `PaneTool::RemoteDesktop` on workspace panes (all 5 workspace tools active) and support both standalone Remote Desktop profiles and profiles linked to a `ServerProfile` (auto-borrowing `SessionPool` + opening an ephemeral tunnel for `RemoteDesktopTransport::SshTunnel { server_id }` and tearing down only the tunnel on close).
+    - Render `LatestFrameMailbox` `Bgra8` frames via `Arc<gpui::RenderImage>` supporting `Fit` (exact inverse pointer coordinate mapping) and `1:1` (scrollable native pixels), and **ALWAYS** call `window.drop_image(previous)` when replacing a frame and on pane close/view drop to prevent GPU VRAM leaks.
+    - Toolbar exposes Connect/Disconnect, `Fit`/`1:1`, `Ctrl+Alt+Del`, Fullscreen, Audio Mute, Dynamic Resize toggle, and Shared Folders status badge; RDPDR root-directory sharing requires explicit confirmation dialog; VNC/RDP passwords use `.masked(true)` inputs cleared after save and stored only in `SecretStore`.
+    - Cleanly disconnect all active Remote Desktop sessions during graceful app shutdown in `apps/desktop/src/main.rs`.
+  - **Acceptance tests:** Desktop unit tests for `PaneTool::RemoteDesktop` workspace transitions, `Fit`/`1:1` inverse pointer coordinate mapping, RDPDR root-path warning detection, and SSH-tunnel lifecycle teardown.
 
-- [ ] **6.3 Integrate Local Shells into Workspace, Sidebar, Home, Servers, and Settings**
-  - **Scope:** `apps/desktop/src/app/{state.rs,workspace.rs,mod.rs}`, `apps/desktop/src/views/{workspace,home,servers,settings}/mod.rs`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/main.rs`.
+- [ ] **7.3 Build Backup/Restore, Headless Local Vault, and E2EE Sync Settings views and background scheduler**
+  - **Scope:** `apps/desktop/src/views/settings/mod.rs`, `apps/desktop/src/app/{state.rs,mod.rs}`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
-    - Generalize workspace tabs to support `WorkspaceTabTarget::Local { profile }` alongside `WorkspaceTabTarget::Remote { server_id, is_ephemeral }`.
-    - Local tabs wire `LocalPtySession` into the exact same `TerminalEngine`, `TerminalView`, bounded output queue (`bounded_output_channel`, `OutputSender`, `OutputReceiver`), split reader/writer tasks, themes, scrollback search, paste protection, OSC 52, and Vietnamese IME; local panes allow horizontal/vertical local terminal splits and hide SSH-only tools (`SFTP`, `Monitor`, remote `Editor`).
-    - Add quick **Local Shell** button in Sidebar and **Local Machine** card/row on `Home` and `Servers` (showing live green indicator dot when any local terminal tab is open + shell profile quick-pick menu).
-    - Add **Default local shell** and **Default monitor interval** controls to `Settings` persisted through `AppSettings`.
-    - Closing a local tab or exiting Torii tears down all active `LocalPtySession`s cleanly alongside `ForwardManager::shutdown()` and `SessionPool::shutdown()` with zero blocking calls on the GPUI thread.
-  - **Acceptance tests:** Desktop unit tests covering local tab creation, splitting local panes, hiding SSH-only tools on local panes, preserving sibling tabs on close, and persisting M3 Settings fields; full `cargo test --workspace --all-targets` green on Windows and Linux CI.
+    - **Backup & Restore:** Export `.torii-backup` (masked passphrase + confirmation + `include_secrets` toggle) and Import `.torii-backup` (file selector, masked passphrase, explicit `Merge` vs `Replace` choice with destructive warning on `Replace`), running all KDF/crypto/DB I/O off the UI thread.
+    - **Headless Local Vault:** Opt-in enable/create/unlock/lock/change-password flow for `LocalVaultSecretStore` when OS keyring is unavailable or opted in, with a Lock indicator/button in Settings/Sidebar.
+    - **E2EE Sync:** Configure WebDAV / S3-compatible / Git backend, store backend credentials (`SyncBackendSecret`) and sync passphrase (`SyncPassphrase`) strictly in `SecretStore` (masked inputs cleared after save), provide **Test Connection**, **Sync Now**, optional auto-sync interval toggle, and live last-sync report/error display. Cancel background sync timers cleanly on app exit.
+  - **Acceptance tests:** Desktop unit tests for Backup/Vault/Sync UI state reducers, masked input clearing, and non-blocking async workflow orchestration.
 
-- [ ] **6.4 Add live Linux monitoring Docker OpenSSH integration test**
-  - **Scope:** `tests/integration/monitor_docker_lab.rs`, `apps/desktop/Cargo.toml` (`[[test]] name = "monitor_docker_lab"`).
+- [ ] **7.4 Add opt-in local Docker VNC and RDP integration labs**
+  - **Scope:** `tests/docker/vnc/`, `tests/docker/rdp/`, `tests/integration/remote_docker_lab.rs`, `apps/desktop/Cargo.toml` (`[[test]] name = "remote_docker_lab"`).
   - **Invariants:**
-    - Wire the cross-crate `monitor + ssh` Docker integration test strictly through `apps/desktop/Cargo.toml` (the composition root that already depends on `ssh` and `monitor`), never adding `monitor` to `crates/ssh/Cargo.toml` `[dependencies]` or `[dev-dependencies]` because `xtask` enforces sibling isolation across all dependency sections.
-    - Add `#[ignore]` opt-in test (`TORII_DOCKER_SSH=1`) running `MonitorSampler` + `PooledCommandRunner` for two rounds (`Baseline` → `Status`) against the live Docker OpenSSH Linux container, asserting real hostname, OS release, CPU% in `0.0..=100.0`, `total_kib > 0`, non-empty disks/interfaces/top processes, and `GpuStatus::Unavailable` disabling GPU probe on the second round.
-  - **Acceptance tests:** `cargo xtask quality` and `cargo test -p xtask` pass boundary checks cleanly, `cargo test --workspace --all-targets` compiles `monitor_docker_lab` cleanly, and opt-in `TORII_DOCKER_SSH=1 cargo test -p desktop --test monitor_docker_lab -- --ignored` passes when Docker is available.
+    - Bind Docker VNC (`tigervnc`/`xvfb`) and RDP (`xrdp`) lab containers strictly to `127.0.0.1`; wire `remote_docker_lab` through `apps/desktop/Cargo.toml` (the composition root) so sibling crates stay isolated.
+    - Mark tests `#[ignore]` gated by `TORII_DOCKER_REMOTE=1`, verifying live VNC and RDP connect, non-empty `Bgra8` framebuffer receipt, input send, and clean disconnect.
+  - **Acceptance tests:** `cargo xtask quality`, `cargo test -p xtask`, and `cargo test --workspace --all-targets` pass cleanly on Windows and Linux CI, and `remote_docker_lab` compiles cleanly under `--all-targets`.

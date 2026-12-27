@@ -2,22 +2,22 @@
 
 [English](../../contracts/storage-and-secrets-contract.md) · **Tiếng Việt**
 
-Trạng thái: Đã phê duyệt cho M1 và M2 (định dạng gói sao lưu và chi tiết đồng bộ E2EE giữ trạng thái Bản nháp tới M4).
+Trạng thái: Đã phê duyệt cho M1, M2 và M4.
 
 ## 1. Phạm vi
 
-Hợp đồng này quy định tầng lưu trữ cục bộ (SQLite), trình quản lý khóa hệ thống (OS Keyring), sao lưu cấu hình và tùy chọn đồng bộ mã hóa đầu cuối (E2EE) trên Windows, Linux và macOS.
+Hợp đồng này quy định tầng lưu trữ cục bộ (SQLite), trình quản lý khóa hệ thống (OS Keyring), kho bí mật cục bộ tùy chọn cho Linux tối giản, sao lưu cấu hình có mã hóa và tùy chọn đồng bộ mã hóa đầu cuối (E2EE) trên Windows, Linux và macOS.
 
 ## 2. Các bất biến cốt lõi
 
-- Dữ liệu cấu trúc (máy chủ, thư mục, danh tính không kèm bí mật, snippet, quy tắc chuyển tiếp cổng, host key và cài đặt ứng dụng/terminal) nằm trong một cơ sở dữ liệu SQLite có đánh phiên bản và nâng cấp xác định qua `PRAGMA user_version`.
-- Mật khẩu, khóa bí mật (private key), passphrase và token bí mật chỉ lưu trong trình quản lý khóa hệ thống (Windows Credential Manager, Linux Secret Service, macOS Keychain); Torii không bao giờ ghi chúng ở dạng bản rõ vào SQLite, nhật ký hay dữ liệu chẩn đoán lỗi.
+- Dữ liệu cấu trúc (máy chủ, thư mục, danh tính không kèm bí mật, snippet, quy tắc chuyển tiếp cổng, hồ sơ Remote Desktop, host key, tombstone đồng bộ và cài đặt ứng dụng/terminal) nằm trong một cơ sở dữ liệu SQLite có đánh phiên bản và nâng cấp xác định qua `PRAGMA user_version`.
+- Mật khẩu, khóa bí mật (private key), passphrase và token bí mật chỉ lưu trong trình quản lý khóa hệ thống (Windows Credential Manager, Linux Secret Service, macOS Keychain) hoặc, khi người dùng chủ động bật trên Linux tối giản không có Secret Service daemon, trong kho bí mật cục bộ mã hóa bằng mật khẩu chính; Torii không bao giờ ghi bí mật thô xuống SQLite, nhật ký hay dữ liệu chẩn đoán lỗi.
 - Giá trị bí mật trong bộ nhớ được bọc trong kiểu `SecretString` tự xóa trắng vùng nhớ khi giải phóng, in `[REDACTED]` ở `Debug` và `Display`, và không triển khai `serde::Serialize`.
 - Khi phát hiện tệp cơ sở dữ liệu bị hỏng, tầng lưu trữ phải chuyển bản hỏng sang một bên để phục hồi và không bao giờ âm thầm xóa dữ liệu người dùng.
 - Khi bật đồng bộ, bản ghi đã xóa vẫn giữ tombstone có thời hạn để các thiết bị ngoại tuyến hợp nhất mà không làm hồi sinh mục đã xóa.
 - Đồng bộ mã hóa đầu cuối (E2EE) mã hóa dữ liệu và bí mật ngay phía máy khách trước khi tải lên hạ tầng người dùng tự chọn (WebDAV, kho tương thích S3 hoặc Git), tránh phụ thuộc vào một nhà cung cấp đám mây duy nhất.
 
-## 3. Lược đồ SQLite và vòng đời dữ liệu cho M1 và M2
+## 3. Lược đồ SQLite và vòng đời dữ liệu
 
 ### Cấu hình cơ sở dữ liệu và phục hồi lỗi
 
@@ -139,13 +139,95 @@ CREATE INDEX idx_port_forwards_server_id ON port_forwards(server_id);
 - `snippets.tags_json` chỉ nhận mảng JSON định kiểu `Vec<String>` và từ chối dữ liệu sai cấu trúc; định nghĩa snippet không bao giờ nhúng bí mật thô hay khóa tham chiếu bí mật.
 - `port_forwards` ràng buộc đích theo từng loại `kind`: quy tắc `local` và `remote` bắt buộc có `target_host` khác rỗng cùng `target_port` hợp lệ (`1..=65535`), còn quy tắc `dynamic_socks5` lưu `NULL` cho cả `target_host` và `target_port`. Xóa một máy chủ sẽ tự động xóa theo các quy tắc chuyển tiếp cổng thuộc máy chủ đó.
 
-## 4. Lưu trữ bí mật và chính sách dự phòng cho M1 và M2
+### Các bảng của lược đồ phiên bản 3 cho M4
+
+Lược đồ phiên bản 3 (`PRAGMA user_version = 3`) nâng cấp một chiều các cơ sở dữ liệu phiên bản 2 hiện có trong một transaction `BEGIN IMMEDIATE` duy nhất mà không làm mất dữ liệu cũ, bổ sung ba bảng `remote_desktops`, `sync_tombstones` và `sync_state`.
+
+```sql
+CREATE TABLE remote_desktops (
+    id TEXT PRIMARY KEY,
+    server_id TEXT REFERENCES servers(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    protocol TEXT NOT NULL CHECK (protocol IN ('vnc', 'rdp')),
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    username TEXT,
+    domain TEXT,
+    secret_ref TEXT,
+    transport_json TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    tls_fingerprint_sha256 TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE sync_tombstones (
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    deleted_at_ms INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    PRIMARY KEY (entity_kind, entity_id)
+);
+
+CREATE TABLE sync_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_remote_desktops_server_id ON remote_desktops(server_id);
+CREATE INDEX idx_sync_tombstones_deleted_at ON sync_tombstones(deleted_at_ms);
+```
+
+- `remote_desktops.transport_json` và `remote_desktops.options_json` chỉ chấp nhận các kiểu miền đóng (`RemoteDesktopTransport` và `RemoteDesktopOptions` gắn `#[serde(deny_unknown_fields)]`) và không bao giờ lưu thông tin xác thực thô; mật khẩu chỉ nằm sau khóa tham chiếu `secret_ref` (`SecretKind::RemoteDesktopPassword`).
+- Xóa một thực thể miền có theo dõi đồng bộ sẽ ghi hoặc cập nhật hàng tương ứng trong `sync_tombstones` nguyên tử trong cùng transaction SQLite, còn lưu bản ghi mới hơn sẽ xóa tombstone cũ của cùng `(entity_kind, entity_id)`. Các tombstone cũ hơn `90` ngày (`7_776_000_000 ms`) được dọn sạch trong chu kỳ bảo trì và đồng bộ.
+
+## 4. Lưu trữ bí mật và kho cục bộ dự phòng
+
+### Trình quản lý khóa hệ thống và bộ đệm phiên
 
 - `OsKeyringSecretStore` dùng crate `keyring` (`windows-native` trên Windows, Linux Secret Service qua `zbus` thuần Rust khi hỗ trợ và `apple-native` trên macOS) dưới không gian tên dịch vụ `torii` với khóa mục theo mẫu `<secret_kind>:<uuid>`. Các bí mật vượt trần kích thước bản ghi của nền tảng (như khóa bí mật PEM hoặc JWT dài trên Windows Credential Manager) được lưu ở dạng byte UTF-8 thô chia theo mảnh có mã thế hệ (tối đa `64` mảnh × `2.048` byte, tương đương tối đa `131.072` byte) để lỗi ghi đè giữa chừng không làm hỏng bí mật cũ đang hợp lệ; bí mật vượt quá `131.072` byte UTF-8 trả về `DomainError::Validation`.
-- Các loại bí mật trong M1 và M2 gồm `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret` và `cloudflare_jwt`.
-- Trên môi trường Linux tối giản chưa chạy Secret Service daemon (như GNOME Keyring hoặc KWallet), thao tác lưu bí mật lâu dài trả về lỗi `DomainError::KeyringUnavailable`. Tầng lưu trữ không bao giờ âm thầm ghi bản rõ xuống đĩa; người dùng có thể giữ bí mật tạm trong `SessionSecretCache` (chỉ nằm trong RAM và tự xóa trắng khi đóng) cho phiên hiện tại hoặc xác thực qua SSH agent hệ thống.
+- Các loại bí mật được hỗ trợ gồm `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret`, `cloudflare_jwt`, `remote_desktop_password`, `sync_passphrase` và `sync_backend_secret`.
+- Trên môi trường Linux tối giản chưa chạy Secret Service daemon (như GNOME Keyring hoặc KWallet), thao tác lưu bí mật lâu dài trả về lỗi `DomainError::KeyringUnavailable` trừ khi người dùng chủ động bật kho bí mật cục bộ mã hóa. Tầng lưu trữ không bao giờ âm thầm ghi bản rõ xuống đĩa; người dùng có thể giữ bí mật tạm trong `SessionSecretCache` (chỉ nằm trong RAM và tự xóa trắng khi đóng) cho phiên hiện tại hoặc xác thực qua SSH agent hệ thống.
 
-## 5. Các mục thiết kế mở cho M4
+### Kho bí mật cục bộ dùng mật khẩu chính cho Linux tối giản
 
-- Định dạng mã hóa gói sao lưu và tùy chọn kho bí mật cục bộ dùng mật khẩu chính cho môi trường Linux tối giản (M4).
-- Chính sách giải quyết xung đột, thời hạn giữ tombstone và cấu trúc gói mã hóa phía máy khách cho đồng bộ E2EE đa thiết bị (M4).
+- `LocalVaultSecretStore` triển khai `domain::traits::SecretStore` như phương án dự phòng chỉ kích hoạt khi người dùng chủ động bật lúc trình quản lý khóa hệ thống không khả dụng hoặc muốn dùng kho cục bộ riêng.
+- Bí mật được lưu tại `<data_dir>/vault.enc` với quyền tệp chỉ dành cho chủ sở hữu (`0o600` trên Unix) thông qua cơ chế ghi tệp tạm cùng thư mục, gọi `sync_all` rồi đổi tên nguyên tử.
+- Mật khẩu chính do người dùng nhập trực tiếp và không bao giờ lưu trên đĩa; `Argon2id` dẫn xuất khóa 256-bit từ mật khẩu chính cùng muối ngẫu nhiên 16 byte, rồi niêm phong bảng bí mật JSON bằng `XChaCha20-Poly1305` (tạo mới nonce ngẫu nhiên 24 byte cho mọi lần ghi và ràng buộc nguyên văn phần đầu gói làm dữ liệu xác thực đi kèm AAD).
+- Khi gọi `lock()`, giải phóng kho hoặc vượt thời gian tự khóa nhàn rỗi đã cấu hình, cả khóa dẫn xuất lẫn bảng bí mật giải mã trong RAM đều bị xóa trắng; mọi lệnh `get`, `set` hay `delete` khi kho đang khóa trả lỗi sạch `DomainError::VaultLocked`.
+
+## 5. Định dạng sao lưu và khôi phục có mã hóa
+
+- Torii xuất và khôi phục tệp sao lưu cấu hình theo định dạng `.torii-backup`. Mọi gói sao lưu đều yêu cầu mật khẩu khác rỗng và được mã hóa ngay phía máy khách bằng `Argon2id` (mặc định khi xuất `m_cost_kib = 65_536`, `t_cost = 3`, `p_cost = 1`, muối ngẫu nhiên 16 byte) và `XChaCha20-Poly1305` (nonce ngẫu nhiên 24 byte) bọc dữ liệu JSON UTF-8 đã nén gzip.
+- Phần đầu gói chưa mã hóa (`format = "torii.backup"`, `schema_version = 1`, `created_at_ms`, `includes_secrets`, `compression = "gzip"`, `kdf`, `cipher = "xchacha20poly1305"`, `nonce_base64`) được ràng buộc nguyên văn làm dữ liệu xác thực đi kèm AAD chuẩn hóa nên mọi chỉnh sửa hoặc hạ cấp tiêu đề đều thất bại xác thực với `DomainError::BackupFormatInvalid`.
+- Khi khôi phục, bộ đọc kiểm tra tham số KDF nằm trong ngưỡng an toàn (`m_cost_kib` trong `16_384..=262_144`, `t_cost` trong `1..=16`, `p_cost` trong `1..=16`, muối 16 byte, nonce 24 byte) trước khi dẫn xuất khóa và giới hạn dung lượng giải nén tối đa `64 MiB` để chặn tấn công DoS KDF và bom giải nén. Sai mật khẩu trả lỗi sạch `DomainError::BackupWrongPassphrase`.
+- Thao tác xuất nhận `BackupExportOptions { include_secrets }`. Khi `include_secrets` là `true`, tầng lưu trữ đọc các bí mật tham chiếu từ `SecretStore` và đóng an toàn (fail-closed) nếu `SecretStore` đang khóa hoặc không khả dụng thay vì âm thầm bỏ sót bí mật. Khi `include_secrets` là `false`, gói sao lưu vẫn mã hóa siêu dữ liệu bằng mật khẩu người dùng nhưng để trống phần giá trị bí mật.
+- Thao tác khôi phục giải mã, giải nén và kiểm tra hợp lệ toàn bộ bản ghi trước khi thay đổi SQLite hay `SecretStore`:
+  - `BackupRestoreMode::Merge`: cập nhật các bản ghi có `updated_at_ms` mới hơn trong một transaction `BEGIN IMMEDIATE` duy nhất, đồng thời giữ tính đơn điệu thu hồi `HostKeyRecord` (`Revoked` luôn thắng `Trusted`).
+  - `BackupRestoreMode::Replace`: tạo bản sao an toàn (`torii.db.pre-restore.<utc_timestamp>`) trước khi thay thế nguyên tử toàn bộ bảng siêu dữ liệu trong một transaction và ghi các bí mật đi kèm vào `SecretStore`, báo tường minh mọi lỗi ghi bí mật nếu xảy ra.
+
+## 6. Đồng bộ đa thiết bị mã hóa đầu cuối (E2EE)
+
+### Mật mã hóa và cấu trúc gói kho đồng bộ
+
+- `crates/sync` sở hữu logic mật mã E2EE thuần túy, bộ hợp nhất xác định và các trình điều khiển backend từ xa, hoàn toàn không phụ thuộc `crates/storage`, `crates/ssh` hay GPUI; `apps/desktop` điều phối việc đọc và áp dụng bản chụp giữa `crates/storage` với `crates/sync`.
+- Khi khởi tạo kho đồng bộ, hệ thống ghi `vault.meta.json` chứa `vault_id` ngẫu nhiên, `salt_base64` 16 byte ngẫu nhiên, tham số `Argon2id` trong ngưỡng an toàn và một mẫu kiểm chứng canary đã mã hóa. Mỗi chu kỳ đồng bộ dẫn xuất khóa chính 256-bit (`ZeroizeOnDrop`) qua `Argon2id`, dẫn xuất các khóa con tách miền qua HKDF-SHA256 và xác minh mẫu canary trước khi giải mã hay thay đổi dữ liệu cục bộ để sai mật khẩu thất bại nhanh với `DomainError::SyncCrypto`.
+- Từng thực thể miền (`folder`, `identity`, `server`, `host_key`, `snippet`, `port_forward`, `remote_desktop`, `settings` và tùy chọn `secret_bundle`) được mã hóa riêng tại `objects/<entity_kind>/<entity_id>.enc` bằng `XChaCha20-Poly1305` với nonce ngẫu nhiên 24 byte mới cho mỗi lần ghi và dữ liệu xác thực đi kèm AAD ràng buộc `vault_id`, `entity_kind`, `entity_id` cùng phiên bản gói để chặn tấn công tráo thực thể hoặc phát lại xuyên kho.
+- Các cài đặt gắn riêng từng máy (`local_shell_program`, `use_local_vault`, `device_id` cục bộ và đường dẫn thư mục đồng bộ cục bộ) bị loại trừ khỏi dữ liệu `settings` đồng bộ để quá trình đồng bộ giữa Windows và Linux không ghi đè đường dẫn đặc thù hệ máy.
+
+### Giải quyết xung đột xác định và tombstone
+
+- `merge_snapshots(local, remote, now_ms)` hợp nhất từng thực thể một cách xác định theo `(entity_kind, entity_id)`:
+  - Giữa hai bản sửa đang tồn tại, bản có `updated_at_ms` lớn hơn thắng; nếu trùng mốc thời gian, phân định xác định theo thứ tự từ điển của `device_id`.
+  - Giữa bản ghi đang tồn tại và tombstone, mốc thời gian lớn hơn thắng (`deleted_at_ms >= updated_at_ms` sẽ xóa thực thể; `updated_at_ms > deleted_at_ms` giữ bản chỉnh sửa mới hơn).
+  - **Bất biến thu hồi host key đơn điệu:** Bản ghi `HostKeyRecord` ở trạng thái `TrustState::Revoked` luôn ghi đè `TrustState::Trusted` trên mọi thiết bị bất kể `updated_at_ms` hay `device_id`.
+  - Tombstone cũ hơn `90` ngày (`7_776_000_000 ms`) được dọn sạch khỏi cả lưu trữ cục bộ lẫn kho từ xa.
+
+### Các backend đồng bộ và tách rời tầng truyền tải
+
+- Mọi backend đồng bộ triển khai trait an toàn đối tượng `domain::traits::SyncBackend` kèm tín hiệu hủy tường minh và khóa chạy đơn luồng (single-flight):
+  - **WebDAV (`crates/sync/src/backends/webdav.rs`):** HTTP bất đồng bộ qua `reqwest` (`MKCOL`, `PROPFIND`, `GET`, `PUT` kèm `If-Match` khi hỗ trợ, `DELETE`) với header xác thực gắn `set_sensitive(true)`.
+  - **Kho tương thích S3 (`crates/sync/src/backends/s3.rs`):** HTTP bất đồng bộ qua `reqwest` kết hợp ký AWS Signature Version 4 thuần Rust (`hmac` + `sha2`), hỗ trợ AWS S3, MinIO, Backblaze B2 cùng các dịch vụ tương thích S3 với URL endpoint tùy chọn, vùng (region), bucket, tiền tố đường dẫn, chế độ path-style, liệt kê XML (`list-type=2`), `GET`, `PUT` và `DELETE`.
+  - **Git (`crates/sync/src/backends/git.rs`):** Chạy bất đồng bộ `tokio::process::Command("git")` trong thư mục cô lập `<data_dir>/sync-git/` với `GIT_TERMINAL_PROMPT=0` và không phụ thuộc C libgit2. Chỉ các tệp mã hóa `.enc` và `vault.meta.json` không chứa bí mật được commit; khi kho từ xa đi trước không thể fast-forward, backend tự fetch và chạy lại bộ hợp nhất E2EE xác định trước khi push (không bao giờ dùng `git push --force`), đồng thời không bao giờ truyền bí mật qua tham số dòng lệnh hay ghi nhật ký.
+- Đồng bộ nền định kỳ mặc định tắt cho tới khi người dùng cấu hình, chia sẻ khóa đơn luồng với nút **Sync Now** thủ công và hủy sạch khi ứng dụng tắt.
