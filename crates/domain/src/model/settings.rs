@@ -178,6 +178,8 @@ mod tests {
 
     #[test]
     fn unknown_m3_settings_fields_are_rejected() {
+        let bad_top = r#"{"ui_locale":"en","ui_theme":"system","terminal":{"font_family":"F","font_size":13.0,"theme_name":"t","scrollback_lines":10,"paste_protection":true,"osc52_policy":"disabled"},"monitor":{"interval_secs":2,"history_capacity":120},"bogus":1}"#;
+        assert!(serde_json::from_str::<AppSettings>(bad_top).is_err());
         let bad_monitor = r#"{"ui_locale":"en","ui_theme":"system","terminal":{"font_family":"F","font_size":13.0,"theme_name":"t","scrollback_lines":10,"paste_protection":true,"osc52_policy":"disabled"},"monitor":{"interval_secs":2,"history_capacity":120,"bogus":1}}"#;
         assert!(serde_json::from_str::<AppSettings>(bad_monitor).is_err());
         let bad_terminal = r#"{"ui_locale":"en","ui_theme":"system","terminal":{"font_family":"F","font_size":13.0,"theme_name":"t","scrollback_lines":10,"paste_protection":true,"osc52_policy":"disabled","bogus":1},"monitor":{"interval_secs":2,"history_capacity":120}}"#;

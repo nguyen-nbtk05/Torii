@@ -71,18 +71,20 @@ impl LocalPtyConfig {
                 "local PTY arguments must not contain NUL bytes".into(),
             ));
         }
-        if self.working_dir.as_deref().is_some_and(contains_nul) {
-            return Err(DomainError::Validation(
-                "local PTY working directory must not contain NUL bytes".into(),
-            ));
-        }
         if self
-            .env
-            .iter()
-            .any(|(key, value)| contains_nul(key) || contains_nul(value))
+            .working_dir
+            .as_deref()
+            .is_some_and(|dir| dir.trim().is_empty() || contains_nul(dir))
         {
             return Err(DomainError::Validation(
-                "local PTY environment must not contain NUL bytes".into(),
+                "local PTY working directory must be non-empty and free of NUL bytes".into(),
+            ));
+        }
+        if self.env.iter().any(|(key, value)| {
+            key.trim().is_empty() || key.contains('=') || contains_nul(key) || contains_nul(value)
+        }) {
+            return Err(DomainError::Validation(
+                "local PTY environment keys must be non-empty without '=' or NUL bytes".into(),
             ));
         }
         Ok(())
@@ -130,6 +132,15 @@ mod tests {
         let mut nul_env = config();
         nul_env.env.insert("K".into(), "v\0".into());
         assert!(nul_env.validate().is_err());
+        let mut empty_env_key = config();
+        empty_env_key.env.insert(" ".into(), "value".into());
+        assert!(empty_env_key.validate().is_err());
+        let mut eq_env_key = config();
+        eq_env_key.env.insert("A=B".into(), "value".into());
+        assert!(eq_env_key.validate().is_err());
+        let mut blank_cwd = config();
+        blank_cwd.working_dir = Some("   ".into());
+        assert!(blank_cwd.validate().is_err());
     }
 
     #[test]
