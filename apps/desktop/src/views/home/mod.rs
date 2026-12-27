@@ -239,6 +239,7 @@ pub fn render_home_view(
 
     let mut local_card = h_flex()
         .w_full()
+        .flex_wrap()
         .p(rems(1.0))
         .gap(rems(0.75))
         .items_center()
@@ -264,7 +265,7 @@ pub fn render_home_view(
                 .text_color(theme.foreground)
                 .child(i18n.text("local", "title").to_string()),
         );
-    for (index, profile) in local_shells.iter().take(4).enumerate() {
+    for (index, profile) in local_shells.iter().enumerate() {
         let cb = on_open_local.clone();
         local_card = local_card.child(
             Button::new(gpui_kit::ElementId::Name(

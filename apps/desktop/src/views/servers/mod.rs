@@ -207,6 +207,7 @@ pub fn render_servers_view(
     {
         let mut local_row = h_flex()
             .w_full()
+            .flex_wrap()
             .p(rems(0.75))
             .gap(rems(0.5))
             .items_center()
@@ -232,7 +233,7 @@ pub fn render_servers_view(
                     .text_color(theme.foreground)
                     .child(i18n.text("local", "title").to_string()),
             );
-        for (index, profile) in local_shells.iter().take(4).enumerate() {
+        for (index, profile) in local_shells.iter().enumerate() {
             let cb = callbacks.on_open_local_shell.clone();
             local_row = local_row.child(
                 Button::new(gpui_kit::ElementId::Name(

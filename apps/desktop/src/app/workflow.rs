@@ -1,9 +1,10 @@
 //! GPUI composition of split workspace panes and workflow services.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use domain::model::{MonitorPhase, RemotePath, TransferId};
+use domain::model::{MonitorPhase, RemotePath, ServerId, TransferId};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
@@ -19,6 +20,7 @@ use super::UiEvent;
 use super::state::{NavSection, WorkspaceTabTarget};
 use super::transfers::TransferPhase;
 use super::workspace::{PaneId, PaneTool, SplitAxis, WorkspacePane};
+use crate::components::ActionCallback;
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::monitor::MonitorView;
@@ -60,32 +62,31 @@ impl ToriiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.state.tabs.iter().find(|tab| tab.id == workspace_id) else {
+        let Some(workspace) = self
+            .state
+            .workspace_tabs
+            .iter()
+            .find(|tab| tab.id == workspace_id)
+        else {
             return;
         };
-        let server_id = workspace.server_id;
         let title = workspace.title.clone();
-        let local_profile = match &workspace.target {
-            WorkspaceTabTarget::Local { profile } => Some(profile.clone()),
-            WorkspaceTabTarget::Remote { .. } => None,
-        };
+        let target = workspace.target.clone();
         let key = (workspace_id, pane_id);
-        match tool {
-            PaneTool::Terminal if local_profile.is_some() => {
-                if let Some(profile) = local_profile {
-                    let needs_terminal = self
-                        .state
-                        .workspace_layouts
-                        .get(&workspace_id)
-                        .and_then(|layout| layout.root.pane(pane_id))
-                        .and_then(|pane| pane.terminal_id)
-                        .is_none();
-                    if needs_terminal {
-                        self.spawn_local_terminal_tab(profile, Some(key), window, cx);
-                    }
+        match (tool, target) {
+            (PaneTool::Terminal, WorkspaceTabTarget::Local { profile }) => {
+                let needs_terminal = self
+                    .state
+                    .workspace_layouts
+                    .get(&workspace_id)
+                    .and_then(|layout| layout.root.pane(pane_id))
+                    .and_then(|pane| pane.terminal_id)
+                    .is_none();
+                if needs_terminal {
+                    self.spawn_local_terminal_tab(profile, Some(key), window, cx);
                 }
             }
-            PaneTool::Terminal => {
+            (PaneTool::Terminal, WorkspaceTabTarget::Remote { server_id, .. }) => {
                 let terminal_id = self
                     .state
                     .workspace_layouts
@@ -97,6 +98,7 @@ impl ToriiApp {
                         .workspace_layouts
                         .get(&workspace_id)
                         .filter(|layout| !layout.terminal_attached(workspace_id))
+                        .filter(|_| self.state.tabs.iter().any(|tab| tab.id == workspace_id))
                         .map(|_| workspace_id)
                 });
                 if let Some(id) = terminal_id {
@@ -108,7 +110,7 @@ impl ToriiApp {
                     self.spawn_terminal_tab(server_id, title, None, Some(key), window, cx);
                 }
             }
-            PaneTool::Sftp => {
+            (PaneTool::Sftp, WorkspaceTabTarget::Remote { server_id, .. }) => {
                 if !self.file_views.contains_key(&key) {
                     let services = self.services.clone();
                     let i18n = self.i18n.clone();
@@ -128,7 +130,7 @@ impl ToriiApp {
                     );
                 }
             }
-            PaneTool::Editor => {
+            (PaneTool::Editor, WorkspaceTabTarget::Remote { server_id, .. }) => {
                 if !self.editor_views.contains_key(&key) {
                     let services = self.services.clone();
                     let i18n = self.i18n.clone();
@@ -138,79 +140,235 @@ impl ToriiApp {
                     );
                 }
             }
-            PaneTool::Monitor => {
-                if local_profile.is_some() {
-                    return;
-                }
+            (PaneTool::Monitor, WorkspaceTabTarget::Remote { server_id, .. }) => {
                 if !self.monitor_views.contains_key(&key) {
-                    let interval_secs = self.state.settings.monitor.interval_secs;
-                    let view =
-                        cx.new(|_| MonitorView::new(pane_id, self.i18n.clone(), interval_secs));
-                    self.monitor_views.insert(key, view);
-                }
-                if !self.monitor_handles.contains_key(&key) && self.monitor_pending.insert(key) {
-                    let services = self.services.clone();
-                    let runtime = services.runtime.clone();
-                    let runtime_for_run = runtime.clone();
-                    let settings = self.state.settings.monitor.clone();
-                    let ui_tx = services.ui_tx.clone();
-                    runtime.spawn(async move {
-                        match services
-                            .pool
-                            .acquire(server_id, CancellationToken::new())
-                            .await
+                    let weak = cx.entity().downgrade();
+                    let on_retry: ActionCallback = Rc::new(move |_window, cx| {
+                        if weak
+                            .update(cx, |app, cx| app.retry_monitor(workspace_id, pane_id, cx))
+                            .is_err()
                         {
-                            Ok(session) => {
-                                let runner = Arc::new(PooledCommandRunner::new(session));
-                                let (controller, handle) =
-                                    MonitorController::new(runner, &settings);
-                                let (events_tx, mut events_rx) =
-                                    tokio::sync::mpsc::unbounded_channel::<MonitorEvent>();
-                                let forward_tx = ui_tx.clone();
-                                tokio::spawn(async move {
-                                    while let Some(event) = events_rx.recv().await {
-                                        if forward_tx
-                                            .send(UiEvent::MonitorEvent {
-                                                workspace_id,
-                                                pane_id,
-                                                event: Box::new(event),
-                                            })
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                });
-                                if ui_tx
-                                    .send(UiEvent::MonitorControllerReady {
-                                        workspace_id,
-                                        pane_id,
-                                        handle: handle.clone(),
-                                    })
-                                    .is_err()
-                                {
-                                    handle.cancel();
-                                }
-                                drop(runtime_for_run.spawn(controller.run(events_tx)));
-                            }
-                            Err(error) => {
-                                drop(ui_tx.send(UiEvent::MonitorEvent {
-                                    workspace_id,
-                                    pane_id,
-                                    event: Box::new(MonitorEvent {
-                                        phase: MonitorPhase::Failed {
-                                            message: error.to_string(),
-                                        },
-                                        sample: None,
-                                        history: Vec::new(),
-                                    }),
-                                }));
-                            }
+                            tracing::debug!("workspace released before monitor retry");
                         }
                     });
+                    let interval_secs = self.state.settings.monitor.interval_secs;
+                    let view = cx.new(|_| {
+                        MonitorView::new(
+                            workspace_id,
+                            pane_id,
+                            self.i18n.clone(),
+                            interval_secs,
+                            on_retry,
+                        )
+                    });
+                    self.monitor_views.insert(key, view);
+                }
+                if !self.monitor_handles.contains_key(&key) && !self.monitor_pending.contains(&key)
+                {
+                    self.start_monitor_pane(workspace_id, pane_id, server_id, cx);
+                }
+                self.sync_monitor_visibility(cx);
+            }
+            (
+                PaneTool::Sftp | PaneTool::Editor | PaneTool::Monitor,
+                WorkspaceTabTarget::Local { .. },
+            ) => {}
+        }
+    }
+
+    fn start_monitor_pane(
+        &mut self,
+        workspace_id: u64,
+        pane_id: PaneId,
+        server_id: ServerId,
+        _cx: &mut Context<Self>,
+    ) {
+        let key = (workspace_id, pane_id);
+        if self.monitor_handles.contains_key(&key) || !self.monitor_pending.insert(key) {
+            return;
+        }
+        if let Some(previous_cancel) = self.monitor_acquire_cancels.remove(&key) {
+            previous_cancel.cancel();
+        }
+        let acquire_cancel = CancellationToken::new();
+        self.monitor_acquire_cancels
+            .insert(key, acquire_cancel.clone());
+
+        let services = self.services.clone();
+        let runtime = services.runtime.clone();
+        let runtime_for_run = runtime.clone();
+        let settings = self.state.settings.monitor.clone();
+        let ui_tx = services.ui_tx.clone();
+        drop(runtime.spawn(async move {
+            match services
+                .pool
+                .acquire(server_id, acquire_cancel.clone())
+                .await
+            {
+                Ok(session) => {
+                    if acquire_cancel.is_cancelled() {
+                        return;
+                    }
+                    let runner = Arc::new(PooledCommandRunner::new(session));
+                    let (controller, handle) = MonitorController::new(runner, &settings);
+                    let (events_tx, mut events_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<MonitorEvent>();
+                    let forward_tx = ui_tx.clone();
+                    drop(runtime_for_run.spawn(async move {
+                        while let Some(event) = events_rx.recv().await {
+                            if forward_tx
+                                .send(UiEvent::MonitorEvent {
+                                    workspace_id,
+                                    pane_id,
+                                    event: Box::new(event),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }));
+                    if ui_tx
+                        .send(UiEvent::MonitorControllerReady {
+                            workspace_id,
+                            pane_id,
+                            handle: handle.clone(),
+                        })
+                        .is_err()
+                    {
+                        handle.cancel();
+                        return;
+                    }
+                    drop(runtime_for_run.spawn(controller.run(events_tx)));
+                }
+                Err(error) => {
+                    if acquire_cancel.is_cancelled() {
+                        return;
+                    }
+                    if ui_tx
+                        .send(UiEvent::MonitorEvent {
+                            workspace_id,
+                            pane_id,
+                            event: Box::new(MonitorEvent {
+                                phase: MonitorPhase::Failed {
+                                    message: error.to_string(),
+                                },
+                                sample: None,
+                                history: Vec::new(),
+                            }),
+                        })
+                        .is_err()
+                    {
+                        tracing::debug!("UI closed before monitor error event");
+                    }
                 }
             }
+        }));
+    }
+
+    pub(super) fn retry_monitor(
+        &mut self,
+        workspace_id: u64,
+        pane_id: PaneId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self
+            .state
+            .workspace_tabs
+            .iter()
+            .find(|tab| tab.id == workspace_id)
+            .and_then(|tab| tab.target.remote_server_id())
+        else {
+            return;
+        };
+        let key = (workspace_id, pane_id);
+        self.monitor_auto_paused.remove(&key);
+        if let Some(view) = self.monitor_views.get(&key) {
+            view.update(cx, |view, cx| view.reset_for_retry(cx));
         }
+
+        if let Some(handle) = self.monitor_handles.get(&key).cloned()
+            && handle.is_alive()
+            && !handle.is_cancelled()
+        {
+            handle.retry();
+            self.sync_monitor_visibility(cx);
+            return;
+        }
+
+        if let Some(acquire_cancel) = self.monitor_acquire_cancels.remove(&key) {
+            acquire_cancel.cancel();
+        }
+        self.monitor_pending.remove(&key);
+        if let Some(stale) = self.monitor_handles.remove(&key) {
+            stale.cancel();
+        }
+        if let Some(view) = self.monitor_views.get(&key) {
+            view.update(cx, |view, _| view.clear_handle());
+        }
+        self.start_monitor_pane(workspace_id, pane_id, server_id, cx);
+        self.sync_monitor_visibility(cx);
+    }
+
+    pub(super) fn sync_monitor_visibility(&mut self, cx: &mut Context<Self>) {
+        let handles: Vec<((u64, PaneId), _)> = self
+            .monitor_handles
+            .iter()
+            .map(|(key, handle)| (*key, handle.clone()))
+            .collect();
+        for (key, handle) in handles {
+            let (workspace_id, pane_id) = key;
+            let visible = self.state.active_section == NavSection::Workspace
+                && self.state.active_tab_id == Some(workspace_id)
+                && self
+                    .state
+                    .workspace_layouts
+                    .get(&workspace_id)
+                    .and_then(|layout| layout.root.pane(pane_id))
+                    .is_some_and(|pane| pane.tool == PaneTool::Monitor);
+            let user_paused = self
+                .monitor_views
+                .get(&key)
+                .is_some_and(|view| view.read(cx).is_user_paused());
+            if !visible {
+                if !user_paused && self.monitor_auto_paused.insert(key) {
+                    handle.pause();
+                }
+            } else if self.monitor_auto_paused.remove(&key) && !user_paused {
+                handle.resume();
+            }
+        }
+    }
+
+    pub(super) fn on_remote_connected(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
+        let workspace_ids: HashSet<u64> = self
+            .state
+            .workspace_tabs
+            .iter()
+            .filter(|tab| tab.target.remote_server_id() == Some(server_id))
+            .map(|tab| tab.id)
+            .collect();
+        let keys: Vec<(u64, PaneId)> = self
+            .monitor_views
+            .keys()
+            .filter(|(workspace_id, _)| workspace_ids.contains(workspace_id))
+            .copied()
+            .collect();
+        for (workspace_id, pane_id) in keys {
+            let key = (workspace_id, pane_id);
+            if self.monitor_pending.contains(&key) {
+                continue;
+            }
+            if let Some(handle) = self.monitor_handles.get(&key).cloned()
+                && handle.is_alive()
+                && !handle.is_cancelled()
+            {
+                handle.reset_connection();
+            } else {
+                self.retry_monitor(workspace_id, pane_id, cx);
+            }
+        }
+        self.sync_monitor_visibility(cx);
     }
 
     fn handle_pane_action(
@@ -234,6 +392,7 @@ impl ToriiApp {
                     .is_some_and(|layout| layout.switch(id, tool))
                 {
                     self.ensure_pane(workspace_id, id, tool, window, cx);
+                    self.sync_monitor_visibility(cx);
                 }
             }
             PaneAction::Split(id, axis) => {
@@ -274,19 +433,23 @@ impl ToriiApp {
                     .get_mut(&workspace_id)
                     .and_then(|layout| layout.close(id))
                 {
-                    self.file_views.remove(&(workspace_id, id));
-                    self.editor_views.remove(&(workspace_id, id));
-                    self.monitor_views.remove(&(workspace_id, id));
-                    self.monitor_pending.remove(&(workspace_id, id));
-                    if let Some(handle) = self.monitor_handles.remove(&(workspace_id, id)) {
+                    let key = (workspace_id, id);
+                    self.file_views.remove(&key);
+                    self.editor_views.remove(&key);
+                    self.monitor_views.remove(&key);
+                    self.monitor_pending.remove(&key);
+                    self.monitor_auto_paused.remove(&key);
+                    if let Some(acquire_cancel) = self.monitor_acquire_cancels.remove(&key) {
+                        acquire_cancel.cancel();
+                    }
+                    if let Some(handle) = self.monitor_handles.remove(&key) {
                         handle.cancel();
                     }
-                    if let Some(terminal_id) = pane.terminal_id
-                        && terminal_id != workspace_id
-                    {
+                    if let Some(terminal_id) = pane.terminal_id {
                         self.state.close_terminal(terminal_id);
                         self.terminal_views.remove(&terminal_id);
                     }
+                    self.sync_monitor_visibility(cx);
                 }
             }
         }
@@ -318,6 +481,7 @@ impl ToriiApp {
         self.state.active_tab_id = Some(workspace_id);
         self.state.active_section = NavSection::Workspace;
         self.ensure_pane(workspace_id, pane_id, PaneTool::Editor, window, cx);
+        self.sync_monitor_visibility(cx);
         if let Some(view) = self.editor_views.get(&(workspace_id, pane_id)) {
             view.update(cx, |view, cx| view.open(path, window, cx));
         }
@@ -335,6 +499,19 @@ impl ToriiApp {
         self.editor_views.retain(|(id, _), _| *id != workspace_id);
         self.monitor_views.retain(|(id, _), _| *id != workspace_id);
         self.monitor_pending.retain(|(id, _)| *id != workspace_id);
+        self.monitor_auto_paused
+            .retain(|(id, _)| *id != workspace_id);
+        let stale_cancels: Vec<_> = self
+            .monitor_acquire_cancels
+            .keys()
+            .filter(|(id, _)| *id == workspace_id)
+            .copied()
+            .collect();
+        for key in stale_cancels {
+            if let Some(cancel) = self.monitor_acquire_cancels.remove(&key) {
+                cancel.cancel();
+            }
+        }
         let stale_handles: Vec<_> = self
             .monitor_handles
             .keys()

@@ -273,7 +273,7 @@ pub fn render_settings_view(
                         .text_color(theme.muted_foreground)
                         .child(i18n.text("settings", "monitor_interval").to_string()),
                 )
-                .child(monitor_interval_row(settings, i18n, callbacks))
+                .child(monitor_interval_row(settings, callbacks))
                 .child(
                     h_flex().justify_end().child(
                         Button::new("save-terminal-settings")
@@ -286,11 +286,7 @@ pub fn render_settings_view(
         .overflow_y_scrollbar()
 }
 
-fn monitor_interval_row(
-    settings: &AppSettings,
-    i18n: &I18n,
-    callbacks: &SettingsCallbacks,
-) -> impl IntoElement {
+fn monitor_interval_row(settings: &AppSettings, callbacks: &SettingsCallbacks) -> impl IntoElement {
     let mut row = h_flex().gap(rems(0.5));
     for interval_secs in [1u16, 2, 5, 10] {
         let cb = callbacks.on_set_monitor_interval.clone();
@@ -302,6 +298,5 @@ fn monitor_interval_row(
         let btn = if active { btn.primary() } else { btn.ghost() };
         row = row.child(btn.on_click(move |_event, window, cx| cb(interval_secs, window, cx)));
     }
-    let _ = i18n;
     row
 }

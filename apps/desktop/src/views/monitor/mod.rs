@@ -3,6 +3,9 @@
 //! Charts use explicit unique element ids and disable appear-animation replay
 //! so live two-second ticks never flicker.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use domain::model::{GpuStatus, MonitorHistoryPoint, MonitorPhase, MonitorSample};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::chart::{AreaChart, LineChart};
@@ -17,6 +20,15 @@ use monitor::{MonitorControllerHandle, MonitorEvent};
 
 use crate::app::i18n::I18n;
 use crate::app::workspace::PaneId;
+use crate::components::ActionCallback;
+
+const COLLAPSED_CORE_LIMIT: usize = 4;
+const MONITOR_WIDE_BREAKPOINT_PX: f32 = 760.0;
+
+/// Return whether a monitor pane of `pane_width_px` should render two columns.
+pub fn is_wide_monitor_layout(pane_width_px: f32) -> bool {
+    pane_width_px >= MONITOR_WIDE_BREAKPOINT_PX
+}
 
 /// Pure state behind the monitor dashboard.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +39,8 @@ pub struct MonitorViewState {
     pub sort_by_memory: bool,
     pub interval_secs: u16,
     pub paused: bool,
+    pub user_paused: bool,
+    pub per_core_expanded: bool,
 }
 
 impl Default for MonitorViewState {
@@ -38,6 +52,8 @@ impl Default for MonitorViewState {
             sort_by_memory: false,
             interval_secs: 2,
             paused: false,
+            user_paused: false,
+            per_core_expanded: false,
         }
     }
 }
@@ -132,11 +148,20 @@ pub struct MonitorView {
     state: MonitorViewState,
     i18n: I18n,
     handle: Option<MonitorControllerHandle>,
+    workspace_id: u64,
     pane_id: PaneId,
+    last_pane_width: Rc<Cell<f32>>,
+    on_retry: ActionCallback,
 }
 
 impl MonitorView {
-    pub fn new(pane_id: PaneId, i18n: I18n, interval_secs: u16) -> Self {
+    pub fn new(
+        workspace_id: u64,
+        pane_id: PaneId,
+        i18n: I18n,
+        interval_secs: u16,
+        on_retry: ActionCallback,
+    ) -> Self {
         Self {
             state: MonitorViewState {
                 phase: MonitorPhase::Connecting,
@@ -145,12 +170,30 @@ impl MonitorView {
             },
             i18n,
             handle: None,
+            workspace_id,
             pane_id,
+            last_pane_width: Rc::new(Cell::new(0.0)),
+            on_retry,
         }
     }
 
     pub fn set_handle(&mut self, handle: MonitorControllerHandle) {
         self.handle = Some(handle);
+    }
+
+    pub fn clear_handle(&mut self) {
+        self.handle = None;
+    }
+
+    pub fn is_user_paused(&self) -> bool {
+        self.state.user_paused
+    }
+
+    pub fn reset_for_retry(&mut self, cx: &mut Context<Self>) {
+        self.state.user_paused = false;
+        self.state.paused = false;
+        self.state.phase = MonitorPhase::Connecting;
+        cx.notify();
     }
 
     pub fn set_locale(&mut self, i18n: I18n, cx: &mut Context<Self>) {
@@ -186,7 +229,10 @@ fn progress_bar(fraction: f32, danger: bool, cx: &App) -> AnyElement {
         .w_full()
         .h(px(6.0))
         .rounded(px(3.0))
-        .bg(theme.muted)
+        .bg(theme.background)
+        .border(px(1.0))
+        .border_color(theme.border)
+        .overflow_hidden()
         .child(
             div()
                 .h_full()
@@ -241,8 +287,15 @@ impl Render for MonitorView {
         let theme = cx.theme();
         let i18n = &self.i18n;
         let state = self.state.clone();
+        let workspace_id = self.workspace_id;
         let pane_id = self.pane_id;
-        let wide = window.viewport_size().width >= px(760.0);
+        let id_prefix = format!("monitor-{workspace_id}-{pane_id}");
+        let measured_width = self.last_pane_width.get();
+        let wide = if measured_width > 0.0 {
+            is_wide_monitor_layout(measured_width)
+        } else {
+            is_wide_monitor_layout(f32::from(window.viewport_size().width))
+        };
 
         // Toolbar: interval presets, pause/resume, retry.
         let mut toolbar = h_flex()
@@ -259,7 +312,7 @@ impl Render for MonitorView {
         for interval in [1u16, 2, 5, 10] {
             let active = state.interval_secs == interval;
             let btn = Button::new(gpui_kit::ElementId::Name(
-                format!("monitor-{pane_id}-interval-{interval}").into(),
+                format!("{id_prefix}-interval-{interval}").into(),
             ))
             .label(format!("{interval}s"))
             .when(active, ButtonVariants::primary)
@@ -277,19 +330,22 @@ impl Render for MonitorView {
         } else {
             i18n.text("monitor", "pause").to_string()
         };
+        let retry_cb = self.on_retry.clone();
         toolbar = toolbar
             .child(
                 Button::new(gpui_kit::ElementId::Name(
-                    format!("monitor-{pane_id}-pause").into(),
+                    format!("{id_prefix}-pause").into(),
                 ))
                 .ghost()
                 .label(pause_label)
                 .on_click(cx.listener(|view, _event, _window, cx| {
+                    let next_paused = !view.state.paused;
+                    view.state.user_paused = next_paused;
                     if let Some(handle) = &view.handle {
-                        if view.state.paused {
-                            handle.resume();
-                        } else {
+                        if next_paused {
                             handle.pause();
+                        } else {
+                            handle.resume();
                         }
                     }
                     cx.notify();
@@ -297,16 +353,11 @@ impl Render for MonitorView {
             )
             .child(
                 Button::new(gpui_kit::ElementId::Name(
-                    format!("monitor-{pane_id}-retry").into(),
+                    format!("{id_prefix}-retry").into(),
                 ))
                 .ghost()
                 .label(i18n.text("monitor", "retry").to_string())
-                .on_click(cx.listener(|view, _event, _window, cx| {
-                    if let Some(handle) = &view.handle {
-                        handle.retry();
-                    }
-                    cx.notify();
-                })),
+                .on_click(move |_event, window, cx| retry_cb(window, cx)),
             )
             .child(
                 div()
@@ -360,6 +411,16 @@ impl Render for MonitorView {
                         ),
                         cx,
                     ));
+                if sample.system.total_procs > 0 {
+                    body = body.child(labeled_row(
+                        i18n.text("monitor", "processes").to_string(),
+                        format!(
+                            "{} / {}",
+                            sample.system.running_procs, sample.system.total_procs
+                        ),
+                        cx,
+                    ));
+                }
             }
             cards.push(section_card(
                 i18n.text("monitor", "system").to_string(),
@@ -368,19 +429,23 @@ impl Render for MonitorView {
             ));
         }
 
-        // CPU card with chart and per-core bars.
+        // CPU card with chart and collapsible per-core bars.
         {
             let mut body = v_flex().gap(rems(0.5));
             if !points.is_empty() {
                 let chart: AnyElement = div()
                     .w_full()
-                    .h(px(110.0))
+                    .h(px(120.0))
                     .child(
                         AreaChart::new(points.clone())
-                            .id(ElementId::Name(format!("monitor-{pane_id}-cpu").into()))
+                            .id(ElementId::Name(format!("{id_prefix}-cpu").into()))
                             .x(|point: &ChartPoint| point.index.to_string())
                             .y(|point: &ChartPoint| point.cpu)
+                            .name(i18n.text("monitor", "cpu"))
                             .y_domain(0.0, 100.0)
+                            .y_axis(true)
+                            .y_tick_format(|value| format!("{value:.0}%"))
+                            .tooltip_value(|_point, _series, value| format!("{value:.1}%").into())
                             .x_axis(false)
                             .appear(false),
                     )
@@ -393,14 +458,42 @@ impl Render for MonitorView {
                     format_percent(sample.cpu.total_percent),
                     cx,
                 ));
-                if !sample.cpu.per_core.is_empty() {
-                    body = body.child(
+                let total_cores = sample.cpu.per_core.len();
+                if total_cores > 0 {
+                    let mut header = h_flex().w_full().justify_between().items_center().child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(i18n.text("monitor", "per_core").to_string()),
                     );
-                    for core in &sample.cpu.per_core {
+                    if total_cores > COLLAPSED_CORE_LIMIT {
+                        let count_text = total_cores.to_string();
+                        let toggle_label = if state.per_core_expanded {
+                            i18n.text("monitor", "collapse_cores").to_string()
+                        } else {
+                            i18n.format("monitor", "show_all_cores", &[("count", &count_text)])
+                        };
+                        header = header.child(
+                            Button::new(ElementId::Name(
+                                format!("{id_prefix}-toggle-cores").into(),
+                            ))
+                            .ghost()
+                            .label(toggle_label)
+                            .on_click(cx.listener(
+                                |view, _event, _window, cx| {
+                                    view.state.per_core_expanded = !view.state.per_core_expanded;
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                    body = body.child(header);
+                    let limit = if state.per_core_expanded {
+                        total_cores
+                    } else {
+                        COLLAPSED_CORE_LIMIT
+                    };
+                    for core in sample.cpu.per_core.iter().take(limit) {
                         body = body
                             .child(labeled_row(
                                 format!("CPU{}", core.core_index),
@@ -424,13 +517,17 @@ impl Render for MonitorView {
             if !points.is_empty() {
                 let chart: AnyElement = div()
                     .w_full()
-                    .h(px(110.0))
+                    .h(px(120.0))
                     .child(
                         AreaChart::new(points.clone())
-                            .id(ElementId::Name(format!("monitor-{pane_id}-memory").into()))
+                            .id(ElementId::Name(format!("{id_prefix}-memory").into()))
                             .x(|point: &ChartPoint| point.index.to_string())
                             .y(|point: &ChartPoint| point.memory)
+                            .name(i18n.text("monitor", "memory"))
                             .y_domain(0.0, 100.0)
+                            .y_axis(true)
+                            .y_tick_format(|value| format!("{value:.0}%"))
+                            .tooltip_value(|_point, _series, value| format!("{value:.1}%").into())
                             .x_axis(false)
                             .appear(false),
                     )
@@ -482,27 +579,65 @@ impl Render for MonitorView {
             ));
         }
 
-        // Network card.
+        // Network card with distinct RX/TX series colors and legend.
         {
             let mut body = v_flex().gap(rems(0.5));
+            let rx_color = gpui_kit::Hsla::from(rgb(0x2E86DE));
+            let tx_color = gpui_kit::Hsla::from(rgb(0xE67E22));
             if !points.is_empty() {
                 let chart: AnyElement = div()
                     .w_full()
-                    .h(px(110.0))
+                    .h(px(120.0))
                     .child(
                         AreaChart::new(points.clone())
-                            .id(ElementId::Name(format!("monitor-{pane_id}-network").into()))
+                            .id(ElementId::Name(format!("{id_prefix}-network").into()))
                             .x(|point: &ChartPoint| point.index.to_string())
                             .y(|point: &ChartPoint| point.rx)
-                            .y(|point: &ChartPoint| point.tx)
+                            .stroke(rx_color)
+                            .fill(rx_color.opacity(0.35))
                             .name(i18n.text("monitor", "rx"))
+                            .y(|point: &ChartPoint| point.tx)
+                            .stroke(tx_color)
+                            .fill(tx_color.opacity(0.35))
                             .name(i18n.text("monitor", "tx"))
+                            .y_axis(true)
+                            .y_tick_format(format_rate)
+                            .tooltip_value(|_point, _series, value| format_rate(value).into())
                             .x_axis(false)
                             .appear(false),
                     )
                     .into_any_element();
                 body = body.child(chart);
             }
+            body = body.child(
+                h_flex()
+                    .gap(rems(0.75))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap(rems(0.25))
+                            .items_center()
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(rx_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(i18n.text("monitor", "rx").to_string()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(rems(0.25))
+                            .items_center()
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(tx_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(i18n.text("monitor", "tx").to_string()),
+                            ),
+                    ),
+            );
             if let Some(sample) = &state.sample {
                 for entry in &sample.network {
                     body = body.child(labeled_row(
@@ -552,7 +687,7 @@ impl Render for MonitorView {
             ));
         }
 
-        // Top processes card (read-only; sort toggle only).
+        // Top processes card (read-only; sort toggle + headers + RSS).
         {
             let mut body = v_flex().gap(rems(0.25));
             let by_cpu_label = i18n.text("monitor", "by_cpu").to_string();
@@ -561,7 +696,7 @@ impl Render for MonitorView {
                 .gap(rems(0.25))
                 .child(
                     Button::new(gpui_kit::ElementId::Name(
-                        format!("monitor-{pane_id}-procs-cpu").into(),
+                        format!("{id_prefix}-procs-cpu").into(),
                     ))
                     .label(by_cpu_label)
                     .when(!state.sort_by_memory, ButtonVariants::primary)
@@ -573,7 +708,7 @@ impl Render for MonitorView {
                 )
                 .child(
                     Button::new(gpui_kit::ElementId::Name(
-                        format!("monitor-{pane_id}-procs-memory").into(),
+                        format!("{id_prefix}-procs-memory").into(),
                     ))
                     .label(by_memory_label)
                     .when(state.sort_by_memory, ButtonVariants::primary)
@@ -585,6 +720,66 @@ impl Render for MonitorView {
                 );
             body = body.child(sort_row);
             if let Some(sample) = &state.sample {
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .gap(rems(0.5))
+                        .items_center()
+                        .pt(rems(0.25))
+                        .border_b(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .w(px(48.0))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("monitor", "pid").to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(76.0))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("monitor", "user").to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .flex_basis(relative(0.0))
+                                .overflow_hidden()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("monitor", "command").to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("monitor", "cpu").to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("monitor", "memory").to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("monitor", "resident").to_string()),
+                        ),
+                );
                 let processes = if state.sort_by_memory {
                     &sample.processes.by_memory
                 } else {
@@ -599,6 +794,10 @@ impl Render for MonitorView {
                         .memory_percent
                         .map(format_percent)
                         .unwrap_or_else(|| "—".to_string());
+                    let rss_text = process
+                        .resident_kib
+                        .map(format_kib)
+                        .unwrap_or_else(|| "—".to_string());
                     body = body.child(
                         h_flex()
                             .w_full()
@@ -606,14 +805,15 @@ impl Render for MonitorView {
                             .items_center()
                             .child(
                                 div()
-                                    .w(px(56.0))
+                                    .w(px(48.0))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(process.pid.to_string()),
                             )
                             .child(
                                 div()
-                                    .w(px(90.0))
+                                    .w(px(76.0))
+                                    .overflow_hidden()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(process.user.clone()),
@@ -623,12 +823,15 @@ impl Render for MonitorView {
                                     .flex_grow(1.0)
                                     .flex_shrink(1.0)
                                     .flex_basis(relative(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(theme.foreground)
                                     .child(process.command.clone()),
                             )
-                            .child(div().w(px(56.0)).text_xs().child(cpu_text))
-                            .child(div().w(px(56.0)).text_xs().child(mem_text)),
+                            .child(div().w(px(52.0)).text_xs().child(cpu_text))
+                            .child(div().w(px(52.0)).text_xs().child(mem_text))
+                            .child(div().w(px(64.0)).text_xs().child(rss_text)),
                     );
                 }
             }
@@ -643,6 +846,22 @@ impl Render for MonitorView {
         {
             let mut body = v_flex().gap(rems(0.5));
             match state.sample.as_ref().map(|sample| &sample.gpu) {
+                None => {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.text("monitor", "gpu_waiting").to_string()),
+                    );
+                }
+                Some(GpuStatus::Probing) => {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.text("monitor", "gpu_probing").to_string()),
+                    );
+                }
                 Some(GpuStatus::Available {
                     driver_version,
                     devices,
@@ -676,20 +895,35 @@ impl Render for MonitorView {
                         if !gpu_points.is_empty() {
                             let chart: AnyElement = div()
                                 .w_full()
-                                .h(px(90.0))
+                                .h(px(100.0))
                                 .child(
                                     LineChart::new(gpu_points)
                                         .id(ElementId::Name(
-                                            format!("monitor-{pane_id}-gpu-{device_index}").into(),
+                                            format!("{id_prefix}-gpu-{device_index}").into(),
                                         ))
                                         .x(|point: &(usize, f64)| point.0.to_string())
                                         .y(|point: &(usize, f64)| point.1)
+                                        .name(i18n.text("monitor", "gpu"))
                                         .y_domain(0.0, 100.0)
+                                        .y_axis(true)
+                                        .y_tick_format(|value| format!("{value:.0}%"))
+                                        .tooltip_value(|_point, value| {
+                                            format!("{value:.1}%").into()
+                                        })
                                         .x_axis(false)
                                         .appear(false),
                                 )
                                 .into_any_element();
                             body = body.child(chart);
+                        }
+                        if let Some(utilization) = device.gpu_utilization_percent {
+                            body = body
+                                .child(labeled_row(
+                                    i18n.text("monitor", "utilization").to_string(),
+                                    format_percent(utilization),
+                                    cx,
+                                ))
+                                .child(progress_bar(utilization / 100.0, false, cx));
                         }
                         if let (Some(used), Some(total)) =
                             (device.memory_used_mib, device.memory_total_mib)
@@ -724,7 +958,7 @@ impl Render for MonitorView {
                             &[("message", message)],
                         )));
                 }
-                _ => {
+                Some(GpuStatus::Unavailable) => {
                     body = body.child(
                         div()
                             .text_xs()
@@ -787,7 +1021,7 @@ impl Render for MonitorView {
         }
 
         let mut dashboard = v_flex()
-            .size_full()
+            .w_full()
             .p(rems(0.75))
             .gap(rems(0.75))
             .child(toolbar);
@@ -827,7 +1061,27 @@ impl Render for MonitorView {
             }
             dashboard = dashboard.child(column);
         }
-        dashboard.overflow_y_scrollbar().into_any_element()
+
+        let width_cell = self.last_pane_width.clone();
+        let view_weak = cx.entity().downgrade();
+        div()
+            .size_full()
+            .on_children_prepainted(move |children_bounds, window, _cx| {
+                if let Some(bounds) = children_bounds.first() {
+                    let measured = f32::from(bounds.size.width);
+                    if measured > 0.0 {
+                        width_cell.set(measured);
+                        if is_wide_monitor_layout(measured) != wide {
+                            let weak = view_weak.clone();
+                            window.on_next_frame(move |_window, cx| {
+                                drop(weak.update(cx, |_view, view_cx| view_cx.notify()));
+                            });
+                        }
+                    }
+                }
+            })
+            .child(dashboard.overflow_y_scrollbar())
+            .into_any_element()
     }
 }
 
@@ -844,6 +1098,14 @@ mod tests {
             sample: None,
             history: Vec::new(),
         }
+    }
+
+    #[test]
+    fn wide_layout_breakpoint_follows_pane_width() {
+        assert!(!is_wide_monitor_layout(620.0));
+        assert!(!is_wide_monitor_layout(759.9));
+        assert!(is_wide_monitor_layout(760.0));
+        assert!(is_wide_monitor_layout(1024.0));
     }
 
     #[test]

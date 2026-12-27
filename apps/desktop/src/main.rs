@@ -57,6 +57,7 @@ fn main() {
     let shutdown_runtime = runtime.clone();
     let shutdown_pool = services.pool.clone();
     let shutdown_forwards = services.forward_manager.clone();
+    let shutdown_ptys = services.local_ptys.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -89,6 +90,9 @@ fn main() {
 
     shutdown_runtime.block_on(async {
         shutdown_pool.begin_shutdown();
+        shutdown_ptys
+            .shutdown(std::time::Duration::from_secs(3))
+            .await;
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             shutdown_forwards.shutdown(),

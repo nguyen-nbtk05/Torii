@@ -101,7 +101,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - A syntactically valid `custom_override` (blank/NUL strings are already rejected earlier by `TerminalSettings::validate()`) becomes the preferred default profile when it exists and is executable; if the configured path is missing or not executable on the current host, discovery falls back cleanly to the OS default and reports a structured fallback status with an actionable notice (never panics or breaks startup).
   - **Acceptance tests:** Pure unit tests verifying discovery priority ordering, deduplication, custom override precedence, missing custom override fallback, and `TERM=xterm-256color` / `COLORTERM=truecolor` default environment injection.
 
-- [x] **5.2 Implement split non-blocking `LocalPtySession` (`LocalPtyReader`/`LocalPtyWriter`) with clean reaping**
+- [ ] **5.2 Implement split non-blocking `LocalPtySession` (`LocalPtyReader`/`LocalPtyWriter`) with clean reaping**
   - **Scope:** `crates/terminal/src/pty/session.rs`, `crates/terminal/src/lib.rs`.
   - **Invariants:**
     - Spawns PTY via `portable_pty::native_pty_system().openpty(...)` and drops the slave PTY handle immediately in the parent after child spawn so the parent never holds the slave open. Detect shell exit independently via a dedicated child exit watcher (`child.wait()`) rather than relying solely on PTY reader EOF (because a background descendant process may inherit and retain the slave handle after the shell exits), surfacing shell exit cleanly and closing the master handle (terminating remaining holders on explicit close).
@@ -129,7 +129,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Toolbar provides interval selector (`1s`/`2s`/`5s`/`10s`), Pause/Resume, and Retry; closing the monitor pane cancels `MonitorController` immediately without disconnecting the pooled SSH session; SSH reconnect resets sampler state cleanly.
   - **Acceptance tests:** Desktop unit tests for `PaneTool::Monitor` workspace transitions, unit formatting helpers (`B/s`, `KiB/s`, `MiB/s`, `GiB`), and `MonitorView` state transitions (`Connecting` -> `Connected` -> `Checking` -> `Unavailable` / `Failed` / `Paused`).
 
-- [x] **6.3 Integrate Local Shells into Workspace, Sidebar, Home, Servers, and Settings**
+- [ ] **6.3 Integrate Local Shells into Workspace, Sidebar, Home, Servers, and Settings**
   - **Scope:** `apps/desktop/src/app/{state.rs,workspace.rs,mod.rs}`, `apps/desktop/src/views/{workspace,home,servers,settings}/mod.rs`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
     - Generalize workspace tabs to support `WorkspaceTabTarget::Local { profile }` alongside `WorkspaceTabTarget::Remote { server_id, is_ephemeral }`.
@@ -139,7 +139,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Closing a local tab or exiting Torii tears down all active `LocalPtySession`s cleanly alongside `ForwardManager::shutdown()` and `SessionPool::shutdown()` with zero blocking calls on the GPUI thread.
   - **Acceptance tests:** Desktop unit tests covering local tab creation, splitting local panes, hiding SSH-only tools on local panes, preserving sibling tabs on close, and persisting M3 Settings fields; full `cargo test --workspace --all-targets` green on Windows and Linux CI.
 
-- [x] **6.4 Add live Linux monitoring Docker OpenSSH integration test**
+- [ ] **6.4 Add live Linux monitoring Docker OpenSSH integration test**
   - **Scope:** `tests/integration/monitor_docker_lab.rs`, `apps/desktop/Cargo.toml` (`[[test]] name = "monitor_docker_lab"`).
   - **Invariants:**
     - Wire the cross-crate `monitor + ssh` Docker integration test strictly through `apps/desktop/Cargo.toml` (the composition root that already depends on `ssh` and `monitor`), never adding `monitor` to `crates/ssh/Cargo.toml` `[dependencies]` or `[dev-dependencies]` because `xtask` enforces sibling isolation across all dependency sections.

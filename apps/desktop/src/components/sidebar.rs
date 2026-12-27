@@ -221,31 +221,44 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .child(nav_list)
         .child(
             h_flex()
+                .id("open-local-shell")
                 .w_full()
-                .items_center()
+                .h(px(36.0))
+                .px(rems(0.5))
                 .gap(rems(0.5))
+                .items_center()
+                .when(collapsed, |el| el.justify_center())
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .overflow_hidden()
+                .bg(theme.muted)
+                .border(px(1.0))
+                .border_color(theme.border)
+                .on_click(move |_event, window, cx| on_open_local_shell(window, cx))
+                .child(
+                    Icon::empty()
+                        .path("icons/square-terminal.svg")
+                        .size(px(16.0))
+                        .text_color(theme.foreground),
+                )
                 .when(has_local_tab, |row| {
                     row.child(
                         div()
-                            .w(px(8.0))
-                            .h(px(8.0))
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .flex_none()
                             .rounded(px(4.0))
                             .bg(gpui_kit::rgb(0x2E7D4F)),
                     )
                 })
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(gpui_kit::relative(0.0))
-                        .child(
-                            Button::new("open-local-shell")
-                                .ghost()
-                                .label(i18n.text("local", "open_shell").to_string())
-                                .on_click(move |_event, window, cx| {
-                                    on_open_local_shell(window, cx)
-                                }),
-                        ),
-                ),
+                .when(!collapsed, |row| {
+                    row.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .overflow_hidden()
+                            .child(i18n.text("local", "open_shell").to_string()),
+                    )
+                }),
         )
 }

@@ -214,6 +214,7 @@ async fn monitor_sampler_reads_linux_metrics_from_docker_openssh() {
         "first round must be Baseline, got {baseline:?}"
     );
 
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let status = sampler.sample_once(&cancel).await.expect("status round");
     let SamplerRound::Status(sample) = status else {
         panic!("second round must be Status, got {status:?}");
