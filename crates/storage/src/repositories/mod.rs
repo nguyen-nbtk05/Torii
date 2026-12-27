@@ -366,6 +366,39 @@ fn read_server(row: &Row<'_>) -> rusqlite::Result<ServerProfile> {
 }
 
 impl ServerRepository for SqliteServerRepository {
+    fn compare_and_set_cloudflare_jwt<'a>(
+        &'a self,
+        id: ServerId,
+        expected: &'a TransportKind,
+        jwt_ref: Option<SecretKeyRef>,
+        jwt_expires_at_ms: Option<i64>,
+    ) -> BoxFuture<'a, DomainResult<bool>> {
+        let expected = expected.clone();
+        Box::pin(async move {
+            let updated = expected.with_cloudflare_jwt(jwt_ref, jwt_expires_at_ms)?;
+            self.handle.with_connection(move |conn| {
+                let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|err| map_sql_err("begin JWT metadata update", err))?;
+                let transport_json: Option<String> = transaction.query_row(
+                    "SELECT transport_config_json FROM servers WHERE id = ?1 AND transport_kind = 'cloudflare_access_ws'",
+                    [id.as_canonical_string()], |row| row.get(0),
+                ).optional().map_err(|err| map_sql_err("read JWT metadata", err))?;
+                let Some(transport_json) = transport_json else { return Ok(false); };
+                let current: TransportKind = serde_json::from_str(&transport_json)
+                    .map_err(|err| DomainError::Storage(format!("invalid stored transport: {err}")))?;
+                if current != expected {
+                    return Ok(false);
+                }
+                let updated_json = serde_json::to_string(&updated)
+                    .map_err(|err| DomainError::Storage(format!("serialize JWT metadata: {err}")))?;
+                transaction.execute("UPDATE servers SET transport_config_json = ?1 WHERE id = ?2", params![updated_json, id.as_canonical_string()])
+                    .map_err(|err| map_sql_err("update JWT metadata", err))?;
+                transaction.commit().map_err(|err| map_sql_err("commit JWT metadata", err))?;
+                Ok(true)
+            }).await
+        })
+    }
+
     fn list(&self) -> BoxFuture<'_, DomainResult<Vec<ServerProfile>>> {
         let handle = self.handle.clone();
         Box::pin(async move {

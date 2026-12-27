@@ -820,7 +820,7 @@ impl SessionPool {
             .insert(key, (token.clone(), expires_at_ms));
         // Ephemeral connections use only the memory cache. Resolve persisted metadata
         // before allocating a keyring entry so every new reference has a saved owner.
-        let mut profile = match self.deps.servers.get(server_id).await {
+        let profile = match self.deps.servers.get(server_id).await {
             Ok(Some(profile)) => profile,
             Ok(None) => return,
             Err(err) => {
@@ -830,34 +830,55 @@ impl SessionPool {
         };
         let TransportKind::CloudflareAccessWs {
             hostname: stored_hostname,
-            auth:
-                CloudflareAuthMode::InteractiveSso {
-                    jwt_ref,
-                    jwt_expires_at_ms,
-                },
-        } = &mut profile.transport
+            auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+        } = &profile.transport
         else {
             return;
         };
         if !stored_hostname.trim().eq_ignore_ascii_case(hostname.trim()) {
             return;
         }
-        let previous_ref = jwt_ref.clone();
-        let reference = previous_ref
-            .clone()
-            .unwrap_or_else(|| SecretKeyRef::generate(SecretKind::CloudflareJwt));
+        // Remove expired credentials before replacing their durable reference.
+        // A new reference prevents a rejected metadata update from overwriting a newer token.
+        if let Some(previous) = jwt_ref
+            && !self.delete_cached_jwt(previous).await
+        {
+            return;
+        }
+        let reference = SecretKeyRef::generate(SecretKind::CloudflareJwt);
         if let Err(err) = self.deps.secrets.set(&reference, token).await {
             tracing::debug!(error = %err, "failed to persist Cloudflare JWT to secret store");
             return;
         }
-        *jwt_ref = Some(reference.clone());
-        *jwt_expires_at_ms = Some(expires_at_ms);
-        if let Err(err) = self.deps.servers.save(&profile).await {
-            tracing::debug!(error = %err, "failed to persist Cloudflare JWT metadata");
-            if previous_ref.as_ref() != Some(&reference)
-                && let Err(cleanup_err) = self.deps.secrets.delete(&reference).await
-            {
-                tracing::debug!(error = %cleanup_err, "failed to clean uncommitted Cloudflare JWT");
+        match self
+            .deps
+            .servers
+            .compare_and_set_cloudflare_jwt(
+                server_id,
+                &profile.transport,
+                Some(reference.clone()),
+                Some(expires_at_ms),
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!("Cloudflare profile changed during JWT refresh");
+                self.delete_cached_jwt(&reference).await;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to persist Cloudflare JWT metadata");
+                self.delete_cached_jwt(&reference).await;
+            }
+        }
+    }
+
+    async fn delete_cached_jwt(&self, reference: &SecretKeyRef) -> bool {
+        match self.deps.secrets.delete(reference).await {
+            Ok(()) | Err(DomainError::SecretNotFound) => true,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to delete cached Cloudflare JWT");
+                false
             }
         }
     }
@@ -870,27 +891,39 @@ impl SessionPool {
     ) {
         let key = hostname.trim().to_ascii_lowercase();
         self.cf_jwt_cache.write().await.remove(&key);
-        let mut references = existing_jwt_ref.cloned().into_iter().collect::<Vec<_>>();
+        let mut persisted_ref = None;
         match self.deps.servers.get(server_id).await {
-            Ok(Some(mut profile)) => {
+            Ok(Some(profile)) => {
                 if let TransportKind::CloudflareAccessWs {
                     hostname: stored_hostname,
-                    auth:
-                        CloudflareAuthMode::InteractiveSso {
-                            jwt_ref,
-                            jwt_expires_at_ms,
-                        },
-                } = &mut profile.transport
+                    auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+                } = &profile.transport
                     && stored_hostname.trim().eq_ignore_ascii_case(hostname.trim())
                 {
-                    if let Some(reference) = jwt_ref.take()
-                        && !references.contains(&reference)
+                    persisted_ref = jwt_ref.clone();
+                    // Retain the durable reference if keyring deletion fails, so cleanup can be retried.
+                    if let Some(reference) = jwt_ref
+                        && self.delete_cached_jwt(reference).await
                     {
-                        references.push(reference);
-                    }
-                    *jwt_expires_at_ms = None;
-                    if let Err(err) = self.deps.servers.save(&profile).await {
-                        tracing::debug!(error = %err, "failed to clear evicted Cloudflare JWT metadata");
+                        match self
+                            .deps
+                            .servers
+                            .compare_and_set_cloudflare_jwt(
+                                server_id,
+                                &profile.transport,
+                                None,
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::debug!("Cloudflare profile changed during JWT eviction")
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = %err, "failed to clear evicted Cloudflare JWT metadata")
+                            }
+                        }
                     }
                 }
             }
@@ -899,10 +932,10 @@ impl SessionPool {
                 tracing::debug!(error = %err, "failed to load server for Cloudflare JWT eviction");
             }
         }
-        for reference in references {
-            if let Err(err) = self.deps.secrets.delete(&reference).await {
-                tracing::debug!(error = %err, "failed to delete evicted Cloudflare JWT");
-            }
+        if let Some(reference) = existing_jwt_ref
+            && persisted_ref.as_ref() != Some(reference)
+        {
+            self.delete_cached_jwt(reference).await;
         }
     }
 
@@ -1180,6 +1213,8 @@ mod tests {
     struct MemoryPoolStores {
         servers: RwLock<HashMap<ServerId, ServerProfile>>,
         secrets: RwLock<HashMap<String, SecretString>>,
+        fail_secret_delete: std::sync::atomic::AtomicBool,
+        delete_server_on_secret_write: RwLock<Option<ServerId>>,
     }
 
     impl ServerRepository for MemoryPoolStores {
@@ -1196,6 +1231,27 @@ mod tests {
             Box::pin(async move {
                 self.servers.write().await.insert(server.id, server);
                 Ok(())
+            })
+        }
+
+        fn compare_and_set_cloudflare_jwt<'a>(
+            &'a self,
+            id: ServerId,
+            expected: &'a TransportKind,
+            jwt_ref: Option<SecretKeyRef>,
+            jwt_expires_at_ms: Option<i64>,
+        ) -> BoxFuture<'a, DomainResult<bool>> {
+            Box::pin(async move {
+                let updated = expected.with_cloudflare_jwt(jwt_ref, jwt_expires_at_ms)?;
+                let mut servers = self.servers.write().await;
+                let Some(server) = servers.get_mut(&id) else {
+                    return Ok(false);
+                };
+                if server.transport != *expected {
+                    return Ok(false);
+                }
+                server.transport = updated;
+                Ok(true)
             })
         }
 
@@ -1249,6 +1305,9 @@ mod tests {
             let key = reference.as_key_string();
             Box::pin(async move {
                 self.secrets.write().await.insert(key, value);
+                if let Some(id) = self.delete_server_on_secret_write.write().await.take() {
+                    self.servers.write().await.remove(&id);
+                }
                 Ok(())
             })
         }
@@ -1256,6 +1315,12 @@ mod tests {
         fn delete<'a>(&'a self, reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<()>> {
             let key = reference.as_key_string();
             Box::pin(async move {
+                if self
+                    .fail_secret_delete
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(DomainError::KeyringUnavailable);
+                }
                 self.secrets.write().await.remove(&key);
                 Ok(())
             })
@@ -1419,6 +1484,30 @@ mod tests {
             .await;
         assert!(expired_hit.is_none());
 
+        // An unavailable keyring must retain a durable reference for retry.
+        stores
+            .fail_secret_delete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        pool_restarted
+            .evict_cached_cf_jwt(server_id, hostname, None)
+            .await;
+        assert_eq!(
+            ServerRepository::get(stores.as_ref(), server_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .transport,
+            reloaded.transport
+        );
+        assert!(
+            SecretStore::get(stores.as_ref(), &persisted_ref)
+                .await
+                .is_ok()
+        );
+        stores
+            .fail_secret_delete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
         // Eviction clears RAM cache, SecretStore entry, and persisted server metadata.
         pool_restarted
             .evict_cached_cf_jwt(server_id, hostname, None)
@@ -1449,6 +1538,24 @@ mod tests {
                 ..
             }
         ));
+
+        // The server can be removed while a new credential is being written to the keyring.
+        *stores.delete_server_on_secret_write.write().await = Some(server_id);
+        pool_restarted
+            .store_cached_cf_jwt(
+                server_id,
+                hostname,
+                SecretString::new("concurrent-fixture"),
+                future_expiry,
+            )
+            .await;
+        assert!(
+            ServerRepository::get(stores.as_ref(), server_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(stores.secrets.read().await.is_empty());
     }
 
     #[tokio::test]

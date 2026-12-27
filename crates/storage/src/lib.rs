@@ -348,6 +348,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloudflare_jwt_metadata_update_preserves_server_edits_and_deletions() {
+        use domain::model::CloudflareAuthMode;
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let servers = SqliteServerRepository::new(handle);
+        let mut profile = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "Before".into(),
+            host: "example.internal".into(),
+            port: 22,
+            username: None,
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::CloudflareAccessWs {
+                hostname: "ssh.example.internal".into(),
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: None,
+                    jwt_expires_at_ms: None,
+                },
+            },
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        servers.save(&profile).await.unwrap();
+        let expected = profile.transport.clone();
+        profile.name = "Edited".into();
+        profile.updated_at_ms = 2;
+        servers.save(&profile).await.unwrap();
+        let reference = SecretKeyRef::generate(SecretKind::CloudflareJwt);
+        assert!(
+            servers
+                .compare_and_set_cloudflare_jwt(
+                    profile.id,
+                    &expected,
+                    Some(reference.clone()),
+                    Some(100)
+                )
+                .await
+                .unwrap()
+        );
+        let loaded = servers.get(profile.id).await.unwrap().unwrap();
+        assert_eq!(loaded.name, "Edited");
+        assert_eq!(loaded.updated_at_ms, 2);
+        assert_eq!(
+            loaded.transport,
+            expected
+                .with_cloudflare_jwt(Some(reference), Some(100))
+                .unwrap()
+        );
+        assert!(
+            !servers
+                .compare_and_set_cloudflare_jwt(profile.id, &expected, None, None)
+                .await
+                .unwrap()
+        );
+        servers.delete(profile.id).await.unwrap();
+        assert!(
+            !servers
+                .compare_and_set_cloudflare_jwt(profile.id, &loaded.transport, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(servers.get(profile.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn known_hosts_handles_case_insensitive_revoked_negation_ipv6_and_cross_save_revoked() {
         let handle = StorageHandle::open_in_memory().expect("memory db");
         let host_keys = SqliteHostKeyRepository::new(handle.clone());

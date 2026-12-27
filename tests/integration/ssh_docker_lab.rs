@@ -43,6 +43,27 @@ impl ServerRepository for LabStores {
         })
     }
 
+    fn compare_and_set_cloudflare_jwt<'a>(
+        &'a self,
+        id: ServerId,
+        expected: &'a TransportKind,
+        jwt_ref: Option<SecretKeyRef>,
+        jwt_expires_at_ms: Option<i64>,
+    ) -> BoxFuture<'a, DomainResult<bool>> {
+        Box::pin(async move {
+            let updated = expected.with_cloudflare_jwt(jwt_ref, jwt_expires_at_ms)?;
+            let mut servers = self.servers.write().await;
+            let Some(server) = servers.get_mut(&id) else {
+                return Ok(false);
+            };
+            if server.transport != *expected {
+                return Ok(false);
+            }
+            server.transport = updated;
+            Ok(true)
+        })
+    }
+
     fn delete<'a>(&'a self, id: ServerId) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(async move {
             self.servers.write().await.remove(&id);
