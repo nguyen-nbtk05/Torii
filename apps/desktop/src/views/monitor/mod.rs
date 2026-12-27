@@ -101,9 +101,25 @@ pub fn format_kib(kibibytes: u64) -> String {
     }
 }
 
-/// Format a percentage value with one decimal place.
+/// Format a percentage value with one decimal place, clamped to `0.0..=100.0`.
 pub fn format_percent(percent: f32) -> String {
     format!("{:.1}%", percent.clamp(0.0, 100.0))
+}
+
+/// Format a per-process CPU percentage without clamping above `100.0%` on multi-core hosts.
+pub fn format_unclamped_percent(percent: f32) -> String {
+    format!("{:.1}%", percent.max(0.0))
+}
+
+/// Build the sorted preset list for monitor intervals, keeping custom valid values visible.
+pub fn monitor_interval_presets(selected_secs: u16) -> Vec<u16> {
+    let mut presets = vec![1u16, 2, 5, 10];
+    let clamped = selected_secs.clamp(1, 60);
+    if !presets.contains(&clamped) {
+        presets.push(clamped);
+        presets.sort_unstable();
+    }
+    presets
 }
 
 /// Format an uptime duration compactly (`3d 4h`, `5m`, ...).
@@ -178,6 +194,10 @@ impl MonitorView {
     }
 
     pub fn set_handle(&mut self, handle: MonitorControllerHandle) {
+        handle.set_interval(self.state.interval_secs);
+        if self.state.user_paused {
+            handle.pause();
+        }
         self.handle = Some(handle);
     }
 
@@ -309,7 +329,7 @@ impl Render for MonitorView {
                     .text_color(theme.muted_foreground)
                     .child(i18n.text("monitor", "interval").to_string()),
             );
-        for interval in [1u16, 2, 5, 10] {
+        for interval in monitor_interval_presets(state.interval_secs) {
             let active = state.interval_secs == interval;
             let btn = Button::new(gpui_kit::ElementId::Name(
                 format!("{id_prefix}-interval-{interval}").into(),
@@ -325,7 +345,9 @@ impl Render for MonitorView {
                 cx.notify();
             })));
         }
-        let pause_label = if state.paused || matches!(state.phase, MonitorPhase::Paused) {
+        let is_paused_effective =
+            state.paused || state.user_paused || matches!(state.phase, MonitorPhase::Paused);
+        let pause_label = if is_paused_effective {
             i18n.text("monitor", "resume").to_string()
         } else {
             i18n.text("monitor", "pause").to_string()
@@ -339,7 +361,10 @@ impl Render for MonitorView {
                 .ghost()
                 .label(pause_label)
                 .on_click(cx.listener(|view, _event, _window, cx| {
-                    let next_paused = !view.state.paused;
+                    let currently_paused = view.state.paused
+                        || view.state.user_paused
+                        || matches!(view.state.phase, MonitorPhase::Paused);
+                    let next_paused = !currently_paused;
                     view.state.user_paused = next_paused;
                     if let Some(handle) = &view.handle {
                         if next_paused {
@@ -347,6 +372,8 @@ impl Render for MonitorView {
                         } else {
                             handle.resume();
                         }
+                    } else {
+                        view.state.paused = next_paused;
                     }
                     cx.notify();
                 })),
@@ -788,7 +815,7 @@ impl Render for MonitorView {
                 for process in processes {
                     let cpu_text = process
                         .cpu_percent
-                        .map(format_percent)
+                        .map(format_unclamped_percent)
                         .unwrap_or_else(|| "—".to_string());
                     let mem_text = process
                         .memory_percent
@@ -1140,6 +1167,9 @@ mod tests {
         assert_eq!(format_kib(2048), "2.0 MiB");
         assert_eq!(format_percent(42.04), "42.0%");
         assert_eq!(format_percent(150.0), "100.0%");
+        assert_eq!(format_unclamped_percent(250.4), "250.4%");
+        assert_eq!(monitor_interval_presets(2), vec![1, 2, 5, 10]);
+        assert_eq!(monitor_interval_presets(30), vec![1, 2, 5, 10, 30]);
         assert_eq!(format_uptime(45 * 60), "45m");
         assert_eq!(format_uptime(26 * 3600), "1d 2h");
     }

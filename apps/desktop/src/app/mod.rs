@@ -141,14 +141,17 @@ pub enum UiEvent {
     MonitorControllerReady {
         workspace_id: u64,
         pane_id: PaneId,
+        generation: u64,
         handle: MonitorControllerHandle,
     },
     MonitorEvent {
         workspace_id: u64,
         pane_id: PaneId,
+        generation: u64,
         event: Box<MonitorEvent>,
     },
     LocalShellsDiscovered {
+        generation: u64,
         discovery: ShellDiscovery,
         show_fallback_toast: bool,
     },
@@ -195,6 +198,7 @@ async fn discover_local_shells_async(override_program: Option<String>) -> ShellD
 fn spawn_local_shell_discovery(
     services: AppServices,
     override_program: Option<String>,
+    generation: u64,
     show_fallback_toast: bool,
 ) {
     drop(services.runtime.spawn(async move {
@@ -202,6 +206,7 @@ fn spawn_local_shell_discovery(
         if services
             .ui_tx
             .send(UiEvent::LocalShellsDiscovered {
+                generation,
                 discovery,
                 show_fallback_toast,
             })
@@ -335,8 +340,11 @@ pub struct ToriiApp {
     monitor_handles: HashMap<(u64, PaneId), MonitorControllerHandle>,
     monitor_pending: HashSet<(u64, PaneId)>,
     monitor_acquire_cancels: HashMap<(u64, PaneId), CancellationToken>,
+    monitor_generations: HashMap<(u64, PaneId), u64>,
+    next_monitor_generation: u64,
     monitor_auto_paused: HashSet<(u64, PaneId)>,
     local_shells: Vec<LocalShellProfile>,
+    local_shell_discovery_gen: u64,
     transfer_drawer: TransferDrawer,
     pending_editor_open: Vec<(u64, PaneId, RemotePath)>,
     port_forward_view: Entity<PortForwardView>,
@@ -537,7 +545,13 @@ impl ToriiApp {
                 .unwrap_or(false);
             drop(probe_tx.send(UiEvent::KeyringStatus(available)));
         });
-        spawn_local_shell_discovery(services.clone(), initial_local_shell, true);
+        let initial_discovery_gen = 1u64;
+        spawn_local_shell_discovery(
+            services.clone(),
+            initial_local_shell,
+            initial_discovery_gen,
+            true,
+        );
 
         // Start background UI event consumer on GPUI's foreground executor.
         cx.spawn(async move |this, cx| {
@@ -572,8 +586,11 @@ impl ToriiApp {
             monitor_handles: HashMap::new(),
             monitor_pending: HashSet::new(),
             monitor_acquire_cancels: HashMap::new(),
+            monitor_generations: HashMap::new(),
+            next_monitor_generation: 0,
             monitor_auto_paused: HashSet::new(),
             local_shells: discovered_local_shells,
+            local_shell_discovery_gen: initial_discovery_gen,
             transfer_drawer: TransferDrawer::default(),
             pending_editor_open: Vec::new(),
             port_forward_view,
@@ -642,6 +659,8 @@ impl ToriiApp {
                 identities,
                 settings,
             } => {
+                let shell_changed = self.state.settings.terminal.local_shell_program
+                    != settings.terminal.local_shell_program;
                 let local_shell = settings.terminal.local_shell_program.clone();
                 self.state.folders = folders;
                 self.state.servers = servers;
@@ -649,7 +668,15 @@ impl ToriiApp {
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
                 self.refresh_workflow_context(cx);
-                spawn_local_shell_discovery(self.services.clone(), local_shell, false);
+                if shell_changed {
+                    self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
+                    spawn_local_shell_discovery(
+                        self.services.clone(),
+                        local_shell,
+                        self.local_shell_discovery_gen,
+                        true,
+                    );
+                }
             }
             UiEvent::ServerSaved {
                 folders,
@@ -779,9 +806,14 @@ impl ToriiApp {
             UiEvent::MonitorControllerReady {
                 workspace_id,
                 pane_id,
+                generation,
                 handle,
             } => {
                 let key = (workspace_id, pane_id);
+                if self.monitor_generations.get(&key) != Some(&generation) {
+                    handle.cancel();
+                    return;
+                }
                 self.monitor_pending.remove(&key);
                 self.monitor_acquire_cancels.remove(&key);
                 let pane_exists = self
@@ -791,7 +823,9 @@ impl ToriiApp {
                     .and_then(|layout| layout.root.pane(pane_id))
                     .is_some();
                 if pane_exists && self.monitor_views.contains_key(&key) {
-                    self.monitor_handles.insert(key, handle.clone());
+                    if let Some(previous) = self.monitor_handles.insert(key, handle.clone()) {
+                        previous.cancel();
+                    }
                     if let Some(view) = self.monitor_views.get(&key).cloned() {
                         view.update(cx, |view, _cx| view.set_handle(handle));
                     }
@@ -803,9 +837,13 @@ impl ToriiApp {
             UiEvent::MonitorEvent {
                 workspace_id,
                 pane_id,
+                generation,
                 event,
             } => {
                 let key = (workspace_id, pane_id);
+                if self.monitor_generations.get(&key) != Some(&generation) {
+                    return;
+                }
                 if matches!(event.phase, domain::model::MonitorPhase::Failed { .. }) {
                     self.monitor_pending.remove(&key);
                     self.monitor_acquire_cancels.remove(&key);
@@ -815,9 +853,13 @@ impl ToriiApp {
                 }
             }
             UiEvent::LocalShellsDiscovered {
+                generation,
                 discovery,
                 show_fallback_toast,
             } => {
+                if generation != self.local_shell_discovery_gen {
+                    return;
+                }
                 self.local_shells = if discovery.profiles.is_empty() {
                     vec![fallback_local_profile()]
                 } else {
@@ -1030,6 +1072,8 @@ impl ToriiApp {
         let settings = self.state.settings.clone();
         let services = self.services.clone();
         let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
+        self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
+        let discovery_generation = self.local_shell_discovery_gen;
         self.services.runtime.spawn(async move {
             match services.settings.save(&settings).await {
                 Ok(()) => {
@@ -1039,6 +1083,7 @@ impl ToriiApp {
                     if services
                         .ui_tx
                         .send(UiEvent::LocalShellsDiscovered {
+                            generation: discovery_generation,
                             discovery,
                             show_fallback_toast: true,
                         })
@@ -1397,7 +1442,8 @@ impl ToriiApp {
             // Split reader and writer into independent tasks so full output backpressure
             // never blocks `Ctrl+C`, PTY resize, or channel close.
             let (mut reader, writer) = shell.split();
-            let writer_cancel = io_cancel.clone();
+            let session_cancel = io_cancel.child_token();
+            let writer_cancel = session_cancel.clone();
             let writer_ui_tx = io_services.ui_tx.clone();
             let writer_task = tokio::spawn(async move {
                 loop {
@@ -1430,11 +1476,11 @@ impl ToriiApp {
 
             loop {
                 tokio::select! {
-                    _ = io_cancel.cancelled() => break,
+                    _ = session_cancel.cancelled() => break,
                     event = reader.read_event() => match event {
                         Some(ShellEvent::Data(data)) => {
                             tokio::select! {
-                                _ = io_cancel.cancelled() => break,
+                                _ = session_cancel.cancelled() => break,
                                 res = output_tx.send_chunk(Bytes::from(data)) => {
                                     if res.is_err() {
                                         break;
@@ -1448,7 +1494,10 @@ impl ToriiApp {
                 }
             }
 
-            io_cancel.cancel();
+            // Cancel only this child session token so queued output chunks finish
+            // draining into `TerminalEngine` on normal EOF (`tab.cancel` closes immediately).
+            session_cancel.cancel();
+            drop(output_tx);
             drop(writer_task.await);
             drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
                 tab_id,
@@ -1602,6 +1651,7 @@ impl ToriiApp {
                 status: TabStatus::Connected,
             }));
             let (reader, writer) = session.split();
+            let mut exited_naturally = false;
             loop {
                 tokio::select! {
                     biased;
@@ -1626,8 +1676,17 @@ impl ToriiApp {
                         }
                     },
                     _ = reader.wait_exit() => {
+                        exited_naturally = true;
                         break;
                     }
+                }
+            }
+            if exited_naturally {
+                // Allow a short drain so trailing output before normal exit reaches the queue
+                // without stalling if a background descendant retains the slave PTY.
+                tokio::select! {
+                    _ = io_cancel.cancelled() => {}
+                    _ = reader.wait_reader_done(std::time::Duration::from_millis(150)) => {}
                 }
             }
             drop(writer.close());

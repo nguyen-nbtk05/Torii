@@ -287,8 +287,10 @@ pub fn render_settings_view(
 }
 
 fn monitor_interval_row(settings: &AppSettings, callbacks: &SettingsCallbacks) -> impl IntoElement {
-    let mut row = h_flex().gap(rems(0.5));
-    for interval_secs in [1u16, 2, 5, 10] {
+    let mut row = h_flex().gap(rems(0.5)).flex_wrap();
+    for interval_secs in
+        crate::views::monitor::monitor_interval_presets(settings.monitor.interval_secs)
+    {
         let cb = callbacks.on_set_monitor_interval.clone();
         let active = settings.monitor.interval_secs == interval_secs;
         let btn = Button::new(gpui_kit::ElementId::Name(

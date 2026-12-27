@@ -187,9 +187,14 @@ impl ToriiApp {
         if self.monitor_handles.contains_key(&key) || !self.monitor_pending.insert(key) {
             return;
         }
+        self.monitor_auto_paused.remove(&key);
         if let Some(previous_cancel) = self.monitor_acquire_cancels.remove(&key) {
             previous_cancel.cancel();
         }
+        self.next_monitor_generation = self.next_monitor_generation.wrapping_add(1);
+        let generation = self.next_monitor_generation;
+        self.monitor_generations.insert(key, generation);
+
         let acquire_cancel = CancellationToken::new();
         self.monitor_acquire_cancels
             .insert(key, acquire_cancel.clone());
@@ -220,6 +225,7 @@ impl ToriiApp {
                                 .send(UiEvent::MonitorEvent {
                                     workspace_id,
                                     pane_id,
+                                    generation,
                                     event: Box::new(event),
                                 })
                                 .is_err()
@@ -232,6 +238,7 @@ impl ToriiApp {
                         .send(UiEvent::MonitorControllerReady {
                             workspace_id,
                             pane_id,
+                            generation,
                             handle: handle.clone(),
                         })
                         .is_err()
@@ -249,6 +256,7 @@ impl ToriiApp {
                         .send(UiEvent::MonitorEvent {
                             workspace_id,
                             pane_id,
+                            generation,
                             event: Box::new(MonitorEvent {
                                 phase: MonitorPhase::Failed {
                                     message: error.to_string(),
@@ -382,6 +390,7 @@ impl ToriiApp {
             PaneAction::Select(id) => {
                 if let Some(layout) = self.state.workspace_layouts.get_mut(&workspace_id) {
                     layout.select(id);
+                    self.state.sync_workspace_status(workspace_id);
                 }
             }
             PaneAction::Switch(id, tool) => {
@@ -391,6 +400,7 @@ impl ToriiApp {
                     .get_mut(&workspace_id)
                     .is_some_and(|layout| layout.switch(id, tool))
                 {
+                    self.state.sync_workspace_status(workspace_id);
                     self.ensure_pane(workspace_id, id, tool, window, cx);
                     self.sync_monitor_visibility(cx);
                 }
@@ -438,6 +448,7 @@ impl ToriiApp {
                     self.editor_views.remove(&key);
                     self.monitor_views.remove(&key);
                     self.monitor_pending.remove(&key);
+                    self.monitor_generations.remove(&key);
                     self.monitor_auto_paused.remove(&key);
                     if let Some(acquire_cancel) = self.monitor_acquire_cancels.remove(&key) {
                         acquire_cancel.cancel();
@@ -499,6 +510,8 @@ impl ToriiApp {
         self.editor_views.retain(|(id, _), _| *id != workspace_id);
         self.monitor_views.retain(|(id, _), _| *id != workspace_id);
         self.monitor_pending.retain(|(id, _)| *id != workspace_id);
+        self.monitor_generations
+            .retain(|(id, _), _| *id != workspace_id);
         self.monitor_auto_paused
             .retain(|(id, _)| *id != workspace_id);
         let stale_cancels: Vec<_> = self

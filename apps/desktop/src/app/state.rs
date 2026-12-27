@@ -193,9 +193,14 @@ impl AppState {
         pane_id: PaneId,
         terminal_id: u64,
     ) -> bool {
-        self.workspace_layouts
+        let attached = self
+            .workspace_layouts
             .get_mut(&workspace_id)
-            .is_some_and(|layout| layout.attach_terminal(pane_id, terminal_id))
+            .is_some_and(|layout| layout.attach_terminal(pane_id, terminal_id));
+        if attached {
+            self.sync_workspace_status(workspace_id);
+        }
+        attached
     }
 
     pub fn active_terminal_id(&self) -> Option<u64> {
@@ -208,7 +213,7 @@ impl AppState {
         self.workspace_tabs.len()
     }
 
-    fn sync_workspace_status(&mut self, workspace_id: u64) {
+    pub fn sync_workspace_status(&mut self, workspace_id: u64) {
         let active_terminal = self
             .workspace_layouts
             .get(&workspace_id)
@@ -489,5 +494,42 @@ mod tests {
         );
         assert_eq!(loaded.monitor.interval_secs, 5);
         assert_eq!(loaded.monitor.history_capacity, 240);
+    }
+
+    #[test]
+    fn switching_selected_pane_refreshes_workspace_status() {
+        let mut state = AppState::default();
+        state.open_tab(make_dummy_tab(10));
+        state.set_tab_status(10, TabStatus::Connected);
+
+        let mut split = make_dummy_tab(11);
+        split.workspace_id = 10;
+        let pane_two = state
+            .workspace_layouts
+            .get_mut(&10)
+            .expect("workspace layout")
+            .split(
+                1,
+                super::super::workspace::SplitAxis::Horizontal,
+                super::super::workspace::PaneTool::Terminal,
+            )
+            .expect("split pane");
+        state.open_tab(split);
+        assert!(state.attach_terminal(10, pane_two, 11));
+        state.set_tab_status(11, TabStatus::Disconnected);
+        assert_eq!(state.workspace_tabs[0].status, TabStatus::Disconnected);
+
+        // Selecting connected pane 1 shows Connected; selecting exited pane 2 restores Disconnected.
+        state.workspace_layouts.get_mut(&10).unwrap().select(1);
+        state.sync_workspace_status(10);
+        assert_eq!(state.workspace_tabs[0].status, TabStatus::Connected);
+
+        state
+            .workspace_layouts
+            .get_mut(&10)
+            .unwrap()
+            .select(pane_two);
+        state.sync_workspace_status(10);
+        assert_eq!(state.workspace_tabs[0].status, TabStatus::Disconnected);
     }
 }
