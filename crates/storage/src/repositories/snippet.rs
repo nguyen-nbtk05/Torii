@@ -21,7 +21,7 @@ impl SqliteSnippetRepository {
     }
 }
 
-fn read_snippet(row: &Row<'_>) -> rusqlite::Result<Snippet> {
+pub(crate) fn read_snippet(row: &Row<'_>) -> rusqlite::Result<Snippet> {
     let tags_json: String = row.get(5)?;
     let tags = serde_json::from_str::<Vec<String>>(&tags_json).map_err(|err| {
         let error = domain::DomainError::Validation(format!(

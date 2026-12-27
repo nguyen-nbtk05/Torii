@@ -30,10 +30,13 @@ monitor = { path = "crates/monitor" }
 remote = { path = "crates/remote" }
 
 alacritty_terminal = "0.26"
+argon2 = { version = "0.6", features = ["zeroize"] }
 base64 = "0.22"
 bytes = "1"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 crypto_box = "0.9"
 directories = "6"
+flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.3"
 gpui-kit = { version = "1", features = ["syntect"] }

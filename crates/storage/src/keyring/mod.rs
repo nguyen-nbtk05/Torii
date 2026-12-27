@@ -1,4 +1,9 @@
-//! OS keyring persistence and ephemeral zeroized in-memory session secret cache.
+//! OS keyring persistence, opt-in local encrypted vault, and ephemeral zeroized in-memory
+//! session secret cache.
+
+pub mod vault;
+
+pub use vault::{LOCAL_VAULT_FILE_NAME, LocalVaultSecretStore};
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};

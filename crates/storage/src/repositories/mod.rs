@@ -1,9 +1,9 @@
 //! Typed SQLite repositories implementing `crates/domain` persistence traits.
 
 pub mod known_hosts;
-mod port_forward;
-mod remote_desktop;
-mod snippet;
+pub(crate) mod port_forward;
+pub(crate) mod remote_desktop;
+pub(crate) mod snippet;
 mod sync_state;
 mod sync_tombstone;
 
@@ -36,9 +36,9 @@ use sync_tombstone::{
     read_host_key_tombstone, record_discarded_host_key, remove_discarded_host_key,
 };
 
-const APP_SETTINGS_KEY: &str = "app_settings";
+pub(crate) const APP_SETTINGS_KEY: &str = "app_settings";
 
-fn map_sql_err(context: &str, err: rusqlite::Error) -> DomainError {
+pub(crate) fn map_sql_err(context: &str, err: rusqlite::Error) -> DomainError {
     DomainError::Storage(format!("{context}: {err}"))
 }
 
@@ -71,7 +71,7 @@ impl SqliteFolderRepository {
     }
 }
 
-fn read_folder(row: &Row<'_>) -> rusqlite::Result<Folder> {
+pub(crate) fn read_folder(row: &Row<'_>) -> rusqlite::Result<Folder> {
     Ok(Folder {
         id: parse_required_id(row.get(0)?)?,
         name: row.get(1)?,
@@ -183,7 +183,7 @@ impl SqliteIdentityRepository {
     }
 }
 
-fn read_identity(row: &Row<'_>) -> rusqlite::Result<Identity> {
+pub(crate) fn read_identity(row: &Row<'_>) -> rusqlite::Result<Identity> {
     let auth_text: String = row.get(3)?;
     Ok(Identity {
         id: parse_required_id(row.get(0)?)?,
@@ -314,7 +314,7 @@ impl SqliteServerRepository {
     }
 }
 
-fn read_server(row: &Row<'_>) -> rusqlite::Result<ServerProfile> {
+pub(crate) fn read_server(row: &Row<'_>) -> rusqlite::Result<ServerProfile> {
     let auth_method = match row.get::<_, Option<String>>(7)? {
         Some(text) => Some(AuthMethod::from_str(&text).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err))
@@ -600,7 +600,7 @@ impl SqliteHostKeyRepository {
     }
 }
 
-fn read_host_key(row: &Row<'_>) -> rusqlite::Result<HostKeyRecord> {
+pub(crate) fn read_host_key(row: &Row<'_>) -> rusqlite::Result<HostKeyRecord> {
     let pattern_text: String = row.get(1)?;
     let state_text: String = row.get(7)?;
     let port_raw: i64 = row.get(3)?;
@@ -625,7 +625,7 @@ fn read_host_key(row: &Row<'_>) -> rusqlite::Result<HostKeyRecord> {
     })
 }
 
-fn normalize_host_key(record: &HostKeyRecord) -> DomainResult<HostKeyRecord> {
+pub(crate) fn normalize_host_key(record: &HostKeyRecord) -> DomainResult<HostKeyRecord> {
     let mut record = record.clone();
     if record.host_pattern_kind == HostPatternKind::Exact {
         record.host = normalize_exact_host(&record.host);
@@ -704,6 +704,83 @@ fn upsert_revoked_host_key(
             .map_err(|err| map_sql_err("revoke corresponding host key", err))?;
     }
     Ok(())
+}
+
+/// Reconcile a validated, normalized host key from an encrypted backup archive inside the
+/// caller's transaction, preserving monotonic revocation and single-trusted uniqueness.
+pub(crate) fn reconcile_backup_host_key(
+    transaction: &Transaction<'_>,
+    mut record: HostKeyRecord,
+) -> DomainResult<()> {
+    let existing: Option<HostKeyRecord> = transaction
+        .query_row(
+            "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
+             WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 = ?5",
+            params![
+                record.host_pattern_kind.as_str(),
+                record.host,
+                record.port,
+                record.algorithm,
+                record.fingerprint_sha256
+            ],
+            read_host_key,
+        )
+        .optional()
+        .map_err(|err| map_sql_err("lookup backup host key", err))?;
+    if let Some(existing) = &existing {
+        record.id = existing.id;
+        record.first_seen_ms = record.first_seen_ms.min(existing.first_seen_ms);
+        record.last_seen_ms = record.last_seen_ms.max(existing.last_seen_ms);
+    }
+    let revoked = match record.host_pattern_kind {
+        HostPatternKind::Exact => is_key_revoked_for_exact(
+            transaction,
+            &record.host,
+            record.port,
+            &record.algorithm,
+            &record.fingerprint_sha256,
+        )?,
+        HostPatternKind::HashedHmac => is_key_revoked_for_hashed(
+            transaction,
+            &record.host,
+            &record.algorithm,
+            &record.fingerprint_sha256,
+        )?,
+    };
+    if revoked || record.trust_state == TrustState::Revoked {
+        record.trust_state = TrustState::Revoked;
+        return upsert_revoked_host_key(transaction, &record);
+    }
+
+    let competing: Option<HostKeyRecord> = transaction
+        .query_row(
+            "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
+             WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 <> ?5 AND trust_state = 'trusted'",
+            params![
+                record.host_pattern_kind.as_str(),
+                record.host,
+                record.port,
+                record.algorithm,
+                record.fingerprint_sha256
+            ],
+            read_host_key,
+        )
+        .optional()
+        .map_err(|err| map_sql_err("lookup competing backup trusted host key", err))?;
+    if let Some(competing) = competing {
+        if (competing.last_seen_ms, &competing.fingerprint_sha256)
+            > (record.last_seen_ms, &record.fingerprint_sha256)
+        {
+            return Ok(());
+        }
+        transaction
+            .execute(
+                "DELETE FROM host_keys WHERE id = ?1",
+                [competing.id.as_canonical_string()],
+            )
+            .map_err(|err| map_sql_err("remove superseded backup host key", err))?;
+    }
+    upsert_host_key(transaction, &record)
 }
 
 /// Reconcile a validated, normalized host key in the caller's transaction.
@@ -1026,33 +1103,37 @@ impl SqliteSettingsRepository {
     }
 }
 
+pub(crate) fn read_app_settings_entry(
+    conn: &rusqlite::Connection,
+) -> DomainResult<Option<(AppSettings, i64)>> {
+    let stored: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT value_json, updated_at_ms FROM app_settings WHERE key = ?1",
+            params![APP_SETTINGS_KEY],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| map_sql_err("load app settings", err))?;
+    match stored {
+        Some((json, updated_at_ms)) => {
+            let settings: AppSettings = serde_json::from_str(&json)
+                .map_err(|err| DomainError::Storage(format!("invalid app_settings JSON: {err}")))?;
+            settings.validate()?;
+            Ok(Some((settings, updated_at_ms)))
+        }
+        None => Ok(None),
+    }
+}
+
 impl SettingsRepository for SqliteSettingsRepository {
     fn load(&self) -> BoxFuture<'_, DomainResult<AppSettings>> {
         let handle = self.handle.clone();
         Box::pin(async move {
             handle
                 .with_connection(|conn| {
-                    let stored: Option<String> = conn
-                        .query_row(
-                            "SELECT value_json FROM app_settings WHERE key = ?1",
-                            params![APP_SETTINGS_KEY],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(|err| map_sql_err("load app settings", err))?;
-                    match stored {
-                        Some(json) => {
-                            let settings: AppSettings =
-                                serde_json::from_str(&json).map_err(|err| {
-                                    DomainError::Storage(format!(
-                                        "invalid app_settings JSON: {err}"
-                                    ))
-                                })?;
-                            settings.validate()?;
-                            Ok(settings)
-                        }
-                        None => Ok(AppSettings::default()),
-                    }
+                    Ok(read_app_settings_entry(conn)?
+                        .map(|(settings, _updated)| settings)
+                        .unwrap_or_default())
                 })
                 .await
         })

@@ -2,13 +2,16 @@
 //! and encrypted backup/restore.
 
 pub mod backup;
+pub(crate) mod crypto;
 pub mod db;
 pub mod keyring;
 pub mod repositories;
 
+pub use backup::{export_backup, export_backup_to_file, restore_backup, restore_backup_from_file};
 pub use db::{DatabaseRecoveryNotice, StorageHandle};
 pub use keyring::{
-    CompositeSecretStore, KEYRING_SERVICE_NAME, OsKeyringSecretStore, SessionSecretCache,
+    CompositeSecretStore, KEYRING_SERVICE_NAME, LOCAL_VAULT_FILE_NAME, LocalVaultSecretStore,
+    OsKeyringSecretStore, SessionSecretCache,
 };
 pub use repositories::known_hosts::{
     compute_sha256_fingerprint, encode_hashed_host, import_known_hosts, import_known_hosts_file,

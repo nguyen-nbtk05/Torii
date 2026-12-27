@@ -25,7 +25,7 @@ impl SqliteRemoteDesktopRepository {
     }
 }
 
-fn read_profile(row: &Row<'_>) -> rusqlite::Result<RemoteDesktopProfile> {
+pub(crate) fn read_profile(row: &Row<'_>) -> rusqlite::Result<RemoteDesktopProfile> {
     let invalid_json = |index, name, err: serde_json::Error| {
         rusqlite::Error::FromSqlConversionFailure(
             index,

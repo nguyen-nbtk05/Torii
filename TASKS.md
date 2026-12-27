@@ -51,7 +51,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 3 — `crates/storage`: Encrypted backup/restore & headless local vault
 
-- [ ] **3.1 Implement encrypted `.torii-backup` export and transactional `Merge` / `Replace` restore**
+- [x] **3.1 Implement encrypted `.torii-backup` export and transactional `Merge` / `Replace` restore**
   - **Scope:** `Cargo.toml`, `crates/storage/Cargo.toml`, `crates/storage/src/backup/{mod.rs,archive.rs}`.
   - **Invariants:**
     - Add workspace crypto/compression deps (`argon2` with `zeroize`, `chacha20poly1305` with `zeroize`, `flate2`). Run `Argon2id` KDF strictly inside `tokio::task::spawn_blocking` so async workers and UI never block.
@@ -62,7 +62,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `BackupRestoreMode::Replace` preserves existing local `Revoked` `HostKeyRecord` rows (upgrading any matching archived `Trusted` row to `Revoked`), verifies `SecretStore` availability and creates a pre-restore SQLite snapshot (`torii.db.pre-restore.<utc_timestamp>`), stages restored credentials under freshly allocated `SecretKeyRef` IDs in `SecretStore` first (rolling back staged refs if any write fails before touching SQLite), commits the `BEGIN IMMEDIATE` SQLite replace pointing at the new refs (rolling back staged refs on SQLite failure), and finally performs best-effort cleanup of superseded old refs.
   - **Acceptance tests:** Round-trip export/restore tests (with and without secrets), blank passphrase rejection, wrong passphrase / tampered AAD header / tampered ciphertext -> `BackupAuthenticationFailed`, malformed header / out-of-range KDF parameters / oversized gzip -> `BackupFormatInvalid`, `Merge` and `Replace` both preserving monotonic `Revoked` host keys, and `Replace` copy-on-write failure-injection tests proving existing SQLite + `SecretStore` credentials survive a mid-restore secret-write or DB failure intact.
 
-- [ ] **3.2 Implement opt-in Master Password `LocalVaultSecretStore` for headless Linux**
+- [x] **3.2 Implement opt-in Master Password `LocalVaultSecretStore` for headless Linux**
   - **Scope:** `crates/storage/src/keyring/vault.rs`, `crates/storage/src/keyring/mod.rs`, `crates/storage/src/lib.rs`.
   - **Invariants:**
     - Implements `domain::traits::SecretStore` strictly as an explicit opt-in fallback (never silently auto-created without user passphrase).
