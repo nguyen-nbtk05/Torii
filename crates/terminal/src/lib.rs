@@ -16,6 +16,11 @@ pub use emulator::{
     TerminalEngine, TerminalFrameSnapshot, TerminalKey, TerminalKeyEvent, TerminalOutputActions,
     TerminalRowSnapshot, bounded_output_channel,
 };
+pub use pty::{
+    LocalPtyControl, LocalPtyReader, LocalPtySession, LocalPtyWriter, ShellDiscovery,
+    default_pty_env, discover_local_shells, discover_local_shells_detailed,
+    local_pty_config_from_profile, local_pty_resize, spawn_local_pty,
+};
 
 #[cfg(test)]
 mod tests {
