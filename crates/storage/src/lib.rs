@@ -16,7 +16,8 @@ pub use repositories::known_hosts::{
 };
 pub use repositories::{
     SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
-    SqliteServerRepository, SqliteSettingsRepository,
+    SqlitePortForwardRepository, SqliteServerRepository, SqliteSettingsRepository,
+    SqliteSnippetRepository,
 };
 
 #[cfg(test)]
@@ -326,6 +327,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn known_hosts_file_import_preserves_source_and_reports_read_error() {
+        let handle = StorageHandle::open_in_memory().expect("memory db");
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("known_hosts");
+        let content = format!(
+            "node.internal ssh-ed25519 {}\n",
+            STANDARD.encode(b"fixture-host-key")
+        );
+        fs::write(&path, &content).expect("write test source");
+        let summary = import_known_hosts_file(&handle, &path, 10)
+            .await
+            .expect("import file");
+        assert_eq!(summary.imported, 1);
+        assert_eq!(fs::read_to_string(&path).expect("read source"), content);
+        assert!(matches!(
+            import_known_hosts_file(&handle, &dir.path().join("missing"), 10).await,
+            Err(DomainError::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn known_hosts_handles_case_insensitive_revoked_negation_ipv6_and_cross_save_revoked() {
         let handle = StorageHandle::open_in_memory().expect("memory db");
         let host_keys = SqliteHostKeyRepository::new(handle.clone());
@@ -478,6 +500,7 @@ mod tests {
         struct FakeRawBackend {
             entries: Mutex<HashMap<String, Vec<u8>>>,
             fail_on_write_contains: Mutex<Option<String>>,
+            fail_on_write_exact: Mutex<Option<String>>,
         }
 
         impl keyring::RawKeyringBackend for FakeRawBackend {
@@ -486,6 +509,9 @@ mod tests {
             }
 
             fn write_bytes(&self, key: &str, bytes: &[u8]) -> DomainResult<()> {
+                if self.fail_on_write_exact.lock().expect("lock").as_deref() == Some(key) {
+                    return Err(DomainError::KeyringUnavailable);
+                }
                 if let Some(needle) = self.fail_on_write_contains.lock().expect("lock").as_deref()
                     && key.contains(needle)
                 {
@@ -507,6 +533,7 @@ mod tests {
         let backend = FakeRawBackend {
             entries: Mutex::new(HashMap::new()),
             fail_on_write_contains: Mutex::new(None),
+            fail_on_write_exact: Mutex::new(None),
         };
         let key = "private_key_pem:test-rsa";
 
@@ -542,6 +569,71 @@ mod tests {
             original
         );
         *backend.fail_on_write_contains.lock().expect("lock") = None;
+
+        assert_eq!(backend.entries.lock().expect("lock").len(), 4);
+
+        // Replacing a multi-chunk secret with a short value removes all old chunks.
+        let short = "short-fixture";
+        keyring::write_chunked_secret_with_backend(
+            &backend,
+            key,
+            Zeroizing::new(short.as_bytes().to_vec()),
+        )
+        .expect("shrink secret");
+        assert_eq!(backend.entries.lock().expect("lock").len(), 1);
+        assert_eq!(
+            keyring::read_chunked_secret_with_backend(&backend, key)
+                .expect("read short secret")
+                .expose_secret(),
+            short
+        );
+
+        // A failed manifest commit must clean all new chunks and leave the short value intact.
+        *backend.fail_on_write_exact.lock().expect("lock") = Some(key.into());
+        assert_eq!(
+            keyring::write_chunked_secret_with_backend(
+                &backend,
+                key,
+                Zeroizing::new(replacement.as_bytes().to_vec())
+            )
+            .expect_err("manifest write fails"),
+            DomainError::KeyringUnavailable
+        );
+        assert_eq!(backend.entries.lock().expect("lock").len(), 1);
+        assert_eq!(
+            keyring::read_chunked_secret_with_backend(&backend, key)
+                .expect("read old short secret")
+                .expose_secret(),
+            short
+        );
+        *backend.fail_on_write_exact.lock().expect("lock") = None;
+
+        // Growing from a short secret succeeds, and an oversized overwrite preserves it.
+        keyring::write_chunked_secret_with_backend(
+            &backend,
+            key,
+            Zeroizing::new(replacement.as_bytes().to_vec()),
+        )
+        .expect("grow secret");
+        assert_eq!(backend.entries.lock().expect("lock").len(), 4);
+        assert_eq!(
+            keyring::read_chunked_secret_with_backend(&backend, key)
+                .expect("read grown secret")
+                .expose_secret(),
+            replacement
+        );
+        let oversized = Zeroizing::new(vec![b'X'; 64 * 2048 + 1]);
+        assert!(matches!(
+            keyring::write_chunked_secret_with_backend(&backend, key, oversized),
+            Err(DomainError::Validation(_))
+        ));
+        assert_eq!(backend.entries.lock().expect("lock").len(), 4);
+        assert_eq!(
+            keyring::read_chunked_secret_with_backend(&backend, key)
+                .expect("read preserved secret")
+                .expose_secret(),
+            replacement
+        );
 
         // Short plaintext starting with the manifest prefix must round-trip without error.
         let tricky = "__torii_chunked__:gen:fake:99";

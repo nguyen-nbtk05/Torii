@@ -61,4 +61,34 @@ pub enum DomainError {
 
     #[error("terminal error: {0}")]
     Terminal(String),
+
+    #[error("path traversal rejected: {0}")]
+    PathTraversalRejected(String),
+
+    #[error("SFTP protocol error: {0}")]
+    SftpProtocol(String),
+
+    #[error("remote file is {size_bytes} bytes, exceeding the {limit_bytes} byte limit")]
+    RemoteFileTooLarge { size_bytes: u64, limit_bytes: u64 },
+
+    #[error("binary files are unsupported by the text editor")]
+    BinaryFileUnsupported,
+
+    #[error("remote file changed (expected SHA-256: {expected_sha256}, actual: {actual_sha256})")]
+    RemoteConflict {
+        expected_sha256: String,
+        actual_sha256: String,
+    },
+
+    #[error("atomic write unavailable: {reason}")]
+    AtomicWriteUnavailable { reason: String },
+
+    #[error("port forwarding bind failed: {0}")]
+    PortForwardBindFailed(String),
+
+    #[error("SOCKS5 protocol error: {0}")]
+    Socks5Protocol(String),
+
+    #[error("missing snippet placeholder: {0}")]
+    SnippetPlaceholderMissing(String),
 }

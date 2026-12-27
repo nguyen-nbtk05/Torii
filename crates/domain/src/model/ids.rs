@@ -96,6 +96,12 @@ define_uuid_id!(ServerId, "Unique identifier for a server profile.");
 define_uuid_id!(FolderId, "Unique identifier for a folder node.");
 define_uuid_id!(IdentityId, "Unique identifier for a reusable SSH identity.");
 define_uuid_id!(HostKeyId, "Unique identifier for a stored host-key record.");
+define_uuid_id!(SnippetId, "Unique identifier for a saved command snippet.");
+define_uuid_id!(
+    PortForwardId,
+    "Unique identifier for a port forwarding rule."
+);
+define_uuid_id!(TransferId, "Unique identifier for a file transfer.");
 
 /// Logical category of credential stored in the OS keyring or session cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

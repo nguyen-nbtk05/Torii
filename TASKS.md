@@ -23,7 +23,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 2 — `crates/domain` M2 contracts & `crates/storage` schema version 2
 
-- [ ] **2.1 Add M2 domain models, validation rules, and typed `DomainError` variants**
+- [x] **2.1 Add M2 domain models, validation rules, and typed `DomainError` variants**
   - **Scope:** `crates/domain/src/model/{snippet.rs,port_forward.rs,sftp.rs,ids.rs,mod.rs}`, `crates/domain/src/error.rs`, `crates/domain/src/lib.rs`.
   - **Invariants:**
     - `Snippet` (`SnippetId`, optional `FolderId`, non-empty `name`, `description`, non-empty `command`, `tags: Vec<String>`, UTC timestamps) with `extract_placeholders(&str) -> DomainResult<Vec<String>>` accepting `[A-Za-z0-9_]+` and rejecting unclosed `{{`, empty `{{}}`, or invalid characters inside `{{...}}`.
@@ -32,14 +32,14 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Typed `DomainError` variants: `PathTraversalRejected`, `SftpProtocol`, `RemoteFileTooLarge { size_bytes, limit_bytes }`, `BinaryFileUnsupported`, `RemoteConflict { expected_sha256, actual_sha256 }`, `AtomicWriteUnavailable { reason }`, `PortForwardBindFailed`, `Socks5Protocol`, `SnippetPlaceholderMissing`.
   - **Acceptance tests:** Unit tests in `crates/domain` covering valid/invalid `Snippet` placeholders (duplicate vars, malformed `{{`, nested `{{{a}}}`, empty `{{}}`), `PortForwardRule::validate()` across all three `ForwardKind` variants, `is_non_loopback_bind()` (`127.0.0.1`, `::1`, `localhost`, `0.0.0.0`, `::`, `192.168.1.10`), and `RemotePath` normalization edge cases.
 
-- [ ] **2.2 Add M2 cross-crate traits (`RemoteFileStore`, `SnippetRepository`, `PortForwardRepository`)**
+- [x] **2.2 Add M2 cross-crate traits (`RemoteFileStore`, `SnippetRepository`, `PortForwardRepository`)**
   - **Scope:** `crates/domain/src/traits/{sftp.rs,repositories.rs,mod.rs}`.
   - **Invariants:**
     - `RemoteFileStore` exposes async methods returning `BoxFuture<'a, DomainResult<...>>` (`list_dir`, `lstat`, `stat`, `read_file_bytes`, `write_file_atomic`, `write_file_in_place`, `download_file`, `upload_file`, `mkdir`, `rename`, `remove_file`, `remove_dir_recursive`) accepting explicit cancellation handles where long-running, keeping `crates/domain` free of `tokio` and `russh` dependencies.
     - `SnippetRepository` (`list`, `get`, `save`, `delete`) and `PortForwardRepository` (`list`, `list_by_server`, `get`, `save`, `delete`).
   - **Acceptance tests:** Compile-time object-safety test (`Arc<dyn RemoteFileStore>`, `Arc<dyn SnippetRepository>`, `Arc<dyn PortForwardRepository>`) and `cargo xtask quality` boundary check confirming `crates/domain` adds zero runtime I/O dependencies.
 
-- [ ] **2.3 Implement SQLite migration `PRAGMA user_version = 2` and M2 repositories**
+- [x] **2.3 Implement SQLite migration `PRAGMA user_version = 2` and M2 repositories**
   - **Scope:** `crates/storage/src/db/migrations.rs`, `crates/storage/src/repositories/mod.rs`, `crates/storage/src/lib.rs`.
   - **Invariants:**
     - Forward-only transactional migration (`BEGIN IMMEDIATE`) upgrading schema version 1 -> 2, creating `snippets`, `port_forwards`, `idx_snippets_folder_id`, and `idx_port_forwards_server_id` matching [storage-and-secrets-contract.md](docs/contracts/storage-and-secrets-contract.md) verbatim without altering existing schema version 1 rows.
@@ -47,12 +47,12 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `SqlitePortForwardRepository` strictly validates `PortForwardRule::validate()` on save/load and relies on `ON DELETE CASCADE` when a parent server is removed.
   - **Acceptance tests:** Deterministic tests in `crates/storage` verifying: (a) creating a schema version 1 DB populated with folders/servers/host_keys and upgrading cleanly to version 2 with all prior rows intact, (b) `snippets` CRUD + folder `ON DELETE SET NULL` + corrupt `tags_json` rejection, (c) `port_forwards` CRUD across `local`/`remote`/`dynamic_socks5` + `list_by_server` + server deletion cascading rule deletion, and (d) fresh DB boot jumping straight to `user_version = 2`.
 
-- [ ] **2.4 Clean up minor M1 storage/SSH polish items before building M2 features**
+- [x] **2.4 Clean up minor M1 storage/SSH polish items before building M2 features**
   - **Scope:** `crates/storage/src/repositories/known_hosts.rs`, `crates/storage/src/db/migrations.rs`, `crates/storage/src/keyring/mod.rs`, `crates/ssh/src/pool/mod.rs`, `crates/ssh/src/transport/cloudflare_ws.rs`, `crates/ssh/src/auth/cloudflare_sso.rs`.
   - **Invariants:**
     - Move `std::fs::read_to_string` in `import_known_hosts_file` inside `tokio::task::spawn_blocking`.
     - In `pool::store_cached_cf_jwt`, check whether the server exists in `ServerRepository` before writing a brand-new keyring entry so ephemeral servers do not orphan keyring keys; in `evict_cached_cf_jwt`, delete any persisted `jwt_ref` found in the DB even when `existing_jwt_ref` was `None`.
-    - Wrap sensitive WS header values (`cloudflare_ws.rs`) and pre-verification `app_token` (`cloudflare_sso.rs`) in `Zeroizing<String>` so no unzeroized copies drop on error paths; remove redundant `#[allow(deprecated)]` in `cloudflare_ws.rs`.
+    - Wrap sensitive WS header values (`cloudflare_ws.rs`) and pre-verification `app_token` (`cloudflare_sso.rs`) in `Zeroizing<String>` so no unzeroized copies drop on error paths. Remove the function-level `#[allow(deprecated)]` in `cloudflare_ws.rs`. The locked `rustls` 0.23.49 deprecates `ring::default_provider`. Retain the selected portable `ring` provider with a call-site `#[expect(deprecated)]` and an explicit reason.
     - Extend keyring chunking unit tests to assert shrinking multi-chunk -> short secret removes old chunks, growing short -> multi-chunk succeeds, manifest-write failure cleans up uncommitted chunks, and `> 64` chunks returns `DomainError::Validation`.
   - **Acceptance tests:** All existing 53 tests plus new keyring shrink/grow/limit and ephemeral JWT non-orphan tests pass cleanly.
 

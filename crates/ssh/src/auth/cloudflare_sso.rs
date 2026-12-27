@@ -22,7 +22,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::transport::cloudflare_ws::ensure_rustls_ring_provider;
 
@@ -242,7 +242,7 @@ async fn run_sso_flow(
         });
     decrypted_json.zeroize();
     let mut envelope = parse_result?;
-    let app_token = envelope.app_token.trim().to_string();
+    let app_token = Zeroizing::new(envelope.app_token.trim().to_string());
     envelope.app_token.zeroize();
     if let Some(org) = &mut envelope.org_token {
         org.zeroize();
@@ -260,7 +260,7 @@ async fn run_sso_flow(
         .ok_or_else(|| DomainError::CloudflareAuthFailed("app_token exp overflows i64".into()))?;
 
     Ok(SsoTokenBundle {
-        app_token: SecretString::new(app_token),
+        app_token: SecretString::new(app_token.as_str()),
         expires_at_ms,
     })
 }

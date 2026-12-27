@@ -2,7 +2,8 @@
 
 use crate::error::DomainResult;
 use crate::model::{
-    AppSettings, Folder, FolderId, HostKeyRecord, Identity, IdentityId, ServerId, ServerProfile,
+    AppSettings, Folder, FolderId, HostKeyRecord, Identity, IdentityId, PortForwardId,
+    PortForwardRule, ServerId, ServerProfile, Snippet, SnippetId,
 };
 use crate::traits::secret_store::BoxFuture;
 
@@ -70,4 +71,24 @@ pub trait HostKeyRepository: Send + Sync {
 pub trait SettingsRepository: Send + Sync {
     fn load(&self) -> BoxFuture<'_, DomainResult<AppSettings>>;
     fn save<'a>(&'a self, settings: &'a AppSettings) -> BoxFuture<'a, DomainResult<()>>;
+}
+
+/// Persistence operations for saved snippets.
+pub trait SnippetRepository: Send + Sync {
+    fn list(&self) -> BoxFuture<'_, DomainResult<Vec<Snippet>>>;
+    fn get(&self, id: SnippetId) -> BoxFuture<'_, DomainResult<Option<Snippet>>>;
+    fn save<'a>(&'a self, snippet: &'a Snippet) -> BoxFuture<'a, DomainResult<()>>;
+    fn delete(&self, id: SnippetId) -> BoxFuture<'_, DomainResult<()>>;
+}
+
+/// Persistence operations for SSH port forwarding rules.
+pub trait PortForwardRepository: Send + Sync {
+    fn list(&self) -> BoxFuture<'_, DomainResult<Vec<PortForwardRule>>>;
+    fn list_by_server(
+        &self,
+        server_id: ServerId,
+    ) -> BoxFuture<'_, DomainResult<Vec<PortForwardRule>>>;
+    fn get(&self, id: PortForwardId) -> BoxFuture<'_, DomainResult<Option<PortForwardRule>>>;
+    fn save<'a>(&'a self, rule: &'a PortForwardRule) -> BoxFuture<'a, DomainResult<()>>;
+    fn delete(&self, id: PortForwardId) -> BoxFuture<'_, DomainResult<()>>;
 }

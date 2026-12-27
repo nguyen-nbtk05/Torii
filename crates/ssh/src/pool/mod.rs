@@ -810,7 +810,6 @@ impl SessionPool {
         &self,
         server_id: ServerId,
         hostname: &str,
-        existing_jwt_ref: Option<&SecretKeyRef>,
         token: SecretString,
         expires_at_ms: i64,
     ) {
@@ -819,28 +818,46 @@ impl SessionPool {
             .write()
             .await
             .insert(key, (token.clone(), expires_at_ms));
-        let reference = existing_jwt_ref
-            .cloned()
+        // Ephemeral connections use only the memory cache. Resolve persisted metadata
+        // before allocating a keyring entry so every new reference has a saved owner.
+        let mut profile = match self.deps.servers.get(server_id).await {
+            Ok(Some(profile)) => profile,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to load server for Cloudflare JWT persistence");
+                return;
+            }
+        };
+        let TransportKind::CloudflareAccessWs {
+            hostname: stored_hostname,
+            auth:
+                CloudflareAuthMode::InteractiveSso {
+                    jwt_ref,
+                    jwt_expires_at_ms,
+                },
+        } = &mut profile.transport
+        else {
+            return;
+        };
+        if !stored_hostname.trim().eq_ignore_ascii_case(hostname.trim()) {
+            return;
+        }
+        let previous_ref = jwt_ref.clone();
+        let reference = previous_ref
+            .clone()
             .unwrap_or_else(|| SecretKeyRef::generate(SecretKind::CloudflareJwt));
         if let Err(err) = self.deps.secrets.set(&reference, token).await {
             tracing::debug!(error = %err, "failed to persist Cloudflare JWT to secret store");
             return;
         }
-        // Persist updated jwt_ref and expiration on the saved server profile so restarts reuse it.
-        if let Ok(Some(mut profile)) = self.deps.servers.get(server_id).await
-            && let TransportKind::CloudflareAccessWs {
-                auth:
-                    CloudflareAuthMode::InteractiveSso {
-                        jwt_ref,
-                        jwt_expires_at_ms,
-                    },
-                ..
-            } = &mut profile.transport
-        {
-            *jwt_ref = Some(reference);
-            *jwt_expires_at_ms = Some(expires_at_ms);
-            if let Err(err) = self.deps.servers.save(&profile).await {
-                tracing::debug!(error = %err, "failed to persist Cloudflare JWT metadata");
+        *jwt_ref = Some(reference.clone());
+        *jwt_expires_at_ms = Some(expires_at_ms);
+        if let Err(err) = self.deps.servers.save(&profile).await {
+            tracing::debug!(error = %err, "failed to persist Cloudflare JWT metadata");
+            if previous_ref.as_ref() != Some(&reference)
+                && let Err(cleanup_err) = self.deps.secrets.delete(&reference).await
+            {
+                tracing::debug!(error = %cleanup_err, "failed to clean uncommitted Cloudflare JWT");
             }
         }
     }
@@ -853,25 +870,38 @@ impl SessionPool {
     ) {
         let key = hostname.trim().to_ascii_lowercase();
         self.cf_jwt_cache.write().await.remove(&key);
-        if let Some(reference) = existing_jwt_ref
-            && let Err(err) = self.deps.secrets.delete(reference).await
-        {
-            tracing::debug!(error = %err, "failed to delete evicted Cloudflare JWT");
+        let mut references = existing_jwt_ref.cloned().into_iter().collect::<Vec<_>>();
+        match self.deps.servers.get(server_id).await {
+            Ok(Some(mut profile)) => {
+                if let TransportKind::CloudflareAccessWs {
+                    hostname: stored_hostname,
+                    auth:
+                        CloudflareAuthMode::InteractiveSso {
+                            jwt_ref,
+                            jwt_expires_at_ms,
+                        },
+                } = &mut profile.transport
+                    && stored_hostname.trim().eq_ignore_ascii_case(hostname.trim())
+                {
+                    if let Some(reference) = jwt_ref.take()
+                        && !references.contains(&reference)
+                    {
+                        references.push(reference);
+                    }
+                    *jwt_expires_at_ms = None;
+                    if let Err(err) = self.deps.servers.save(&profile).await {
+                        tracing::debug!(error = %err, "failed to clear evicted Cloudflare JWT metadata");
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to load server for Cloudflare JWT eviction");
+            }
         }
-        if let Ok(Some(mut profile)) = self.deps.servers.get(server_id).await
-            && let TransportKind::CloudflareAccessWs {
-                auth:
-                    CloudflareAuthMode::InteractiveSso {
-                        jwt_ref,
-                        jwt_expires_at_ms,
-                    },
-                ..
-            } = &mut profile.transport
-        {
-            *jwt_ref = None;
-            *jwt_expires_at_ms = None;
-            if let Err(err) = self.deps.servers.save(&profile).await {
-                tracing::debug!(error = %err, "failed to clear evicted Cloudflare JWT metadata");
+        for reference in references {
+            if let Err(err) = self.deps.secrets.delete(&reference).await {
+                tracing::debug!(error = %err, "failed to delete evicted Cloudflare JWT");
             }
         }
     }
@@ -979,7 +1009,6 @@ impl SessionPool {
                                 self.store_cached_cf_jwt(
                                     server.id,
                                     hostname,
-                                    jwt_ref.as_ref(),
                                     bundle.app_token.clone(),
                                     bundle.expires_at_ms,
                                 )
@@ -1006,7 +1035,6 @@ impl SessionPool {
                                 self.store_cached_cf_jwt(
                                     server.id,
                                     hostname,
-                                    jwt_ref.as_ref(),
                                     bundle.app_token.clone(),
                                     bundle.expires_at_ms,
                                 )
@@ -1343,7 +1371,6 @@ mod tests {
             .store_cached_cf_jwt(
                 server_id,
                 hostname,
-                None,
                 SecretString::new("jwt-token-alpha"),
                 future_expiry,
             )
@@ -1394,7 +1421,7 @@ mod tests {
 
         // Eviction clears RAM cache, SecretStore entry, and persisted server metadata.
         pool_restarted
-            .evict_cached_cf_jwt(server_id, hostname, Some(&persisted_ref))
+            .evict_cached_cf_jwt(server_id, hostname, None)
             .await;
         assert!(
             pool_restarted
@@ -1422,5 +1449,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_cloudflare_jwt_stays_in_memory() {
+        let stores = Arc::new(MemoryPoolStores::default());
+        let pool = make_pool(&stores);
+        let server_id = ServerId::generate();
+        let hostname = "temporary.example.test";
+        let expires_at_ms = current_epoch_ms() + 600_000;
+        pool.store_cached_cf_jwt(
+            server_id,
+            hostname,
+            SecretString::new("ephemeral-fixture"),
+            expires_at_ms,
+        )
+        .await;
+        assert!(stores.secrets.read().await.is_empty());
+        assert_eq!(
+            pool.lookup_cached_cf_jwt(hostname, None, None)
+                .await
+                .unwrap()
+                .expose_secret(),
+            "ephemeral-fixture"
+        );
+        pool.evict_cached_cf_jwt(server_id, hostname, None).await;
+        assert!(
+            pool.lookup_cached_cf_jwt(hostname, None, None)
+                .await
+                .is_none()
+        );
+        assert!(stores.secrets.read().await.is_empty());
     }
 }

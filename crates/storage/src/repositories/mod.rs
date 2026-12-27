@@ -1,6 +1,11 @@
 //! Typed SQLite repositories implementing `crates/domain` persistence traits.
 
 pub mod known_hosts;
+mod port_forward;
+mod snippet;
+
+pub use port_forward::SqlitePortForwardRepository;
+pub use snippet::SqliteSnippetRepository;
 
 use std::str::FromStr;
 
