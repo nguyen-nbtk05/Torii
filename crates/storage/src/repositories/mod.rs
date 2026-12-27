@@ -32,6 +32,9 @@ use crate::repositories::known_hosts::{
     find_matching_hashed_ids, is_key_revoked_for_exact, is_key_revoked_for_hashed,
     matches_hashed_host,
 };
+use sync_tombstone::{
+    read_host_key_tombstone, record_discarded_host_key, remove_discarded_host_key,
+};
 
 const APP_SETTINGS_KEY: &str = "app_settings";
 
@@ -713,7 +716,7 @@ fn upsert_synced_host_key(
          WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 = ?5",
         params![record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.fingerprint_sha256], read_host_key,
     ).optional().map_err(|err| map_sql_err("lookup synced host key", err))?;
-    if let Some(existing) = existing {
+    if let Some(existing) = &existing {
         record.id = existing.id;
         record.first_seen_ms = record.first_seen_ms.min(existing.first_seen_ms);
         record.last_seen_ms = record.last_seen_ms.max(existing.last_seen_ms);
@@ -738,23 +741,32 @@ fn upsert_synced_host_key(
         return upsert_revoked_host_key(transaction, &record);
     }
 
+    if let Some(tombstone) =
+        read_host_key_tombstone(transaction, &record.natural_key().sync_entity_id())?
+        && tombstone.deleted_at_ms >= record.last_seen_ms
+    {
+        if let Some(existing) = &existing {
+            remove_discarded_host_key(transaction, existing)?;
+        }
+        return Ok(());
+    }
+
     let competing: Option<HostKeyRecord> = transaction.query_row(
         "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
          WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 <> ?5 AND trust_state = 'trusted'",
         params![record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.fingerprint_sha256], read_host_key,
     ).optional().map_err(|err| map_sql_err("lookup competing trusted host key", err))?;
     if let Some(competing) = competing {
-        if (competing.last_seen_ms, &competing.fingerprint_sha256)
-            > (record.last_seen_ms, &record.fingerprint_sha256)
+        let already_deleted =
+            read_host_key_tombstone(transaction, &competing.natural_key().sync_entity_id())?
+                .is_some_and(|tombstone| tombstone.deleted_at_ms >= competing.last_seen_ms);
+        if !already_deleted
+            && (competing.last_seen_ms, &competing.fingerprint_sha256)
+                > (record.last_seen_ms, &record.fingerprint_sha256)
         {
-            return Ok(());
+            return record_discarded_host_key(transaction, &record);
         }
-        transaction
-            .execute(
-                "DELETE FROM host_keys WHERE id = ?1",
-                [competing.id.as_canonical_string()],
-            )
-            .map_err(|err| map_sql_err("remove superseded trusted host key", err))?;
+        remove_discarded_host_key(transaction, &competing)?;
     }
     upsert_host_key(transaction, &record)
 }

@@ -138,6 +138,26 @@ CREATE TABLE sync_state (
 
 CREATE INDEX idx_remote_desktops_server_id ON remote_desktops(server_id);
 CREATE INDEX idx_sync_tombstones_deleted_at ON sync_tombstones(deleted_at_ms);
+
+CREATE TRIGGER app_settings_current_schema_insert BEFORE INSERT ON app_settings
+WHEN NEW.key = 'app_settings' AND (
+    json_type(NEW.value_json, '$.sync') IS NOT 'object'
+    OR COALESCE(json_type(NEW.value_json, '$.use_local_vault'), '') NOT IN ('true', 'false')
+    OR json_type(NEW.value_json, '$.local_vault_auto_lock_mins') IS NOT 'integer'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'app settings require a schema 3 client');
+END;
+
+CREATE TRIGGER app_settings_current_schema_update BEFORE UPDATE ON app_settings
+WHEN NEW.key = 'app_settings' AND (
+    json_type(NEW.value_json, '$.sync') IS NOT 'object'
+    OR COALESCE(json_type(NEW.value_json, '$.use_local_vault'), '') NOT IN ('true', 'false')
+    OR json_type(NEW.value_json, '$.local_vault_auto_lock_mins') IS NOT 'integer'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'app settings require a schema 3 client');
+END;
 "#;
 
 /// Install the canonical host-key identity function on every storage connection, including
@@ -188,13 +208,15 @@ fn create_sync_tracking_triggers(transaction: &Transaction<'_>) -> DomainResult<
             "updated_at_ms",
         ),
     ] {
-        let (old_id, new_id) = if kind == SyncEntityKind::HostKey {
+        let clear_older = format!("deleted_at_ms < NEW.{updated_at}");
+        let (old_id, new_id, clear_condition) = if kind == SyncEntityKind::HostKey {
             (
                 "host_key_sync_entity_id(OLD.host_pattern_kind, OLD.host, OLD.port, OLD.algorithm, OLD.fingerprint_sha256)",
                 "host_key_sync_entity_id(NEW.host_pattern_kind, NEW.host, NEW.port, NEW.algorithm, NEW.fingerprint_sha256)",
+                format!("({clear_older} OR NEW.trust_state = 'revoked')"),
             )
         } else {
-            ("OLD.id", "NEW.id")
+            ("OLD.id", "NEW.id", clear_older)
         };
         let kind = kind.as_str();
         transaction.execute_batch(&format!(r#"
@@ -211,12 +233,12 @@ fn create_sync_tracking_triggers(transaction: &Transaction<'_>) -> DomainResult<
 
             CREATE TRIGGER sync_{table}_insert AFTER INSERT ON {table} BEGIN
                 DELETE FROM sync_tombstones WHERE entity_kind = '{kind}' AND entity_id = {new_id}
-                    AND deleted_at_ms < NEW.{updated_at};
+                    AND {clear_condition};
             END;
 
             CREATE TRIGGER sync_{table}_update AFTER UPDATE ON {table} BEGIN
                 DELETE FROM sync_tombstones WHERE entity_kind = '{kind}' AND entity_id = {new_id}
-                    AND deleted_at_ms < NEW.{updated_at};
+                    AND {clear_condition};
             END;
         "#)).map_err(|err| DomainError::Storage(format!("create sync tracking triggers for {table}: {err}")))?;
     }
@@ -405,6 +427,66 @@ mod tests {
         assert_eq!(version(&connection), 2);
         let new_tables: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('remote_desktops', 'sync_tombstones')", [], |row| row.get(0)).unwrap();
         assert_eq!(new_tables, 0);
+    }
+
+    #[test]
+    fn upgraded_database_rejects_settings_writes_from_an_already_open_old_client() {
+        use domain::model::{AppSettings, SyncSettings};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.db");
+        let old_client = Connection::open(&path).unwrap();
+        old_client.execute_batch(INITIAL_SCHEMA_SQL).unwrap();
+        old_client.execute_batch(WORKFLOW_SCHEMA_SQL).unwrap();
+        old_client.pragma_update(None, "user_version", 2).unwrap();
+        let legacy = r#"{"ui_locale":"en","ui_theme":"system","terminal":{"font_family":"Fixture","font_size":12.0,"theme_name":"theme","scrollback_lines":100,"paste_protection":true,"osc52_policy":"disabled"}}"#;
+        old_client
+            .execute(
+                "INSERT INTO app_settings VALUES ('app_settings', ?1, 1)",
+                [legacy],
+            )
+            .unwrap();
+
+        let mut new_client = Connection::open(&path).unwrap();
+        run_migrations(&mut new_client).unwrap();
+        let saved_legacy: String = new_client
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_legacy, legacy);
+        let mut settings: AppSettings = serde_json::from_str(&saved_legacy).unwrap();
+        assert_eq!(settings.sync, SyncSettings::default());
+        settings.sync.device_id = Some("configured-device".into());
+        settings.use_local_vault = true;
+        settings.local_vault_auto_lock_mins = 15;
+        let current = serde_json::to_string(&settings).unwrap();
+        new_client
+            .execute(
+                "UPDATE app_settings SET value_json = ?1 WHERE key = 'app_settings'",
+                [&current],
+            )
+            .unwrap();
+        let old_write = "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES ('app_settings', ?1, 2) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms";
+        assert!(old_client.execute(old_write, [legacy]).is_err());
+        assert!(
+            old_client
+                .execute(
+                    "UPDATE app_settings SET value_json = ?1 WHERE key = 'app_settings'",
+                    [legacy]
+                )
+                .is_err()
+        );
+        let retained: String = new_client
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, current);
     }
 
     #[test]

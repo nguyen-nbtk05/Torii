@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::model::{
     Folder, HostKeyRecord, Identity, PortForwardRule, PortableAppSettings, RemoteDesktopProfile,
-    SecretKeyRef, SecretKind, ServerProfile, Snippet,
+    SecretKeyRef, SecretKind, ServerProfile, Snippet, SyncVaultId,
 };
 use crate::{DomainError, DomainResult, SecretString};
 
@@ -277,15 +277,29 @@ impl SyncTombstone {
 }
 
 /// Latest locally confirmed remote vault horizon and successful sync timestamp.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncState {
+    pub vault_id: SyncVaultId,
     pub last_sync_at_ms: Option<i64>,
     pub tombstone_horizon_ms: i64,
 }
 
 impl SyncState {
+    pub fn new(vault_id: SyncVaultId) -> Self {
+        Self {
+            vault_id,
+            last_sync_at_ms: None,
+            tombstone_horizon_ms: 0,
+        }
+    }
+
     pub fn validate(&self) -> DomainResult<()> {
+        if self.vault_id.as_uuid().is_nil() {
+            return Err(DomainError::Validation(
+                "sync vault ID must not be nil".into(),
+            ));
+        }
         if self.tombstone_horizon_ms < 0 || self.last_sync_at_ms.is_some_and(|time| time < 0) {
             return Err(DomainError::Validation(
                 "sync timestamps must be non-negative".into(),
@@ -375,7 +389,7 @@ pub struct SyncRecord {
 pub struct SyncSnapshot {
     pub records: Vec<SyncRecord>,
     pub tombstones: Vec<SyncTombstone>,
-    pub state: SyncState,
+    pub state: Option<SyncState>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

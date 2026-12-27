@@ -25,7 +25,7 @@ pub use host_key::{
 pub use identity::{AuthMethod, Identity, validate_auth_refs};
 pub use ids::{
     FolderId, HostKeyId, IdentityId, PortForwardId, RemoteDesktopId, SecretKeyRef, SecretKind,
-    ServerId, SnippetId, TransferId,
+    ServerId, SnippetId, SyncVaultId, TransferId,
 };
 pub use monitor::{
     CoreUsage, CpuUsage, DiskMount, GpuMetric, GpuStatus, MemoryUsage, MonitorHistoryPoint,

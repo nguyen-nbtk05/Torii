@@ -4,7 +4,7 @@ use crate::error::DomainResult;
 use crate::model::{
     AppSettings, Folder, FolderId, HostKeyRecord, Identity, IdentityId, PortForwardId,
     PortForwardRule, RemoteDesktopId, RemoteDesktopProfile, SecretKeyRef, ServerId, ServerProfile,
-    Snippet, SnippetId, SyncState, SyncTombstone, TransportKind,
+    Snippet, SnippetId, SyncState, SyncTombstone, SyncVaultId, TransportKind,
 };
 use crate::traits::secret_store::BoxFuture;
 
@@ -120,13 +120,18 @@ pub trait RemoteDesktopRepository: Send + Sync {
 pub trait SyncTombstoneRepository: Send + Sync {
     fn list(&self) -> BoxFuture<'_, DomainResult<Vec<SyncTombstone>>>;
     fn save<'a>(&'a self, tombstone: &'a SyncTombstone) -> BoxFuture<'a, DomainResult<()>>;
-    /// Prune expired tombstones only below the confirmed remote vault horizon.
-    fn prune_before(&self, cutoff_ms: i64) -> BoxFuture<'_, DomainResult<usize>>;
+    /// Prune expired tombstones only below the horizon confirmed by this particular remote vault.
+    fn prune_before(
+        &self,
+        vault_id: SyncVaultId,
+        cutoff_ms: i64,
+    ) -> BoxFuture<'_, DomainResult<usize>>;
 }
 
 /// Persistence of the last successful sync and the observed remote vault horizon.
 pub trait SyncStateRepository: Send + Sync {
-    fn load(&self) -> BoxFuture<'_, DomainResult<SyncState>>;
-    /// Save only a horizon already authenticated and published by the remote vault.
+    /// Return fresh progress when the vault differs from the last recorded vault.
+    fn load(&self, vault_id: SyncVaultId) -> BoxFuture<'_, DomainResult<SyncState>>;
+    /// Save only a horizon already authenticated and published by the identified remote vault.
     fn save<'a>(&'a self, state: &'a SyncState) -> BoxFuture<'a, DomainResult<()>>;
 }

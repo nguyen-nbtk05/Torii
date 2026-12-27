@@ -162,16 +162,29 @@ impl RemoteDesktopProfile {
         profile
     }
 
-    /// Apply a portable revision while retaining sharing rules on this device only.
+    /// Retain local sharing consent only if the portable revision still identifies the same RDP peer.
     pub fn with_local_shared_folders(&self, local: Option<&Self>) -> Self {
         let mut profile = self.portable();
-        if let Some(local) = local.filter(|local| local.id == self.id) {
+        if let Some(local) = local.filter(|local| self.same_share_target(local)) {
             profile
                 .options
                 .shared_folders
                 .clone_from(&local.options.shared_folders);
         }
         profile
+    }
+
+    fn same_share_target(&self, local: &Self) -> bool {
+        self.id == local.id
+            && self.protocol == RemoteDesktopProtocol::Rdp
+            && self.protocol == local.protocol
+            && self.server_id == local.server_id
+            && self.host == local.host
+            && self.port == local.port
+            && self.transport == local.transport
+            && self.username == local.username
+            && self.domain == local.domain
+            && self.tls_fingerprint_sha256 == local.tls_fingerprint_sha256
     }
 }
 
@@ -351,6 +364,76 @@ mod tests {
         );
         assert_eq!(portable.with_local_shared_folders(Some(&profile)), profile);
         assert_eq!(profile.with_local_shared_folders(None), portable);
+    }
+
+    #[test]
+    fn changing_the_rdp_peer_requires_new_local_sharing_consent() {
+        let mut local = profile();
+        local.tls_fingerprint_sha256 = Some("fixture-fingerprint".into());
+        local.options.shared_folders.push(SharedFolderRule {
+            name: "Work".into(),
+            local_path: "/home/local/work".into(),
+            read_only: true,
+        });
+        let renamed = RemoteDesktopProfile {
+            name: "Renamed".into(),
+            ..local.portable()
+        };
+        assert_eq!(
+            renamed
+                .with_local_shared_folders(Some(&local))
+                .options
+                .shared_folders,
+            local.options.shared_folders
+        );
+        for retargeted in [
+            RemoteDesktopProfile {
+                host: "other.test".into(),
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                port: 3390,
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                transport: RemoteDesktopTransport::SshTunnel {
+                    server_id: ServerId::generate(),
+                },
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                server_id: Some(ServerId::generate()),
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                tls_fingerprint_sha256: Some("different-fingerprint".into()),
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                username: Some("other-user".into()),
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                domain: Some("OTHER".into()),
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                protocol: RemoteDesktopProtocol::Vnc,
+                ..local.clone()
+            },
+            RemoteDesktopProfile {
+                id: RemoteDesktopId::generate(),
+                ..local.clone()
+            },
+        ] {
+            assert!(
+                retargeted
+                    .with_local_shared_folders(Some(&local))
+                    .options
+                    .shared_folders
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

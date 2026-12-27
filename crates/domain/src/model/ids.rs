@@ -106,6 +106,10 @@ define_uuid_id!(
     RemoteDesktopId,
     "Unique identifier for a remote desktop profile."
 );
+define_uuid_id!(
+    SyncVaultId,
+    "Unique identifier for an encrypted sync vault."
+);
 
 /// Logical category of credential stored in the OS keyring or session cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
