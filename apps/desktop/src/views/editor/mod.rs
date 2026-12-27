@@ -29,10 +29,11 @@ struct OpenDocument {
 
 impl OpenDocument {
     fn is_dirty(&self, cx: &App) -> bool {
-        self.editor.read(cx).value().as_ref() != self.saved_text
+        is_text_dirty(self.editor.read(cx).value().as_ref(), &self.saved_text)
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum EditorModal {
     Conflict {
         path: RemotePath,
@@ -216,20 +217,13 @@ impl RemoteEditorView {
                     self.status = None;
                     self.error = None;
                 }
-                Err(DomainError::RemoteFileTooLarge {
-                    size_bytes,
-                    limit_bytes,
-                }) => {
-                    self.status = None;
-                    self.modal = Some(EditorModal::LargeFile {
-                        path,
-                        size: size_bytes,
-                        limit: limit_bytes,
-                    });
-                }
                 Err(err) => {
                     self.status = None;
-                    self.error = Some(err.to_string());
+                    if let Some(modal) = classify_open_error(path, &err) {
+                        self.modal = Some(modal);
+                    } else {
+                        self.error = Some(err.to_string());
+                    }
                 }
             },
             ViewEvent::Saved { path, result } => match result {
@@ -253,20 +247,13 @@ impl RemoteEditorView {
                         &[("path", path.as_str())],
                     ));
                 }
-                Err(DomainError::RemoteConflict {
-                    expected_sha256,
-                    actual_sha256,
-                }) => {
-                    self.modal = Some(EditorModal::Conflict {
-                        path,
-                        expected: expected_sha256,
-                        actual: actual_sha256,
-                    });
+                Err(err) => {
+                    if let Some(modal) = classify_save_error(path, &err) {
+                        self.modal = Some(modal);
+                    } else {
+                        self.error = Some(err.to_string());
+                    }
                 }
-                Err(DomainError::AtomicWriteUnavailable { reason }) => {
-                    self.modal = Some(EditorModal::InPlace { path, reason });
-                }
-                Err(err) => self.error = Some(err.to_string()),
             },
             ViewEvent::Reloaded { path, result } => match result {
                 Ok(session) => {
@@ -462,10 +449,8 @@ impl RemoteEditorView {
         let Some(doc) = self.documents.get(index) else {
             return;
         };
-        if doc.is_dirty(cx) {
-            self.modal = Some(EditorModal::CloseDirty {
-                path: doc.session.path().clone(),
-            });
+        if let Some(modal) = dirty_close_modal(doc.session.path().clone(), doc.is_dirty(cx)) {
+            self.modal = Some(modal);
             cx.notify();
             return;
         }
@@ -475,11 +460,7 @@ impl RemoteEditorView {
     fn remove_document(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.documents.len() {
             self.documents.remove(index);
-            self.active_index = if self.documents.is_empty() {
-                None
-            } else {
-                Some(index.min(self.documents.len() - 1))
-            };
+            self.active_index = active_after_remove(self.documents.len(), index);
         }
         cx.notify();
     }
@@ -882,5 +863,127 @@ impl Render for RemoteEditorView {
             );
 
         root.into_any_element()
+    }
+}
+
+fn is_text_dirty(current: &str, saved: &str) -> bool {
+    current != saved
+}
+
+fn classify_open_error(path: RemotePath, error: &DomainError) -> Option<EditorModal> {
+    match error {
+        DomainError::RemoteFileTooLarge {
+            size_bytes,
+            limit_bytes,
+        } => Some(EditorModal::LargeFile {
+            path,
+            size: *size_bytes,
+            limit: *limit_bytes,
+        }),
+        _ => None,
+    }
+}
+
+fn classify_save_error(path: RemotePath, error: &DomainError) -> Option<EditorModal> {
+    match error {
+        DomainError::RemoteConflict {
+            expected_sha256,
+            actual_sha256,
+        } => Some(EditorModal::Conflict {
+            path,
+            expected: expected_sha256.clone(),
+            actual: actual_sha256.clone(),
+        }),
+        DomainError::AtomicWriteUnavailable { reason } => Some(EditorModal::InPlace {
+            path,
+            reason: reason.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn dirty_close_modal(path: RemotePath, is_dirty: bool) -> Option<EditorModal> {
+    is_dirty.then_some(EditorModal::CloseDirty { path })
+}
+
+fn active_after_remove(remaining_len: usize, removed_index: usize) -> Option<usize> {
+    (remaining_len > 0).then(|| removed_index.min(remaining_len - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_tracking_and_close_prompt_follow_text_changes() {
+        let path = RemotePath::new("/etc/hosts").unwrap();
+        assert!(!is_text_dirty("abc\n", "abc\n"));
+        assert!(is_text_dirty("abc\r\n", "abc\n"));
+        assert_eq!(dirty_close_modal(path.clone(), false), None);
+        assert_eq!(
+            dirty_close_modal(path.clone(), true),
+            Some(EditorModal::CloseDirty { path })
+        );
+    }
+
+    #[test]
+    fn classifies_open_and_save_errors_into_expected_modals() {
+        let path = RemotePath::new("/var/log/app.log").unwrap();
+        assert_eq!(
+            classify_open_error(
+                path.clone(),
+                &DomainError::RemoteFileTooLarge {
+                    size_bytes: 3_000_000,
+                    limit_bytes: DEFAULT_MAX_OPEN_BYTES,
+                }
+            ),
+            Some(EditorModal::LargeFile {
+                path: path.clone(),
+                size: 3_000_000,
+                limit: DEFAULT_MAX_OPEN_BYTES,
+            })
+        );
+        assert_eq!(
+            classify_open_error(path.clone(), &DomainError::BinaryFileUnsupported),
+            None
+        );
+        assert_eq!(
+            classify_save_error(
+                path.clone(),
+                &DomainError::RemoteConflict {
+                    expected_sha256: "aaa".into(),
+                    actual_sha256: "bbb".into(),
+                }
+            ),
+            Some(EditorModal::Conflict {
+                path: path.clone(),
+                expected: "aaa".into(),
+                actual: "bbb".into(),
+            })
+        );
+        assert_eq!(
+            classify_save_error(
+                path.clone(),
+                &DomainError::AtomicWriteUnavailable {
+                    reason: "symlink".into(),
+                }
+            ),
+            Some(EditorModal::InPlace {
+                path: path.clone(),
+                reason: "symlink".into(),
+            })
+        );
+        assert_eq!(
+            classify_save_error(path, &DomainError::SftpProtocol("io failure".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn active_tab_index_stays_in_bounds_after_removal() {
+        assert_eq!(active_after_remove(0, 0), None);
+        assert_eq!(active_after_remove(2, 0), Some(0));
+        assert_eq!(active_after_remove(2, 2), Some(1));
+        assert_eq!(active_after_remove(3, 1), Some(1));
     }
 }

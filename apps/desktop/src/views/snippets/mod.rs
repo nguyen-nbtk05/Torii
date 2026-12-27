@@ -333,7 +333,7 @@ impl SnippetsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !send_to_terminal && self.selected_targets.is_empty() {
+        if !validate_target_selection(send_to_terminal, self.selected_targets.len()) {
             self.error = Some(self.i18n.text("snippets", "select_target").into());
             cx.notify();
             return;
@@ -369,11 +369,12 @@ impl SnippetsView {
         let Some(pending) = self.pending_run.take() else {
             return;
         };
-        let mut values = HashMap::new();
-        for (name, input) in &pending.inputs {
-            values.insert(name.clone(), input.read(cx).value().to_string());
-        }
-        let rendered = match render_template(&pending.snippet.command, &values) {
+        let entries: Vec<(String, String)> = pending
+            .inputs
+            .iter()
+            .map(|(name, input)| (name.clone(), input.read(cx).value().to_string()))
+            .collect();
+        let rendered = match render_snippet_entries(&pending.snippet.command, &entries) {
             Ok(cmd) => cmd,
             Err(err) => {
                 self.error = Some(err.to_string());
@@ -456,11 +457,12 @@ impl Render for SnippetsView {
 
         // Preview & placeholder prompt modal shown before every batch/terminal run.
         if let Some(pending) = &self.pending_run {
-            let mut values = HashMap::new();
-            for (name, input) in &pending.inputs {
-                values.insert(name.clone(), input.read(cx).value().to_string());
-            }
-            let preview = render_template(&pending.snippet.command, &values)
+            let entries: Vec<(String, String)> = pending
+                .inputs
+                .iter()
+                .map(|(name, input)| (name.clone(), input.read(cx).value().to_string()))
+                .collect();
+            let preview = render_snippet_entries(&pending.snippet.command, &entries)
                 .unwrap_or_else(|_| pending.snippet.command.clone());
             let mut card = v_flex()
                 .p(rems(1.0))
@@ -864,5 +866,66 @@ impl Render for SnippetsView {
         }
 
         root.overflow_y_scrollbar().into_any_element()
+    }
+}
+
+fn validate_target_selection(send_to_terminal: bool, target_count: usize) -> bool {
+    send_to_terminal || target_count > 0
+}
+
+fn render_snippet_entries(template: &str, entries: &[(String, String)]) -> DomainResult<String> {
+    let values: HashMap<String, String> = entries.iter().cloned().collect();
+    render_template(template, &values)
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::DomainError;
+    use terminal::{PasteDecision, evaluate_paste};
+
+    use super::*;
+
+    #[test]
+    fn placeholder_extraction_and_single_pass_preview_render_safely() {
+        let template = "deploy --env {{env}} --note {{note}}";
+        let placeholders = domain::model::snippet::extract_placeholders(template).unwrap();
+        assert_eq!(placeholders, vec!["env", "note"]);
+
+        let rendered = render_snippet_entries(
+            template,
+            &[
+                ("env".into(), "{{note}}".into()),
+                ("note".into(), "release".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rendered, "deploy --env {{note}} --note release");
+
+        let missing = render_snippet_entries(template, &[("env".into(), "prod".into())]);
+        assert!(matches!(
+            missing,
+            Err(DomainError::SnippetPlaceholderMissing(_))
+        ));
+        assert!(domain::model::snippet::extract_placeholders("echo {{bad").is_err());
+    }
+
+    #[test]
+    fn target_selection_requires_servers_only_for_batch_execution() {
+        assert!(!validate_target_selection(false, 0));
+        assert!(validate_target_selection(false, 1));
+        assert!(validate_target_selection(true, 0));
+    }
+
+    #[test]
+    fn multiline_snippet_sent_to_terminal_triggers_paste_protection() {
+        let rendered =
+            render_snippet_entries("cd {{dir}}\nrm -rf tmp", &[("dir".into(), "/srv".into())])
+                .unwrap();
+        match evaluate_paste(&rendered, true) {
+            PasteDecision::PromptRequired { line_count, .. } => assert_eq!(line_count, 2),
+            other => panic!("expected paste prompt, got {other:?}"),
+        }
+        assert_eq!(evaluate_paste(&rendered, false), PasteDecision::Allow);
+        assert_eq!(evaluate_paste("uptime", true), PasteDecision::Allow);
     }
 }

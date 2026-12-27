@@ -163,14 +163,14 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Add complete, natural English and Vietnamese translations for split panes, SFTP browser, transfer queue, symlink badges, built-in editor, conflict/size/in-place modals, port forwards (including `0.0.0.0`/`::` security warning), and snippets (placeholder prompt + preview + batch output cards).
   - **Acceptance tests:** `en_and_vi_catalogs_have_full_key_and_placeholder_parity` passes with zero missing keys or mismatched placeholders.
 
-- [ ] **7.2 Upgrade `views/workspace/` to horizontal/vertical split panes and collapsible Transfer Queue drawer**
+- [x] **7.2 Upgrade `views/workspace/` to horizontal/vertical split panes and collapsible Transfer Queue drawer**
   - **Scope:** `apps/desktop/src/views/workspace/mod.rs`, `apps/desktop/src/app/{state.rs,mod.rs}`, `apps/desktop/src/components/`.
   - **Invariants:**
     - Use `gpui-kit`'s `resizable` (`h_resizable`/`v_resizable`) or `dock` components so each server workspace supports splitting horizontally/vertically, closing a split pane without tearing down sibling panes or the shared SSH session, and switching pane tools between **Terminal / SFTP / Editor** (keeping clearly disabled/placeholder slots for M3 Monitor and M4 Remote Desktop).
     - Collapsible bottom Transfer Queue drawer displays active/completed/failed/cancelled SFTP transfers with progress bars, byte rates, `symlinks_skipped` counts, and per-transfer Cancel buttons.
   - **Acceptance tests:** Unit tests on workspace split-pane tree state reducer (split horizontal, split vertical, switch active tool, close pane preserving sibling focus and SSH session).
 
-- [ ] **7.3 Build SFTP browser view (`views/file_transfer/`) and built-in code editor view (`views/editor/`)**
+- [x] **7.3 Build SFTP browser view (`views/file_transfer/`) and built-in code editor view (`views/editor/`)**
   - **Scope:** `apps/desktop/src/views/file_transfer/mod.rs`, `apps/desktop/src/views/editor/mod.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
     - SFTP view: breadcrumb + editable path bar, sortable table (name, size, permissions, mtime, symlink badge with target), actions for upload, download, new folder, rename, delete (with confirmation), drag-and-drop upload, and double-click on a file to open it in an adjacent Editor pane (or prompt download when `RemoteFileTooLarge` / `BinaryFileUnsupported`).
@@ -178,7 +178,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - All SFTP I/O runs asynchronously on the Tokio runtime; zero blocking calls on the GPUI UI thread; all errors surface as clear localized toasts/banners without silent drops.
   - **Acceptance tests:** Desktop state tests covering dirty-state/conflict modal transitions, > 2 MiB prompt state, and clean UI compilation on Windows and Linux.
 
-- [ ] **7.4 Build Port Forwards view (`views/port_forward/`) and Snippets view (`views/snippets/`)**
+- [x] **7.4 Build Port Forwards view (`views/port_forward/`) and Snippets view (`views/snippets/`)**
   - **Scope:** `apps/desktop/src/views/port_forward/mod.rs`, `apps/desktop/src/views/snippets/mod.rs`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/app/{state.rs,mod.rs}`.
   - **Invariants:**
     - Sidebar adds navigation entries (using `gpui-kit` icons) for **Port Forwards** and **Snippets**.

@@ -1,5 +1,6 @@
 //! Multi-tab SSH workspace hosting active GPU terminal sessions and scrollback search.
 
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -83,6 +84,7 @@ pub fn render_pane_tree(
             let id = pane.id;
             let mut tools = h_flex()
                 .w_full()
+                .flex_wrap()
                 .gap(px(3.))
                 .items_center()
                 .px(px(6.))
@@ -104,6 +106,14 @@ pub fn render_pane_tree(
                         .on_click(move |_, window, cx| {
                             cb(PaneAction::Switch(id, tool), window, cx)
                         }),
+                );
+            }
+            for key in ["monitor", "remote_desktop"] {
+                tools = tools.child(
+                    Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-{key}").into()))
+                        .ghost()
+                        .disabled(true)
+                        .label(i18n.text("workspace", key).to_string()),
                 );
             }
             tools = tools.child(

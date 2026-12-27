@@ -150,6 +150,8 @@ saved_toast = "Settings saved."
 terminal = "Terminal"
 sftp = "SFTP"
 editor = "Editor"
+monitor = "Monitor (M3)"
+remote_desktop = "Remote Desktop (M4)"
 split_horizontal = "Split right"
 split_vertical = "Split down"
 tool_unavailable = "Pane tool is not ready."
@@ -193,6 +195,7 @@ binary_notice = "'{name}' appears to be a binary or non-UTF-8 file. Download it 
 open_anyway = "Open anyway"
 local_path_required = "Enter a valid local path first."
 name_required = "Enter a valid name first."
+drop_hint = "Drop local files or folders here to upload."
 
 [editor]
 empty = "Open a file from SFTP or enter a remote path to edit."

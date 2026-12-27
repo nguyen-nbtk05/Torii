@@ -2,16 +2,17 @@
 
 use std::path::PathBuf;
 
-use domain::DomainResult;
 use domain::model::{RemoteEntry, RemoteEntryKind, RemotePath, ServerId};
+use domain::{DomainError, DomainResult};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px, relative, rems, rgb,
+    AppContext, Context, ElementId, Entity, ExternalPaths, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
+    rgb,
 };
 use ssh::sftp::{SftpCancellation, TransferRequest};
 use tokio::sync::mpsc;
@@ -444,30 +445,36 @@ impl FileTransferView {
             return;
         }
         let local = PathBuf::from(local_raw);
-        let Some(name) = local.file_name().and_then(|value| value.to_str()) else {
-            self.error = Some(self.i18n.text("sftp", "local_path_required").into());
-            cx.notify();
-            return;
-        };
-        let remote = match self.current_path.join(name) {
-            Ok(path) => path,
+        let is_dir = local.is_dir();
+        match build_upload_request(&self.current_path, local, is_dir) {
+            Ok((request, label)) => self.enqueue_transfer(request, label, cx),
+            Err(DomainError::Validation(_)) => {
+                self.error = Some(self.i18n.text("sftp", "local_path_required").into());
+                cx.notify();
+            }
             Err(err) => {
                 self.error = Some(err.to_string());
                 cx.notify();
-                return;
             }
-        };
-        let recursive = local.is_dir();
-        let label = format!("↑ {name}");
-        self.enqueue_transfer(
-            TransferRequest::Upload {
-                local,
-                remote,
-                recursive,
-            },
-            label,
-            cx,
-        );
+        }
+    }
+
+    fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let mut last_error = None;
+        for path in paths {
+            let is_dir = path.is_dir();
+            match build_upload_request(&self.current_path, path.clone(), is_dir) {
+                Ok((request, label)) => self.enqueue_transfer(request, label, cx),
+                Err(DomainError::Validation(_)) => {
+                    last_error = Some(self.i18n.text("sftp", "local_path_required").to_string());
+                }
+                Err(err) => last_error = Some(err.to_string()),
+            }
+        }
+        if let Some(err) = last_error {
+            self.error = Some(err);
+            cx.notify();
+        }
     }
 
     fn trigger_download(&mut self, entry: &RemoteEntry, cx: &mut Context<Self>) {
@@ -498,9 +505,16 @@ impl Render for FileTransferView {
         let can_up = self.current_path.parent().is_some();
 
         let mut root = v_flex()
+            .id("sftp-drop-zone")
             .size_full()
             .p(rems(0.75))
             .gap(rems(0.5))
+            .border(px(1.0))
+            .border_color(theme.border)
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(0xFF7645)))
+            .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                view.handle_dropped_paths(paths.paths(), cx);
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -873,5 +887,80 @@ impl Render for FileTransferView {
                 .child(list)
                 .overflow_y_scrollbar(),
         )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(self.i18n.text("sftp", "drop_hint").to_string()),
+        )
+    }
+}
+
+fn build_upload_request(
+    current_dir: &RemotePath,
+    local: PathBuf,
+    is_dir: bool,
+) -> DomainResult<(TransferRequest, String)> {
+    let name = local
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| DomainError::Validation("missing local file name".into()))?;
+    let remote = current_dir.join(name)?;
+    let label = format!("↑ {name}");
+    Ok((
+        TransferRequest::Upload {
+            local,
+            remote,
+            recursive: is_dir,
+        },
+        label,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_upload_request_maps_files_folders_and_unicode_names() {
+        let root = RemotePath::new("/").unwrap();
+        let (file_req, file_label) =
+            build_upload_request(&root, PathBuf::from("notes.txt"), false).unwrap();
+        assert_eq!(file_label, "↑ notes.txt");
+        match file_req {
+            TransferRequest::Upload {
+                remote, recursive, ..
+            } => {
+                assert_eq!(remote.as_str(), "/notes.txt");
+                assert!(!recursive);
+            }
+            other => panic!("unexpected transfer request: {other:?}"),
+        }
+
+        let nested = RemotePath::new("/srv/app").unwrap();
+        let (dir_req, dir_label) =
+            build_upload_request(&nested, PathBuf::from("báo-cáo"), true).unwrap();
+        assert_eq!(dir_label, "↑ báo-cáo");
+        match dir_req {
+            TransferRequest::Upload {
+                remote, recursive, ..
+            } => {
+                assert_eq!(remote.as_str(), "/srv/app/báo-cáo");
+                assert!(recursive);
+            }
+            other => panic!("unexpected transfer request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_upload_request_rejects_paths_without_leaf_name() {
+        let root = RemotePath::new("/").unwrap();
+        for invalid in ["", "/", "..", "."] {
+            assert!(
+                build_upload_request(&root, PathBuf::from(invalid), false).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
     }
 }

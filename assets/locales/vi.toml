@@ -150,6 +150,8 @@ saved_toast = "Đã lưu cài đặt."
 terminal = "Terminal"
 sftp = "SFTP"
 editor = "Trình soạn thảo"
+monitor = "Giám sát (M3)"
+remote_desktop = "Màn hình từ xa (M4)"
 split_horizontal = "Chia ngang"
 split_vertical = "Chia dọc"
 tool_unavailable = "Công cụ khung chưa sẵn sàng."
@@ -193,6 +195,7 @@ binary_notice = "'{name}' có vẻ là tệp nhị phân hoặc không phải UT
 open_anyway = "Vẫn mở"
 local_path_required = "Vui lòng nhập đường dẫn cục bộ hợp lệ trước."
 name_required = "Vui lòng nhập tên hợp lệ trước."
+drop_hint = "Thả tệp hoặc thư mục cục bộ vào đây để tải lên."
 
 [editor]
 empty = "Mở tệp từ SFTP hoặc nhập đường dẫn từ xa để chỉnh sửa."
