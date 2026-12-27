@@ -1,6 +1,6 @@
 //! Layer 1 loopback tests for `PooledCommandRunner` over pooled SSH exec channels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +12,7 @@ use domain::model::{
 };
 use domain::traits::{
     BoxFuture, CancellationSignal, CommandRunner, HostKeyRepository, HostKeyVerifier,
-    IdentityRepository, SecretStore, ServerRepository,
+    IdentityRepository, SecretStore, ServerRepository, SshSessionHandle,
 };
 use domain::{DomainError, DomainResult, SecretString};
 use russh::ChannelId;
@@ -157,6 +157,8 @@ impl HostKeyVerifier for TrustOnceVerifier {
 struct ExecMetrics {
     active: AtomicUsize,
     max_active: AtomicUsize,
+    eof_channels: tokio::sync::Mutex<HashSet<ChannelId>>,
+    eof_notify: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -199,6 +201,16 @@ impl server::Handler for ExecHandler {
         Ok(())
     }
 
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.metrics.eof_channels.lock().await.insert(channel);
+        self.metrics.eof_notify.notify_waiters();
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -226,11 +238,43 @@ impl server::Handler for ExecHandler {
                         return;
                     }
                 }
-                "big" => {
+                "await_eof" => {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let notified = metrics.eof_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if metrics.eof_channels.lock().await.contains(&channel) {
+                            break;
+                        }
+                        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                            if handle.exit_status_request(channel, 1).await.is_err() {
+                                tracing::debug!("failed to send timeout exit status");
+                            }
+                            return;
+                        }
+                    }
+                    drop(handle.data(channel, b"eof-ok\n".to_vec()).await);
+                    if handle.exit_status_request(channel, 0).await.is_err() {
+                        return;
+                    }
+                }
+                "stderr_mix" => {
+                    drop(handle.data(channel, b"out-1\n".to_vec()).await);
+                    drop(handle.extended_data(channel, 1, b"err-1\n".to_vec()).await);
+                    if handle.exit_status_request(channel, 2).await.is_err() {
+                        return;
+                    }
+                }
+                "big" | "flood" => {
                     let chunk = vec![b'x'; 32 * 1024];
-                    for _ in 0..40 {
+                    let iterations = if command == "flood" { 10_000 } else { 40 };
+                    for _ in 0..iterations {
                         if handle.data(channel, chunk.clone()).await.is_err() {
                             return;
+                        }
+                        if command == "flood" {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     }
                     if handle.exit_status_request(channel, 0).await.is_err() {
@@ -242,6 +286,19 @@ impl server::Handler for ExecHandler {
                     if handle.exit_status_request(channel, 0).await.is_err() {
                         return;
                     }
+                }
+                "disconnect_midstream" => {
+                    drop(handle.data(channel, b"partial-".to_vec()).await);
+                    drop(
+                        handle
+                            .disconnect(
+                                russh::Disconnect::ByApplication,
+                                "midstream disconnect".to_string(),
+                                "en".to_string(),
+                            )
+                            .await,
+                    );
+                    return;
                 }
                 "disconnect" => {
                     drop(
@@ -360,10 +417,25 @@ async fn pooled_command_runner_concurrent_truncation_cancel_timeout_and_disconne
         .acquire(profile.id, CancellationToken::new())
         .await
         .expect("acquire session");
-    let runner = PooledCommandRunner::new(session);
+    let runner = PooledCommandRunner::new(session.clone());
     let never = TokenSignal(CancellationToken::new());
 
-    // (a) Two concurrent commands on one pooled session overlap.
+    // (a) Immediate stdin EOF and two concurrent commands on one pooled session overlap.
+    let eof_out = runner
+        .run_command("await_eof", Duration::from_secs(5), 4096, &never)
+        .await
+        .expect("await_eof command");
+    assert_eq!(eof_out.stdout, b"eof-ok\n");
+    assert_eq!(eof_out.exit_code, Some(0));
+
+    let stderr_out = runner
+        .run_command("stderr_mix", Duration::from_secs(5), 4096, &never)
+        .await
+        .expect("stderr_mix command");
+    assert_eq!(stderr_out.stdout, b"out-1\n");
+    assert_eq!(stderr_out.stderr, b"err-1\n");
+    assert_eq!(stderr_out.exit_code, Some(2));
+
     let (fast, slow) = tokio::join!(
         runner.run_command("fast", Duration::from_secs(5), 4096, &never),
         runner.run_command("slow", Duration::from_secs(5), 4096, &never),
@@ -378,13 +450,30 @@ async fn pooled_command_runner_concurrent_truncation_cancel_timeout_and_disconne
         "concurrent commands must overlap"
     );
 
-    // (b) Flooding output is capped and flagged truncated.
+    // (b) Flooding output is capped, flagged truncated, and closes the exec channel immediately.
     let big = runner
         .run_command("big", Duration::from_secs(10), 4096, &never)
         .await
         .expect("big command");
     assert!(big.truncated);
     assert_eq!(big.stdout.len() + big.stderr.len(), 4096);
+
+    let flood_started = tokio::time::Instant::now();
+    let flood = runner
+        .run_command("flood", Duration::from_secs(10), 4096, &never)
+        .await
+        .expect("unbounded flood returns truncated Ok promptly");
+    assert!(flood.truncated);
+    assert_eq!(flood.stdout.len() + flood.stderr.len(), 4096);
+    assert!(
+        flood_started.elapsed() < Duration::from_secs(2),
+        "flood must close channel early without waiting for 10s timeout: {:?}",
+        flood_started.elapsed()
+    );
+
+    // Dropping a cloned runner never closes the borrowed pooled SSH session.
+    drop(PooledCommandRunner::new(session.clone()));
+    assert!(session.is_alive());
 
     // (c1) Cancellation aborts promptly and leaves session usable.
     let token = CancellationToken::new();
@@ -421,9 +510,9 @@ async fn pooled_command_runner_concurrent_truncation_cancel_timeout_and_disconne
         .expect("command after timeout");
     assert_eq!(after_timeout.stdout, b"slow-ok\n");
 
-    // (d) Server-initiated disconnect surfaces as Transport, not empty Ok.
+    // (d) Mid-stream server-initiated disconnect surfaces as Transport, not empty/partial Ok.
     let disconnected = runner
-        .run_command("disconnect", Duration::from_secs(5), 4096, &never)
+        .run_command("disconnect_midstream", Duration::from_secs(5), 4096, &never)
         .await;
     assert!(
         matches!(disconnected, Err(DomainError::Transport(_))),

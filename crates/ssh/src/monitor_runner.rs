@@ -134,18 +134,23 @@ impl CommandRunner for PooledCommandRunner {
                 exit_code: None,
                 truncated: false,
             };
+            let cancel_fut = cancel.cancelled();
+            tokio::pin!(cancel_fut);
+            let session_closed_fut = session_cancel.cancelled();
+            tokio::pin!(session_closed_fut);
+            let deadline_sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(deadline_sleep);
             loop {
                 let message = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => {
+                    _ = &mut cancel_fut => {
                         close_exec_channel(channel).await;
                         return Err(DomainError::Cancelled);
                     }
-                    _ = session_cancel.cancelled() => {
-                        close_exec_channel(channel).await;
+                    _ = &mut session_closed_fut => {
                         return Err(DomainError::Transport("SSH session closed".into()));
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = &mut deadline_sleep => {
                         close_exec_channel(channel).await;
                         return Err(DomainError::Timeout("remote command timed out".into()));
                     }
@@ -154,9 +159,17 @@ impl CommandRunner for PooledCommandRunner {
                 match message {
                     Some(ChannelMsg::Data { data }) => {
                         append_bounded(&mut output, false, &data, max_output_bytes);
+                        if output.truncated {
+                            close_exec_channel(channel).await;
+                            return Ok(output);
+                        }
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
                         append_bounded(&mut output, true, &data, max_output_bytes);
+                        if output.truncated {
+                            close_exec_channel(channel).await;
+                            return Ok(output);
+                        }
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         output.exit_code = Some(exit_status);
