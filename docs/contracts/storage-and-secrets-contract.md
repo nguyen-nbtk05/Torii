@@ -2,22 +2,22 @@
 
 **English** · [Tiếng Việt](../vi/contracts/storage-and-secrets-contract.md)
 
-Status: Approved for M1 and M2 (backup archive format and E2EE sync details remain Draft until M4).
+Status: Approved for M1, M2, and M4.
 
 ## 1. Scope
 
-This contract covers local persistence (SQLite), OS credential storage, configuration backups, and optional end-to-end encrypted (E2EE) sync across Windows, Linux, and macOS.
+This contract covers local persistence (SQLite), OS credential storage, opt-in headless local vault storage, encrypted configuration backups, and optional end-to-end encrypted (E2EE) sync across Windows, Linux, and macOS.
 
 ## 2. Core invariants
 
-- Structured metadata (servers, folders, identities without secret payloads, snippets, port-forwarding rules, host keys, and application/terminal settings) lives in a single versioned SQLite database migrated forward deterministically via `PRAGMA user_version`.
-- Passwords, private keys, passphrases, and service-token secrets live only in the OS credential store (Windows Credential Manager, Linux Secret Service, macOS Keychain); Torii never writes them in plaintext to SQLite, logs, or crash diagnostics.
+- Structured metadata (servers, folders, identities without secret payloads, snippets, port-forwarding rules, remote desktop profiles, host keys, sync tombstones, and application/terminal settings) lives in a single versioned SQLite database migrated forward deterministically via `PRAGMA user_version`.
+- Passwords, private keys, passphrases, and service-token secrets live in the OS credential store (Windows Credential Manager, Linux Secret Service, macOS Keychain) or, when explicitly enabled on minimal/headless Linux without a Secret Service daemon, inside the encrypted master-password local vault; Torii never writes raw secrets to SQLite, logs, or crash diagnostics.
 - In-memory secret values are wrapped in a `SecretString` type that zeroizes on drop, emits `[REDACTED]` in `Debug` and `Display`, and does not implement `serde::Serialize`.
 - When database corruption is detected, storage must move the damaged file aside for recovery and never silently discard user data.
 - When sync is enabled, deletions keep bounded tombstones so offline devices merge without resurrecting deleted entries.
 - E2EE sync encrypts record payloads and secrets on the client before uploading to user-chosen backends (WebDAV, S3-compatible storage, or Git), avoiding lock-in to a single cloud vendor.
 
-## 3. SQLite schema and lifecycle for M1 and M2
+## 3. SQLite schema and lifecycle
 
 ### Database settings and recovery
 
@@ -139,13 +139,96 @@ CREATE INDEX idx_port_forwards_server_id ON port_forwards(server_id);
 - `snippets.tags_json` accepts only a typed `Vec<String>` JSON array and rejects untyped or malformed payloads; snippet definitions must never embed raw secrets or credential references.
 - `port_forwards` enforces `kind`-specific target invariants: `local` and `remote` rules require non-empty `target_host` and valid `target_port` (`1..=65535`), whereas `dynamic_socks5` rules store `NULL` for both `target_host` and `target_port`. Deleting a server cascades deletion of its port-forwarding rules.
 
-## 4. Credential storage and fallback policy for M1 and M2
+### Schema version 3 tables for M4
+
+Schema version 3 (`PRAGMA user_version = 3`) upgrades existing schema version 2 databases forward inside a single `BEGIN IMMEDIATE` transaction without losing existing rows, adding `remote_desktops`, `sync_tombstones`, and `sync_state`.
+
+```sql
+CREATE TABLE remote_desktops (
+    id TEXT PRIMARY KEY,
+    server_id TEXT REFERENCES servers(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    protocol TEXT NOT NULL CHECK (protocol IN ('vnc', 'rdp')),
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    username TEXT,
+    domain TEXT,
+    secret_ref TEXT,
+    transport_json TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    tls_fingerprint_sha256 TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE sync_tombstones (
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    deleted_at_ms INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    PRIMARY KEY (entity_kind, entity_id)
+);
+
+CREATE TABLE sync_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_remote_desktops_server_id ON remote_desktops(server_id);
+CREATE INDEX idx_sync_tombstones_deleted_at ON sync_tombstones(deleted_at_ms);
+```
+
+- `remote_desktops.transport_json` and `remote_desktops.options_json` accept only closed domain types (`RemoteDesktopTransport` and `RemoteDesktopOptions` carrying `#[serde(deny_unknown_fields)]`) and never store raw credentials; passwords live exclusively behind `secret_ref` (`SecretKind::RemoteDesktopPassword`).
+- Deleting a tracked domain entity writes or updates its row in `sync_tombstones` atomically within the same SQLite transaction, and saving a live entity with `updated_at_ms` clears any older tombstone for the same `(entity_kind, entity_id)`. Tombstones older than `90` days (`7_776_000_000 ms`) are pruned only together with advancing `tombstone_horizon_ms` in the remote vault metadata so devices offline beyond the retention window must rebootstrap before publishing changes.
+
+## 4. Credential storage and local vault fallback
+
+### OS keyring and session cache
 
 - `OsKeyringSecretStore` uses the `keyring` crate (`windows-native` on Windows, Linux Secret Service via pure-Rust `zbus` where supported, and `apple-native` on macOS) under the service namespace `torii` with entry keys formatted as `<secret_kind>:<uuid>`. Secrets exceeding platform credential-blob ceilings (such as PEM private keys or long JWTs on Windows Credential Manager) are stored as raw UTF-8 bytes split across versioned generation chunks (up to `64` chunks of `2,048` bytes, or `131,072` bytes maximum) so failed overwrites never corrupt existing credentials; secrets exceeding `131,072` UTF-8 bytes return `DomainError::Validation`.
-- M1 and M2 secret kinds are `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret`, and `cloudflare_jwt`.
-- On headless or minimal Linux environments without a running Secret Service daemon (such as GNOME Keyring or KWallet), persistent secret writes fail with `DomainError::KeyringUnavailable`. Storage never silently writes plaintext fallbacks to disk; callers may instead keep credentials in `SessionSecretCache` (memory only, zeroized on drop) for the current process or use the system SSH agent.
+- Supported secret kinds cover `password`, `private_key_pem`, `key_passphrase`, `cloudflare_service_token_secret`, `cloudflare_jwt`, `remote_desktop_password`, `sync_passphrase`, and `sync_backend_secret`.
+- On headless or minimal Linux environments without a running Secret Service daemon (such as GNOME Keyring or KWallet), persistent secret writes fail with `DomainError::KeyringUnavailable` unless the user opts in to the encrypted local vault. Storage never silently writes plaintext fallbacks to disk; callers may instead keep credentials in `SessionSecretCache` (memory only, zeroized on drop) for the current process or use the system SSH agent.
 
-## 5. Open design items for M4
+### Opt-in master-password local vault for headless Linux
 
-- Encrypted backup archive format and optional master-password local vault fallback for headless Linux (M4).
-- Conflict-resolution policy, tombstone retention window, and client-side encryption envelope for concurrent multi-device E2EE sync (M4).
+- `LocalVaultSecretStore` implements `domain::traits::SecretStore` strictly as an explicit user-enabled fallback when OS keyring persistence is unavailable or intentionally replaced by a local master-password vault.
+- Secrets are stored in `<data_dir>/vault.enc` with owner-only file permissions (`0o600` on Unix) using atomic sibling-temp write, `sync_all`, and rename.
+- The master password is entered interactively by the user and never stored on disk; `Argon2id` derives a 256-bit key from the master password and a random 16-byte salt, sealing the JSON secret map with `XChaCha20-Poly1305` (fresh random 24-byte nonce on every write and the envelope header bound verbatim as AEAD associated data).
+- Calling `lock()`, dropping the store, or exceeding the configured idle auto-lock timeout zeroizes both the derived key and decrypted map in memory; any `get`, `set`, or `delete` while locked fails cleanly with `DomainError::VaultLocked`.
+
+## 5. Encrypted backup and restore format
+
+- Torii exports and restores configuration archives using the `.torii-backup` format. Every archive requires a non-empty user passphrase and is encrypted client-side with `Argon2id` (default export `m_cost_kib = 65_536`, `t_cost = 3`, `p_cost = 1`, random 16-byte salt) and `XChaCha20-Poly1305` (random 24-byte nonce) over a gzip-compressed UTF-8 JSON payload.
+- The unencrypted archive header (`format = "torii.backup"`, `schema_version = 1`, `created_at_ms`, `includes_secrets`, `compression = "gzip"`, `kdf`, `cipher = "xchacha20poly1305"`, `nonce_base64`) is bound verbatim as canonical AEAD associated data. Because AEAD cannot cryptographically distinguish a wrong passphrase from tampered header AAD or ciphertext, any Poly1305 tag verification failure returns `DomainError::BackupAuthenticationFailed`.
+- Restore validates structural header syntax, supported `format` and `schema_version`, safe KDF parameter floors and ceilings (`m_cost_kib` within `16_384..=262_144`, `t_cost` within `1..=16`, `p_cost` within `1..=16`, 16-byte salt, 24-byte nonce), gzip integrity, decompressed payload ceiling (`64 MiB` zip-bomb guard), and decoded entity schemas before mutating storage, returning `DomainError::BackupFormatInvalid` for any structural, parameter, decompression, or schema violation.
+- Export accepts `BackupExportOptions { include_secrets }`. When `include_secrets` is `true`, storage loads referenced credentials from `SecretStore` and fails closed if `SecretStore` is locked or unavailable rather than silently dropping credentials. When `include_secrets` is `false`, the archive still encrypts metadata under the user passphrase while omitting credential values.
+- Restore decrypts, decompresses, and validates every record before mutating SQLite or `SecretStore`:
+  - `BackupRestoreMode::Merge`: upserts records with newer `updated_at_ms` inside a single `BEGIN IMMEDIATE` transaction while preserving monotonic `HostKeyRecord` revocation (`Revoked` always beats `Trusted` matched by `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)`).
+  - `BackupRestoreMode::Replace`: preserves existing local `HostKeyRecord` rows in `TrustState::Revoked` (upgrading any matching archived `Trusted` row to `Revoked` so an older backup never silently un-revokes a compromised SSH key). To keep SQLite and `SecretStore` mutually recoverable, Replace first verifies `SecretStore` availability and creates a SQLite pre-restore copy (`torii.db.pre-restore.<utc_timestamp>`), stages restored credentials under freshly allocated `SecretKeyRef` identifiers in `SecretStore` without overwriting live references in place (rolling back newly staged references if any secret write fails before SQLite is touched), commits the `BEGIN IMMEDIATE` SQLite table replacement pointing to the new references (deleting staged references on SQLite failure), and finally performs best-effort cleanup of superseded old `SecretKeyRef` entries.
+
+## 6. End-to-end encrypted (E2EE) multi-device sync
+
+### Cryptography and vault envelope
+
+- `crates/sync` owns pure E2EE cryptography, deterministic merge logic, and remote backend drivers with zero dependency on `crates/storage`, `crates/ssh`, or GPUI; `apps/desktop` orchestrates reading and applying snapshots between `crates/storage` and `crates/sync`.
+- Initializing a sync vault creates `vault.meta.json` containing a random `vault_id`, random 16-byte `salt_base64`, bounded `Argon2id` parameters, `tombstone_horizon_ms` (initialized to `0` and advanced whenever expired tombstones are pruned), and an encrypted sentinel canary. Every sync cycle derives the 256-bit master key (`ZeroizeOnDrop`) via `Argon2id`, derives domain-separated subkeys via HKDF-SHA256, and verifies the sentinel canary before decrypting or modifying any local state so a wrong passphrase fails fast with `DomainError::SyncCrypto`.
+- Each domain entity (`folder`, `identity`, `server`, `host_key`, `snippet`, `port_forward`, `remote_desktop`, `settings`, and optional `secret_bundle`) is encrypted individually under `objects/<entity_kind>/<entity_id>.enc` using `XChaCha20-Poly1305` with a fresh random 24-byte nonce per write and AEAD associated data binding `vault_id`, `entity_kind`, `entity_id`, and envelope version to reject entity-swapping or cross-vault replay attacks. For `host_key`, `<entity_id>` is a deterministic SHA-256 key derived from the canonical security identity `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)` rather than a per-device random UUID.
+- Device-local settings (`local_shell_program`, `use_local_vault`, local `device_id`, local sync directory paths) and device-local RDPDR `shared_folders` rules on `remote_desktop` profiles are excluded from synced payloads so syncing between Windows and Linux never overwrites host-specific paths or silently grants local folder access on another machine.
+
+### Deterministic conflict resolution and tombstones
+
+- `merge_snapshots(local, remote, now_ms)` merges entities deterministically by `(entity_kind, entity_id)` (where `host_key` uses its canonical natural-key identity):
+  - Between two live revisions, the higher `updated_at_ms` wins; equal timestamps break ties deterministically by lexicographical `device_id`.
+  - Between a live revision and a tombstone, the higher timestamp wins (`deleted_at_ms >= updated_at_ms` deletes the entity; `updated_at_ms > deleted_at_ms` keeps the newer edit).
+  - **Monotonic host-key revocation invariant:** Because `host_key` records sync and apply by `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)`, a `HostKeyRecord` in `TrustState::Revoked` always overrides `TrustState::Trusted` across devices regardless of per-device UUIDs, `updated_at_ms`, or `device_id`. When applying merged host keys to SQLite, storage reconciles on that 5-tuple and preserves the single-trusted-row uniqueness constraint per `(host_pattern_kind, host, port, algorithm)`.
+  - **Bounded tombstones and stale-device rejoin guard:** Tombstones older than `90` days (`7_776_000_000 ms`) are pruned only after recording the new `tombstone_horizon_ms` in `vault.meta.json`. Each device stores its last successful `last_sync_at_ms` in `sync_state`; if a returning device connects with `last_sync_at_ms < vault.tombstone_horizon_ms`, `SyncEngine` refuses to upload stale local records and requires an explicit rebootstrap from the authoritative remote vault first so offline devices never resurrect pruned deletions.
+
+### Sync backends and transport decoupling
+
+- All sync backends implement the object-safe `domain::traits::SyncBackend` trait under explicit cancellation and single-flight sync locks, carrying `SyncObjectMeta.etag` and `PutPrecondition` (`CreateOnly` or `IfMatch(etag)`) on `put_object`:
+  - **WebDAV (`crates/sync/src/backends/webdav.rs`):** Async HTTP over `reqwest` (`MKCOL`, `PROPFIND`, `GET`, `PUT` requiring `If-None-Match: *` for `CreateOnly` and `If-Match` for `IfMatch(etag)`, `DELETE`) with `set_sensitive(true)` auth headers.
+  - **S3-compatible (`crates/sync/src/backends/s3.rs`):** Async HTTP over `reqwest` with pure-Rust AWS Signature Version 4 signing (`hmac` + `sha2`), supporting AWS S3, MinIO, Backblaze B2, and other S3-compatible endpoints with custom endpoint URL, region, bucket, optional prefix, path-style toggle, XML object listing (`list-type=2`), `GET`, conditional `PUT` (`If-None-Match: *` for `CreateOnly` and `If-Match` for `IfMatch(etag)`), and `DELETE`.
+  - **Optimistic conflict retry:** When WebDAV or S3 returns HTTP `412 Precondition Failed` (mapped to `DomainError::SyncConflict`), `SyncEngine` refetches the changed remote object, re-runs `merge_snapshots`, and retries up to a bounded limit (`3` attempts) before surfacing `DomainError::SyncConflict`.
+  - **Git (`crates/sync/src/backends/git.rs`):** Async `tokio::process::Command("git")` operating inside an isolated `<data_dir>/sync-git/` directory with `GIT_TERMINAL_PROMPT=0` and zero C libgit2 dependency. Only encrypted `.enc` files and non-secret `vault.meta.json` are committed; non-fast-forward remote changes trigger a fetch and deterministic E2EE re-merge before pushing (never `git push --force`), and credentials are never passed on command-line arguments or logged.
+- Periodic background sync defaults to disabled until configured by the user, executes single-flight alongside manual **Sync Now** triggers, and cancels cleanly during application shutdown.
