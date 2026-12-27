@@ -2,7 +2,7 @@
 
 [English](../../contracts/terminal-and-editor-contract.md) · **Tiếng Việt**
 
-Trạng thái: Đã phê duyệt cho M1 và M2 (PTY cục bộ giữ trạng thái Bản nháp tới M3).
+Trạng thái: Đã phê duyệt cho M1, M2 và M3.
 
 ## 1. Phạm vi
 
@@ -49,6 +49,18 @@ Hợp đồng này quy định phiên terminal render GPU (qua SSH và PTY cục
 - Trước khi lưu, `RemoteDocumentSession` chạy lại `lstat`. Bất cứ khi nào `mtime` hoặc `size` thay đổi so với mốc mở ban đầu (hoặc `mtime` rơi vào độ mịn dấu thời gian 1 giây của hệ thống tệp), phiên đọc và băm lại tệp từ xa rồi chỉ trả về `DomainError::RemoteConflict` khi mã băm SHA-256 thực sự khác trừ khi người dùng chọn tường minh `ForceOverwrite`; giao diện hiển thị ba lựa chọn `Overwrite remote`, `Reload remote` và `Save as new path`.
 - Lệnh lưu mặc định gọi `RemoteFileStore::write_file_atomic` (tệp tạm cùng thư mục `.torii-tmp-<uuid>`, giữ nguyên quyền POSIX, đổi tên nguyên tử qua `posix-rename@openssh.com`). Khi đích mở là liên kết tượng trưng (symlink), thư mục cha không cho phép tạo tệp tạm kề bên, hoặc đích đã tồn tại nằm trên máy chủ thiếu `posix-rename@openssh.com`, luồng lưu trả về `DomainError::AtomicWriteUnavailable` để giao diện hỏi xác nhận tường minh trước khi chuyển sang `write_file_in_place`. Sau khi lưu kiểm chứng thành công, ảnh chụp `mtime`, `size` và SHA-256 được làm mới ngay.
 
-## 5. Các mục thiết kế mở cho M3
+## 5. Đặc tả shell PTY cục bộ cho M3
 
-- Vòng đời Windows ConPTY và Unix PTY, cách tìm shell mặc định và chuyển tiếp tín hiệu tiến trình (M3).
+### Hạ tầng PTY đa nền tảng và ranh giới luồng
+
+`crates/terminal/src/pty/` bọc `portable-pty` sau một lớp trừu tượng PTY cục bộ tách khỏi giao diện, hỗ trợ cả Windows ConPTY lẫn Unix PTY (`openpty` trên Linux và macOS) trong khi giữ `crates/terminal` hoàn toàn không phụ thuộc vào GPUI.
+
+- Khởi chạy shell cục bộ mở cặp PTY native theo kích thước khung nhìn ban đầu `(cols, rows)`, truyền biến môi trường `TERM=xterm-256color` và `COLORTERM=truecolor`, rồi giải phóng ngay handle đầu slave ở tiến trình cha để khi tiến trình con kết thúc thì luồng đọc nhận được EOF chính xác.
+- Mọi thao tác chặn `Read`, `Write`, `resize`, `kill` và `wait` của PTY đều chạy trên các luồng blocking chuyên biệt nối qua kênh Tokio và hàng đợi kiểm soát áp lực ngược `OutputChannel` của M1, không bao giờ chạy trên luồng giao diện GPUI hay luồng worker bất đồng bộ, giúp đầu ra cục bộ lớn không bao giờ làm đơ `Ctrl+C`, đổi kích thước hay đóng tab.
+- Đóng tab terminal cục bộ hoặc thoát Torii thu dọn phiên PTY gọn gàng: giải phóng đầu master, dừng tiến trình con còn chạy sau khoảng chờ ngắn và thu gom trạng thái kết thúc ngoài luồng UI để không sót tiến trình zombie trên Unix hay tiến trình shell mồ côi trên Windows.
+
+### Phát hiện shell, tích hợp workspace và cài đặt
+
+- Cơ chế phát hiện shell mặc định kiểm tra các shell đã cài mà không khởi chạy tiến trình con gây chậm: trên Windows ưu tiên theo thứ tự `pwsh.exe` (PowerShell Core), `powershell.exe` (Windows PowerShell) và `cmd.exe`, kèm tùy chọn phát hiện nhanh Git Bash và WSL (`wsl.exe`); trên Linux và macOS theo thứ tự `$SHELL` (khi có quyền thực thi), `/bin/bash`, `/bin/zsh` và `/bin/sh`.
+- Người dùng có thể thiết lập đường dẫn shell mặc định tùy chọn (`TerminalSettings.local_shell_program`, mặc định `None` với `#[serde(default)]` để nạp tương thích ngược cài đặt SQLite cũ); cấu hình không hợp lệ sẽ tự dự phòng về shell hệ thống kèm thông báo rõ ràng.
+- Shell cục bộ mở ngay trong vùng làm việc đa tab và chia khung dùng chung cạnh các phiên SSH từ xa, tái sử dụng trọn vẹn `TerminalEngine`, `TerminalView`, bộ theme, tìm kiếm scrollback, bảo vệ dán, kiểm soát OSC 52 và bộ gõ tiếng Việt IME, đồng thời ẩn các công cụ chỉ dành cho SSH (`SFTP`, `Monitor`, `Editor` từ xa).
