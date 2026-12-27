@@ -3,8 +3,9 @@
 pub mod cloudflare_ws;
 pub mod proxy_jump;
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use domain::model::ServerProfile;
@@ -14,7 +15,7 @@ use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -33,11 +34,45 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Default consecutive missed keepalive replies before closing a session.
 pub const DEFAULT_KEEPALIVE_MAX_MISSED: usize = 3;
 
+type RouteKey = (String, u16);
+type ForwardedChannel = Channel<Msg>;
+
+struct ForwardedRoute {
+    incoming: mpsc::Sender<ForwardedChannel>,
+    cancel: CancellationToken,
+}
+
+type ForwardedRoutes = Arc<Mutex<HashMap<RouteKey, Arc<ForwardedRoute>>>>;
+
+/// A registration lease owns exactly one remote-forward route on its pooled session.
+pub(crate) struct ForwardedRouteLease {
+    routes: ForwardedRoutes,
+    key: RouteKey,
+    route: Arc<ForwardedRoute>,
+}
+
+impl Drop for ForwardedRouteLease {
+    fn drop(&mut self) {
+        match self.routes.lock() {
+            Ok(mut routes) => {
+                if routes
+                    .get(&self.key)
+                    .is_some_and(|route| Arc::ptr_eq(route, &self.route))
+                {
+                    routes.remove(&self.key);
+                }
+            }
+            Err(_) => tracing::warn!("remote forwarding route registry lock poisoned"),
+        }
+    }
+}
+
 /// Shared liveness and disconnect notification handle attached to [`SshClientHandler`].
 pub struct SessionLifecycle {
     alive: AtomicBool,
     cancel: CancellationToken,
     disconnected: Notify,
+    forwarded_routes: ForwardedRoutes,
 }
 
 impl SessionLifecycle {
@@ -47,12 +82,68 @@ impl SessionLifecycle {
             alive: AtomicBool::new(true),
             cancel,
             disconnected: Notify::new(),
+            forwarded_routes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     /// Return whether the transport is still considered alive and uncancelled.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && !self.cancel.is_cancelled()
+    }
+
+    /// Register an exact address/port pair before requesting remote TCP forwarding.
+    pub(crate) fn register_forwarded_route(
+        &self,
+        address: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> DomainResult<(ForwardedRouteLease, mpsc::Receiver<ForwardedChannel>)> {
+        if !self.is_alive() || cancel.is_cancelled() {
+            return Err(DomainError::Cancelled);
+        }
+        if port == 0 {
+            return Err(DomainError::Validation(
+                "forwarded route requires a resolved port".into(),
+            ));
+        }
+        let mut routes = self.forwarded_routes.lock().map_err(|_| {
+            DomainError::Transport("remote forwarding route registry lock poisoned".into())
+        })?;
+        let key = (address.to_owned(), port);
+        if routes.contains_key(&key) {
+            return Err(DomainError::Conflict(format!(
+                "remote forwarding route {address}:{port} already registered"
+            )));
+        }
+        let (incoming, receiver) = mpsc::channel(64);
+        let route = Arc::new(ForwardedRoute { incoming, cancel });
+        routes.insert(key.clone(), route.clone());
+        Ok((
+            ForwardedRouteLease {
+                routes: self.forwarded_routes.clone(),
+                key,
+                route,
+            },
+            receiver,
+        ))
+    }
+
+    fn forwarded_route(&self, address: &str, port: u32) -> Option<Arc<ForwardedRoute>> {
+        if !self.is_alive() {
+            return None;
+        }
+        let port = u16::try_from(port).ok()?;
+        let routes = match self.forwarded_routes.lock() {
+            Ok(routes) => routes,
+            Err(_) => {
+                tracing::warn!("remote forwarding route registry lock poisoned");
+                return None;
+            }
+        };
+        routes
+            .get(&(address.to_owned(), port))
+            .filter(|route| !route.cancel.is_cancelled())
+            .cloned()
     }
 
     /// Mark the transport disconnected, cancel dependent tokens, and wake watchers.
@@ -118,17 +209,28 @@ impl client::Handler for SshClientHandler {
 
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
-        _channel: Channel<Msg>,
-        _connected_address: &str,
-        _connected_port: u32,
+        channel: Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
-            .await;
+        if let Some(route) = self
+            .lifecycle
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.forwarded_route(connected_address, connected_port))
+            && let Ok(permit) = route.incoming.try_reserve()
+            && !route.cancel.is_cancelled()
+        {
+            reply.accept().await;
+            permit.send(channel);
+        } else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+        }
         Ok(())
     }
 

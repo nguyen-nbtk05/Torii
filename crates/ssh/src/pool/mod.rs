@@ -26,8 +26,8 @@ use crate::transport::cloudflare_ws::{
     build_jwt_headers, build_service_token_headers, connect_cloudflare_ws,
 };
 use crate::transport::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, SessionLifecycle, SshClientHandler,
-    connect_direct_tcp, handshake_and_auth_with_lifecycle, proxy_jump,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, ForwardedRouteLease, SessionLifecycle,
+    SshClientHandler, connect_direct_tcp, handshake_and_auth_with_lifecycle, proxy_jump,
 };
 
 const JWT_EXPIRY_SAFETY_MARGIN_MS: i64 = 30_000;
@@ -287,6 +287,124 @@ impl PooledSession {
         self.entry.cancel.clone()
     }
 
+    pub async fn wait_disconnected(&self) {
+        self.entry.lifecycle.wait_disconnected().await;
+    }
+
+    pub(crate) fn register_forwarded_route(
+        &self,
+        address: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> DomainResult<(
+        ForwardedRouteLease,
+        tokio::sync::mpsc::Receiver<Channel<Msg>>,
+    )> {
+        self.entry
+            .lifecycle
+            .register_forwarded_route(address, port, cancel)
+    }
+
+    /// Request a remote listener and return its actual bound port.
+    /// Once dispatched, the reply is drained even on caller cancellation so a listener
+    /// established concurrently with cancellation can be explicitly closed.
+    pub async fn tcpip_forward(
+        &self,
+        address: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> DomainResult<u16> {
+        if cancel.is_cancelled() {
+            return Err(DomainError::Cancelled);
+        }
+        if !self.is_alive() {
+            return Err(DomainError::Transport("SSH session closed".into()));
+        }
+        let request = tokio::time::timeout(
+            self.entry.channel_timeout,
+            self.entry.handle.tcpip_forward(address, u32::from(port)),
+        );
+        tokio::pin!(request);
+        let response = tokio::select! {
+            _ = self.entry.cancel.cancelled() => return Err(DomainError::Transport("SSH session closed".into())),
+            response = &mut request => response,
+            _ = cancel.cancelled() => tokio::select! {
+                _ = self.entry.cancel.cancelled() => return Err(DomainError::Cancelled),
+                response = &mut request => response,
+            },
+        };
+        match response {
+            Ok(Ok(assigned)) => {
+                let bound_port = if port == 0 {
+                    u16::try_from(assigned)
+                        .ok()
+                        .filter(|value| *value != 0)
+                        .ok_or_else(|| {
+                            DomainError::Transport(
+                                "server returned an invalid forwarded port".into(),
+                            )
+                        })?
+                } else {
+                    port
+                };
+                if cancel.is_cancelled() {
+                    if let Err(error) = self
+                        .cancel_tcpip_forward(address, bound_port, CancellationToken::new())
+                        .await
+                    {
+                        tracing::warn!(%error, "failed to cancel remote listener after cancelled forwarding request");
+                    }
+                    return Err(DomainError::Cancelled);
+                }
+                Ok(bound_port)
+            }
+            Ok(Err(error)) if cancel.is_cancelled() => {
+                tracing::debug!(%error, "remote forwarding request ended after cancellation");
+                Err(DomainError::Cancelled)
+            }
+            Ok(Err(error)) => Err(DomainError::Transport(format!(
+                "remote forwarding request failed: {error}"
+            ))),
+            Err(_) => {
+                // The server may have processed the request without replying. For a fixed port
+                // attempt cleanup even when the request itself did not finish in time.
+                if port != 0
+                    && let Err(error) = self
+                        .cancel_tcpip_forward(address, port, CancellationToken::new())
+                        .await
+                {
+                    tracing::warn!(%error, "failed to cancel timed-out remote forwarding request");
+                }
+                if cancel.is_cancelled() {
+                    Err(DomainError::Cancelled)
+                } else {
+                    Err(DomainError::Timeout(
+                        "remote forwarding request timed out".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Cancel a remote listener without disconnecting the shared SSH session.
+    pub async fn cancel_tcpip_forward(
+        &self,
+        address: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> DomainResult<()> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DomainError::Cancelled),
+            _ = self.entry.cancel.cancelled() => Err(DomainError::Transport("SSH session closed".into())),
+            result = tokio::time::timeout(self.entry.channel_timeout, self.entry.handle.cancel_tcpip_forward(address, u32::from(port))) => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(DomainError::Transport(format!("failed to cancel remote listener: {error}"))),
+                Err(_) => Err(DomainError::Timeout("cancel remote forward timed out".into())),
+            },
+        }
+    }
+
     /// Open a new interactive PTY shell channel multiplexed over this shared transport.
     pub async fn open_shell(
         &self,
@@ -423,34 +541,42 @@ impl PooledSession {
                 Err(_) => return Err(DomainError::Timeout("opening exec channel timed out".into())),
             }
         };
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                drop(channel.close().await);
-                return Err(DomainError::Cancelled);
-            }
-            _ = self.entry.cancel.cancelled() => {
-                return Err(DomainError::Transport("SSH session closed".into()));
-            }
+        let request = tokio::select! {
+            _ = cancel.cancelled() => Err(DomainError::Cancelled),
+            _ = self.entry.cancel.cancelled() => Err(DomainError::Transport("SSH session closed".into())),
             res = tokio::time::timeout(
                 deadline.saturating_duration_since(Instant::now()),
                 channel.exec(true, command),
             ) => match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    return Err(DomainError::Transport(format!("failed to exec command: {err}")));
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(DomainError::Transport(format!("failed to exec command: {err}"))),
+                Err(_) => Err(DomainError::Timeout("remote exec request timed out".into())),
+            }
+        };
+        let result = match request {
+            Ok(()) => {
+                await_channel_reply(
+                    &mut channel,
+                    deadline,
+                    &self.entry.cancel,
+                    &cancel,
+                    "remote exec request",
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => Ok(channel),
+            Err(error) => {
+                match tokio::time::timeout(Duration::from_secs(2), channel.close()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(cleanup)) => tracing::debug!(%cleanup, "exec channel cleanup failed"),
+                    Err(_) => tracing::debug!("exec channel cleanup timed out"),
                 }
-                Err(_) => return Err(DomainError::Timeout("remote exec request timed out".into())),
+                Err(error)
             }
         }
-        await_channel_reply(
-            &mut channel,
-            deadline,
-            &self.entry.cancel,
-            &cancel,
-            "remote exec request",
-        )
-        .await?;
-        Ok(channel)
     }
 
     /// Open a named SSH subsystem channel (for example `"sftp"`).
