@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 
 use domain::model::{LocalPtyConfig, LocalShellKind, LocalShellProfile};
 
-/// Outcome of shell discovery, including an actionable fallback notice when a
-/// configured custom shell is missing or not executable on this host.
+/// Outcome of shell discovery, including a structured `fallback_override`
+/// whenever a configured custom shell is missing or not executable on this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellDiscovery {
     pub profiles: Vec<LocalShellProfile>,
-    pub fallback_notice: Option<String>,
+    pub fallback_override: Option<String>,
 }
 
 /// Default environment injected into every local PTY session.
@@ -37,33 +37,146 @@ pub fn local_pty_config_from_profile(
     }
 }
 
+fn has_windows_executable_extension(path: &Path, pathext: Option<&str>) -> bool {
+    let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let pathext_str = pathext.filter(|value| !value.trim().is_empty());
+    match pathext_str {
+        Some(raw) => raw.split(';').any(|entry| {
+            let candidate = entry.trim().trim_start_matches('.');
+            !candidate.is_empty() && candidate.eq_ignore_ascii_case(ext)
+        }),
+        None => ["exe", "cmd", "bat", "com"]
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(ext)),
+    }
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
+    if !metadata.is_file() {
+        return false;
+    }
     #[cfg(unix)]
-    let executable = {
+    {
         use std::os::unix::fs::PermissionsExt;
         metadata.permissions().mode() & 0o111 != 0
-    };
-    #[cfg(not(unix))]
-    let executable = true;
-    metadata.is_file() && executable
+    }
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var("PATHEXT").ok();
+        has_windows_executable_extension(path, pathext.as_deref())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+fn join_for_platform(dir: &Path, leaf: &str, is_windows: bool) -> PathBuf {
+    if is_windows == cfg!(windows) {
+        return dir.join(leaf);
+    }
+    let sep = if is_windows { '\\' } else { '/' };
+    let raw = dir.to_string_lossy();
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        PathBuf::from(format!("{raw}{leaf}"))
+    } else {
+        PathBuf::from(format!("{raw}{sep}{leaf}"))
+    }
 }
 
 fn find_on_path_with<F: Fn(&Path) -> bool>(
     program: &str,
     path_var: Option<&str>,
+    pathext: Option<&str>,
+    is_windows: bool,
     probe: &F,
 ) -> Option<PathBuf> {
     let path_var = path_var?;
-    for entry in std::env::split_paths(path_var) {
-        let candidate = entry.join(program);
+    let extensions: Vec<String> = if is_windows && Path::new(program).extension().is_none() {
+        pathext
+            .filter(|value| !value.trim().is_empty())
+            .map(|raw| {
+                raw.split(';')
+                    .map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|entry| !entry.is_empty())
+                    .collect()
+            })
+            .filter(|list: &Vec<String>| !list.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "exe".to_string(),
+                    "cmd".to_string(),
+                    "bat".to_string(),
+                    "com".to_string(),
+                ]
+            })
+    } else {
+        Vec::new()
+    };
+
+    let entries: Vec<PathBuf> = if is_windows == cfg!(windows) {
+        std::env::split_paths(path_var).collect()
+    } else {
+        let separator = if is_windows { ';' } else { ':' };
+        path_var
+            .split(separator)
+            .filter(|segment| !segment.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    };
+
+    for entry in entries {
+        let candidate = join_for_platform(&entry, program, is_windows);
         if probe(&candidate) {
             return Some(candidate);
         }
+        for ext in &extensions {
+            let with_ext = join_for_platform(&entry, &format!("{program}.{ext}"), is_windows);
+            if probe(&with_ext) {
+                return Some(with_ext);
+            }
+        }
     }
     None
+}
+
+fn resolve_custom_program<F: Fn(&Path) -> bool>(
+    trimmed: &str,
+    path_var: Option<&str>,
+    pathext: Option<&str>,
+    is_windows: bool,
+    probe: &F,
+) -> Option<PathBuf> {
+    let path = Path::new(trimmed);
+    let has_path_separator = trimmed.contains('/') || trimmed.contains('\\') || path.is_absolute();
+    if has_path_separator {
+        if probe(path) {
+            return Some(path.to_path_buf());
+        }
+        if is_windows && path.extension().is_none() {
+            let raw_exts = pathext.unwrap_or(".EXE;.CMD;.BAT;.COM");
+            for ext in raw_exts
+                .split(';')
+                .map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|entry| !entry.is_empty())
+            {
+                let candidate = PathBuf::from(format!("{trimmed}.{ext}"));
+                if probe(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+    find_on_path_with(trimmed, path_var, pathext, is_windows, probe).or_else(|| {
+        // Allow probing a bare local file if it exists directly in cwd.
+        probe(path).then(|| path.to_path_buf())
+    })
 }
 
 fn dedup_profiles(profiles: Vec<LocalShellProfile>) -> Vec<LocalShellProfile> {
@@ -86,43 +199,47 @@ fn dedup_profiles(profiles: Vec<LocalShellProfile>) -> Vec<LocalShellProfile> {
     unique
 }
 
-fn custom_profile(raw: &str) -> LocalShellProfile {
+fn custom_profile(display_name: &str, resolved: &Path) -> LocalShellProfile {
     LocalShellProfile {
         kind: LocalShellKind::Custom,
-        display_name: raw.to_string(),
-        program: raw.to_string(),
+        display_name: display_name.to_string(),
+        program: resolved.display().to_string(),
         args: Vec::new(),
     }
 }
 
 /// Apply a syntactically valid custom override as the preferred profile, or
-/// produce a structured fallback notice when it is missing/not executable.
+/// record `fallback_override` when it is missing/not executable.
 fn apply_custom_override<F: Fn(&Path) -> bool>(
     raw_override: Option<&str>,
     defaults: Vec<LocalShellProfile>,
+    path_var: Option<&str>,
+    pathext: Option<&str>,
+    is_windows: bool,
     probe: &F,
 ) -> ShellDiscovery {
     let Some(raw) = raw_override else {
         return ShellDiscovery {
             profiles: dedup_profiles(defaults),
-            fallback_notice: None,
+            fallback_override: None,
         };
     };
     let trimmed = raw.trim();
     let syntactically_valid = !trimmed.is_empty() && !raw.as_bytes().contains(&0);
-    if syntactically_valid && probe(Path::new(trimmed)) {
-        let mut profiles = vec![custom_profile(trimmed)];
+    if syntactically_valid
+        && let Some(resolved) =
+            resolve_custom_program(trimmed, path_var, pathext, is_windows, probe)
+    {
+        let mut profiles = vec![custom_profile(trimmed, &resolved)];
         profiles.extend(defaults);
         ShellDiscovery {
             profiles: dedup_profiles(profiles),
-            fallback_notice: None,
+            fallback_override: None,
         }
     } else {
         ShellDiscovery {
             profiles: dedup_profiles(defaults),
-            fallback_notice: Some(format!(
-                "Configured local shell \"{raw}\" is not available on this host; using the system default shell instead."
-            )),
+            fallback_override: Some(raw.to_string()),
         }
     }
 }
@@ -131,6 +248,7 @@ fn apply_custom_override<F: Fn(&Path) -> bool>(
 fn windows_defaults<F: Fn(&Path) -> bool>(
     probe: &F,
     path_var: Option<&str>,
+    pathext: Option<&str>,
     program_files: Option<&str>,
     program_files_x86: Option<&str>,
 ) -> Vec<LocalShellProfile> {
@@ -141,9 +259,10 @@ fn windows_defaults<F: Fn(&Path) -> bool>(
         display_name: &str,
         program: &str,
         path_var: Option<&str>,
+        pathext: Option<&str>,
         probe: &F,
     ) {
-        if let Some(found) = find_on_path_with(program, path_var, probe) {
+        if let Some(found) = find_on_path_with(program, path_var, pathext, true, probe) {
             profiles.push(LocalShellProfile {
                 kind,
                 display_name: display_name.to_string(),
@@ -158,6 +277,7 @@ fn windows_defaults<F: Fn(&Path) -> bool>(
         "PowerShell Core",
         "pwsh.exe",
         path_var,
+        pathext,
         probe,
     );
     push_found(
@@ -166,6 +286,7 @@ fn windows_defaults<F: Fn(&Path) -> bool>(
         "Windows PowerShell",
         "powershell.exe",
         path_var,
+        pathext,
         probe,
     );
     push_found(
@@ -174,6 +295,7 @@ fn windows_defaults<F: Fn(&Path) -> bool>(
         "Command Prompt",
         "cmd.exe",
         path_var,
+        pathext,
         probe,
     );
     for root in [program_files, program_files_x86].into_iter().flatten() {
@@ -194,6 +316,7 @@ fn windows_defaults<F: Fn(&Path) -> bool>(
         "WSL",
         "wsl.exe",
         path_var,
+        pathext,
         probe,
     );
     if profiles.is_empty() {
@@ -258,8 +381,9 @@ fn unix_defaults<F: Fn(&Path) -> bool>(
 fn discover_with<F: Fn(&Path) -> bool>(
     custom_override: Option<&str>,
     probe: &F,
-    shell_env: Option<String>,
+    #[cfg_attr(windows, allow(unused_variables))] shell_env: Option<String>,
     path_var: Option<String>,
+    pathext: Option<String>,
 ) -> ShellDiscovery {
     #[cfg(windows)]
     let defaults = {
@@ -268,33 +392,45 @@ fn discover_with<F: Fn(&Path) -> bool>(
         windows_defaults(
             probe,
             path_var.as_deref(),
+            pathext.as_deref(),
             program_files.as_deref(),
             program_files_x86.as_deref(),
         )
     };
     #[cfg(not(windows))]
     let defaults = unix_defaults(probe, shell_env.as_deref());
-    #[cfg(windows)]
-    let _ = &shell_env;
-    #[cfg(not(windows))]
-    let _ = &path_var;
-    apply_custom_override(custom_override, defaults, probe)
+    apply_custom_override(
+        custom_override,
+        defaults,
+        path_var.as_deref(),
+        pathext.as_deref(),
+        cfg!(windows),
+        probe,
+    )
 }
 
 /// Discover installed local shells in platform priority order.
 ///
-/// A valid `custom_override` that exists and is executable becomes the first
-/// profile; a missing override falls back to OS defaults with a notice in
+/// A valid `custom_override` that exists and is executable (including bare
+/// command names resolved on `PATH`) becomes the first profile; a missing
+/// override falls back to OS defaults with `fallback_override` set in
 /// [`discover_local_shells_detailed`].
 pub fn discover_local_shells(custom_override: Option<&str>) -> Vec<LocalShellProfile> {
     discover_local_shells_detailed(custom_override).profiles
 }
 
-/// Discover installed local shells together with any fallback notice.
+/// Discover installed local shells together with any fallback override notice.
 pub fn discover_local_shells_detailed(custom_override: Option<&str>) -> ShellDiscovery {
     let shell_env = std::env::var("SHELL").ok();
     let path_var = std::env::var("PATH").ok();
-    discover_with(custom_override, &is_executable_file, shell_env, path_var)
+    let pathext = std::env::var("PATHEXT").ok();
+    discover_with(
+        custom_override,
+        &is_executable_file,
+        shell_env,
+        path_var,
+        pathext,
+    )
 }
 
 #[cfg(test)]
@@ -312,15 +448,48 @@ mod tests {
                 program: "/bin/sh".into(),
                 args: Vec::new(),
             }],
+            None,
+            None,
+            false,
             &probe,
         );
         assert_eq!(discovery.profiles[0].kind, LocalShellKind::Custom);
         assert_eq!(discovery.profiles[0].program, "/opt/my-shell");
-        assert!(discovery.fallback_notice.is_none());
+        assert!(discovery.fallback_override.is_none());
     }
 
     #[test]
-    fn missing_custom_override_falls_back_with_notice() {
+    fn bare_custom_override_resolves_on_path_and_pathext() {
+        let probe = |path: &Path| {
+            path == Path::new(r"C:\shells\pwsh.exe") || path == Path::new("/usr/local/bin/zsh")
+        };
+        let win = apply_custom_override(
+            Some("pwsh"),
+            Vec::new(),
+            Some(r"C:\shells"),
+            Some(".EXE;.CMD"),
+            true,
+            &probe,
+        );
+        assert_eq!(win.profiles.len(), 1);
+        assert_eq!(win.profiles[0].program, r"C:\shells\pwsh.exe");
+        assert!(win.fallback_override.is_none());
+
+        let unix = apply_custom_override(
+            Some("zsh"),
+            Vec::new(),
+            Some("/bin:/usr/local/bin"),
+            None,
+            false,
+            &probe,
+        );
+        assert_eq!(unix.profiles.len(), 1);
+        assert_eq!(unix.profiles[0].program, "/usr/local/bin/zsh");
+        assert!(unix.fallback_override.is_none());
+    }
+
+    #[test]
+    fn missing_custom_override_falls_back_with_structured_override() {
         let probe = |_: &Path| false;
         let discovery = apply_custom_override(
             Some("/does/not/exist"),
@@ -330,12 +499,33 @@ mod tests {
                 program: "cmd.exe".into(),
                 args: Vec::new(),
             }],
+            None,
+            None,
+            false,
             &probe,
         );
         assert_eq!(discovery.profiles.len(), 1);
         assert_eq!(discovery.profiles[0].kind, LocalShellKind::Cmd);
-        let notice = discovery.fallback_notice.expect("fallback notice");
-        assert!(notice.contains("/does/not/exist"));
+        assert_eq!(
+            discovery.fallback_override.as_deref(),
+            Some("/does/not/exist")
+        );
+    }
+
+    #[test]
+    fn windows_executable_extension_filter_rejects_non_executables() {
+        assert!(!has_windows_executable_extension(
+            Path::new(r"C:\Windows\win.ini"),
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
+        assert!(!has_windows_executable_extension(
+            Path::new(r"C:\Windows\readme"),
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
+        assert!(has_windows_executable_extension(
+            Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            Some(".COM;.EXE;.BAT;.CMD")
+        ));
     }
 
     #[test]
@@ -367,7 +557,7 @@ mod tests {
                 .unwrap_or_default();
             name == "pwsh.exe" || name == "powershell.exe" || name == "cmd.exe"
         };
-        let discovery = discover_with(None, &probe, None, Some(r"C:\fake\bin".to_string()));
+        let discovery = discover_with(None, &probe, None, Some(r"C:\fake\bin".to_string()), None);
         let kinds: Vec<LocalShellKind> = discovery
             .profiles
             .iter()
@@ -392,7 +582,7 @@ mod tests {
                 "/bin/bash" | "/bin/zsh" | "/bin/sh"
             )
         };
-        let discovery = discover_with(None, &probe, Some("/bin/zsh".into()), None);
+        let discovery = discover_with(None, &probe, Some("/bin/zsh".into()), None, None);
         let programs: Vec<&str> = discovery
             .profiles
             .iter()

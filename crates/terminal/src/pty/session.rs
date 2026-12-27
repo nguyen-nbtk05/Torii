@@ -2,47 +2,76 @@
 //!
 //! A dedicated blocking reader thread pumps shell output into the bounded
 //! terminal queue, a dedicated writer/control thread owns PTY writes, resize,
-//! and close, and a child-exit watcher tracks shell termination independently
-//! of PTY reader EOF (a background descendant may retain the slave handle).
+//! and close, and a blocking `child.wait()` watcher tracks shell termination
+//! independently of PTY reader EOF (a background descendant may retain the
+//! slave handle).
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use bytes::Bytes;
 use domain::model::LocalPtyConfig;
 use domain::traits::BoxFuture;
 use domain::{DomainError, DomainResult};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::emulator::backpressure::OutputSender;
 
 type SharedMaster = Mutex<Option<Box<dyn MasterPty + Send>>>;
-type SharedChild = Mutex<Option<Box<dyn Child + Send + Sync>>>;
+type SharedKiller = Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>;
+
+const CLOSE_GRACE_WINDOW: Duration = Duration::from_millis(150);
+const FLAG_EXITED: u8 = 0b001;
+const FLAG_WRITER_DONE: u8 = 0b010;
+const FLAG_READER_DONE: u8 = 0b100;
+const FLAG_ALL_CLEANUP: u8 = FLAG_EXITED | FLAG_WRITER_DONE | FLAG_READER_DONE;
 
 struct PtyShared {
     master: SharedMaster,
-    // Retained only on Windows: ConPTY needs the slave handle alive in the
-    // parent for the pseudo-console to stay attached. Unix drops it at spawn.
-    slave: Mutex<Option<Box<dyn SlavePty + Send>>>,
-    child: SharedChild,
-    exited: AtomicBool,
+    killer: SharedKiller,
+    #[cfg(unix)]
+    child_pid: Option<u32>,
+    #[cfg(unix)]
+    foreground_pgid: Mutex<Option<i32>>,
+    #[cfg(unix)]
+    wake_write: Mutex<Option<std::fs::File>>,
+    control_tx: Mutex<Option<mpsc::Sender<LocalPtyControl>>>,
     terminated: AtomicBool,
+    cleanup_flags: AtomicU8,
     exit_code: Mutex<Option<i32>>,
     error: Mutex<Option<String>>,
+    exit_cond: (Mutex<bool>, Condvar),
+    exit_notify: tokio::sync::Notify,
+    cleanup_notify: tokio::sync::Notify,
 }
 
 impl PtyShared {
+    fn is_exited(&self) -> bool {
+        self.cleanup_flags.load(Ordering::Acquire) & FLAG_EXITED != 0
+    }
+
     fn is_running(&self) -> bool {
-        !self.exited.load(Ordering::Acquire)
+        !self.is_exited()
     }
 
     fn poll_exit_status(&self) -> Option<i32> {
-        if !self.exited.load(Ordering::Acquire) {
+        if !self.is_exited() {
             return None;
         }
         self.exit_code.lock().ok().and_then(|guard| *guard)
+    }
+
+    fn is_cleanup_done(&self) -> bool {
+        self.cleanup_flags.load(Ordering::Acquire) == FLAG_ALL_CLEANUP
+    }
+
+    fn mark_cleanup_flag(&self, bit: u8) {
+        if (self.cleanup_flags.fetch_or(bit, Ordering::AcqRel) | bit) == FLAG_ALL_CLEANUP {
+            self.cleanup_notify.notify_waiters();
+        }
     }
 
     fn record_error(&self, message: String) {
@@ -51,24 +80,76 @@ impl PtyShared {
         }
     }
 
+    fn request_close(&self) {
+        if self.terminated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Ok(mut guard) = self.wake_write.lock() {
+            drop(guard.take());
+        }
+        if let Ok(guard) = self.control_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            drop(tx.send(LocalPtyControl::Close));
+        }
+    }
+
     fn close_master_and_kill_child(&self) {
         self.terminated.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Ok(mut guard) = self.wake_write.lock() {
+            drop(guard.take());
+        }
+        #[cfg(unix)]
+        let fg_pgid = self
+            .foreground_pgid
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
         if let Ok(mut guard) = self.master.lock() {
-            let dropped = guard.take();
-            drop(dropped);
+            drop(guard.take());
         }
-        if let Ok(mut guard) = self.slave.lock() {
-            let dropped = guard.take();
-            drop(dropped);
-        }
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(child) = guard.as_mut()
+
+        // Wait briefly for the child to exit cleanly after EOF/master close before forcing kill.
+        if !self.is_exited()
+            && let Ok(done) = self.exit_cond.0.lock()
         {
-            match child.kill() {
-                Ok(()) => {}
-                Err(error) => {
-                    if self.is_running() {
-                        self.record_error(format!("failed to terminate local shell: {error}"));
+            let _wait_result =
+                self.exit_cond
+                    .1
+                    .wait_timeout_while(done, CLOSE_GRACE_WINDOW, |exited| !*exited);
+        }
+
+        if !self.is_exited() {
+            #[cfg(unix)]
+            {
+                if let Some(pid) = self.child_pid
+                    && let Ok(pgid) = i32::try_from(pid)
+                    && pgid > 0
+                {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGHUP);
+                    }
+                    if let Some(fg) = fg_pgid
+                        && fg > 0
+                        && fg != pgid
+                    {
+                        unsafe {
+                            libc::kill(-fg, libc::SIGHUP);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = self.killer.lock()
+                && let Some(mut killer) = guard.take()
+            {
+                match killer.kill() {
+                    Ok(()) => {}
+                    Err(error) => {
+                        if self.is_running() {
+                            self.record_error(format!("failed to terminate local shell: {error}"));
+                        }
                     }
                 }
             }
@@ -90,9 +171,15 @@ pub struct LocalPtyWriter {
     shared: Arc<PtyShared>,
 }
 
+impl Drop for LocalPtyWriter {
+    fn drop(&mut self) {
+        self.shared.request_close();
+    }
+}
+
 impl LocalPtyWriter {
     pub fn write_input(&self, bytes: &[u8]) -> DomainResult<()> {
-        if self.shared.exited.load(Ordering::Acquire) {
+        if self.shared.is_exited() {
             return Err(DomainError::PtyIo("local shell has exited".into()));
         }
         self.tx
@@ -113,10 +200,7 @@ impl LocalPtyWriter {
 
     /// Request clean teardown: drop the master side and terminate the shell.
     pub fn close(&self) -> DomainResult<()> {
-        if self.shared.terminated.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        drop(self.tx.send(LocalPtyControl::Close));
+        self.shared.request_close();
         Ok(())
     }
 
@@ -145,12 +229,26 @@ impl LocalPtyReader {
         self.shared.poll_exit_status()
     }
 
+    /// Wait asynchronously until the shell process exits without polling timers.
+    pub async fn wait_exit(&self) -> Option<i32> {
+        loop {
+            let notified = self.shared.exit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shared.is_exited() {
+                return self.poll_exit_status();
+            }
+            notified.await;
+        }
+    }
+
+    /// Take the latest recorded PTY error, clearing it from the session.
     pub fn take_error(&self) -> Option<String> {
         self.shared
             .error
             .lock()
             .ok()
-            .and_then(|guard| guard.clone())
+            .and_then(|mut guard| guard.take())
     }
 }
 
@@ -199,6 +297,74 @@ impl LocalPtySession {
     }
 }
 
+/// Registry tracking active local PTY sessions for bounded shutdown reaping.
+#[derive(Clone, Default)]
+pub struct LocalPtyRegistry {
+    sessions: Arc<Mutex<HashMap<u64, Arc<PtyShared>>>>,
+    next_id: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl LocalPtyRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Spawn a local PTY session and register its handle for shutdown reaping.
+    pub fn spawn(
+        &self,
+        config: &LocalPtyConfig,
+        output: OutputSender,
+    ) -> DomainResult<LocalPtySession> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DomainError::Cancelled);
+        }
+        let session = spawn_local_pty(config, output)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = self.sessions.lock() {
+            if self.shutting_down.load(Ordering::Acquire) {
+                drop(guard);
+                session.reader.shared.request_close();
+                return Err(DomainError::Cancelled);
+            }
+            guard.retain(|_, shared| !shared.is_cleanup_done());
+            guard.insert(id, session.reader.shared.clone());
+        }
+        Ok(session)
+    }
+
+    /// Close all active local PTY sessions and wait up to `timeout` for
+    /// child reaping and reader/writer teardown to finish.
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
+        let handles: Vec<Arc<PtyShared>> = match self.sessions.lock() {
+            Ok(mut guard) => guard.drain().map(|(_, shared)| shared).collect(),
+            Err(_) => return,
+        };
+        for shared in &handles {
+            shared.request_close();
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        for shared in handles {
+            loop {
+                let notified = shared.cleanup_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shared.is_cleanup_done() {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                if tokio::time::timeout(remaining, notified).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 struct ThreadWaker(std::thread::Thread);
 
 impl std::task::Wake for ThreadWaker {
@@ -233,10 +399,51 @@ fn send_chunk_blocking(
     }
 }
 
+fn reap_on_spawn_failure(mut child: Box<dyn Child + Send + Sync>) {
+    drop(child.kill());
+    drop(child.wait());
+}
+
+#[cfg(unix)]
+fn create_wakeup_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let read_file = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let write_file = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    for fd in [fds[0], fds[1]] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags != -1 {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Ok((read_file, write_file))
+}
+
+#[cfg(unix)]
+fn clone_unix_master_reader(master: &dyn MasterPty) -> DomainResult<std::fs::File> {
+    use std::os::fd::BorrowedFd;
+
+    let raw_fd = master
+        .as_raw_fd()
+        .ok_or_else(|| DomainError::PtySpawnFailed("PTY master has no file descriptor".into()))?;
+    let owned = unsafe { BorrowedFd::borrow_raw(raw_fd) }
+        .try_clone_to_owned()
+        .map_err(|error| {
+            DomainError::PtySpawnFailed(format!("failed to dup PTY reader: {error}"))
+        })?;
+    Ok(std::fs::File::from(owned))
+}
+
 /// Spawn a local shell behind a cross-platform PTY pair.
 ///
 /// The slave handle is dropped immediately in the parent after spawning the
-/// child so the parent never holds the slave open.
+/// child on all platforms so the parent never retains the slave open.
 pub fn spawn_local_pty(
     config: &LocalPtyConfig,
     output: OutputSender,
@@ -271,36 +478,148 @@ pub fn spawn_local_pty(
     let child = slave.spawn_command(command).map_err(|error| {
         DomainError::PtySpawnFailed(format!("failed to spawn local shell: {error}"))
     })?;
-    #[cfg(unix)]
     drop(slave);
-    #[cfg(not(unix))]
-    let retained_slave = Some(slave);
 
-    let reader = master.try_clone_reader().map_err(|error| {
-        DomainError::PtySpawnFailed(format!("failed to clone PTY reader: {error}"))
-    })?;
-    let mut writer = master.take_writer().map_err(|error| {
-        DomainError::PtySpawnFailed(format!("failed to take PTY writer: {error}"))
-    })?;
+    let killer = child.clone_killer();
+    #[cfg(unix)]
+    let child_pid = child.process_id();
+    #[cfg(unix)]
+    let initial_fg_pgid = master.process_group_leader();
 
     #[cfg(unix)]
-    let retained_slave: Option<Box<dyn SlavePty + Send>> = None;
+    let (mut pty_reader, wake_read, wake_write) = match clone_unix_master_reader(master.as_ref()) {
+        Ok(file) => match create_wakeup_pipe() {
+            Ok((read_end, write_end)) => (file, read_end, write_end),
+            Err(error) => {
+                drop(file);
+                drop(master);
+                reap_on_spawn_failure(child);
+                return Err(DomainError::PtySpawnFailed(format!(
+                    "failed to open PTY wakeup pipe: {error}"
+                )));
+            }
+        },
+        Err(error) => {
+            drop(master);
+            reap_on_spawn_failure(child);
+            return Err(error);
+        }
+    };
+    #[cfg(not(unix))]
+    let mut reader = match master.try_clone_reader() {
+        Ok(reader) => reader,
+        Err(error) => {
+            drop(master);
+            reap_on_spawn_failure(child);
+            return Err(DomainError::PtySpawnFailed(format!(
+                "failed to clone PTY reader: {error}"
+            )));
+        }
+    };
+
+    let writer = match master.take_writer() {
+        Ok(writer) => writer,
+        Err(error) => {
+            drop(master);
+            reap_on_spawn_failure(child);
+            return Err(DomainError::PtySpawnFailed(format!(
+                "failed to take PTY writer: {error}"
+            )));
+        }
+    };
+
+    let (control_tx, control_rx) = mpsc::channel::<LocalPtyControl>();
     let shared = Arc::new(PtyShared {
         master: Mutex::new(Some(master)),
-        slave: Mutex::new(retained_slave),
-        child: Mutex::new(Some(child)),
-        exited: AtomicBool::new(false),
+        killer: Mutex::new(Some(killer)),
+        #[cfg(unix)]
+        child_pid,
+        #[cfg(unix)]
+        foreground_pgid: Mutex::new(initial_fg_pgid),
+        #[cfg(unix)]
+        wake_write: Mutex::new(Some(wake_write)),
+        control_tx: Mutex::new(Some(control_tx.clone())),
         terminated: AtomicBool::new(false),
+        cleanup_flags: AtomicU8::new(0),
         exit_code: Mutex::new(None),
         error: Mutex::new(None),
+        exit_cond: (Mutex::new(false), Condvar::new()),
+        exit_notify: tokio::sync::Notify::new(),
+        cleanup_notify: tokio::sync::Notify::new(),
     });
 
     // Reader thread: pump bounded chunks into the terminal output queue.
     {
         let shared_reader = shared.clone();
         std::thread::spawn(move || {
-            let mut reader = reader;
             let mut buffer = [0u8; 16 * 1024];
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let mut poll_fds = [
+                    libc::pollfd {
+                        fd: pty_reader.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                loop {
+                    if shared_reader.terminated.load(Ordering::Acquire) {
+                        break;
+                    }
+                    poll_fds[0].revents = 0;
+                    poll_fds[1].revents = 0;
+                    let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
+                    if ready < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if shared_reader.is_running()
+                            && !shared_reader.terminated.load(Ordering::Acquire)
+                        {
+                            shared_reader.record_error(format!("local PTY poll failed: {error}"));
+                        }
+                        break;
+                    }
+                    if poll_fds[1].revents != 0 || shared_reader.terminated.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if poll_fds[0].revents != 0 {
+                        match pty_reader.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(count) => {
+                                let chunk = Bytes::copy_from_slice(&buffer[..count]);
+                                if send_chunk_blocking(&output, chunk, &runtime).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error) => {
+                                if shared_reader.is_running()
+                                    && !shared_reader.terminated.load(Ordering::Acquire)
+                                {
+                                    shared_reader
+                                        .record_error(format!("local PTY read failed: {error}"));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(pty_reader);
+                drop(wake_read);
+            }
+            #[cfg(not(unix))]
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -311,63 +630,60 @@ pub fn spawn_local_pty(
                         }
                     }
                     Err(error) => {
-                        if shared_reader.is_running() {
+                        if shared_reader.is_running()
+                            && !shared_reader.terminated.load(Ordering::Acquire)
+                        {
                             shared_reader.record_error(format!("local PTY read failed: {error}"));
                         }
                         break;
                     }
                 }
             }
+            shared_reader.mark_cleanup_flag(FLAG_READER_DONE);
         });
     }
 
-    // Exit watcher thread: poll try_wait so shell exit is detected even when a
-    // background descendant keeps the PTY slave (and reader) open.
+    // Exit watcher thread: block on `child.wait()` so shell exit is detected
+    // promptly and reaped cleanly even when a descendant retains the slave PTY.
     {
         let shared_watcher = shared.clone();
         std::thread::spawn(move || {
-            loop {
-                let mut observed: Option<Option<i32>> = None;
-                if let Ok(mut guard) = shared_watcher.child.lock() {
-                    match guard.as_mut() {
-                        Some(child) => match child.try_wait() {
-                            Ok(Some(status)) => {
-                                observed = Some(Some(status.exit_code() as i32));
-                            }
-                            Ok(None) => {}
-                            Err(_) => {
-                                observed = Some(None);
-                            }
-                        },
-                        None => {
-                            observed = Some(None);
-                        }
-                    }
-                    if observed.is_some() {
-                        let _unused = guard.take();
-                    }
+            let mut child = child;
+            let code = match child.wait() {
+                Ok(status) => Some(status.exit_code() as i32),
+                Err(error) => {
+                    shared_watcher.record_error(format!("local PTY wait failed: {error}"));
+                    None
                 }
-                if let Some(code) = observed {
-                    if let Ok(mut slot) = shared_watcher.exit_code.lock() {
-                        *slot = code;
-                    }
-                    shared_watcher.exited.store(true, Ordering::Release);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            };
+            if let Ok(mut slot) = shared_watcher.exit_code.lock() {
+                *slot = code;
             }
+            if let Ok(mut guard) = shared_watcher.killer.lock() {
+                drop(guard.take());
+            }
+            shared_watcher.mark_cleanup_flag(FLAG_EXITED);
+            if let Ok(mut done) = shared_watcher.exit_cond.0.lock() {
+                *done = true;
+                shared_watcher.exit_cond.1.notify_all();
+            }
+            shared_watcher.exit_notify.notify_waiters();
         });
     }
 
     // Writer/control thread: owns writes, resize, and close sequencing.
-    let (control_tx, control_rx) = mpsc::channel::<LocalPtyControl>();
     {
         let shared_writer = shared.clone();
         std::thread::spawn(move || {
+            let mut writer_slot = Some(writer);
             while let Ok(control) = control_rx.recv() {
                 match control {
                     LocalPtyControl::Write(bytes) => {
-                        if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                        if let Some(active_writer) = writer_slot.as_mut()
+                            && let Err(error) = active_writer
+                                .write_all(&bytes)
+                                .and_then(|()| active_writer.flush())
+                        {
                             shared_writer.record_error(format!("local PTY write failed: {error}"));
                             break;
                         }
@@ -381,7 +697,15 @@ pub fn spawn_local_pty(
                         };
                         let failed = match shared_writer.master.lock() {
                             Ok(guard) => match guard.as_ref() {
-                                Some(master) => master.resize(size).err(),
+                                Some(master) => {
+                                    #[cfg(unix)]
+                                    if let Some(fg) = master.process_group_leader()
+                                        && let Ok(mut slot) = shared_writer.foreground_pgid.lock()
+                                    {
+                                        *slot = Some(fg);
+                                    }
+                                    master.resize(size).err()
+                                }
                                 None => None,
                             },
                             Err(_) => None,
@@ -393,7 +717,13 @@ pub fn spawn_local_pty(
                     LocalPtyControl::Close => break,
                 }
             }
+            // Drop the writer before dropping master so no dup master fd survives close.
+            drop(writer_slot.take());
             shared_writer.close_master_and_kill_child();
+            if let Ok(mut guard) = shared_writer.control_tx.lock() {
+                drop(guard.take());
+            }
+            shared_writer.mark_cleanup_flag(FLAG_WRITER_DONE);
         });
     }
 
@@ -419,7 +749,7 @@ pub fn local_pty_resize<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use domain::model::LocalPtyConfig;
 
@@ -484,30 +814,31 @@ mod tests {
         collected
     }
 
-    fn wait_exit(reader: &LocalPtyReader, timeout: Duration) -> Option<i32> {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            if let Some(code) = reader.poll_exit_status() {
-                return Some(code);
+    async fn wait_for_cleanup(reader: &LocalPtyReader, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = reader.shared.cleanup_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if reader.shared.is_cleanup_done() {
+                return true;
             }
-            if !reader.is_running() {
-                return reader.poll_exit_status();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
         }
-        reader.poll_exit_status()
     }
 
     #[tokio::test]
     async fn spawn_shell_echoes_output_and_exits_cleanly() {
         #[cfg(windows)]
         let config = config_for(
-            "powershell.exe",
-            vec![
-                "-NoProfile".to_string(),
-                "-Command".to_string(),
-                "Write-Output torii-pty-ok".to_string(),
-            ],
+            "cmd.exe",
+            vec!["/C".to_string(), "echo torii-pty-ok".to_string()],
         );
         #[cfg(not(windows))]
         let config = shell_config(vec!["-c".to_string(), "printf torii-pty-ok".to_string()]);
@@ -529,17 +860,22 @@ mod tests {
             "expected echoed output, got {:?}",
             String::from_utf8_lossy(&collected)
         );
-        let code = wait_exit(&reader, Duration::from_secs(5)).expect("shell exit observed");
+        let code = tokio::time::timeout(Duration::from_secs(5), reader.wait_exit())
+            .await
+            .expect("shell exit observed")
+            .expect("exit code");
         assert_eq!(code, 0);
         drop(writer.close());
+        assert!(wait_for_cleanup(&reader, Duration::from_secs(2)).await);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_exit_detected_while_descendant_retains_slave() {
+        // Keep stdout/stderr attached to the slave PTY so `sleep 5` retains open slave fds.
         let args = vec![
             "-c".to_string(),
-            "(sleep 2 >/dev/null 2>&1 &); printf torii-pty-ok".to_string(),
+            "sleep 5 & printf torii-pty-ok".to_string(),
         ];
         let (sender, mut receiver) =
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
@@ -558,11 +894,22 @@ mod tests {
                 .any(|w| w == b"torii-pty-ok"),
             "expected echoed output"
         );
-        let started = std::time::Instant::now();
-        let code = wait_exit(&reader, Duration::from_millis(1500)).expect("prompt exit detection");
+        let started = Instant::now();
+        let code = tokio::time::timeout(Duration::from_millis(1500), reader.wait_exit())
+            .await
+            .expect("prompt exit detection")
+            .expect("exit code");
         assert_eq!(code, 0);
         assert!(started.elapsed() < Duration::from_millis(1500));
-        drop(writer.close());
+
+        // Closing the PTY must release the reader thread promptly without waiting 5s on the descendant.
+        let close_started = Instant::now();
+        writer.close().expect("close");
+        assert!(
+            wait_for_cleanup(&reader, Duration::from_secs(2)).await,
+            "PTY reader/writer threads must shut down promptly"
+        );
+        assert!(close_started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -581,13 +928,57 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(reader.is_running());
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         writer.close().expect("close");
-        let code = wait_exit(&reader, Duration::from_secs(2));
-        assert!(
-            code.is_some(),
-            "long-running shell must terminate within 2s"
-        );
+        let code = tokio::time::timeout(Duration::from_secs(2), reader.wait_exit())
+            .await
+            .expect("long-running shell must terminate within 2s");
+        assert!(code.is_some(), "reaped exit status expected");
         assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(wait_for_cleanup(&reader, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn registry_shutdown_terminates_and_reaps_active_shells() {
+        #[cfg(windows)]
+        let args = vec!["/C".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()];
+        #[cfg(not(windows))]
+        let args = vec!["-c".to_string(), "sleep 30".to_string()];
+        let registry = LocalPtyRegistry::new();
+        let (sender, _receiver) =
+            bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        let session = registry
+            .spawn(&shell_config(args), sender)
+            .expect("spawn via registry");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(session.is_running());
+
+        let started = Instant::now();
+        registry.shutdown(Duration::from_secs(2)).await;
+        assert!(!session.is_running());
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let (rejected_tx, _rejected_rx) =
+            bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        assert!(matches!(
+            registry.spawn(&shell_config(Vec::new()), rejected_tx),
+            Err(DomainError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn take_error_consumes_recorded_error_once() {
+        let (sender, _receiver) =
+            bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        #[cfg(windows)]
+        let cfg = config_for("cmd.exe", vec!["/C".into(), "echo ok".into()]);
+        #[cfg(not(windows))]
+        let cfg = config_for("/bin/sh", vec!["-c".into(), "echo ok".into()]);
+        let session = spawn_local_pty(&cfg, sender).expect("spawn");
+        let (reader, writer) = session.split();
+        reader.shared.record_error("sample failure".into());
+        assert_eq!(reader.take_error().as_deref(), Some("sample failure"));
+        assert_eq!(reader.take_error(), None);
+        drop(writer.close());
     }
 }

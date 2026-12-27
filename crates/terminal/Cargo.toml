@@ -15,5 +15,8 @@ serde.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

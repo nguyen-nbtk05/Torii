@@ -8427,6 +8427,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "domain",
+ "libc",
  "portable-pty",
  "serde",
  "tokio",

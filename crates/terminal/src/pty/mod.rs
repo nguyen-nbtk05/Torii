@@ -8,6 +8,6 @@ pub use discovery::{
     local_pty_config_from_profile,
 };
 pub use session::{
-    LocalPtyControl, LocalPtyReader, LocalPtySession, LocalPtyWriter, local_pty_resize,
-    spawn_local_pty,
+    LocalPtyControl, LocalPtyReader, LocalPtyRegistry, LocalPtySession, LocalPtyWriter,
+    local_pty_resize, spawn_local_pty,
 };
