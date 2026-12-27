@@ -37,6 +37,7 @@ pub fn local_pty_config_from_profile(
     }
 }
 
+#[cfg(any(windows, test))]
 fn has_windows_executable_extension(path: &Path, pathext: Option<&str>) -> bool {
     let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
         return false;
@@ -62,8 +63,13 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(windows)]
     {
