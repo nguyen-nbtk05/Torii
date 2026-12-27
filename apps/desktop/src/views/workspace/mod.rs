@@ -1,20 +1,19 @@
 //! Multi-tab SSH workspace hosting active GPU terminal sessions and scrollback search.
 
-use std::collections::HashMap;
-
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px, relative, rems, rgb,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, px, relative, rems, rgb,
 };
 
 use crate::app::i18n::I18n;
 use crate::app::state::{TabStatus, TerminalTab};
+use crate::app::workspace::{PaneId, PaneNode, PaneTool, SplitAxis, WorkspacePane};
 use crate::components::{ActionCallback, ValueCallback};
-use crate::views::terminal::TerminalView;
 
 /// Callbacks injected into the Workspace view.
 pub struct WorkspaceCallbacks {
@@ -27,11 +26,150 @@ pub struct WorkspaceCallbacks {
     pub on_close_search: ActionCallback,
 }
 
+#[derive(Clone, Copy)]
+pub enum PaneAction {
+    Select(PaneId),
+    Switch(PaneId, PaneTool),
+    Split(PaneId, SplitAxis),
+    Close(PaneId),
+}
+
+/// Layout a per-workspace pane tree using native resizable groups.
+pub fn render_pane_tree(
+    workspace_id: u64,
+    node: &PaneNode,
+    active: PaneId,
+    content: &mut dyn FnMut(&WorkspacePane) -> AnyElement,
+    on_action: &ValueCallback<PaneAction>,
+    i18n: &I18n,
+    cx: &App,
+) -> AnyElement {
+    match node {
+        PaneNode::Split {
+            id,
+            axis,
+            first,
+            second,
+        } => {
+            let group_id =
+                gpui_kit::ElementId::Name(format!("workspace-{workspace_id}-split-{id}").into());
+            let group = match axis {
+                SplitAxis::Horizontal => h_resizable(group_id),
+                SplitAxis::Vertical => v_resizable(group_id),
+            };
+            group
+                .child(resizable_panel().child(render_pane_tree(
+                    workspace_id,
+                    first,
+                    active,
+                    content,
+                    on_action,
+                    i18n,
+                    cx,
+                )))
+                .child(resizable_panel().child(render_pane_tree(
+                    workspace_id,
+                    second,
+                    active,
+                    content,
+                    on_action,
+                    i18n,
+                    cx,
+                )))
+                .into_any_element()
+        }
+        PaneNode::Leaf(pane) => {
+            let theme = cx.theme();
+            let id = pane.id;
+            let mut tools = h_flex()
+                .w_full()
+                .gap(px(3.))
+                .items_center()
+                .px(px(6.))
+                .py(px(3.))
+                .bg(theme.muted)
+                .border_b(px(1.))
+                .border_color(theme.border);
+            for (tool, key) in [
+                (PaneTool::Terminal, "terminal"),
+                (PaneTool::Sftp, "sftp"),
+                (PaneTool::Editor, "editor"),
+            ] {
+                let cb = on_action.clone();
+                tools = tools.child(
+                    Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-{key}").into()))
+                        .label(i18n.text("workspace", key).to_string())
+                        .when(pane.tool == tool, ButtonVariants::primary)
+                        .when(pane.tool != tool, ButtonVariants::ghost)
+                        .on_click(move |_, window, cx| {
+                            cb(PaneAction::Switch(id, tool), window, cx)
+                        }),
+                );
+            }
+            tools = tools.child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0)),
+            );
+            for (axis, key) in [
+                (SplitAxis::Horizontal, "split_horizontal"),
+                (SplitAxis::Vertical, "split_vertical"),
+            ] {
+                let cb = on_action.clone();
+                tools = tools.child(
+                    Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-{key}").into()))
+                        .ghost()
+                        .label(i18n.text("workspace", key).to_string())
+                        .on_click(move |_, window, cx| cb(PaneAction::Split(id, axis), window, cx)),
+                );
+            }
+            let close = on_action.clone();
+            let focus = on_action.clone();
+            tools = tools.child(
+                Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-close").into()))
+                    .ghost()
+                    .label("×")
+                    .on_click(move |_, window, cx| close(PaneAction::Close(id), window, cx)),
+            );
+            v_flex()
+                .id(gpui_kit::ElementId::Name(
+                    format!("workspace-{workspace_id}-pane-{id}").into(),
+                ))
+                .size_full()
+                .overflow_hidden()
+                .border(px(1.))
+                .border_color(if id == active {
+                    rgb(0xFF7645).into()
+                } else {
+                    theme.border
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    focus(PaneAction::Select(id), window, cx)
+                })
+                .child(tools)
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .size_full()
+                        .overflow_hidden()
+                        .child(content(pane)),
+                )
+                .into_any_element()
+        }
+    }
+}
+
 /// Render the multi-tab SSH workspace and active terminal viewport.
+#[allow(clippy::too_many_arguments)]
 pub fn render_workspace_view(
     tabs: &[TerminalTab],
     active_tab_id: Option<u64>,
-    terminal_views: &HashMap<u64, Entity<TerminalView>>,
+    active_terminal_id: Option<u64>,
+    pane_content: Option<AnyElement>,
+    transfer_drawer: AnyElement,
     search_input: &Entity<InputState>,
     i18n: &I18n,
     callbacks: &WorkspaceCallbacks,
@@ -64,7 +202,7 @@ pub fn render_workspace_view(
         .border_b(px(1.0))
         .border_color(theme.border);
 
-    for tab in tabs {
+    for tab in tabs.iter().filter(|tab| tab.id == tab.workspace_id) {
         let tab_id = tab.id;
         let active = active_tab_id == Some(tab_id);
         let select_cb = callbacks.on_select_tab.clone();
@@ -190,7 +328,7 @@ pub fn render_workspace_view(
         }
     }
 
-    if let Some(tab) = active_tab
+    if let Some(tab) = active_terminal_id.and_then(|id| tabs.iter().find(|tab| tab.id == id))
         && tab.search_open
     {
         let match_label = if tab.search_matches.is_empty() {
@@ -258,18 +396,18 @@ pub fn render_workspace_view(
         );
     }
 
-    if let Some(tab) = active_tab
-        && let Some(view) = terminal_views.get(&tab.id)
-    {
+    if let Some(view) = pane_content {
         body = body.child(
             div()
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
                 .size_full()
-                .child(view.clone()),
+                .child(view),
         );
     }
+
+    body = body.child(transfer_drawer);
 
     body.into_any_element()
 }

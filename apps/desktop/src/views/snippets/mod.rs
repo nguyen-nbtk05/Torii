@@ -1,1 +1,868 @@
-//! Batch snippets management and execution view.
+//! Batch snippets management, `{{var}}` preview modal, and streaming exec result cards.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use domain::DomainResult;
+use domain::model::{
+    BatchExecutionStatus, Folder, FolderId, ServerId, ServerProfile, Snippet, SnippetId,
+};
+use domain::traits::SnippetRepository;
+use gpui_kit::base::Disableable;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled, Window,
+    div, px, rems, rgb,
+};
+use ssh::snippet::{BatchSnippetControl, BatchSnippetEvent, SnippetOutputStream, render_template};
+use tokio::sync::mpsc;
+
+use crate::app::i18n::I18n;
+use crate::app::{AppServices, UiEvent};
+
+struct SnippetForm {
+    name: Entity<InputState>,
+    description: Entity<InputState>,
+    command: Entity<TextareaState>,
+    tags: Entity<InputState>,
+    folder_id: Option<FolderId>,
+    editing: Option<Snippet>,
+}
+
+struct PendingRun {
+    snippet: Snippet,
+    send_to_terminal: bool,
+    inputs: Vec<(String, Entity<InputState>)>,
+}
+
+struct ServerResultCard {
+    server_id: ServerId,
+    status: BatchExecutionStatus,
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+}
+
+enum ViewEvent {
+    Loaded(DomainResult<Vec<Snippet>>),
+    Saved(DomainResult<()>),
+    Batch(BatchSnippetEvent),
+}
+
+/// Manages saved snippets, single-pass placeholder previews, and concurrent batch exec runs.
+pub struct SnippetsView {
+    services: AppServices,
+    i18n: I18n,
+    servers: Vec<ServerProfile>,
+    folders: Vec<Folder>,
+    snippets: Vec<Snippet>,
+    selected_targets: HashSet<ServerId>,
+    form: SnippetForm,
+    form_open: bool,
+    pending_run: Option<PendingRun>,
+    control: Option<BatchSnippetControl>,
+    results: Vec<ServerResultCard>,
+    error: Option<String>,
+    events: mpsc::UnboundedSender<ViewEvent>,
+}
+
+impl SnippetsView {
+    /// Construct the Snippets view backed by `services.snippets` and `services.snippet_runner`.
+    pub fn new(
+        services: AppServices,
+        i18n: I18n,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (events, mut incoming) = mpsc::unbounded_channel();
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = incoming.recv().await {
+                if this
+                    .update(cx, |view, cx| view.handle_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let form = SnippetForm {
+            name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(i18n.text("snippets", "name").to_string())
+            }),
+            description: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("snippets", "description").to_string())
+            }),
+            command: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 8)
+                    .placeholder(i18n.text("snippets", "command").to_string())
+            }),
+            tags: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(i18n.text("snippets", "tags").to_string())
+            }),
+            folder_id: None,
+            editing: None,
+        };
+        let mut view = Self {
+            services,
+            i18n,
+            servers: Vec::new(),
+            folders: Vec::new(),
+            snippets: Vec::new(),
+            selected_targets: HashSet::new(),
+            form,
+            form_open: false,
+            pending_run: None,
+            control: None,
+            results: Vec::new(),
+            error: None,
+            events,
+        };
+        view.reload(cx);
+        view
+    }
+
+    /// Synchronize server targets, folder list, and active locale from `ToriiApp`.
+    pub fn set_context(
+        &mut self,
+        servers: &[ServerProfile],
+        folders: &[Folder],
+        i18n: &I18n,
+        cx: &mut Context<Self>,
+    ) {
+        self.servers = servers.to_vec();
+        self.folders = folders.to_vec();
+        self.selected_targets
+            .retain(|id| servers.iter().any(|server| server.id == *id));
+        if self.i18n.text("snippets", "title") != i18n.text("snippets", "title") {
+            self.i18n = i18n.clone();
+        }
+        cx.notify();
+    }
+
+    fn reload(&mut self, _cx: &mut Context<Self>) {
+        let repo = self.services.snippets.clone();
+        let events = self.events.clone();
+        self.services.runtime.clone().spawn(async move {
+            let result = repo.list().await;
+            if events.send(ViewEvent::Loaded(result)).is_err() {
+                tracing::debug!("snippets view closed before reload completed");
+            }
+        });
+    }
+
+    fn handle_event(&mut self, event: ViewEvent, cx: &mut Context<Self>) {
+        match event {
+            ViewEvent::Loaded(Ok(mut snippets)) => {
+                snippets.sort_by(|left, right| left.name.cmp(&right.name));
+                self.snippets = snippets;
+                self.error = None;
+            }
+            ViewEvent::Loaded(Err(err)) | ViewEvent::Saved(Err(err)) => {
+                self.error = Some(err.to_string());
+            }
+            ViewEvent::Saved(Ok(())) => {
+                self.form_open = false;
+                self.form.editing = None;
+                self.error = None;
+                self.reload(cx);
+            }
+            ViewEvent::Batch(batch_event) => match batch_event {
+                BatchSnippetEvent::Status { server_id, status } => {
+                    self.result_card(server_id).status = status;
+                }
+                BatchSnippetEvent::Output {
+                    server_id,
+                    stream,
+                    bytes,
+                } => {
+                    let chunk = String::from_utf8_lossy(&bytes);
+                    let card = self.result_card(server_id);
+                    match stream {
+                        SnippetOutputStream::Stdout => card.stdout.push_str(&chunk),
+                        SnippetOutputStream::Stderr => card.stderr.push_str(&chunk),
+                    }
+                }
+                BatchSnippetEvent::Finished(result) => {
+                    let card = self.result_card(result.server_id);
+                    card.status = result.status;
+                    card.stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+                    card.stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+                    card.truncated = result.truncated;
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    fn result_card(&mut self, server_id: ServerId) -> &mut ServerResultCard {
+        if let Some(pos) = self
+            .results
+            .iter()
+            .position(|card| card.server_id == server_id)
+        {
+            return &mut self.results[pos];
+        }
+        self.results.push(ServerResultCard {
+            server_id,
+            status: BatchExecutionStatus::Pending,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+        });
+        let last = self.results.len() - 1;
+        &mut self.results[last]
+    }
+
+    fn open_form(&mut self, snippet: Option<Snippet>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = snippet
+            .as_ref()
+            .map_or("", |item| item.name.as_str())
+            .to_owned();
+        let description = snippet
+            .as_ref()
+            .map_or("", |item| item.description.as_str())
+            .to_owned();
+        let command = snippet
+            .as_ref()
+            .map_or("", |item| item.command.as_str())
+            .to_owned();
+        let tags = snippet
+            .as_ref()
+            .map_or(String::new(), |item| item.tags.join(", "));
+        self.form.folder_id = snippet.as_ref().and_then(|item| item.folder_id);
+        self.form
+            .name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.form
+            .description
+            .update(cx, |input, cx| input.set_value(description, window, cx));
+        self.form
+            .command
+            .update(cx, |input, cx| input.set_value(command, window, cx));
+        self.form
+            .tags
+            .update(cx, |input, cx| input.set_value(tags, window, cx));
+        self.form.editing = snippet;
+        self.form_open = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn save_form(&mut self, cx: &mut Context<Self>) {
+        let name = self.form.name.read(cx).value().trim().to_owned();
+        let description = self.form.description.read(cx).value().trim().to_owned();
+        let command = self.form.command.read(cx).value().to_string();
+        if name.is_empty() || command.trim().is_empty() {
+            self.error = Some(self.i18n.text("snippets", "validation_required").into());
+            cx.notify();
+            return;
+        }
+        let tags: Vec<String> = self
+            .form
+            .tags
+            .read(cx)
+            .value()
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let snippet = Snippet {
+            id: self
+                .form
+                .editing
+                .as_ref()
+                .map_or_else(SnippetId::generate, |item| item.id),
+            folder_id: self.form.folder_id,
+            name,
+            description,
+            command,
+            tags,
+            created_at_ms: self
+                .form
+                .editing
+                .as_ref()
+                .map_or(now, |item| item.created_at_ms),
+            updated_at_ms: now,
+        };
+        if let Err(err) = snippet.validate() {
+            self.error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        let repo = self.services.snippets.clone();
+        let events = self.events.clone();
+        self.services.runtime.clone().spawn(async move {
+            let result = repo.save(&snippet).await;
+            if events.send(ViewEvent::Saved(result)).is_err() {
+                tracing::debug!("snippets view closed before save finished");
+            }
+        });
+        cx.notify();
+    }
+
+    fn delete_snippet(&mut self, id: SnippetId, cx: &mut Context<Self>) {
+        let repo = self.services.snippets.clone();
+        let events = self.events.clone();
+        self.services.runtime.clone().spawn(async move {
+            let result = repo.delete(id).await;
+            if events.send(ViewEvent::Saved(result)).is_err() {
+                tracing::debug!("snippets view closed before delete finished");
+            }
+        });
+        cx.notify();
+    }
+
+    fn prepare_run(
+        &mut self,
+        snippet: Snippet,
+        send_to_terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !send_to_terminal && self.selected_targets.is_empty() {
+            self.error = Some(self.i18n.text("snippets", "select_target").into());
+            cx.notify();
+            return;
+        }
+        let placeholders = match domain::model::snippet::extract_placeholders(&snippet.command) {
+            Ok(list) => list,
+            Err(err) => {
+                self.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let inputs = placeholders
+            .iter()
+            .map(|name| {
+                let placeholder =
+                    self.i18n
+                        .format("snippets", "variable_placeholder", &[("name", name)]);
+                let entity = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                (name.clone(), entity)
+            })
+            .collect();
+        self.pending_run = Some(PendingRun {
+            snippet,
+            send_to_terminal,
+            inputs,
+        });
+        self.error = None;
+        cx.notify();
+    }
+
+    fn execute_pending(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_run.take() else {
+            return;
+        };
+        let mut values = HashMap::new();
+        for (name, input) in &pending.inputs {
+            values.insert(name.clone(), input.read(cx).value().to_string());
+        }
+        let rendered = match render_template(&pending.snippet.command, &values) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if pending.send_to_terminal {
+            if self
+                .services
+                .ui_tx
+                .send(UiEvent::SendSnippetToTerminal(rendered))
+                .is_err()
+            {
+                tracing::debug!("UI channel closed before sending snippet to terminal");
+            }
+            cx.notify();
+            return;
+        }
+        let targets: Vec<ServerId> = self.selected_targets.iter().copied().collect();
+        if targets.is_empty() {
+            self.error = Some(self.i18n.text("snippets", "select_target").into());
+            cx.notify();
+            return;
+        }
+        self.results.clear();
+        let runner = self.services.snippet_runner.clone();
+        let events = self.events.clone();
+        match runner.run(rendered, targets) {
+            Ok(mut run) => {
+                self.control = Some(run.control);
+                self.services.runtime.clone().spawn(async move {
+                    while let Some(event) = run.events.recv().await {
+                        if events.send(ViewEvent::Batch(event)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            Err(err) => self.error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for SnippetsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut root = v_flex().size_full().p(rems(1.5)).gap(rems(0.75)).child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .child(self.i18n.text("snippets", "title").to_string()),
+                )
+                .child(
+                    Button::new("snippet-add")
+                        .primary()
+                        .label(self.i18n.text("snippets", "add_snippet"))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_form(None, window, cx);
+                        })),
+                ),
+        );
+
+        if let Some(error) = &self.error {
+            root = root.child(
+                div()
+                    .p(rems(0.5))
+                    .rounded(px(6.0))
+                    .border(px(1.0))
+                    .border_color(rgb(0xC23320))
+                    .text_xs()
+                    .child(error.clone()),
+            );
+        }
+
+        // Preview & placeholder prompt modal shown before every batch/terminal run.
+        if let Some(pending) = &self.pending_run {
+            let mut values = HashMap::new();
+            for (name, input) in &pending.inputs {
+                values.insert(name.clone(), input.read(cx).value().to_string());
+            }
+            let preview = render_template(&pending.snippet.command, &values)
+                .unwrap_or_else(|_| pending.snippet.command.clone());
+            let mut card = v_flex()
+                .p(rems(1.0))
+                .gap(rems(0.5))
+                .rounded(px(8.0))
+                .border(px(1.5))
+                .border_color(rgb(0xFF7645))
+                .bg(theme.muted)
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .child(self.i18n.text("snippets", "preview_title").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(self.i18n.text("snippets", "preview_message").to_string()),
+                );
+            for (name, input) in &pending.inputs {
+                card = card.child(
+                    v_flex()
+                        .gap(px(2.0))
+                        .child(div().text_xs().child(name.clone()))
+                        .child(Input::new(input)),
+                );
+            }
+            card = card
+                .child(
+                    div()
+                        .p(rems(0.5))
+                        .rounded(px(4.0))
+                        .bg(theme.background)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .text_xs()
+                        .child(preview),
+                )
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap(rems(0.5))
+                        .child(
+                            Button::new("snippet-preview-cancel")
+                                .ghost()
+                                .label(self.i18n.text("common", "cancel"))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.pending_run = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("snippet-preview-exec")
+                                .primary()
+                                .label(self.i18n.text("snippets", "execute"))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.execute_pending(cx);
+                                })),
+                        ),
+                );
+            return root.child(card).overflow_y_scrollbar().into_any_element();
+        }
+
+        if self.form_open {
+            let mut folder_row = h_flex().gap(rems(0.35)).flex_wrap().items_center().child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(self.i18n.text("snippets", "folder").to_string()),
+            );
+            let no_folder_active = self.form.folder_id.is_none();
+            folder_row = folder_row.child(
+                Button::new("snippet-folder-none")
+                    .label(self.i18n.text("snippets", "no_folder"))
+                    .when(no_folder_active, ButtonVariants::primary)
+                    .when(!no_folder_active, ButtonVariants::ghost)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.form.folder_id = None;
+                        cx.notify();
+                    })),
+            );
+            for folder in &self.folders {
+                let fid = folder.id;
+                let active = self.form.folder_id == Some(fid);
+                folder_row = folder_row.child(
+                    Button::new(ElementId::Name(format!("snippet-folder-{fid}").into()))
+                        .label(folder.name.clone())
+                        .when(active, ButtonVariants::primary)
+                        .when(!active, ButtonVariants::ghost)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.form.folder_id = Some(fid);
+                            cx.notify();
+                        })),
+                );
+            }
+            root = root.child(
+                v_flex()
+                    .p(rems(1.0))
+                    .gap(rems(0.5))
+                    .rounded(px(8.0))
+                    .border(px(1.0))
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(
+                                self.i18n
+                                    .text(
+                                        "snippets",
+                                        if self.form.editing.is_some() {
+                                            "edit_snippet"
+                                        } else {
+                                            "add_snippet"
+                                        },
+                                    )
+                                    .to_string(),
+                            ),
+                    )
+                    .child(Input::new(&self.form.name))
+                    .child(Input::new(&self.form.description))
+                    .child(Textarea::new(&self.form.command))
+                    .child(Input::new(&self.form.tags))
+                    .child(folder_row)
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(rems(0.5))
+                            .child(
+                                Button::new("snippet-form-cancel")
+                                    .ghost()
+                                    .label(self.i18n.text("common", "cancel"))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.form_open = false;
+                                        view.form.editing = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("snippet-form-save")
+                                    .primary()
+                                    .label(self.i18n.text("common", "save"))
+                                    .on_click(cx.listener(|view, _, _, cx| view.save_form(cx))),
+                            ),
+                    ),
+            );
+        }
+
+        // Target server picker.
+        let mut target_row = h_flex().gap(rems(0.35)).flex_wrap().items_center().child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(self.i18n.text("snippets", "targets").to_string()),
+        );
+        if self.servers.is_empty() {
+            target_row = target_row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(self.i18n.text("snippets", "no_servers").to_string()),
+            );
+        } else {
+            for server in &self.servers {
+                let sid = server.id;
+                let selected = self.selected_targets.contains(&sid);
+                target_row = target_row.child(
+                    Button::new(ElementId::Name(format!("snippet-target-{sid}").into()))
+                        .label(server.name.clone())
+                        .when(selected, ButtonVariants::primary)
+                        .when(!selected, ButtonVariants::ghost)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !view.selected_targets.remove(&sid) {
+                                view.selected_targets.insert(sid);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        root = root.child(target_row);
+
+        // Saved snippets list.
+        if self.snippets.is_empty() {
+            root = root.child(
+                div()
+                    .p(rems(0.75))
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(self.i18n.text("snippets", "empty").to_string()),
+            );
+        } else {
+            for snippet in &self.snippets {
+                let id = snippet.id;
+                let run_item = snippet.clone();
+                let term_item = snippet.clone();
+                let edit_item = snippet.clone();
+                root = root.child(
+                    h_flex()
+                        .p(rems(0.75))
+                        .gap(rems(0.5))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(8.0))
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .child(
+                            v_flex()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child(snippet.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(snippet.command.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(rems(0.25))
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("snippet-run-{id}").into(),
+                                    ))
+                                    .primary()
+                                    .label(self.i18n.text("snippets", "run"))
+                                    .disabled(self.selected_targets.is_empty())
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
+                                            view.prepare_run(run_item.clone(), false, window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("snippet-term-{id}").into(),
+                                    ))
+                                    .label(self.i18n.text("snippets", "send_terminal"))
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
+                                            view.prepare_run(term_item.clone(), true, window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("snippet-edit-{id}").into(),
+                                    ))
+                                    .ghost()
+                                    .label(self.i18n.text("common", "edit"))
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
+                                            view.open_form(Some(edit_item.clone()), window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("snippet-del-{id}").into(),
+                                    ))
+                                    .danger()
+                                    .label(self.i18n.text("common", "delete"))
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            view.delete_snippet(id, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        if !self.results.is_empty() {
+            let cancel_all_control = self.control.clone();
+            let mut results_box = v_flex().gap(rems(0.5)).child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(self.i18n.text("snippets", "results").to_string()),
+                    )
+                    .child(
+                        Button::new("snippet-cancel-all")
+                            .danger()
+                            .label(self.i18n.text("snippets", "cancel_all"))
+                            .disabled(cancel_all_control.is_none())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(ctrl) = &view.control {
+                                    ctrl.cancel_all();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+            for card in &self.results {
+                let server_name = self
+                    .servers
+                    .iter()
+                    .find(|server| server.id == card.server_id)
+                    .map_or_else(|| card.server_id.to_string(), |server| server.name.clone());
+                let status_label = match &card.status {
+                    BatchExecutionStatus::Pending => {
+                        self.i18n.text("snippets", "pending").to_string()
+                    }
+                    BatchExecutionStatus::Running => {
+                        self.i18n.text("snippets", "running").to_string()
+                    }
+                    BatchExecutionStatus::Completed { exit_code } => self.i18n.format(
+                        "snippets",
+                        "completed",
+                        &[(
+                            "code",
+                            &exit_code.map_or_else(|| "?".into(), |code| code.to_string()),
+                        )],
+                    ),
+                    BatchExecutionStatus::TimedOut => {
+                        self.i18n.text("snippets", "timed_out").to_string()
+                    }
+                    BatchExecutionStatus::Cancelled => {
+                        self.i18n.text("snippets", "cancelled").to_string()
+                    }
+                    BatchExecutionStatus::Failed { error } => {
+                        self.i18n
+                            .format("snippets", "failed", &[("error", &error.to_string())])
+                    }
+                };
+                let sid = card.server_id;
+                let can_cancel = matches!(
+                    card.status,
+                    BatchExecutionStatus::Pending | BatchExecutionStatus::Running
+                );
+                let mut item = v_flex()
+                    .p(rems(0.75))
+                    .gap(rems(0.25))
+                    .rounded(px(6.0))
+                    .border(px(1.0))
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(format!("{server_name} · {status_label}")),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(
+                                    format!("snippet-cancel-{sid}").into(),
+                                ))
+                                .ghost()
+                                .label(self.i18n.text("common", "cancel"))
+                                .disabled(!can_cancel)
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        if let Some(ctrl) = &view.control {
+                                            ctrl.cancel_server(sid);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
+                if card.truncated {
+                    item = item.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xCC7A00))
+                            .child(self.i18n.text("snippets", "truncated").to_string()),
+                    );
+                }
+                if !card.stdout.is_empty() {
+                    item = item.child(div().text_xs().child(format!(
+                        "{}: {}",
+                        self.i18n.text("snippets", "stdout"),
+                        card.stdout
+                    )));
+                }
+                if !card.stderr.is_empty() {
+                    item = item.child(div().text_xs().text_color(rgb(0xC23320)).child(format!(
+                        "{}: {}",
+                        self.i18n.text("snippets", "stderr"),
+                        card.stderr
+                    )));
+                }
+                results_box = results_box.child(item);
+            }
+            root = root.child(results_box);
+        }
+
+        root.overflow_y_scrollbar().into_any_element()
+    }
+}

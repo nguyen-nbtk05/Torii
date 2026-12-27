@@ -47,6 +47,7 @@ pub struct ServerEditorForm {
 pub struct ServersViewCallbacks {
     pub on_select_filter: ValueCallback<FolderFilter>,
     pub on_add_folder: ActionCallback,
+    pub on_rename_folder: ValueCallback<FolderId>,
     pub on_delete_folder: ValueCallback<FolderId>,
     pub on_set_identity: ValueCallback<Option<IdentityId>>,
     pub on_set_auth: ValueCallback<AuthMethod>,
@@ -113,6 +114,7 @@ pub fn render_servers_view(
     for folder in folders {
         let folder_id = folder.id;
         let cb = callbacks.on_select_filter.clone();
+        let rename_cb = callbacks.on_rename_folder.clone();
         let del_cb = callbacks.on_delete_folder.clone();
         let active = folder_filter == FolderFilter::Folder(folder_id);
         let btn = Button::new(gpui_kit::ElementId::Name(
@@ -132,6 +134,14 @@ pub fn render_servers_view(
                         .child(btn.on_click(move |_event, window, cx| {
                             cb(FolderFilter::Folder(folder_id), window, cx)
                         })),
+                )
+                .child(
+                    Button::new(gpui_kit::ElementId::Name(
+                        format!("folder-ren-{folder_id}").into(),
+                    ))
+                    .ghost()
+                    .label(i18n.text("servers", "rename_folder"))
+                    .on_click(move |_event, window, cx| rename_cb(folder_id, window, cx)),
                 )
                 .child(
                     Button::new(gpui_kit::ElementId::Name(

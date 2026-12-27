@@ -1,1 +1,886 @@
-//! Lightweight built-in code editor view.
+//! Built-in remote code editor view backed by `crates/editor` and `gpui-kit`'s native Editor widget.
+
+use domain::model::{RemotePath, ServerId};
+use domain::{DomainError, DomainResult};
+use editor::buffer::DEFAULT_MAX_OPEN_BYTES;
+use editor::search::{SearchDirection, SearchQuery, find_next, replace_all};
+use editor::sync_back::{ConflictPolicy, RemoteDocumentSession, WriteMode};
+use gpui_kit::base::Disableable;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    App, AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled,
+    Window, div, px, relative, rems, rgb,
+};
+use ssh::sftp::SftpCancellation;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::app::AppServices;
+use crate::app::i18n::I18n;
+
+struct OpenDocument {
+    session: RemoteDocumentSession,
+    editor: Entity<EditorState>,
+    saved_text: String,
+}
+
+impl OpenDocument {
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editor.read(cx).value().as_ref() != self.saved_text
+    }
+}
+
+enum EditorModal {
+    Conflict {
+        path: RemotePath,
+        expected: String,
+        actual: String,
+    },
+    InPlace {
+        path: RemotePath,
+        reason: String,
+    },
+    LargeFile {
+        path: RemotePath,
+        size: u64,
+        limit: u64,
+    },
+    CloseDirty {
+        path: RemotePath,
+    },
+}
+
+enum ViewEvent {
+    Opened {
+        path: RemotePath,
+        result: DomainResult<RemoteDocumentSession>,
+    },
+    Saved {
+        path: RemotePath,
+        result: DomainResult<RemoteDocumentSession>,
+    },
+    Reloaded {
+        path: RemotePath,
+        result: DomainResult<RemoteDocumentSession>,
+    },
+}
+
+/// Multi-document remote editor pane using verified SFTP save-back.
+pub struct RemoteEditorView {
+    services: AppServices,
+    server_id: ServerId,
+    i18n: I18n,
+    documents: Vec<OpenDocument>,
+    active_index: Option<usize>,
+    save_as_input: Entity<InputState>,
+    find_input: Entity<InputState>,
+    replace_input: Entity<InputState>,
+    busy: bool,
+    status: Option<String>,
+    error: Option<String>,
+    modal: Option<EditorModal>,
+    pending_events: Vec<ViewEvent>,
+    events: mpsc::UnboundedSender<ViewEvent>,
+}
+
+impl RemoteEditorView {
+    /// Construct a new remote editor pane bound to `server_id`.
+    pub fn new(
+        services: AppServices,
+        server_id: ServerId,
+        i18n: I18n,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (events, mut incoming) = mpsc::unbounded_channel();
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = incoming.recv().await {
+                if this
+                    .update(cx, |view, cx| {
+                        view.pending_events.push(event);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            services,
+            server_id,
+            i18n: i18n.clone(),
+            documents: Vec::new(),
+            active_index: None,
+            save_as_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("editor", "save_as_placeholder").to_string())
+            }),
+            find_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("editor", "find_placeholder").to_string())
+            }),
+            replace_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("editor", "replace_placeholder").to_string())
+            }),
+            busy: false,
+            status: None,
+            error: None,
+            modal: None,
+            pending_events: Vec::new(),
+            events,
+        }
+    }
+
+    /// Refresh localized strings when switching UI language.
+    pub fn set_locale(&mut self, i18n: &I18n, cx: &mut Context<Self>) {
+        self.i18n = i18n.clone();
+        cx.notify();
+    }
+
+    /// Return true if any open document has unsaved edits.
+    pub fn has_dirty(&self, cx: &App) -> bool {
+        self.documents.iter().any(|doc| doc.is_dirty(cx))
+    }
+
+    /// Open a remote text file, enforcing the default 2 MiB soft open guard.
+    pub fn open(&mut self, path: RemotePath, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .documents
+            .iter()
+            .position(|doc| doc.session.path() == &path)
+        {
+            self.active_index = Some(index);
+            cx.notify();
+            return;
+        }
+        self.open_with_limit(path, Some(DEFAULT_MAX_OPEN_BYTES), cx);
+    }
+
+    fn open_with_limit(
+        &mut self,
+        path: RemotePath,
+        max_bytes: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = true;
+        self.error = None;
+        self.status = Some(self.i18n.text("editor", "loading").to_string());
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let events = self.events.clone();
+        let path_clone = path.clone();
+        services.runtime.clone().spawn(async move {
+            let result = async {
+                let cancel = CancellationToken::new();
+                let store = services
+                    .remote_file_store(server_id, cancel.clone())
+                    .await?;
+                let signal = SftpCancellation(cancel);
+                RemoteDocumentSession::open(&store, path_clone, max_bytes, &signal).await
+            }
+            .await;
+            if events.send(ViewEvent::Opened { path, result }).is_err() {
+                tracing::debug!("editor pane closed before open completed");
+            }
+        });
+        cx.notify();
+    }
+
+    fn handle_event(&mut self, event: ViewEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = false;
+        match event {
+            ViewEvent::Opened { path, result } => match result {
+                Ok(session) => {
+                    let text = session.buffer().text().to_owned();
+                    let language = session.language();
+                    let initial_text = text.clone();
+                    let editor = cx.new(|cx| {
+                        EditorState::new(window, cx)
+                            .language(language)
+                            .line_number(true)
+                            .default_value(initial_text)
+                    });
+                    self.documents.push(OpenDocument {
+                        session,
+                        editor,
+                        saved_text: text,
+                    });
+                    self.active_index = Some(self.documents.len() - 1);
+                    self.status = None;
+                    self.error = None;
+                }
+                Err(DomainError::RemoteFileTooLarge {
+                    size_bytes,
+                    limit_bytes,
+                }) => {
+                    self.status = None;
+                    self.modal = Some(EditorModal::LargeFile {
+                        path,
+                        size: size_bytes,
+                        limit: limit_bytes,
+                    });
+                }
+                Err(err) => {
+                    self.status = None;
+                    self.error = Some(err.to_string());
+                }
+            },
+            ViewEvent::Saved { path, result } => match result {
+                Ok(session) => {
+                    let saved_text = session.buffer().text().to_owned();
+                    let target_index = self
+                        .documents
+                        .iter()
+                        .position(|doc| doc.session.path() == &path)
+                        .or(self.active_index);
+                    if let Some(index) = target_index
+                        && let Some(doc) = self.documents.get_mut(index)
+                    {
+                        doc.session = session;
+                        doc.saved_text = saved_text;
+                    }
+                    self.error = None;
+                    self.status = Some(self.i18n.format(
+                        "editor",
+                        "saved",
+                        &[("path", path.as_str())],
+                    ));
+                }
+                Err(DomainError::RemoteConflict {
+                    expected_sha256,
+                    actual_sha256,
+                }) => {
+                    self.modal = Some(EditorModal::Conflict {
+                        path,
+                        expected: expected_sha256,
+                        actual: actual_sha256,
+                    });
+                }
+                Err(DomainError::AtomicWriteUnavailable { reason }) => {
+                    self.modal = Some(EditorModal::InPlace { path, reason });
+                }
+                Err(err) => self.error = Some(err.to_string()),
+            },
+            ViewEvent::Reloaded { path, result } => match result {
+                Ok(session) => {
+                    let reloaded_text = session.buffer().text().to_owned();
+                    if let Some(doc) = self
+                        .documents
+                        .iter_mut()
+                        .find(|doc| doc.session.path() == &path)
+                    {
+                        doc.session = session;
+                        doc.saved_text = reloaded_text.clone();
+                        doc.editor.update(cx, |editor, cx| {
+                            editor.set_value(reloaded_text, window, cx);
+                        });
+                    }
+                    self.error = None;
+                    self.status = None;
+                }
+                Err(err) => self.error = Some(err.to_string()),
+            },
+        }
+        cx.notify();
+    }
+
+    fn save_active(
+        &mut self,
+        conflict_policy: ConflictPolicy,
+        write_mode: WriteMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.active_index else {
+            return;
+        };
+        let Some(doc) = self.documents.get(index) else {
+            return;
+        };
+        let mut session = doc.session.clone();
+        let path = session.path().clone();
+        let text = doc.editor.read(cx).value().to_string();
+        self.busy = true;
+        self.error = None;
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let events = self.events.clone();
+        services.runtime.clone().spawn(async move {
+            let result = async {
+                let cancel = CancellationToken::new();
+                let store = services
+                    .remote_file_store(server_id, cancel.clone())
+                    .await?;
+                let signal = SftpCancellation(cancel);
+                session
+                    .save(&store, &text, conflict_policy, write_mode, &signal)
+                    .await?;
+                Ok(session)
+            }
+            .await;
+            if events.send(ViewEvent::Saved { path, result }).is_err() {
+                tracing::debug!("editor pane closed before save completed");
+            }
+        });
+        cx.notify();
+    }
+
+    fn save_as_active(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active_index else {
+            return;
+        };
+        let Some(doc) = self.documents.get(index) else {
+            return;
+        };
+        let raw_dest = self.save_as_input.read(cx).value().trim().to_owned();
+        let dest = match RemotePath::new(raw_dest) {
+            Ok(path) => path,
+            Err(err) => {
+                self.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let mut session = doc.session.clone();
+        let text = doc.editor.read(cx).value().to_string();
+        let old_path = session.path().clone();
+        self.busy = true;
+        self.error = None;
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let events = self.events.clone();
+        services.runtime.clone().spawn(async move {
+            let result = async {
+                let cancel = CancellationToken::new();
+                let store = services
+                    .remote_file_store(server_id, cancel.clone())
+                    .await?;
+                let signal = SftpCancellation(cancel);
+                session.save_as(&store, dest, &text, &signal).await?;
+                Ok(session)
+            }
+            .await;
+            if events
+                .send(ViewEvent::Saved {
+                    path: old_path,
+                    result,
+                })
+                .is_err()
+            {
+                tracing::debug!("editor pane closed before save-as completed");
+            }
+        });
+        cx.notify();
+    }
+
+    fn reload_path(&mut self, path: RemotePath, cx: &mut Context<Self>) {
+        let Some(doc) = self
+            .documents
+            .iter()
+            .find(|doc| doc.session.path() == &path)
+        else {
+            return;
+        };
+        let mut session = doc.session.clone();
+        self.busy = true;
+        self.error = None;
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let events = self.events.clone();
+        services.runtime.clone().spawn(async move {
+            let result = async {
+                let cancel = CancellationToken::new();
+                let store = services
+                    .remote_file_store(server_id, cancel.clone())
+                    .await?;
+                let signal = SftpCancellation(cancel);
+                session.reload(&store, &signal).await?;
+                Ok(session)
+            }
+            .await;
+            if events.send(ViewEvent::Reloaded { path, result }).is_err() {
+                tracing::debug!("editor pane closed before reload completed");
+            }
+        });
+        cx.notify();
+    }
+
+    fn run_find(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_index.and_then(|idx| self.documents.get(idx)) else {
+            return;
+        };
+        let needle = self.find_input.read(cx).value().to_string();
+        if needle.is_empty() {
+            return;
+        }
+        let text = doc.editor.read(cx).value().to_string();
+        let query = SearchQuery {
+            needle,
+            case_sensitive: false,
+            whole_word: false,
+        };
+        if let Some(range) = find_next(&text, &query, 0, SearchDirection::Forward) {
+            self.status = Some(format!("{}..{}", range.start, range.end));
+        } else {
+            self.status = Some(self.i18n.text("terminal", "no_matches").to_string());
+        }
+        cx.notify();
+    }
+
+    fn run_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_index.and_then(|idx| self.documents.get(idx)) else {
+            return;
+        };
+        let needle = self.find_input.read(cx).value().to_string();
+        if needle.is_empty() {
+            return;
+        }
+        let replacement = self.replace_input.read(cx).value().to_string();
+        let text = doc.editor.read(cx).value().to_string();
+        let query = SearchQuery {
+            needle,
+            case_sensitive: false,
+            whole_word: false,
+        };
+        let (updated, count) = replace_all(&text, &query, &replacement);
+        if count > 0 {
+            doc.editor.update(cx, |editor, cx| {
+                editor.set_value(updated, window, cx);
+            });
+        }
+        self.status = Some(format!("{count} replaced"));
+        cx.notify();
+    }
+
+    fn request_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.documents.get(index) else {
+            return;
+        };
+        if doc.is_dirty(cx) {
+            self.modal = Some(EditorModal::CloseDirty {
+                path: doc.session.path().clone(),
+            });
+            cx.notify();
+            return;
+        }
+        self.remove_document(index, cx);
+    }
+
+    fn remove_document(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.documents.len() {
+            self.documents.remove(index);
+            self.active_index = if self.documents.is_empty() {
+                None
+            } else {
+                Some(index.min(self.documents.len() - 1))
+            };
+        }
+        cx.notify();
+    }
+}
+
+impl Render for RemoteEditorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.pending_events.is_empty() {
+            let events = std::mem::take(&mut self.pending_events);
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |view, cx| {
+                    for event in events {
+                        view.handle_event(event, window, cx);
+                    }
+                }));
+            });
+        }
+        let theme = cx.theme();
+        let mut root = v_flex().size_full().overflow_hidden();
+
+        // Tab strip for open remote files.
+        let mut tab_bar = h_flex()
+            .w_full()
+            .px(rems(0.5))
+            .py(rems(0.25))
+            .gap(rems(0.25))
+            .items_center()
+            .bg(theme.muted)
+            .border_b(px(1.0))
+            .border_color(theme.border);
+        for (idx, doc) in self.documents.iter().enumerate() {
+            let active = self.active_index == Some(idx);
+            let name = doc
+                .session
+                .path()
+                .file_name()
+                .unwrap_or(doc.session.path().as_str())
+                .to_owned();
+            let dirty_mark = if doc.is_dirty(cx) { " •" } else { "" };
+            tab_bar = tab_bar.child(
+                h_flex()
+                    .gap(px(2.0))
+                    .items_center()
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-tab-{idx}").into()))
+                            .label(format!("{name}{dirty_mark}"))
+                            .when(active, ButtonVariants::primary)
+                            .when(!active, ButtonVariants::ghost)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.active_index = Some(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-close-{idx}").into()))
+                            .ghost()
+                            .label("×")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.request_close_tab(idx, cx);
+                            })),
+                    ),
+            );
+        }
+        root = root.child(tab_bar);
+
+        if let Some(error) = &self.error {
+            root = root.child(
+                div()
+                    .w_full()
+                    .px(rems(0.5))
+                    .py(rems(0.25))
+                    .bg(rgb(0xC23320))
+                    .text_xs()
+                    .text_color(rgb(0xFFFFFF))
+                    .child(error.clone()),
+            );
+        }
+
+        if let Some(modal) = &self.modal {
+            let card = match modal {
+                EditorModal::Conflict {
+                    path,
+                    expected,
+                    actual,
+                } => {
+                    let message = self.i18n.format(
+                        "editor",
+                        "conflict_message",
+                        &[
+                            ("path", path.as_str()),
+                            ("expected", &expected[..expected.len().min(12)]),
+                            ("actual", &actual[..actual.len().min(12)]),
+                        ],
+                    );
+                    let reload_path = path.clone();
+                    v_flex()
+                        .gap(rems(0.4))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .child(self.i18n.text("editor", "conflict_title").to_string()),
+                        )
+                        .child(div().text_xs().child(message))
+                        .child(
+                            h_flex()
+                                .gap(rems(0.35))
+                                .justify_end()
+                                .child(
+                                    Button::new("ed-conflict-cancel")
+                                        .ghost()
+                                        .label(self.i18n.text("common", "cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-conflict-reload")
+                                        .label(self.i18n.text("editor", "reload_remote"))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.modal = None;
+                                            view.reload_path(reload_path.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-conflict-overwrite")
+                                        .danger()
+                                        .label(self.i18n.text("editor", "overwrite_remote"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.modal = None;
+                                            view.save_active(
+                                                ConflictPolicy::ForceOverwrite,
+                                                WriteMode::AtomicDefault,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                }
+                EditorModal::InPlace { path, reason } => {
+                    let message = self.i18n.format(
+                        "editor",
+                        "in_place_message",
+                        &[("path", path.as_str()), ("reason", reason)],
+                    );
+                    v_flex()
+                        .gap(rems(0.4))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .child(self.i18n.text("editor", "in_place_title").to_string()),
+                        )
+                        .child(div().text_xs().child(message))
+                        .child(
+                            h_flex()
+                                .gap(rems(0.35))
+                                .justify_end()
+                                .child(
+                                    Button::new("ed-inplace-cancel")
+                                        .ghost()
+                                        .label(self.i18n.text("common", "cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-inplace-confirm")
+                                        .danger()
+                                        .label(self.i18n.text("editor", "write_in_place"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.modal = None;
+                                            view.save_active(
+                                                ConflictPolicy::Check,
+                                                WriteMode::InPlaceConfirmed,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                }
+                EditorModal::LargeFile { path, size, limit } => {
+                    let size_s = size.to_string();
+                    let limit_s = limit.to_string();
+                    let message = self.i18n.format(
+                        "editor",
+                        "large_file_message",
+                        &[
+                            ("path", path.as_str()),
+                            ("size", &size_s),
+                            ("limit", &limit_s),
+                        ],
+                    );
+                    let open_path = path.clone();
+                    v_flex()
+                        .gap(rems(0.4))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .child(self.i18n.text("editor", "large_file_title").to_string()),
+                        )
+                        .child(div().text_xs().child(message))
+                        .child(
+                            h_flex()
+                                .gap(rems(0.35))
+                                .justify_end()
+                                .child(
+                                    Button::new("ed-large-cancel")
+                                        .ghost()
+                                        .label(self.i18n.text("common", "cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-large-confirm")
+                                        .primary()
+                                        .label(self.i18n.text("editor", "open_anyway"))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.modal = None;
+                                            view.open_with_limit(open_path.clone(), None, cx);
+                                        })),
+                                ),
+                        )
+                }
+                EditorModal::CloseDirty { path } => {
+                    let name = path.file_name().unwrap_or(path.as_str());
+                    let message =
+                        self.i18n
+                            .format("editor", "dirty_close_confirm", &[("name", name)]);
+                    let target_path = path.clone();
+                    v_flex()
+                        .gap(rems(0.4))
+                        .child(div().text_xs().child(message))
+                        .child(
+                            h_flex()
+                                .gap(rems(0.35))
+                                .justify_end()
+                                .child(
+                                    Button::new("ed-dirty-cancel")
+                                        .ghost()
+                                        .label(self.i18n.text("common", "cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-dirty-discard")
+                                        .danger()
+                                        .label(self.i18n.text("editor", "discard"))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.modal = None;
+                                            if let Some(idx) = view
+                                                .documents
+                                                .iter()
+                                                .position(|doc| doc.session.path() == &target_path)
+                                            {
+                                                view.remove_document(idx, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                }
+            };
+            root = root.child(
+                div()
+                    .m(rems(0.5))
+                    .p(rems(0.75))
+                    .rounded(px(6.0))
+                    .border(px(1.5))
+                    .border_color(rgb(0xCC7A00))
+                    .bg(theme.background)
+                    .child(card),
+            );
+        }
+
+        let Some(active_doc) = self.active_index.and_then(|idx| self.documents.get(idx)) else {
+            return root
+                .child(
+                    v_flex()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .items_center()
+                        .justify_center()
+                        .p(rems(1.5))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(self.i18n.text("editor", "empty").to_string()),
+                        ),
+                )
+                .into_any_element();
+        };
+
+        let active_path = active_doc.session.path().clone();
+        let active_language = active_doc.session.language();
+        let line_ending = format!("{:?}", active_doc.session.buffer().line_ending()).to_uppercase();
+        let editor_entity = active_doc.editor.clone();
+
+        root = root
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(rems(0.5))
+                    .py(rems(0.25))
+                    .gap(rems(0.35))
+                    .items_center()
+                    .border_b(px(1.0))
+                    .border_color(theme.border)
+                    .child(
+                        Button::new("ed-save")
+                            .primary()
+                            .label(self.i18n.text("editor", "save"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.save_active(
+                                    ConflictPolicy::Check,
+                                    WriteMode::AtomicDefault,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("ed-reload")
+                            .ghost()
+                            .label(self.i18n.text("editor", "reload"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.reload_path(active_path.clone(), cx);
+                            })),
+                    )
+                    .child(div().w(px(160.0)).child(Input::new(&self.save_as_input)))
+                    .child(
+                        Button::new("ed-save-as")
+                            .ghost()
+                            .label(self.i18n.text("editor", "save_as"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, _, cx| view.save_as_active(cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0)),
+                    )
+                    .child(div().w(px(120.0)).child(Input::new(&self.find_input)))
+                    .child(div().w(px(120.0)).child(Input::new(&self.replace_input)))
+                    .child(
+                        Button::new("ed-find")
+                            .ghost()
+                            .label(self.i18n.text("editor", "find"))
+                            .on_click(cx.listener(|view, _, _, cx| view.run_find(cx))),
+                    )
+                    .child(
+                        Button::new("ed-replace-all")
+                            .ghost()
+                            .label(self.i18n.text("editor", "replace_all"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.run_replace_all(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .size_full()
+                    .child(Editor::new(&editor_entity)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(rems(0.5))
+                    .py(px(3.0))
+                    .gap(rems(0.75))
+                    .items_center()
+                    .bg(theme.muted)
+                    .border_t(px(1.0))
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(active_language)
+                    .child(line_ending)
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0)),
+                    )
+                    .child(self.status.clone().unwrap_or_default()),
+            );
+
+        root.into_any_element()
+    }
+}

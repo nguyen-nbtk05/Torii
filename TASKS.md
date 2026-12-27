@@ -60,14 +60,14 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 3 — `crates/ssh/src/sftp`: Pipelined SFTP engine & path traversal guards
 
-- [ ] **3.1 Add `russh-sftp` dependency and build `path_guard.rs` security validator**
+- [x] **3.1 Add `russh-sftp` dependency and build `path_guard.rs` security validator**
   - **Scope:** `Cargo.toml`, `crates/ssh/Cargo.toml`, `crates/ssh/src/sftp/{mod.rs,path_guard.rs}`.
   - **Invariants:**
     - Reject empty names, `.`, `..`, embedded `/` or `\`, NUL bytes, Windows reserved device names case-insensitively (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, including stem before `.` like `CON.txt` and trailing spaces or dots).
     - Verify resolved local destination path stays strictly inside the canonical destination root (`CVE-2019-6111`), handling both existing and not-yet-created subdirectories safely without following local symlinks outside the root.
   - **Acceptance tests:** Exhaustive pure unit tests covering `../etc/passwd`, `..\\evil`, `a/b`, `a\\b`, `.`, `..`, `\0`, `CON`, `con.txt`, `LPT1`, `foo. `, `foo.`, symlink escaping root, and valid Unicode/Vietnamese filenames.
 
-- [ ] **3.2 Implement `SftpFileStore` core operations & atomic sibling temp-file save-back**
+- [x] **3.2 Implement `SftpFileStore` core operations & atomic sibling temp-file save-back**
   - **Scope:** `crates/ssh/src/sftp/{mod.rs,atomic.rs}`.
   - **Invariants:**
     - Opens SFTP subsystem strictly via `PooledSession::open_subsystem("sftp")` and initializes `russh_sftp::client::SftpSession` on the borrowed channel without closing the pooled SSH transport on drop.
@@ -76,7 +76,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `write_file_in_place`: truncates and writes target directly only when explicitly invoked by caller.
   - **Acceptance tests:** Loopback `russh::server` + `russh_sftp::server` tests verifying `list_dir`, `lstat` vs `stat` on symlinks, `write_file_atomic` mode preservation and atomic replacement, cleanup of `.torii-tmp-*` on injected write error/cancel, read-only parent directory returning `AtomicWriteUnavailable`, and explicit `write_file_in_place` succeeding on a writable file inside a read-only parent directory.
 
-- [ ] **3.3 Implement pipelined chunk transfers (`64 KiB` / `32` in-flight), depth-bounded recursive ops, and transfer queue**
+- [x] **3.3 Implement pipelined chunk transfers (`64 KiB` / `32` in-flight), depth-bounded recursive ops, and transfer queue**
   - **Scope:** `crates/ssh/src/sftp/{pipeline.rs,recursive.rs,queue.rs}`.
   - **Invariants:**
     - Chunk size `65_536` bytes (`64 KiB`), max `32` concurrent in-flight chunk requests per transfer, emitting monotonic `TransferProgress` updates and honoring `CancellationToken` between every chunk dispatch.
@@ -89,7 +89,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 4 — `crates/editor`: Headless document core & verified SFTP save-back
 
-- [ ] **4.1 Build document buffer guards, line-ending preservation, language classifier, and search model**
+- [x] **4.1 Build document buffer guards, line-ending preservation, language classifier, and search model**
   - **Scope:** `crates/editor/Cargo.toml`, `crates/editor/src/{lib.rs,buffer/mod.rs,highlight/mod.rs,search/mod.rs}`.
   - **Invariants:**
     - `crates/editor` depends ONLY on `domain` plus lightweight pure crates (`sha2`, `uuid`, `tokio` sync if needed) — zero `gpui`, zero `ssh`, zero `russh`.
@@ -100,7 +100,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Pure search/replace model supports case-sensitive/insensitive literal search, whole-word matching, forward/backward navigation, and safe Unicode offsets.
   - **Acceptance tests:** Deterministic unit tests in `crates/editor` for binary NUL rejection, invalid UTF-8 rejection, `> 2 MiB` threshold vs explicit override, `Lf` and `Crlf` round-trip preservation, extension + basename + shebang language detection, and Unicode find/replace edge cases.
 
-- [ ] **4.2 Build `RemoteDocumentSession` conflict detection and verified SFTP save-back state machine**
+- [x] **4.2 Build `RemoteDocumentSession` conflict detection and verified SFTP save-back state machine**
   - **Scope:** `crates/editor/src/sync_back/mod.rs`.
   - **Invariants:**
     - `open(store, path, max_bytes)` calls `lstat` for `is_symlink` detection, checks target size via `stat` before reading full bytes, and also enforces `max_bytes` while reading in `read_file_bytes` so a symlink to an oversized file cannot bypass the limit without an explicit override; computes SHA-256 digest and stores baseline `(mtime_secs, size, sha256, posix_mode, is_symlink)`.
@@ -116,7 +116,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 5 — `crates/ssh/src/forward`: Local (`-L`), Remote (`-R`), and SOCKS5 (`-D`) forwarding
 
-- [ ] **5.1 Add inbound `forwarded-tcpip` dispatcher to `SshClientHandler` and `tcpip_forward` helpers to `PooledSession`**
+- [x] **5.1 Add inbound `forwarded-tcpip` dispatcher to `SshClientHandler` and `tcpip_forward` helpers to `PooledSession`**
   - **Scope:** `crates/ssh/src/transport/mod.rs`, `crates/ssh/src/pool/mod.rs`.
   - **Invariants:**
     - Keep all unsolicited server-initiated channels rejected (`ChannelOpenFailure::AdministrativelyProhibited`) by default; `server_channel_open_forwarded_tcpip` accepts ONLY channels whose `(connected_address, connected_port)` matches an actively registered `-R` route (or port `0` bound port resolved from server reply), rejecting unknown routes immediately.
@@ -124,7 +124,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Expose session disconnect notification (`SessionLifecycle::cancelled()` / `wait_disconnected()`) cleanly for `ForwardManager`.
   - **Acceptance tests:** Loopback test confirming unregistered `forwarded-tcpip` channels are still rejected with `AdministrativelyProhibited`, while registered routes receive inbound channels cleanly.
 
-- [ ] **5.2 Implement `-L` local forward, `-R` remote forward, and RFC 1928 `-D` SOCKS5 server**
+- [x] **5.2 Implement `-L` local forward, `-R` remote forward, and RFC 1928 `-D` SOCKS5 server**
   - **Scope:** `crates/ssh/src/forward/{mod.rs,local.rs,remote.rs,socks5.rs}`.
   - **Invariants:**
     - `-L`: binds `TcpListener` on `(bind_host, bind_port)`, maps bind failure (`AddrInUse`/`PermissionDenied`) to `DomainError::PortForwardBindFailed`, spawns per-connection `direct-tcpip` + `tokio::io::copy_bidirectional`, tracks live `active_connections` via RAII guard, and shuts down all active streams on `CancellationToken`.
@@ -132,7 +132,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `-D`: implements pure-Rust RFC 1928 SOCKS5 greeting (`VER=0x05`, method `0x00 NO AUTH`, rejecting unsupported versions or missing `0x00` with `0xFF`) and `CONNECT` (`CMD=0x01`, rejecting `BIND`/`UDP ASSOCIATE` with reply `0x07`), parsing `ATYP=0x01` (IPv4), `ATYP=0x03` (DOMAINNAME passed verbatim to `direct-tcpip` for remote DNS resolution), and `ATYP=0x04` (IPv6), with strict read timeouts on handshake bytes so idle clients cannot stall tasks.
   - **Acceptance tests:** `crates/ssh/tests/loopback_forward.rs` testing `-L` TCP echo round-trip, `-R` reverse connection round-trip + `cancel_tcpip_forward` cleanup, `-D` SOCKS5 `CONNECT` for IPv4, IPv6, and `DOMAINNAME` remote DNS, rejection of SOCKS4 / unsupported auth / unsupported commands, and `PortForwardBindFailed` on occupied local port.
 
-- [ ] **5.3 Implement `ForwardManager` lifecycle, disconnect teardown, and `auto_start_on_connect`**
+- [x] **5.3 Implement `ForwardManager` lifecycle, disconnect teardown, and `auto_start_on_connect`**
   - **Scope:** `crates/ssh/src/forward/manager.rs`, `crates/ssh/src/lib.rs`.
   - **Invariants:**
     - Tracks every rule's live `ForwardRuntimeState` (`Stopped`, `Starting`, `Active { active_connections }`, `Disconnected { reason }`).
@@ -145,7 +145,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 6 — `crates/ssh/src/snippet`: Concurrent batch snippet runner
 
-- [ ] **6.1 Implement single-pass `{{var}}` template renderer and `BatchSnippetRunner`**
+- [x] **6.1 Implement single-pass `{{var}}` template renderer and `BatchSnippetRunner`**
   - **Scope:** `crates/ssh/src/snippet/mod.rs`, `crates/ssh/src/lib.rs`.
   - **Invariants:**
     - `render_template(command, &HashMap<String, String>) -> DomainResult<String>` validates every placeholder is present (returning `DomainError::SnippetPlaceholderMissing` otherwise) and performs single-pass substitution so a variable value containing `{{other}}` is NEVER re-expanded.
@@ -156,7 +156,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 7 — `apps/desktop` M2 views, localization & Docker lab extensions
 
-- [ ] **7.1 Enable `gpui-kit` syntax-highlighting features and update bilingual `en.toml` / `vi.toml` catalogs**
+- [x] **7.1 Enable `gpui-kit` syntax-highlighting features and update bilingual `en.toml` / `vi.toml` catalogs**
   - **Scope:** `Cargo.toml`, `apps/desktop/Cargo.toml`, `assets/locales/en.toml`, `assets/locales/vi.toml`, `apps/desktop/src/app/i18n.rs`.
   - **Invariants:**
     - Enable practical server-admin `gpui-kit` features (`tree-sitter` — which already bundles JSON highlighting via `gpui-component`'s `tree-sitter-json` — along with `tree-sitter-bash`, `tree-sitter-yaml`, `tree-sitter-toml`, `tree-sitter-rust`, `tree-sitter-python`, `tree-sitter-javascript`, `tree-sitter-typescript`, `tree-sitter-sql`, `tree-sitter-markdown`, `tree-sitter-html`, `tree-sitter-css`, `tree-sitter-go`, `tree-sitter-diff`, `tree-sitter-make`, plus `syntect` if needed for `nginx`/`ini`/`dockerfile`) while keeping Windows and Linux build times reasonable and verifying CI compiles cleanly.
@@ -187,7 +187,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Remember to call `ForwardManager::shutdown()` alongside `SessionPool::shutdown()` on app exit.
   - **Acceptance tests:** Desktop state tests verifying non-loopback warning gate, snippet placeholder modal flow, and `paste_protection` invocation on multi-line "Send to active terminal".
 
-- [ ] **7.5 Address small M1 desktop polish notes while touching `apps/desktop`**
+- [x] **7.5 Address small M1 desktop polish notes while touching `apps/desktop`**
   - **Scope:** `crates/terminal/src/emulator/mod.rs`, `apps/desktop/src/views/terminal/mod.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
     - Expose lightweight `TerminalEngine::display_offset(&self) -> usize` and call it from `TerminalView::render` instead of cloning a full `TerminalFrameSnapshot` twice per frame.

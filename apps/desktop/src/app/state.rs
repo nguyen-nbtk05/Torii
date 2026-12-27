@@ -1,6 +1,6 @@
 //! Pure desktop application state, tab lifecycle, and dialog state definitions.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use domain::model::{
@@ -11,6 +11,8 @@ use terminal::{SearchMatch, TerminalEngine};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::workspace::{PaneId, WorkspaceLayout};
+
 /// Active top-level navigation page in the left sidebar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NavSection {
@@ -19,6 +21,8 @@ pub enum NavSection {
     Servers,
     Identities,
     Workspace,
+    PortForwards,
+    Snippets,
     Settings,
 }
 
@@ -42,6 +46,7 @@ pub enum TerminalInputCommand {
 /// State owned by one open SSH terminal tab in the workspace.
 pub struct TerminalTab {
     pub id: u64,
+    pub workspace_id: u64,
     pub server_id: ServerId,
     pub is_ephemeral: bool,
     pub title: String,
@@ -90,6 +95,7 @@ pub struct AppState {
     pub identities: Vec<Identity>,
     pub tabs: Vec<TerminalTab>,
     pub active_tab_id: Option<u64>,
+    pub workspace_layouts: HashMap<u64, WorkspaceLayout>,
     pub next_tab_id: u64,
     pub db_recovery_path: Option<String>,
     pub keyring_unavailable_notice: bool,
@@ -99,6 +105,7 @@ pub struct AppState {
     pub pending_pastes: VecDeque<PendingPasteDialog>,
     pub folder_filter: FolderFilter,
     pub editing_server_id: Option<ServerId>,
+    pub renaming_folder_id: Option<domain::model::FolderId>,
     pub clear_server_form: bool,
     pub clear_identity_form: bool,
 }
@@ -113,24 +120,77 @@ impl AppState {
 
     /// Add a new terminal tab and focus it inside the workspace view.
     pub fn open_tab(&mut self, tab: TerminalTab) {
-        let tab_id = tab.id;
+        let workspace_id = tab.workspace_id;
+        if tab.id == workspace_id {
+            self.workspace_layouts
+                .insert(workspace_id, WorkspaceLayout::new(tab.id));
+        }
         self.tabs.push(tab);
-        self.active_tab_id = Some(tab_id);
+        self.active_tab_id = Some(workspace_id);
         self.active_section = NavSection::Workspace;
+    }
+
+    pub fn attach_terminal(
+        &mut self,
+        workspace_id: u64,
+        pane_id: PaneId,
+        terminal_id: u64,
+    ) -> bool {
+        self.workspace_layouts
+            .get_mut(&workspace_id)
+            .is_some_and(|layout| layout.attach_terminal(pane_id, terminal_id))
+    }
+
+    pub fn active_terminal_id(&self) -> Option<u64> {
+        self.active_tab_id
+            .and_then(|id| self.workspace_layouts.get(&id))
+            .and_then(WorkspaceLayout::active_terminal)
+    }
+
+    pub fn workspace_tab_count(&self) -> usize {
+        self.workspace_layouts.len()
+    }
+
+    pub fn close_terminal(&mut self, terminal_id: u64) -> Option<TerminalTab> {
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == terminal_id && tab.workspace_id != terminal_id)?;
+        let removed = self.tabs.remove(index);
+        if removed.input_tx.send(TerminalInputCommand::Close).is_err() {
+            tracing::debug!("terminal channel already closed");
+        }
+        removed.cancel.cancel();
+        Some(removed)
     }
 
     /// Close a single terminal tab without disconnecting sibling tabs on the same server pool.
     pub fn close_tab(&mut self, tab_id: u64) -> Option<TerminalTab> {
-        let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id && tab.workspace_id == tab_id)?;
         let removed = self.tabs.remove(index);
         drop(removed.input_tx.send(TerminalInputCommand::Close));
         removed.cancel.cancel();
+        self.workspace_layouts.remove(&tab_id);
+        self.tabs.retain(|tab| {
+            if tab.workspace_id == tab_id {
+                if tab.input_tx.send(TerminalInputCommand::Close).is_err() {
+                    tracing::debug!("workspace terminal channel already closed");
+                }
+                tab.cancel.cancel();
+                false
+            } else {
+                true
+            }
+        });
 
         if self.active_tab_id == Some(tab_id) {
             self.active_tab_id = self
                 .tabs
-                .get(index.saturating_sub(1))
-                .or_else(|| self.tabs.first())
+                .iter()
+                .rfind(|tab| tab.id == tab.workspace_id)
                 .map(|tab| tab.id);
         }
         Some(removed)
@@ -152,7 +212,7 @@ impl AppState {
 
     /// Mutably borrow the active terminal tab.
     pub fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
-        let active_id = self.active_tab_id?;
+        let active_id = self.active_terminal_id()?;
         self.tabs.iter_mut().find(|tab| tab.id == active_id)
     }
 
@@ -185,6 +245,7 @@ mod tests {
         );
         TerminalTab {
             id,
+            workspace_id: id,
             server_id: ServerId::generate(),
             is_ephemeral: false,
             title: format!("Tab {id}"),

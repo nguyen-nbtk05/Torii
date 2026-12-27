@@ -56,6 +56,7 @@ fn main() {
 
     let shutdown_runtime = runtime.clone();
     let shutdown_pool = services.pool.clone();
+    let shutdown_forwards = services.forward_manager.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -86,5 +87,10 @@ fn main() {
             .detach_and_log_err(cx);
         });
 
-    shutdown_runtime.block_on(shutdown_pool.shutdown());
+    shutdown_runtime.block_on(async {
+        if let Err(err) = shutdown_forwards.shutdown().await {
+            tracing::warn!(error = %err, "port forwarding shutdown failed");
+        }
+        shutdown_pool.shutdown().await;
+    });
 }

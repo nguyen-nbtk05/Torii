@@ -452,7 +452,7 @@ impl Render for TerminalView {
             .engine
             .lock()
             .ok()
-            .map(|guard| guard.snapshot().display_offset)
+            .map(|guard| guard.display_offset())
             .filter(|offset| *offset > 0)
             .map(|offset| {
                 self.scrolled_up_template
