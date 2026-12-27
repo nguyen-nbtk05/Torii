@@ -1,7 +1,8 @@
 //! Servers and folder hierarchy management view with keyring fallback support.
 
 use domain::model::{
-    AuthMethod, Folder, FolderId, Identity, IdentityId, ServerId, ServerProfile, TransportKind,
+    AuthMethod, Folder, FolderId, Identity, IdentityId, LocalShellProfile, ServerId, ServerProfile,
+    TransportKind,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -60,6 +61,7 @@ pub struct ServersViewCallbacks {
     pub on_edit_server: ValueCallback<ServerId>,
     pub on_connect_server: ValueCallback<ServerId>,
     pub on_delete_server: ValueCallback<ServerId>,
+    pub on_open_local_shell: ValueCallback<usize>,
 }
 
 /// Render the Folders tree, Server list, and Add/Edit Server form.
@@ -73,6 +75,8 @@ pub fn render_servers_view(
     renaming_folder_id: Option<FolderId>,
     form: &ServerEditorForm,
     keyring_unavailable: bool,
+    local_shells: &[LocalShellProfile],
+    has_local_tab: bool,
     i18n: &I18n,
     callbacks: &ServersViewCallbacks,
     cx: &App,
@@ -198,6 +202,49 @@ pub fn render_servers_view(
         .flex_grow(1.0)
         .flex_shrink(1.0)
         .flex_basis(relative(0.0));
+
+    // Local Machine row pinned above saved servers.
+    {
+        let mut local_row = h_flex()
+            .w_full()
+            .p(rems(0.75))
+            .gap(rems(0.5))
+            .items_center()
+            .rounded(px(8.0))
+            .bg(theme.background)
+            .border(px(1.0))
+            .border_color(theme.border)
+            .child(
+                div()
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(if has_local_tab {
+                        gpui_kit::Hsla::from(rgb(0x2E7D4F))
+                    } else {
+                        theme.muted_foreground
+                    }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(i18n.text("local", "title").to_string()),
+            );
+        for (index, profile) in local_shells.iter().take(4).enumerate() {
+            let cb = callbacks.on_open_local_shell.clone();
+            local_row = local_row.child(
+                Button::new(gpui_kit::ElementId::Name(
+                    format!("srv-local-shell-{index}").into(),
+                ))
+                .ghost()
+                .label(profile.display_name.clone())
+                .on_click(move |_event, window, cx| cb(index, window, cx)),
+            );
+        }
+        server_list = server_list.child(local_row);
+    }
     if filtered_servers.is_empty() {
         server_list = server_list.child(
             div()

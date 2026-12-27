@@ -25,7 +25,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 2 — `crates/domain` M3 contracts & settings
 
-- [ ] **2.1 Add M3 monitor and local PTY domain models, `CommandRunner` trait, and `DomainError` variants**
+- [x] **2.1 Add M3 monitor and local PTY domain models, `CommandRunner` trait, and `DomainError` variants**
   - **Scope:** `crates/domain/src/model/{monitor.rs,pty.rs,mod.rs}`, `crates/domain/src/traits/{command.rs,mod.rs}`, `crates/domain/src/error.rs`, `crates/domain/src/lib.rs`.
   - **Invariants:**
     - Monitor models: `RemoteOsKind::{Linux, Darwin, Windows, Unknown}`, `MonitorPhase::{Connecting, Connected, Checking { since_ms }, Unavailable { reason }, Failed { message }, Paused, Closed}`, `SystemSummary` (`hostname`, `os_release`, `kernel_name`, `uptime_secs`, `load_one_min`, `load_five_min`, `load_fifteen_min`, `running_procs`, `total_procs`), `CpuUsage` (`total_percent`, `user_percent`, `system_percent`, `iowait_percent`, `nice_percent`, `per_core: Vec<CoreUsage>`), `MemoryUsage` (`total_kib`, `used_kib`, `available_kib`, `cached_kib`, `buffers_kib`, `swap_total_kib`, `swap_used_kib`), `DiskMount`, `NetworkInterfaceRate`, `TopProcess` (`pid: u32`, `user`, `command`, `cpu_percent: Option<f32>`, `memory_percent: Option<f32>`, `resident_kib: Option<u64>`), `TopProcesses { by_cpu, by_memory }`, `GpuMetric`, `GpuStatus::{Probing, Available { driver_version, devices }, Unavailable, Error { message }}`, `MonitorSample`, and `MonitorHistoryPoint`.
@@ -34,7 +34,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Typed `DomainError` variants: `MonitorUnavailable(String)`, `PtySpawnFailed(String)`, `PtyIo(String)`.
   - **Acceptance tests:** Unit tests in `crates/domain` covering `LocalPtyConfig::validate()` (valid configs, empty program, zero dimensions, NUL in program/arg/env), `Arc<dyn CommandRunner>` object safety, and `cargo xtask quality` boundary check confirming `crates/domain` adds zero runtime I/O deps.
 
-- [ ] **2.2 Extend `AppSettings` and `TerminalSettings` with backward-compatible M3 settings**
+- [x] **2.2 Extend `AppSettings` and `TerminalSettings` with backward-compatible M3 settings**
   - **Scope:** `crates/domain/src/model/settings.rs`, `crates/domain/src/lib.rs`.
   - **Invariants:**
     - Add `MonitorSettings { interval_secs: u16, history_capacity: usize }` (`#[serde(deny_unknown_fields)]`, defaults `interval_secs = 2`, `history_capacity = 120`; `validate()` enforcing `1..=60` seconds and `10..=600` samples) to `AppSettings` with `#[serde(default)]`.
@@ -46,7 +46,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 3 — `crates/ssh`: `PooledSession` `CommandRunner` adapter
 
-- [ ] **3.1 Implement `PooledCommandRunner` over `PooledSession::open_exec`**
+- [x] **3.1 Implement `PooledCommandRunner` over `PooledSession::open_exec`**
   - **Scope:** `crates/ssh/src/pool/mod.rs` (or `crates/ssh/src/monitor_runner.rs`), `crates/ssh/src/lib.rs`, `crates/ssh/tests/loopback_ssh.rs`.
   - **Invariants:**
     - Implements `domain::traits::CommandRunner` borrowing a `PooledSession` (dropping the runner NEVER closes the underlying SSH transport).
@@ -59,7 +59,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 4 — `crates/monitor`: Probes, stateless parsers & counter-delta sampler
 
-- [ ] **4.1 Build `LC_ALL=C` POSIX core probe, isolated `nvidia-smi` probe, and section splitter**
+- [x] **4.1 Build `LC_ALL=C` POSIX core probe, isolated `nvidia-smi` probe, and section splitter**
   - **Scope:** `crates/monitor/Cargo.toml`, `crates/monitor/src/probes/{mod.rs,posix.rs,nvidia.rs}`, `crates/monitor/src/parsers/{mod.rs,sections.rs}`.
   - **Invariants:**
     - `crates/monitor` depends ONLY on `domain` and lightweight `tokio` (`sync`, `time`, `macros`) — zero `ssh`, `russh`, or `gpui`.
@@ -68,7 +68,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `split_sections(&str)` splits strictly on exact marker lines, ignoring MOTD/profile noise before the first marker and tolerating `\r\n` line endings cleanly.
   - **Acceptance tests:** Unit tests verifying `include_static = true` vs `false` probe scripts start with `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c`, contain zero `sleep`, and include all expected markers; `split_sections` tests with MOTD noise, CRLF, missing sections, and empty sections.
 
-- [ ] **4.2 Build pure stateless parsers for Linux `/proc`, BusyBox, macOS `Darwin`, and NVIDIA CSV**
+- [x] **4.2 Build pure stateless parsers for Linux `/proc`, BusyBox, macOS `Darwin`, and NVIDIA CSV**
   - **Scope:** `crates/monitor/src/parsers/{linux.rs,darwin.rs,nvidia.rs}`.
   - **Invariants:**
     - All parsers are pure functions over `&str` with zero panics on malformed, truncated, or unexpected lines.
@@ -77,7 +77,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - **NVIDIA (`nvidia.rs`):** parses `nvidia-smi` CSV rows handling `[N/A]` / `[Not Supported]` for temperature and fan speed as `None`, distinguishing `===TORII_NO_GPU===` (`GpuStatus::Unavailable`) from non-empty failure text (`GpuStatus::Error`).
   - **Acceptance tests:** Comprehensive fixture-backed unit tests for Ubuntu/Debian `/proc`, Alpine/BusyBox minimal `ps` + `df` (including an `overlay` root `/` mount alongside non-root `overlay`/`tmpfs` mounts), macOS Intel (`4096`) + Apple Silicon (`16384`) `vm_stat`, NVIDIA desktop + datacenter (`[N/A]`) + missing sentinel + runtime failure output, malformed lines, and mount points containing spaces.
 
-- [ ] **4.3 Build `MonitorSampler`, `MonitorRingBuffer`, and `MonitorController`**
+- [x] **4.3 Build `MonitorSampler`, `MonitorRingBuffer`, and `MonitorController`**
   - **Scope:** `crates/monitor/src/{sampler.rs,lib.rs}`.
   - **Invariants:**
     - `MonitorSampler` + `MonitorController` run core OS probes independently from an asynchronous GPU probe task (NEVER waiting on GPU completion via `tokio::join!` before publishing core OS metrics; at most one in-flight GPU probe runs at a time, updating the latest `GpuStatus` asynchronously and disabling future GPU probes once `RemoteOsKind::Darwin` or `GpuStatus::Unavailable` is observed); `reset_connection()` clears cached static metadata, counter baselines, and re-enables `probes_graphics = true`.
@@ -91,7 +91,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 5 — `crates/terminal/src/pty`: Cross-platform local PTY & shell discovery
 
-- [ ] **5.1 Add `portable-pty` and implement cross-platform shell discovery**
+- [x] **5.1 Add `portable-pty` and implement cross-platform shell discovery**
   - **Scope:** `Cargo.toml`, `crates/terminal/Cargo.toml`, `crates/terminal/src/pty/{mod.rs,discovery.rs}`.
   - **Invariants:**
     - Add `portable-pty = "0.9"` without adding any GPUI dependency to `crates/terminal`.
@@ -101,7 +101,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - A syntactically valid `custom_override` (blank/NUL strings are already rejected earlier by `TerminalSettings::validate()`) becomes the preferred default profile when it exists and is executable; if the configured path is missing or not executable on the current host, discovery falls back cleanly to the OS default and reports a structured fallback status with an actionable notice (never panics or breaks startup).
   - **Acceptance tests:** Pure unit tests verifying discovery priority ordering, deduplication, custom override precedence, missing custom override fallback, and `TERM=xterm-256color` / `COLORTERM=truecolor` default environment injection.
 
-- [ ] **5.2 Implement split non-blocking `LocalPtySession` (`LocalPtyReader`/`LocalPtyWriter`) with clean reaping**
+- [x] **5.2 Implement split non-blocking `LocalPtySession` (`LocalPtyReader`/`LocalPtyWriter`) with clean reaping**
   - **Scope:** `crates/terminal/src/pty/session.rs`, `crates/terminal/src/lib.rs`.
   - **Invariants:**
     - Spawns PTY via `portable_pty::native_pty_system().openpty(...)` and drops the slave PTY handle immediately in the parent after child spawn so the parent never holds the slave open. Detect shell exit independently via a dedicated child exit watcher (`child.wait()`) rather than relying solely on PTY reader EOF (because a background descendant process may inherit and retain the slave handle after the shell exits), surfacing shell exit cleanly and closing the master handle (terminating remaining holders on explicit close).
@@ -113,14 +113,14 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 6 — `apps/desktop` M3 views, localization & Docker lab tests
 
-- [ ] **6.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Monitor and Local Shells**
+- [x] **6.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Monitor and Local Shells**
   - **Scope:** `assets/locales/en.toml`, `assets/locales/vi.toml`, `apps/desktop/src/app/i18n.rs`.
   - **Invariants:**
     - Add natural, idiomatic English and Vietnamese entries for all Monitor cards, intervals, statuses (`Connecting`, `Connected`, `Checking`, `Paused`, `Unavailable`, `Failed`, `No NVIDIA GPU detected`), Local Shell actions (`Local Shell`, `Local Machine`, shell picker labels), and new Settings fields (`Default local shell`, `Default monitor interval`).
     - Respect the bilingual glossary (`trình quản lý khóa hệ thống (OS Keyring)`, `chuyển tiếp cổng`, `shell`, `bể kết nối dùng chung`).
   - **Acceptance tests:** `en_and_vi_catalogs_have_full_key_and_placeholder_parity` passes with zero missing keys or mismatched placeholders.
 
-- [ ] **6.2 Build `views/monitor/` native GPU chart dashboard and unlock `PaneTool::Monitor`**
+- [x] **6.2 Build `views/monitor/` native GPU chart dashboard and unlock `PaneTool::Monitor`**
   - **Scope:** `apps/desktop/src/views/monitor/mod.rs`, `apps/desktop/src/app/{workspace.rs,mod.rs}`, `apps/desktop/src/views/workspace/mod.rs`.
   - **Invariants:**
     - Unlock `PaneTool::Monitor` on remote workspace panes (keep only `Remote Desktop (M4)` disabled).
@@ -129,7 +129,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Toolbar provides interval selector (`1s`/`2s`/`5s`/`10s`), Pause/Resume, and Retry; closing the monitor pane cancels `MonitorController` immediately without disconnecting the pooled SSH session; SSH reconnect resets sampler state cleanly.
   - **Acceptance tests:** Desktop unit tests for `PaneTool::Monitor` workspace transitions, unit formatting helpers (`B/s`, `KiB/s`, `MiB/s`, `GiB`), and `MonitorView` state transitions (`Connecting` -> `Connected` -> `Checking` -> `Unavailable` / `Failed` / `Paused`).
 
-- [ ] **6.3 Integrate Local Shells into Workspace, Sidebar, Home, Servers, and Settings**
+- [x] **6.3 Integrate Local Shells into Workspace, Sidebar, Home, Servers, and Settings**
   - **Scope:** `apps/desktop/src/app/{state.rs,workspace.rs,mod.rs}`, `apps/desktop/src/views/{workspace,home,servers,settings}/mod.rs`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
     - Generalize workspace tabs to support `WorkspaceTabTarget::Local { profile }` alongside `WorkspaceTabTarget::Remote { server_id, is_ephemeral }`.
@@ -139,7 +139,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Closing a local tab or exiting Torii tears down all active `LocalPtySession`s cleanly alongside `ForwardManager::shutdown()` and `SessionPool::shutdown()` with zero blocking calls on the GPUI thread.
   - **Acceptance tests:** Desktop unit tests covering local tab creation, splitting local panes, hiding SSH-only tools on local panes, preserving sibling tabs on close, and persisting M3 Settings fields; full `cargo test --workspace --all-targets` green on Windows and Linux CI.
 
-- [ ] **6.4 Add live Linux monitoring Docker OpenSSH integration test**
+- [x] **6.4 Add live Linux monitoring Docker OpenSSH integration test**
   - **Scope:** `tests/integration/monitor_docker_lab.rs`, `apps/desktop/Cargo.toml` (`[[test]] name = "monitor_docker_lab"`).
   - **Invariants:**
     - Wire the cross-crate `monitor + ssh` Docker integration test strictly through `apps/desktop/Cargo.toml` (the composition root that already depends on `ssh` and `monitor`), never adding `monitor` to `crates/ssh/Cargo.toml` `[dependencies]` or `[dev-dependencies]` because `xtask` enforces sibling isolation across all dependency sections.

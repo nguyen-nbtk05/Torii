@@ -71,11 +71,7 @@ impl LocalPtyConfig {
                 "local PTY arguments must not contain NUL bytes".into(),
             ));
         }
-        if self
-            .working_dir
-            .as_deref()
-            .is_some_and(|dir| contains_nul(dir))
-        {
+        if self.working_dir.as_deref().is_some_and(contains_nul) {
             return Err(DomainError::Validation(
                 "local PTY working directory must not contain NUL bytes".into(),
             ));

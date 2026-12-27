@@ -219,7 +219,7 @@ pub fn parse_ps(text: &str) -> Vec<TopProcess> {
             continue;
         }
         if tokens[0] == "PID" {
-            has_percent_columns = tokens.iter().any(|t| *t == "%CPU");
+            has_percent_columns = tokens.contains(&"%CPU");
             continue;
         }
         let Some(pid) = tokens[0].parse::<u32>().ok() else {

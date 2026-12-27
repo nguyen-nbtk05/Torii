@@ -8,7 +8,7 @@ mod transfers;
 mod workflow;
 pub mod workspace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,8 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use domain::model::{
     AppSettings, AuthMethod, CloudflareAuthMode, Folder, FolderId, HostKeyDecision, HostKeyPrompt,
-    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, Osc52Policy, RemotePath,
-    SecretKeyRef, SecretKind, ServerId, ServerProfile, TransportKind, UiLocale, UiThemeMode,
+    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, LocalShellKind,
+    LocalShellProfile, Osc52Policy, RemotePath, SecretKeyRef, SecretKind, ServerId, ServerProfile,
+    TransportKind, UiLocale, UiThemeMode,
 };
 use domain::traits::{
     BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, SecretStore,
@@ -31,6 +32,7 @@ use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
     Window, div, px, relative, rems, rgb,
 };
+use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
 use ssh::sftp::{SftpFileStore, TransferEvent, TransferQueue};
 use ssh::snippet::BatchSnippetRunner;
@@ -43,7 +45,8 @@ use storage::{
 };
 use terminal::{
     DEFAULT_OUTPUT_BYTE_CEILING, DEFAULT_OUTPUT_QUEUE_CAPACITY, PasteDecision, TerminalEngine,
-    bounded_output_channel, evaluate_paste, resolve_bundled_theme,
+    bounded_output_channel, discover_local_shells_detailed, evaluate_paste,
+    local_pty_config_from_profile, resolve_bundled_theme, spawn_local_pty,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -54,7 +57,7 @@ use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
     AppState, FolderFilter, NavSection, PendingHostKeyDialog, PendingPasteDialog, TabStatus,
-    TerminalInputCommand, TerminalTab,
+    TerminalInputCommand, TerminalTab, WorkspaceTabTarget,
 };
 use crate::components::{
     SidebarProps, render_host_key_dialog, render_paste_confirm_dialog, render_sidebar,
@@ -65,6 +68,7 @@ use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view};
 use crate::views::identities::{IdentityEditorForm, render_identities_view};
+use crate::views::monitor::MonitorView;
 use crate::views::port_forward::PortForwardView;
 use crate::views::servers::{
     ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
@@ -133,6 +137,46 @@ pub enum UiEvent {
         label: String,
         event: TransferEvent,
     },
+    MonitorControllerReady {
+        workspace_id: u64,
+        pane_id: PaneId,
+        handle: MonitorControllerHandle,
+    },
+    MonitorEvent {
+        workspace_id: u64,
+        pane_id: PaneId,
+        event: Box<MonitorEvent>,
+    },
+}
+
+fn fallback_local_profile() -> LocalShellProfile {
+    #[cfg(windows)]
+    {
+        LocalShellProfile {
+            kind: LocalShellKind::Cmd,
+            display_name: "Command Prompt".into(),
+            program: "cmd.exe".into(),
+            args: Vec::new(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        LocalShellProfile {
+            kind: LocalShellKind::Sh,
+            display_name: "sh".into(),
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+        }
+    }
+}
+
+fn discover_local_profiles(override_program: Option<&str>) -> Vec<LocalShellProfile> {
+    let profiles = discover_local_shells_detailed(override_program).profiles;
+    if profiles.is_empty() {
+        vec![fallback_local_profile()]
+    } else {
+        profiles
+    }
 }
 
 struct UiHostKeyVerifier {
@@ -251,10 +295,25 @@ pub struct ToriiApp {
     terminal_views: HashMap<u64, Entity<TerminalView>>,
     file_views: HashMap<(u64, PaneId), Entity<FileTransferView>>,
     editor_views: HashMap<(u64, PaneId), Entity<RemoteEditorView>>,
+    monitor_views: HashMap<(u64, PaneId), Entity<MonitorView>>,
+    monitor_handles: HashMap<(u64, PaneId), MonitorControllerHandle>,
+    monitor_pending: HashSet<(u64, PaneId)>,
+    local_shells: Vec<LocalShellProfile>,
     transfer_drawer: TransferDrawer,
     pending_editor_open: Vec<(u64, PaneId, RemotePath)>,
     port_forward_view: Entity<PortForwardView>,
     snippets_view: Entity<SnippetsView>,
+}
+
+impl Drop for ToriiApp {
+    fn drop(&mut self) {
+        for tab in &self.state.tabs {
+            tab.cancel.cancel();
+        }
+        for handle in self.monitor_handles.values() {
+            handle.cancel();
+        }
+    }
 }
 
 fn current_epoch_ms() -> i64 {
@@ -399,6 +458,15 @@ impl ToriiApp {
                 InputState::new(window, cx)
                     .default_value(initial_settings.terminal.scrollback_lines.to_string())
             }),
+            local_shell_program: cx.new(|cx| {
+                InputState::new(window, cx).default_value(
+                    initial_settings
+                        .terminal
+                        .local_shell_program
+                        .clone()
+                        .unwrap_or_default(),
+                )
+            }),
         };
 
         let search_input = cx.new(|cx| {
@@ -406,6 +474,8 @@ impl ToriiApp {
                 .placeholder(i18n.text("terminal", "search_placeholder").to_string())
         });
 
+        let discovered_local_shells =
+            discover_local_profiles(initial_settings.terminal.local_shell_program.as_deref());
         let state = AppState {
             settings: initial_settings,
             db_recovery_path: services
@@ -454,6 +524,10 @@ impl ToriiApp {
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
             editor_views: HashMap::new(),
+            monitor_views: HashMap::new(),
+            monitor_handles: HashMap::new(),
+            monitor_pending: HashSet::new(),
+            local_shells: discovered_local_shells,
             transfer_drawer: TransferDrawer::default(),
             pending_editor_open: Vec::new(),
             port_forward_view,
@@ -644,6 +718,35 @@ impl ToriiApp {
                 self.pending_editor_open.push((workspace_id, pane_id, path));
             }
             UiEvent::Transfer { label, event } => self.transfer_drawer.apply(label, event),
+            UiEvent::MonitorControllerReady {
+                workspace_id,
+                pane_id,
+                handle,
+            } => {
+                let key = (workspace_id, pane_id);
+                self.monitor_pending.remove(&key);
+                if self.monitor_views.contains_key(&key) {
+                    self.monitor_handles.insert(key, handle.clone());
+                    if let Some(view) = self.monitor_views.get(&key).cloned() {
+                        view.update(cx, |view, _cx| view.set_handle(handle));
+                    }
+                } else {
+                    handle.cancel();
+                }
+            }
+            UiEvent::MonitorEvent {
+                workspace_id,
+                pane_id,
+                event,
+            } => {
+                let key = (workspace_id, pane_id);
+                if matches!(event.phase, domain::model::MonitorPhase::Failed { .. }) {
+                    self.monitor_pending.remove(&key);
+                }
+                if let Some(view) = self.monitor_views.get(&key).cloned() {
+                    view.update(cx, |view, cx| view.apply_event(*event, cx));
+                }
+            }
             UiEvent::SendSnippetToTerminal(text) => {
                 if let Some(id) = self.state.active_terminal_id()
                     && self
@@ -826,6 +929,8 @@ impl ToriiApp {
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.local_shells =
+            discover_local_profiles(self.state.settings.terminal.local_shell_program.as_deref());
         apply_ui_theme(self.state.settings.ui_theme, window, cx);
         self.i18n.set_locale(self.state.settings.ui_locale);
         self.refresh_input_placeholders(window, cx);
@@ -1063,6 +1168,10 @@ impl ToriiApp {
         self.state.open_tab(TerminalTab {
             id: tab_id,
             workspace_id,
+            target: WorkspaceTabTarget::Remote {
+                server_id,
+                is_ephemeral,
+            },
             server_id,
             is_ephemeral,
             title,
@@ -1290,6 +1399,245 @@ impl ToriiApp {
         });
 
         cx.notify();
+    }
+
+    /// Open a local shell tab (optionally attached to a split pane) reusing the
+    /// exact terminal engine, view, and bounded output pipeline as SSH tabs.
+    pub(super) fn spawn_local_terminal_tab(
+        &mut self,
+        profile: LocalShellProfile,
+        workspace: Option<(u64, PaneId)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.state.allocate_tab_id();
+        let workspace_id = workspace.map_or(tab_id, |(id, _)| id);
+        let theme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(
+            100,
+            30,
+            self.state.settings.terminal.scrollback_lines,
+            theme,
+            self.state.settings.terminal.osc52_policy,
+        )));
+        let (output_tx, mut output_rx) =
+            bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        let ui_dirty_notify = Arc::new(tokio::sync::Notify::new());
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
+        let cancel = CancellationToken::new();
+
+        let app_weak_for_paste = cx.entity().downgrade();
+        let on_paste: crate::views::terminal::PasteHandler = Arc::new(move |text, _window, cx| {
+            drop(app_weak_for_paste.update(cx, |app, app_cx| {
+                app.handle_paste_request(tab_id, text, app_cx);
+            }));
+        });
+        let app_weak_for_search = cx.entity().downgrade();
+        let on_toggle_search: crate::views::terminal::ToggleSearchHandler =
+            Arc::new(move |_window, cx| {
+                drop(app_weak_for_search.update(cx, |app, app_cx| {
+                    let mut closed = false;
+                    if let Some(tab) = app.state.tabs.iter_mut().find(|item| item.id == tab_id) {
+                        tab.search_open = !tab.search_open;
+                        closed = !tab.search_open;
+                    }
+                    if closed && let Some(view) = app.terminal_views.get(&tab_id).cloned() {
+                        view.update(app_cx, |term_view, term_cx| {
+                            term_view.focus_search_match(None, term_cx);
+                        });
+                    }
+                    app_cx.notify();
+                }));
+            });
+
+        let font_family = self.state.settings.terminal.font_family.clone();
+        let font_size = self.state.settings.terminal.font_size;
+        let scrolled_up_template = self
+            .i18n
+            .text("terminal", "scrolled_up_indicator")
+            .to_string();
+        let term_engine = engine.clone();
+        let term_input_tx = input_tx.clone();
+        let term_view = cx.new(|term_cx| {
+            TerminalView::new(
+                tab_id,
+                term_engine,
+                term_input_tx,
+                font_family,
+                font_size,
+                scrolled_up_template,
+                on_paste,
+                on_toggle_search,
+                term_cx,
+            )
+        });
+        term_view.update(cx, |view, view_cx| view.focus(window, view_cx));
+        self.terminal_views.insert(tab_id, term_view);
+
+        let title = profile.display_name.clone();
+        self.state.open_tab(TerminalTab {
+            id: tab_id,
+            workspace_id,
+            target: WorkspaceTabTarget::Local {
+                profile: profile.clone(),
+            },
+            server_id: ServerId::generate(),
+            is_ephemeral: false,
+            title,
+            status: TabStatus::Connecting,
+            engine: engine.clone(),
+            input_tx: input_tx.clone(),
+            cancel: cancel.clone(),
+            search_open: false,
+            search_matches: Vec::new(),
+            search_index: 0,
+        });
+        if let Some((id, pane)) = workspace {
+            self.state.attach_terminal(id, pane, tab_id);
+        }
+
+        let services = self.services.clone();
+        let ingest_engine = engine.clone();
+        let ingest_ui_tx = services.ui_tx.clone();
+        let ingest_input_tx = input_tx.clone();
+        let dirty_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dirty_for_ingest = dirty_flag.clone();
+        let ingest_notify = ui_dirty_notify.clone();
+        let ingest_cancel = cancel.clone();
+        services.runtime.spawn(async move {
+            while let Some(batch) = output_rx.recv_batch(64).await {
+                let mut actions_title = None;
+                let mut clipboard_writes = Vec::new();
+                let mut pty_writes = Vec::new();
+                let mut clipboard_read_requested = false;
+                if let Ok(mut guard) = ingest_engine.lock() {
+                    for chunk in batch {
+                        let actions = guard.feed_bytes(&chunk);
+                        if let Some(new_title) = actions.title_changed {
+                            actions_title = Some(new_title);
+                        }
+                        clipboard_writes.extend(actions.clipboard_writes);
+                        pty_writes.extend(actions.pty_writes);
+                        clipboard_read_requested |= actions.clipboard_read_requested;
+                    }
+                }
+                for reply in pty_writes {
+                    drop(ingest_input_tx.send(TerminalInputCommand::Bytes(reply)));
+                }
+                if clipboard_read_requested {
+                    drop(ingest_ui_tx.send(UiEvent::ReadClipboardForTerminal { tab_id }));
+                }
+                if let Some(new_title) = actions_title {
+                    drop(ingest_ui_tx.send(UiEvent::TabTitleChanged {
+                        tab_id,
+                        title: new_title,
+                    }));
+                }
+                for text in clipboard_writes {
+                    drop(ingest_ui_tx.send(UiEvent::WriteClipboard(text)));
+                }
+                dirty_for_ingest.store(true, std::sync::atomic::Ordering::Release);
+                ingest_notify.notify_one();
+            }
+            drop(ingest_cancel);
+        });
+
+        let redraw_ui_tx = services.ui_tx.clone();
+        let redraw_notify = ui_dirty_notify;
+        let redraw_cancel = cancel.clone();
+        services.runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = redraw_cancel.cancelled() => break,
+                    _ = redraw_notify.notified() => {
+                        if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                            if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                                drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Local PTY spawning and I/O run entirely on the Tokio runtime and
+        // dedicated PTY threads; the GPUI thread never blocks on OS PTY calls.
+        let io_services = self.services.clone();
+        let io_cancel = cancel.clone();
+        self.services.runtime.spawn(async move {
+            let config = local_pty_config_from_profile(&profile, 100, 30);
+            let session = match spawn_local_pty(&config, output_tx) {
+                Ok(session) => session,
+                Err(error) => {
+                    let message = error.to_string();
+                    drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                        tab_id,
+                        status: TabStatus::Error(message.clone()),
+                    }));
+                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    return;
+                }
+            };
+            drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                tab_id,
+                status: TabStatus::Connected,
+            }));
+            let (reader, writer) = session.split();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = io_cancel.cancelled() => {
+                        drop(writer.close());
+                        break;
+                    }
+                    cmd = input_rx.recv() => match cmd {
+                        Some(TerminalInputCommand::Bytes(bytes)) => {
+                            if let Err(err) = writer.write_input(&bytes) {
+                                tracing::debug!(error = %err, "local PTY write failed");
+                            }
+                        }
+                        Some(TerminalInputCommand::Resize { cols, rows }) => {
+                            if let Err(err) = writer.resize(cols, rows) {
+                                tracing::debug!(error = %err, "local PTY resize failed");
+                            }
+                        }
+                        Some(TerminalInputCommand::Close) | None => {
+                            drop(writer.close());
+                            break;
+                        }
+                    },
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                        if !reader.is_running() {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(writer.close());
+            drop(reader);
+            drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                tab_id,
+                status: TabStatus::Disconnected,
+            }));
+        });
+
+        cx.notify();
+    }
+
+    /// Open the default local shell, or the discovered profile at `index`.
+    pub(super) fn open_local_shell(
+        &mut self,
+        profile_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = profile_index
+            .and_then(|index| self.local_shells.get(index).cloned())
+            .or_else(|| self.local_shells.first().cloned())
+            .unwrap_or_else(fallback_local_profile);
+        self.spawn_local_terminal_tab(profile, None, window, cx);
     }
 
     fn handle_paste_request(&mut self, tab_id: u64, text: String, cx: &mut Context<Self>) {
@@ -2073,8 +2421,17 @@ impl Render for ToriiApp {
                 active_tab_count: self.state.workspace_tab_count(),
                 i18n: &self.i18n,
                 is_dark,
+                has_local_tab: self.state.has_local_tab(),
                 on_select: on_select_section,
                 on_toggle_collapse,
+                on_open_local_shell: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.open_local_shell(None, window, app_cx);
+                        }));
+                    })
+                },
             },
             cx,
         );
@@ -2121,6 +2478,14 @@ impl Render for ToriiApp {
                         },
                     )
                 };
+                let on_open_local = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |index: usize, window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.open_local_shell(Some(index), window, app_cx);
+                        }));
+                    })
+                };
                 render_home_view(
                     &self.quick_connect,
                     &self.state.servers,
@@ -2130,6 +2495,9 @@ impl Render for ToriiApp {
                     on_select_jump,
                     on_quick_connect,
                     on_connect_server,
+                    &self.local_shells,
+                    self.state.has_local_tab(),
+                    on_open_local,
                     cx,
                 )
                 .into_any_element()
@@ -2362,6 +2730,14 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_open_local_shell: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |index: usize, window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_local_shell(Some(index), window, app_cx);
+                            }));
+                        })
+                    },
                 };
                 render_servers_view(
                     &self.state.folders,
@@ -2372,6 +2748,8 @@ impl Render for ToriiApp {
                     self.state.renaming_folder_id,
                     &self.server_form,
                     self.state.keyring_unavailable_notice,
+                    &self.local_shells,
+                    self.state.has_local_tab(),
                     &self.i18n,
                     &callbacks,
                     cx,
@@ -2681,10 +3059,33 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_set_monitor_interval: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |interval_secs: u16, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.monitor.interval_secs =
+                                    interval_secs.clamp(1, 60);
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
                     on_save_terminal: {
                         let weak = app_weak.clone();
                         Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
+                                let local_shell = app
+                                    .settings_form
+                                    .local_shell_program
+                                    .read(app_cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                app.state.settings.terminal.local_shell_program =
+                                    if local_shell.is_empty() {
+                                        None
+                                    } else {
+                                        Some(local_shell)
+                                    };
                                 let family = app
                                     .settings_form
                                     .font_family

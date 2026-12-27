@@ -23,13 +23,13 @@ pub fn split_sections(text: &str) -> BTreeMap<String, String> {
                 continue;
             }
         }
-        if let Some(name) = &current {
-            if let Some(body) = sections.get_mut(name) {
-                if !body.is_empty() {
-                    body.push('\n');
-                }
-                body.push_str(raw_line.trim_end_matches('\r'));
+        if let Some(name) = &current
+            && let Some(body) = sections.get_mut(name)
+        {
+            if !body.is_empty() {
+                body.push('\n');
             }
+            body.push_str(raw_line.trim_end_matches('\r'));
         }
     }
     sections

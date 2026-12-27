@@ -118,11 +118,15 @@ fn render_pane_node(
                 .bg(theme.muted)
                 .border_b(px(1.))
                 .border_color(theme.border);
-            for (tool, key) in [
-                (PaneTool::Terminal, "terminal"),
-                (PaneTool::Sftp, "sftp"),
-                (PaneTool::Editor, "editor"),
-            ] {
+            let mut tool_entries: Vec<(PaneTool, &str)> = vec![(PaneTool::Terminal, "terminal")];
+            if !pane.is_local {
+                tool_entries.extend([
+                    (PaneTool::Sftp, "sftp"),
+                    (PaneTool::Editor, "editor"),
+                    (PaneTool::Monitor, "monitor"),
+                ]);
+            }
+            for (tool, key) in tool_entries {
                 let cb = on_action.clone();
                 tools = tools.child(
                     Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-{key}").into()))
@@ -134,14 +138,14 @@ fn render_pane_node(
                         }),
                 );
             }
-            for key in ["monitor", "remote_desktop"] {
-                tools = tools.child(
-                    Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-{key}").into()))
-                        .ghost()
-                        .disabled(true)
-                        .label(i18n.text("workspace", key).to_string()),
-                );
-            }
+            tools = tools.child(
+                Button::new(gpui_kit::ElementId::Name(
+                    format!("pane-{id}-remote_desktop").into(),
+                ))
+                .ghost()
+                .disabled(true)
+                .label(i18n.text("workspace", "remote_desktop").to_string()),
+            );
             tools = tools.child(
                 div()
                     .flex_grow(1.0)

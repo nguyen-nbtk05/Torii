@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use domain::model::{
     AppSettings, Folder, HostKeyDecision, HostKeyPrompt, Identity, KnownHostsImportSummary,
-    ServerId, ServerProfile,
+    LocalShellProfile, ServerId, ServerProfile,
 };
 use terminal::{SearchMatch, TerminalEngine};
 use tokio::sync::{mpsc, oneshot};
@@ -43,10 +43,29 @@ pub enum TerminalInputCommand {
     Close,
 }
 
-/// State owned by one open SSH terminal tab in the workspace.
+/// Target of a workspace tab: a remote SSH server or a local shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceTabTarget {
+    Remote {
+        server_id: ServerId,
+        is_ephemeral: bool,
+    },
+    Local {
+        profile: LocalShellProfile,
+    },
+}
+
+impl WorkspaceTabTarget {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+}
+
+/// State owned by one open SSH or local terminal tab in the workspace.
 pub struct TerminalTab {
     pub id: u64,
     pub workspace_id: u64,
+    pub target: WorkspaceTabTarget,
     pub server_id: ServerId,
     pub is_ephemeral: bool,
     pub title: String,
@@ -119,12 +138,18 @@ impl AppState {
         id
     }
 
+    pub fn has_local_tab(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.target.is_local())
+    }
+
     /// Add a new terminal tab and focus it inside the workspace view.
     pub fn open_tab(&mut self, tab: TerminalTab) {
         let workspace_id = tab.workspace_id;
         if tab.id == workspace_id {
-            self.workspace_layouts
-                .insert(workspace_id, WorkspaceLayout::new(tab.id));
+            self.workspace_layouts.insert(
+                workspace_id,
+                WorkspaceLayout::new_with_kind(tab.id, tab.target.is_local()),
+            );
         }
         self.tabs.push(tab);
         self.active_tab_id = Some(workspace_id);
@@ -244,10 +269,15 @@ mod tests {
             resolve_bundled_theme("torii-dark"),
             Osc52Policy::Disabled,
         );
+        let server_id = ServerId::generate();
         TerminalTab {
             id,
             workspace_id: id,
-            server_id: ServerId::generate(),
+            target: WorkspaceTabTarget::Remote {
+                server_id,
+                is_ephemeral: false,
+            },
+            server_id,
             is_ephemeral: false,
             title: format!("Tab {id}"),
             status: TabStatus::Connecting,
@@ -275,6 +305,33 @@ mod tests {
         let removed = state.close_tab(second_id).expect("close active tab");
         assert!(removed.cancel.is_cancelled());
         assert_eq!(state.active_tab_id, Some(first_id));
+        assert_eq!(state.tabs.len(), 1);
+        assert!(!state.tabs[0].cancel.is_cancelled());
+    }
+
+    #[test]
+    fn local_tab_target_is_tracked_and_siblings_survive_close() {
+        use domain::model::{LocalShellKind, LocalShellProfile};
+
+        let mut tab = make_dummy_tab(7);
+        tab.target = WorkspaceTabTarget::Local {
+            profile: LocalShellProfile {
+                kind: LocalShellKind::Custom,
+                display_name: "sh".into(),
+                program: "/bin/sh".into(),
+                args: Vec::new(),
+            },
+        };
+        let mut state = AppState::default();
+        state.open_tab(make_dummy_tab(3));
+        state.open_tab(tab);
+        assert!(state.has_local_tab());
+        let layout = state.workspace_layouts.get(&7).expect("local layout");
+        assert!(layout.root.pane(1).unwrap().is_local);
+
+        let removed = state.close_tab(7).expect("close local tab");
+        assert!(removed.cancel.is_cancelled());
+        assert!(!state.has_local_tab());
         assert_eq!(state.tabs.len(), 1);
         assert!(!state.tabs[0].cancel.is_cancelled());
     }

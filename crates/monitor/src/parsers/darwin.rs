@@ -19,10 +19,10 @@ pub fn parse_vm_stat_page_size(text: &str) -> u64 {
                 .chars()
                 .take_while(|ch| ch.is_ascii_digit())
                 .collect();
-            if let Some(size) = parse_u64_token(&number) {
-                if size > 0 {
-                    return size;
-                }
+            if let Some(size) = parse_u64_token(&number)
+                && size > 0
+            {
+                return size;
             }
         }
     }

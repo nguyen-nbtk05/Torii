@@ -41,18 +41,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
-    {
+    let executable = {
         use std::os::unix::fs::PermissionsExt;
         metadata.permissions().mode() & 0o111 != 0
-    }
+    };
     #[cfg(not(unix))]
-    {
-        true
-    }
+    let executable = true;
+    metadata.is_file() && executable
 }
 
 fn find_on_path_with<F: Fn(&Path) -> bool>(
@@ -114,7 +110,7 @@ fn apply_custom_override<F: Fn(&Path) -> bool>(
     };
     let trimmed = raw.trim();
     let syntactically_valid = !trimmed.is_empty() && !raw.as_bytes().contains(&0);
-    if syntactically_valid && probe(&Path::new(trimmed)) {
+    if syntactically_valid && probe(Path::new(trimmed)) {
         let mut profiles = vec![custom_profile(trimmed)];
         profiles.extend(defaults);
         ShellDiscovery {

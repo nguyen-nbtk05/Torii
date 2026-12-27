@@ -20,8 +20,10 @@ pub struct SidebarProps<'a> {
     pub active_tab_count: usize,
     pub i18n: &'a I18n,
     pub is_dark: bool,
+    pub has_local_tab: bool,
     pub on_select: ValueCallback<NavSection>,
     pub on_toggle_collapse: ActionCallback,
+    pub on_open_local_shell: ActionCallback,
 }
 
 /// Render the collapsible left navigation sidebar.
@@ -32,8 +34,10 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         active_tab_count,
         i18n,
         is_dark,
+        has_local_tab,
         on_select,
         on_toggle_collapse,
+        on_open_local_shell,
     } = props;
     let theme = cx.theme();
     let accent = accent_color(is_dark);
@@ -215,4 +219,33 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                 ),
         )
         .child(nav_list)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(rems(0.5))
+                .when(has_local_tab, |row| {
+                    row.child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(gpui_kit::rgb(0x2E7D4F)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(gpui_kit::relative(0.0))
+                        .child(
+                            Button::new("open-local-shell")
+                                .ghost()
+                                .label(i18n.text("local", "open_shell").to_string())
+                                .on_click(move |_event, window, cx| {
+                                    on_open_local_shell(window, cx)
+                                }),
+                        ),
+                ),
+        )
 }

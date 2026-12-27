@@ -126,7 +126,7 @@ pub enum SamplerRound {
     /// First valid round: counter baselines recorded, no synthetic rates emitted.
     Baseline,
     /// Subsequent round with delta-computed CPU and network rates.
-    Status(MonitorSample),
+    Status(Box<MonitorSample>),
     /// Host cannot run the POSIX probe (for example Windows OpenSSH); stop retrying.
     Unavailable(String),
 }
@@ -244,9 +244,7 @@ impl MonitorSampler {
                     message: error.to_string(),
                 },
             };
-            if tx.send(status).await.is_err() {
-                return;
-            }
+            drop(tx.send(status).await);
         });
     }
 
@@ -337,7 +335,7 @@ impl MonitorSampler {
         let network = compute_network_rates(&previous, &current, elapsed_secs);
         self.previous = Some(current);
 
-        Ok(SamplerRound::Status(MonitorSample {
+        Ok(SamplerRound::Status(Box::new(MonitorSample {
             sampled_at_ms: current_epoch_ms(),
             os_kind,
             system: SystemSummary {
@@ -357,7 +355,7 @@ impl MonitorSampler {
             network,
             processes: raw.processes,
             gpu: self.latest_gpu.clone(),
-        }))
+        })))
     }
 }
 
@@ -598,9 +596,7 @@ impl MonitorControllerHandle {
     }
 
     fn send(&self, command: MonitorCommand) {
-        if self.commands.send(command).is_err() {
-            return;
-        }
+        let _send_result = self.commands.send(command);
     }
 }
 
@@ -824,7 +820,7 @@ impl MonitorController {
                     has_last_sample = true;
                     self.ring.push(&sample);
                     if !self
-                        .emit(&events, MonitorPhase::Connected, Some(sample))
+                        .emit(&events, MonitorPhase::Connected, Some(*sample))
                         .await
                     {
                         return;
@@ -961,7 +957,7 @@ mod tests {
 
     fn core_output(cpu_line: &str, uptime: u64, eth_rx: u64) -> CommandOutput {
         let text = format!(
-            "===TORII_SECTION:platform===\nLinux\n===TORII_SECTION:hostname===\ntesthost\n===TORII_SECTION:os-release===\nPRETTY_NAME=\"Ubuntu 24.04\"\n===TORII_SECTION:uptime===\n{uptime} 100.0\n===TORII_SECTION:cpu===\n{cpu_line}\ncpu0 50 0 50 400 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0\n===TORII_SECTION:mem===\nMemTotal:       1000 kB\nMemAvailable:    400 kB\nMemFree:         100 kB\nBuffers:          50 kB\nCached:          150 kB\nSwapTotal:       200 kB\nSwapFree:         50 kB\n===TORII_SECTION:loadavg===\n0.10 0.20 0.30 2/123 999\n===TORII_SECTION:disks===\nFilesystem 1K-blocks Used Available Use% Mounted on\noverlay 1000000 500000 500000 50% /\n===TORII_SECTION:net===\n              lo: 1000 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0\n            eth0: {eth_rx} 0 0 0 0 0 0 0 3000 0 0 0 0 0 0 0\n===TORII_SECTION:procs-cpu===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n===TORII_SECTION:procs-mem===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n"
+            "===TORII_SECTION:platform===\nLinux\n===TORII_SECTION:hostname===\ntesthost\n===TORII_SECTION:os-release===\nPRETTY_NAME=\"Ubuntu 24.04\"\n===TORII_SECTION:uptime===\n{uptime} 100.0\n===TORII_SECTION:cpu===\n{cpu_line}\ncpu0 50 0 50 400 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0\n===TORII_SECTION:mem===\nMemTotal:       1000 kB\nMemAvailable:    400 kB\nMemFree:         100 kB\nBuffers:          50 kB\nCached:          150 kB\nSwapTotal:       200 kB\nSwapFree:         50 kB\n===TORII_SECTION:loadavg===\n0.10 0.20 0.30 2/123 999\n===TORII_SECTION:disks===\nFilesystem 1K-blocks Used Available Use% Mounted on\noverlay 1000000 500000 500000 50% /\n===TORII_SECTION:net===\n              lo: 1000 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0\n            uplink: {eth_rx} 0 0 0 0 0 0 0 3000 0 0 0 0 0 0 0\n===TORII_SECTION:procs-cpu===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n===TORII_SECTION:procs-mem===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n"
         );
         CommandOutput {
             stdout: text.into_bytes(),
@@ -997,12 +993,12 @@ mod tests {
         assert_eq!(sample.cpu.system_percent, 50.0);
         assert_eq!(sample.cpu.total_percent, 100.0);
         assert_eq!(sample.memory.used_kib, 600);
-        let eth0 = sample
+        let uplink = sample
             .network
             .iter()
-            .find(|entry| entry.interface == "eth0")
-            .expect("eth0 rate");
-        assert_eq!(eth0.rx_bytes_per_sec, 100.0);
+            .find(|entry| entry.interface == "uplink")
+            .expect("uplink rate");
+        assert_eq!(uplink.rx_bytes_per_sec, 100.0);
 
         let reset = sampler.sample_once(&cancel).await.expect("reset round");
         let SamplerRound::Status(sample) = reset else {
@@ -1082,8 +1078,10 @@ mod tests {
         let mut buffer = MonitorRingBuffer::default();
         assert_eq!(buffer.capacity(), 120);
         for index in 0..130 {
-            let mut sample = MonitorSample::default();
-            sample.sampled_at_ms = index;
+            let sample = MonitorSample {
+                sampled_at_ms: index,
+                ..MonitorSample::default()
+            };
             buffer.push(&sample);
         }
         assert_eq!(buffer.len(), 120);
@@ -1091,8 +1089,10 @@ mod tests {
 
         let mut small = MonitorRingBuffer::new(10);
         for index in 0..15 {
-            let mut sample = MonitorSample::default();
-            sample.sampled_at_ms = index;
+            let sample = MonitorSample {
+                sampled_at_ms: index,
+                ..MonitorSample::default()
+            };
             small.push(&sample);
         }
         assert_eq!(small.len(), 10);

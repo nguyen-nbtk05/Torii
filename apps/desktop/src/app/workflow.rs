@@ -1,21 +1,27 @@
 //! GPUI composition of split workspace panes and workflow services.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use domain::model::{RemotePath, TransferId};
+use domain::model::{MonitorPhase, RemotePath, TransferId};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext, Context, IntoElement, ParentElement, Styled, Window, div, px, relative,
 };
+use monitor::{MonitorController, MonitorEvent};
+use ssh::PooledCommandRunner;
+use tokio_util::sync::CancellationToken;
 
 use super::ToriiApp;
-use super::state::NavSection;
+use super::UiEvent;
+use super::state::{NavSection, WorkspaceTabTarget};
 use super::transfers::TransferPhase;
 use super::workspace::{PaneId, PaneTool, SplitAxis, WorkspacePane};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
+use crate::views::monitor::MonitorView;
 use crate::views::workspace::{PaneAction, render_pane_tree};
 
 #[derive(Clone, Copy)]
@@ -41,6 +47,9 @@ impl ToriiApp {
         for view in self.editor_views.values() {
             view.update(cx, |view, cx| view.set_locale(&self.i18n, cx));
         }
+        for view in self.monitor_views.values() {
+            view.update(cx, |view, cx| view.set_locale(self.i18n.clone(), cx));
+        }
     }
 
     fn ensure_pane(
@@ -56,8 +65,26 @@ impl ToriiApp {
         };
         let server_id = workspace.server_id;
         let title = workspace.title.clone();
+        let local_profile = match &workspace.target {
+            WorkspaceTabTarget::Local { profile } => Some(profile.clone()),
+            WorkspaceTabTarget::Remote { .. } => None,
+        };
         let key = (workspace_id, pane_id);
         match tool {
+            PaneTool::Terminal if local_profile.is_some() => {
+                if let Some(profile) = local_profile {
+                    let needs_terminal = self
+                        .state
+                        .workspace_layouts
+                        .get(&workspace_id)
+                        .and_then(|layout| layout.root.pane(pane_id))
+                        .and_then(|pane| pane.terminal_id)
+                        .is_none();
+                    if needs_terminal {
+                        self.spawn_local_terminal_tab(profile, Some(key), window, cx);
+                    }
+                }
+            }
             PaneTool::Terminal => {
                 let terminal_id = self
                     .state
@@ -111,6 +138,78 @@ impl ToriiApp {
                     );
                 }
             }
+            PaneTool::Monitor => {
+                if local_profile.is_some() {
+                    return;
+                }
+                if !self.monitor_views.contains_key(&key) {
+                    let interval_secs = self.state.settings.monitor.interval_secs;
+                    let view =
+                        cx.new(|_| MonitorView::new(pane_id, self.i18n.clone(), interval_secs));
+                    self.monitor_views.insert(key, view);
+                }
+                if !self.monitor_handles.contains_key(&key) && self.monitor_pending.insert(key) {
+                    let services = self.services.clone();
+                    let runtime = services.runtime.clone();
+                    let runtime_for_run = runtime.clone();
+                    let settings = self.state.settings.monitor.clone();
+                    let ui_tx = services.ui_tx.clone();
+                    runtime.spawn(async move {
+                        match services
+                            .pool
+                            .acquire(server_id, CancellationToken::new())
+                            .await
+                        {
+                            Ok(session) => {
+                                let runner = Arc::new(PooledCommandRunner::new(session));
+                                let (controller, handle) =
+                                    MonitorController::new(runner, &settings);
+                                let (events_tx, mut events_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<MonitorEvent>();
+                                let forward_tx = ui_tx.clone();
+                                tokio::spawn(async move {
+                                    while let Some(event) = events_rx.recv().await {
+                                        if forward_tx
+                                            .send(UiEvent::MonitorEvent {
+                                                workspace_id,
+                                                pane_id,
+                                                event: Box::new(event),
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                });
+                                if ui_tx
+                                    .send(UiEvent::MonitorControllerReady {
+                                        workspace_id,
+                                        pane_id,
+                                        handle: handle.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    handle.cancel();
+                                }
+                                drop(runtime_for_run.spawn(controller.run(events_tx)));
+                            }
+                            Err(error) => {
+                                drop(ui_tx.send(UiEvent::MonitorEvent {
+                                    workspace_id,
+                                    pane_id,
+                                    event: Box::new(MonitorEvent {
+                                        phase: MonitorPhase::Failed {
+                                            message: error.to_string(),
+                                        },
+                                        sample: None,
+                                        history: Vec::new(),
+                                    }),
+                                }));
+                            }
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -138,13 +237,24 @@ impl ToriiApp {
                 }
             }
             PaneAction::Split(id, axis) => {
+                let is_local = self
+                    .state
+                    .workspace_layouts
+                    .get(&workspace_id)
+                    .and_then(|layout| layout.root.pane(id))
+                    .is_some_and(|pane| pane.is_local);
+                let split_tool = if is_local {
+                    PaneTool::Terminal
+                } else {
+                    PaneTool::Sftp
+                };
                 if let Some(new_id) = self
                     .state
                     .workspace_layouts
                     .get_mut(&workspace_id)
-                    .and_then(|layout| layout.split(id, axis, PaneTool::Sftp))
+                    .and_then(|layout| layout.split(id, axis, split_tool))
                 {
-                    self.ensure_pane(workspace_id, new_id, PaneTool::Sftp, window, cx);
+                    self.ensure_pane(workspace_id, new_id, split_tool, window, cx);
                 }
             }
             PaneAction::Close(id) => {
@@ -166,6 +276,11 @@ impl ToriiApp {
                 {
                     self.file_views.remove(&(workspace_id, id));
                     self.editor_views.remove(&(workspace_id, id));
+                    self.monitor_views.remove(&(workspace_id, id));
+                    self.monitor_pending.remove(&(workspace_id, id));
+                    if let Some(handle) = self.monitor_handles.remove(&(workspace_id, id)) {
+                        handle.cancel();
+                    }
                     if let Some(terminal_id) = pane.terminal_id
                         && terminal_id != workspace_id
                     {
@@ -218,6 +333,19 @@ impl ToriiApp {
     pub(super) fn remove_workspace_views(&mut self, workspace_id: u64) {
         self.file_views.retain(|(id, _), _| *id != workspace_id);
         self.editor_views.retain(|(id, _), _| *id != workspace_id);
+        self.monitor_views.retain(|(id, _), _| *id != workspace_id);
+        self.monitor_pending.retain(|(id, _)| *id != workspace_id);
+        let stale_handles: Vec<_> = self
+            .monitor_handles
+            .keys()
+            .filter(|(id, _)| *id == workspace_id)
+            .copied()
+            .collect();
+        for key in stale_handles {
+            if let Some(handle) = self.monitor_handles.remove(&key) {
+                handle.cancel();
+            }
+        }
         self.terminal_views
             .retain(|id, _| self.state.tabs.iter().any(|tab| tab.id == *id));
     }
@@ -249,6 +377,10 @@ impl ToriiApp {
                     .map(|view| view.clone().into_any_element()),
                 PaneTool::Editor => self
                     .editor_views
+                    .get(&(workspace_id, pane.id))
+                    .map(|view| view.clone().into_any_element()),
+                PaneTool::Monitor => self
+                    .monitor_views
                     .get(&(workspace_id, pane.id))
                     .map(|view| view.clone().into_any_element()),
             }

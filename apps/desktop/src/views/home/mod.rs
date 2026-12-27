@@ -1,6 +1,6 @@
 //! Home screen with Quick Connect bar and recent server cards.
 
-use domain::model::{ServerId, ServerProfile, TransportKind};
+use domain::model::{LocalShellProfile, ServerId, ServerProfile, TransportKind};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -41,6 +41,9 @@ pub fn render_home_view(
     on_select_jump: ValueCallback<Option<ServerId>>,
     on_quick_connect: ActionCallback,
     on_connect_server: ValueCallback<ServerId>,
+    local_shells: &[LocalShellProfile],
+    has_local_tab: bool,
+    on_open_local: ValueCallback<usize>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -234,11 +237,51 @@ pub fn render_home_view(
         }
     }
 
+    let mut local_card = h_flex()
+        .w_full()
+        .p(rems(1.0))
+        .gap(rems(0.75))
+        .items_center()
+        .rounded(px(10.0))
+        .bg(theme.muted)
+        .border(px(1.0))
+        .border_color(theme.border)
+        .child(
+            div()
+                .w(px(10.0))
+                .h(px(10.0))
+                .rounded(px(5.0))
+                .bg(if has_local_tab {
+                    gpui_kit::Hsla::from(gpui_kit::rgb(0x2E7D4F))
+                } else {
+                    theme.muted_foreground
+                }),
+        )
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(i18n.text("local", "title").to_string()),
+        );
+    for (index, profile) in local_shells.iter().take(4).enumerate() {
+        let cb = on_open_local.clone();
+        local_card = local_card.child(
+            Button::new(gpui_kit::ElementId::Name(
+                format!("home-local-shell-{index}").into(),
+            ))
+            .ghost()
+            .label(profile.display_name.clone())
+            .on_click(move |_event, window, cx| cb(index, window, cx)),
+        );
+    }
+
     v_flex()
         .size_full()
         .p(rems(1.5))
         .gap(rems(1.5))
         .child(quick_card)
+        .child(local_card)
         .child(
             v_flex()
                 .gap(rems(0.75))

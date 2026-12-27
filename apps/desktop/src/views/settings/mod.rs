@@ -17,6 +17,7 @@ pub struct SettingsForm {
     pub font_family: Entity<InputState>,
     pub font_size: Entity<InputState>,
     pub scrollback_lines: Entity<InputState>,
+    pub local_shell_program: Entity<InputState>,
 }
 
 /// Callbacks injected by `ToriiApp` into the Settings view.
@@ -26,6 +27,7 @@ pub struct SettingsCallbacks {
     pub on_set_terminal_theme: ValueCallback<String>,
     pub on_toggle_paste_guard: ActionCallback,
     pub on_set_osc52_policy: ValueCallback<Osc52Policy>,
+    pub on_set_monitor_interval: ValueCallback<u16>,
     pub on_save_terminal: ActionCallback,
 }
 
@@ -248,6 +250,31 @@ pub fn render_settings_view(
                 )
                 .child(osc_row)
                 .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(i18n.text("settings", "local_shell_program").to_string()),
+                )
+                .child(
+                    v_flex()
+                        .w(px(320.0))
+                        .gap(rems(0.25))
+                        .child(Input::new(&form.local_shell_program))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.text("settings", "local_shell_auto").to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(i18n.text("settings", "monitor_interval").to_string()),
+                )
+                .child(monitor_interval_row(settings, i18n, callbacks))
+                .child(
                     h_flex().justify_end().child(
                         Button::new("save-terminal-settings")
                             .primary()
@@ -257,4 +284,24 @@ pub fn render_settings_view(
                 ),
         )
         .overflow_y_scrollbar()
+}
+
+fn monitor_interval_row(
+    settings: &AppSettings,
+    i18n: &I18n,
+    callbacks: &SettingsCallbacks,
+) -> impl IntoElement {
+    let mut row = h_flex().gap(rems(0.5));
+    for interval_secs in [1u16, 2, 5, 10] {
+        let cb = callbacks.on_set_monitor_interval.clone();
+        let active = settings.monitor.interval_secs == interval_secs;
+        let btn = Button::new(gpui_kit::ElementId::Name(
+            format!("monitor-interval-{interval_secs}").into(),
+        ))
+        .label(format!("{interval_secs}s"));
+        let btn = if active { btn.primary() } else { btn.ghost() };
+        row = row.child(btn.on_click(move |_event, window, cx| cb(interval_secs, window, cx)));
+    }
+    let _ = i18n;
+    row
 }

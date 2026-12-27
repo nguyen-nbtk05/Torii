@@ -515,9 +515,13 @@ mod tests {
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
         let session = spawn_local_pty(&config, sender).expect("spawn local PTY");
         let (reader, writer) = session.split();
-        let collected =
-            collect_until(&mut receiver, b"torii-pty-ok", Duration::from_secs(5), Some(&writer))
-                .await;
+        let collected = collect_until(
+            &mut receiver,
+            b"torii-pty-ok",
+            Duration::from_secs(5),
+            Some(&writer),
+        )
+        .await;
         assert!(
             collected
                 .windows(b"torii-pty-ok".len())
@@ -541,9 +545,13 @@ mod tests {
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
         let session = spawn_local_pty(&shell_config(args), sender).expect("spawn local PTY");
         let (reader, writer) = session.split();
-        let collected =
-            collect_until(&mut receiver, b"torii-pty-ok", Duration::from_secs(5), Some(&writer))
-                .await;
+        let collected = collect_until(
+            &mut receiver,
+            b"torii-pty-ok",
+            Duration::from_secs(5),
+            Some(&writer),
+        )
+        .await;
         assert!(
             collected
                 .windows(b"torii-pty-ok".len())
