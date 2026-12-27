@@ -6,4 +6,12 @@ license.workspace = true
 publish = false
 
 [dependencies]
+bytes.workspace = true
 domain.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+vnc-rs.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

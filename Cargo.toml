@@ -82,4 +82,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["serde"] }
+vnc-rs = "0.6"
 zeroize = { version = "1", features = ["derive"] }

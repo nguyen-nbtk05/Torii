@@ -96,7 +96,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 5 — `crates/remote`: Unified driver, keymap & native VNC (RFB 3.8)
 
-- [ ] **5.1 Build `RemoteDesktopDriver`, `LatestFrameMailbox`, cross-platform `keymap.rs`, and native VNC (`RFB 3.8`) driver**
+- [x] **5.1 Build `RemoteDesktopDriver`, `LatestFrameMailbox`, cross-platform `keymap.rs`, and native VNC (`RFB 3.8`) driver**
   - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `crates/remote/src/{lib.rs,driver.rs,keymap.rs,vnc/mod.rs}`.
   - **Invariants:**
     - `crates/remote` adds `vnc-rs = "0.6"` + `tokio`/`tokio-util`/`bytes` with ZERO dependency on `crates/ssh` or GPUI.
