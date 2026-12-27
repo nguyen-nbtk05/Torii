@@ -75,7 +75,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 4 — `crates/sync`: E2EE crypto, tombstone merge & WebDAV / S3 / Git backends
 
-- [ ] **4.1 Implement E2EE vault crypto, sentinel canary, and deterministic `merge_snapshots` engine**
+- [x] **4.1 Implement E2EE vault crypto, sentinel canary, and deterministic `merge_snapshots` engine**
   - **Scope:** `crates/sync/Cargo.toml`, `crates/sync/src/{lib.rs,crypto/mod.rs,merge/mod.rs}`.
   - **Invariants:**
     - `crates/sync` depends ONLY on `domain` + crypto/HTTP/async crates (zero `storage`, `ssh`, or `gpui`).
@@ -83,7 +83,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `merge`: pure deterministic `merge_snapshots(local, remote, now_ms) -> MergePlan` comparing by `(entity_kind, entity_id)` (canonical natural key for `host_key`): higher `updated_at_ms` wins with deterministic lexicographical `device_id` tie-breaker; tombstone with `deleted_at_ms >= updated_at_ms` deletes while `updated_at_ms > deleted_at_ms` preserves newer edits, except that `HostKeyRecord` with `TrustState::Revoked` ALWAYS beats `TrustState::Trusted` and tombstones for the same security identity regardless of per-device UUIDs or timestamps; prunes tombstones older than `90` days (`7_776_000_000 ms`) while advancing the authenticated vault's `tombstone_horizon_ms`; enforces stale-device rejoin guard (`last_sync_at_ms < vault.tombstone_horizon_ms` -> `SyncRebootstrapRequired`, with a missing or different-vault last-sync timestamp treated as zero); strips device-local settings and RDPDR `shared_folders` before encrypting or applying remote records, retaining local share permissions only for the unchanged RDP peer.
   - **Acceptance tests:** Crypto round-trip, wrong passphrase canary failure, AAD entity-ID swap and cross-vault replay rejection; exhaustive merge tests covering concurrent edits, equal-timestamp `device_id` tie-break, delete vs older edit, delete vs newer edit, revoked host key beating newer trusted keys and tombstones even when originating from different per-device UUIDs, 90-day tombstone pruning advancing `tombstone_horizon_ms`, stale-device rejoin rejecting uploads with `SyncRebootstrapRequired`, changing vaults without inheriting previous progress, and preservation of device-local settings and RDPDR `shared_folders` only for the same peer.
 
-- [ ] **4.2 Implement WebDAV, S3-compatible (pure-Rust AWS SigV4), and Git CLI backends plus single-flight `SyncEngine`**
+- [x] **4.2 Implement WebDAV, S3-compatible (pure-Rust AWS SigV4), and Git CLI backends plus single-flight `SyncEngine`**
   - **Scope:** `crates/sync/src/backends/{mod.rs,webdav.rs,s3.rs,git.rs}`, `crates/sync/src/engine.rs`, `crates/sync/src/lib.rs`.
   - **Invariants:**
     - **WebDAV (`webdav.rs`):** async `reqwest` supporting `MKCOL`, `PROPFIND` (depth 1 XML parsing including ETag), `GET`, conditional `PUT` (`If-None-Match: *` for `CreateOnly`, `If-Match` for `IfMatch(etag)`, mapping HTTP `412` to `DomainError::SyncConflict`), and `DELETE` with `set_sensitive(true)` Basic/Bearer auth headers and explicit cancellation.

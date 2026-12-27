@@ -1,1 +1,860 @@
-//! Tombstone lifecycle and conflict resolution for multi-device sync.
+//! Pure deterministic two-way merge, 90-day tombstone pruning, and monotonic host-key rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use domain::model::{
+    HostKeyRecord, RemoteDesktopProfile, SyncEntityKind, SyncPayload, SyncRecord, SyncSnapshot,
+    SyncTombstone, TOMBSTONE_RETENTION_MS, TrustState,
+};
+use domain::{DomainError, DomainResult};
+
+use crate::crypto::{VaultMetadata, validate_sync_record};
+
+pub type EntityKey = (SyncEntityKind, String);
+
+/// Remote write operations produced by [`merge_snapshots`].
+#[derive(Debug, Clone)]
+pub enum RemotePutAction {
+    Record(Box<SyncRecord>),
+    Tombstone(SyncTombstone),
+}
+
+/// Remote delete categories produced by [`merge_snapshots`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDeleteCategory {
+    Record,
+    Tombstone,
+}
+
+/// Deterministic merge outcome separating local storage updates from remote object operations.
+#[derive(Debug, Clone)]
+pub struct MergeOutcome {
+    pub merged_records: Vec<SyncRecord>,
+    pub surviving_tombstones: Vec<SyncTombstone>,
+    pub remote_puts: Vec<RemotePutAction>,
+    pub remote_deletes: Vec<(RemoteDeleteCategory, SyncEntityKind, String)>,
+    pub local_upserts: Vec<SyncRecord>,
+    pub local_deletes: Vec<(SyncEntityKind, String)>,
+    pub pruned_tombstones: Vec<SyncTombstone>,
+    pub prune_cutoff_ms: Option<i64>,
+    pub next_tombstone_horizon_ms: i64,
+    pub conflicts_resolved: usize,
+    pub is_rebootstrap: bool,
+}
+
+/// Preserve local RDPDR `shared_folders` ONLY when an incoming portable revision still identifies
+/// the exact same profile and RDP peer (`protocol`, `server_id`, `host`, `port`, `transport`,
+/// `username`, `domain`, and saved `tls_fingerprint_sha256`).
+pub fn reconcile_remote_desktop_for_local_apply(
+    incoming: &RemoteDesktopProfile,
+    local: Option<&RemoteDesktopProfile>,
+) -> RemoteDesktopProfile {
+    incoming.with_local_shared_folders(local)
+}
+
+/// Merge `local` and `remote` sync snapshots against `vault`, rejecting returning devices whose
+/// `last_sync_at_ms` falls behind the vault's pruned `tombstone_horizon_ms`.
+pub fn merge_snapshots(
+    local: &SyncSnapshot,
+    remote: &SyncSnapshot,
+    vault: &VaultMetadata,
+    now_ms: i64,
+) -> DomainResult<MergeOutcome> {
+    let effective_last_sync = match &local.state {
+        Some(state) if state.vault_id == vault.vault_id => state.last_sync_at_ms.unwrap_or(0),
+        _ => 0,
+    };
+    if vault.tombstone_horizon_ms > 0 && effective_last_sync < vault.tombstone_horizon_ms {
+        return Err(DomainError::SyncRebootstrapRequired {
+            last_sync_at_ms: effective_last_sync,
+            tombstone_horizon_ms: vault.tombstone_horizon_ms,
+        });
+    }
+
+    let local_records = index_records(&local.records)?;
+    let remote_records = index_records(&remote.records)?;
+    let local_tombstones = index_tombstones(&local.tombstones)?;
+    let remote_tombstones = index_tombstones(&remote.tombstones)?;
+
+    let mut all_keys: BTreeSet<EntityKey> = BTreeSet::new();
+    all_keys.extend(local_records.keys().cloned());
+    all_keys.extend(remote_records.keys().cloned());
+    all_keys.extend(local_tombstones.keys().cloned());
+    all_keys.extend(remote_tombstones.keys().cloned());
+
+    let mut merged_records = Vec::new();
+    let mut candidate_tombstones = Vec::new();
+    let mut remote_puts = Vec::new();
+    let mut remote_deletes = Vec::new();
+    let mut local_upserts = Vec::new();
+    let mut local_deletes = Vec::new();
+    let mut conflicts_resolved = 0usize;
+
+    for key in all_keys {
+        let local_rec = local_records.get(&key);
+        let remote_rec = remote_records.get(&key);
+        let local_tomb = local_tombstones.get(&key);
+        let remote_tomb = remote_tombstones.get(&key);
+
+        if let Some(revoked) = try_merge_revoked_host_key(local_rec, remote_rec) {
+            if let Some(lr) = local_rec
+                && let Some(rr) = remote_rec
+                && host_keys_conflict(lr, rr)
+            {
+                conflicts_resolved += 1;
+            }
+            if local_rec.is_none()
+                || local_rec.is_some_and(|lr| host_key_differs_from_merged(lr, &revoked))
+            {
+                local_upserts.push(revoked.clone());
+            }
+            if remote_rec.is_none()
+                || remote_rec.is_some_and(|rr| host_key_differs_from_merged(rr, &revoked))
+            {
+                remote_puts.push(RemotePutAction::Record(Box::new(revoked.clone())));
+            }
+            if remote_tomb.is_some() {
+                remote_deletes.push((RemoteDeleteCategory::Tombstone, key.0, key.1.clone()));
+                if local_rec.is_some() || remote_rec.is_some() {
+                    conflicts_resolved += 1;
+                }
+            }
+            merged_records.push(revoked);
+            continue;
+        }
+
+        let (winning_rec, rec_conflict) = pick_winning_record(local_rec, remote_rec);
+        let winning_tomb = pick_winning_tombstone(local_tomb, remote_tomb);
+        if rec_conflict {
+            conflicts_resolved += 1;
+        }
+
+        match (winning_rec, winning_tomb) {
+            (Some(live), None) => {
+                if remote_rec.is_none_or(|rr| record_identity_key(&live) > record_identity_key(rr))
+                {
+                    remote_puts.push(RemotePutAction::Record(Box::new(live.clone())));
+                }
+                if local_rec.is_none_or(|lr| record_identity_key(&live) > record_identity_key(lr)) {
+                    local_upserts.push(live.clone());
+                }
+                merged_records.push(live);
+            }
+            (None, Some(tomb)) => {
+                if remote_tomb.is_none_or(|rt| tomb_identity_key(tomb) > tomb_identity_key(rt)) {
+                    remote_puts.push(RemotePutAction::Tombstone(tomb.clone()));
+                }
+                candidate_tombstones.push((tomb, remote_tomb.is_some()));
+            }
+            (Some(live), Some(tomb)) => {
+                if tomb.deleted_at_ms >= live.updated_at_ms {
+                    // Deletion wins over live edit on equal or newer timestamp.
+                    if local_rec.is_some() {
+                        local_deletes.push(key.clone());
+                        if remote_tomb.is_some() {
+                            conflicts_resolved += 1;
+                        }
+                    }
+                    if remote_rec.is_some() {
+                        remote_deletes.push((RemoteDeleteCategory::Record, key.0, key.1.clone()));
+                        if local_tomb.is_some() {
+                            conflicts_resolved += 1;
+                        }
+                    }
+                    if remote_tomb.is_none_or(|rt| tomb_identity_key(tomb) > tomb_identity_key(rt))
+                    {
+                        remote_puts.push(RemotePutAction::Tombstone(tomb.clone()));
+                    }
+                    candidate_tombstones.push((tomb, remote_tomb.is_some()));
+                } else {
+                    // Newer live revision supersedes older deletion tombstone.
+                    conflicts_resolved += 1;
+                    if remote_tomb.is_some() {
+                        remote_deletes.push((
+                            RemoteDeleteCategory::Tombstone,
+                            key.0,
+                            key.1.clone(),
+                        ));
+                    }
+                    if remote_rec
+                        .is_none_or(|rr| record_identity_key(&live) > record_identity_key(rr))
+                    {
+                        remote_puts.push(RemotePutAction::Record(Box::new(live.clone())));
+                    }
+                    if local_rec
+                        .is_none_or(|lr| record_identity_key(&live) > record_identity_key(lr))
+                    {
+                        local_upserts.push(live.clone());
+                    }
+                    merged_records.push(live);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let cutoff_ms = now_ms.saturating_sub(TOMBSTONE_RETENTION_MS);
+    let mut surviving_tombstones = Vec::new();
+    let mut pruned_tombstones = Vec::new();
+
+    for (tomb, was_on_remote) in candidate_tombstones {
+        if cutoff_ms > 0 && tomb.deleted_at_ms < cutoff_ms {
+            pruned_tombstones.push(tomb.clone());
+            // Do not keep or upload an already-expired tombstone; schedule removal if stored remotely.
+            remote_puts.retain(|action| match action {
+                RemotePutAction::Tombstone(pending) => {
+                    (pending.entity_kind, pending.entity_id.as_str())
+                        != (tomb.entity_kind, tomb.entity_id.as_str())
+                }
+                RemotePutAction::Record(_) => true,
+            });
+            if was_on_remote {
+                remote_deletes.push((
+                    RemoteDeleteCategory::Tombstone,
+                    tomb.entity_kind,
+                    tomb.entity_id.clone(),
+                ));
+            }
+        } else {
+            surviving_tombstones.push(tomb.clone());
+        }
+    }
+
+    let (prune_cutoff_ms, next_tombstone_horizon_ms) = if pruned_tombstones.is_empty() {
+        (None, vault.tombstone_horizon_ms)
+    } else {
+        (Some(cutoff_ms), vault.tombstone_horizon_ms.max(cutoff_ms))
+    };
+
+    Ok(MergeOutcome {
+        merged_records,
+        surviving_tombstones,
+        remote_puts,
+        remote_deletes,
+        local_upserts,
+        local_deletes,
+        pruned_tombstones,
+        prune_cutoff_ms,
+        next_tombstone_horizon_ms,
+        conflicts_resolved,
+        is_rebootstrap: false,
+    })
+}
+
+/// Produce a clean authoritative snapshot apply plan for a stale returning device that must
+/// rebootstrap from the remote vault without uploading stale local records. Local revoked host
+/// keys remain monotonically protected if provided.
+pub fn rebootstrap_snapshot(
+    local_revoked_host_keys: &[SyncRecord],
+    remote: &SyncSnapshot,
+    vault: &VaultMetadata,
+) -> DomainResult<MergeOutcome> {
+    let local_revoked_only = SyncSnapshot {
+        records: local_revoked_host_keys
+            .iter()
+            .filter(|rec| matches!(&rec.payload, SyncPayload::HostKey(hk) if hk.trust_state == TrustState::Revoked))
+            .cloned()
+            .collect(),
+        tombstones: Vec::new(),
+        state: None,
+    };
+    let remote_records = index_records(&remote.records)?;
+    let local_revoked_map = index_records(&local_revoked_only.records)?;
+    let mut keys: BTreeSet<EntityKey> = remote_records.keys().cloned().collect();
+    keys.extend(local_revoked_map.keys().cloned());
+
+    let mut local_upserts = Vec::new();
+    let mut remote_puts = Vec::new();
+    let mut merged_records = Vec::new();
+    for key in keys {
+        let lr = local_revoked_map.get(&key);
+        let rr = remote_records.get(&key);
+        if let Some(revoked) = try_merge_revoked_host_key(lr, rr) {
+            if rr.is_none_or(|remote_key| host_key_differs_from_merged(remote_key, &revoked)) {
+                remote_puts.push(RemotePutAction::Record(Box::new(revoked.clone())));
+            }
+            local_upserts.push(revoked.clone());
+            merged_records.push(revoked);
+        } else if let Some(remote_rec) = rr {
+            local_upserts.push(remote_rec.clone());
+            merged_records.push(remote_rec.clone());
+        }
+    }
+
+    Ok(MergeOutcome {
+        merged_records,
+        surviving_tombstones: Vec::new(),
+        remote_puts,
+        remote_deletes: Vec::new(),
+        local_upserts,
+        local_deletes: Vec::new(),
+        pruned_tombstones: Vec::new(),
+        prune_cutoff_ms: None,
+        next_tombstone_horizon_ms: vault.tombstone_horizon_ms,
+        conflicts_resolved: 0,
+        is_rebootstrap: true,
+    })
+}
+
+fn sanitize_record(record: &SyncRecord) -> SyncRecord {
+    let payload = match &record.payload {
+        SyncPayload::RemoteDesktop(profile) => SyncPayload::RemoteDesktop(profile.portable()),
+        other => other.clone(),
+    };
+    SyncRecord {
+        payload,
+        updated_at_ms: record.updated_at_ms,
+        device_id: record.device_id.clone(),
+    }
+}
+
+fn index_records(records: &[SyncRecord]) -> DomainResult<BTreeMap<EntityKey, SyncRecord>> {
+    let mut map: BTreeMap<EntityKey, SyncRecord> = BTreeMap::new();
+    for raw_record in records {
+        validate_sync_record(raw_record)?;
+        let record = sanitize_record(raw_record);
+        let key = (record.payload.entity_kind(), record.payload.entity_id());
+        if let Some(existing) = map.get(&key) {
+            let winner =
+                if let Some(revoked) = try_merge_revoked_host_key(Some(existing), Some(&record)) {
+                    revoked
+                } else if record_identity_key(&record) >= record_identity_key(existing) {
+                    record
+                } else {
+                    existing.clone()
+                };
+            map.insert(key, winner);
+        } else {
+            map.insert(key, record);
+        }
+    }
+    Ok(map)
+}
+
+fn index_tombstones(
+    tombstones: &[SyncTombstone],
+) -> DomainResult<BTreeMap<EntityKey, SyncTombstone>> {
+    let mut map: BTreeMap<EntityKey, SyncTombstone> = BTreeMap::new();
+    for tombstone in tombstones {
+        tombstone.validate()?;
+        let key = (tombstone.entity_kind, tombstone.entity_id.clone());
+        if let Some(existing) = map.get(&key) {
+            if tomb_identity_key(tombstone) > tomb_identity_key(existing) {
+                map.insert(key, tombstone.clone());
+            }
+        } else {
+            map.insert(key, tombstone.clone());
+        }
+    }
+    Ok(map)
+}
+
+fn record_identity_key(record: &SyncRecord) -> (i64, &str) {
+    (record.updated_at_ms, record.device_id.as_str())
+}
+
+fn tomb_identity_key(tombstone: &SyncTombstone) -> (i64, &str) {
+    (tombstone.deleted_at_ms, tombstone.device_id.as_str())
+}
+
+fn pick_winning_record<'a>(
+    local: Option<&'a SyncRecord>,
+    remote: Option<&'a SyncRecord>,
+) -> (Option<SyncRecord>, bool) {
+    match (local, remote) {
+        (Some(a), Some(b)) => {
+            let conflict = record_identity_key(a) != record_identity_key(b);
+            if record_identity_key(a) >= record_identity_key(b) {
+                (Some(a.clone()), conflict)
+            } else {
+                (Some(b.clone()), conflict)
+            }
+        }
+        (Some(a), None) => (Some(a.clone()), false),
+        (None, Some(b)) => (Some(b.clone()), false),
+        (None, None) => (None, false),
+    }
+}
+
+fn pick_winning_tombstone<'a>(
+    local: Option<&'a SyncTombstone>,
+    remote: Option<&'a SyncTombstone>,
+) -> Option<&'a SyncTombstone> {
+    match (local, remote) {
+        (Some(a), Some(b)) => {
+            if tomb_identity_key(a) >= tomb_identity_key(b) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn as_host_key(record: &SyncRecord) -> Option<&HostKeyRecord> {
+    match &record.payload {
+        SyncPayload::HostKey(hk) => Some(hk),
+        _ => None,
+    }
+}
+
+fn try_merge_revoked_host_key(
+    local: Option<&SyncRecord>,
+    remote: Option<&SyncRecord>,
+) -> Option<SyncRecord> {
+    let any_revoked = local
+        .and_then(as_host_key)
+        .is_some_and(|hk| hk.trust_state == TrustState::Revoked)
+        || remote
+            .and_then(as_host_key)
+            .is_some_and(|hk| hk.trust_state == TrustState::Revoked);
+    if !any_revoked {
+        return None;
+    }
+
+    let (base, other) = match (local, remote) {
+        (Some(a), Some(b)) => {
+            if record_identity_key(a) >= record_identity_key(b) {
+                (a, Some(b))
+            } else {
+                (b, Some(a))
+            }
+        }
+        (Some(a), None) => (a, None),
+        (None, Some(b)) => (b, None),
+        (None, None) => return None,
+    };
+
+    let mut merged_hk = as_host_key(base)?.clone();
+    merged_hk.trust_state = TrustState::Revoked;
+    if let Some(other_hk) = other.and_then(as_host_key) {
+        merged_hk.first_seen_ms = merged_hk.first_seen_ms.min(other_hk.first_seen_ms);
+        merged_hk.last_seen_ms = merged_hk.last_seen_ms.max(other_hk.last_seen_ms);
+    }
+
+    Some(SyncRecord {
+        payload: SyncPayload::HostKey(merged_hk),
+        updated_at_ms: base.updated_at_ms,
+        device_id: base.device_id.clone(),
+    })
+}
+
+fn host_keys_conflict(a: &SyncRecord, b: &SyncRecord) -> bool {
+    match (as_host_key(a), as_host_key(b)) {
+        (Some(ha), Some(hb)) => {
+            ha.trust_state != hb.trust_state || record_identity_key(a) != record_identity_key(b)
+        }
+        _ => false,
+    }
+}
+
+fn host_key_differs_from_merged(original: &SyncRecord, merged: &SyncRecord) -> bool {
+    match (as_host_key(original), as_host_key(merged)) {
+        (Some(orig_hk), Some(merged_hk)) => {
+            orig_hk.trust_state != merged_hk.trust_state
+                || orig_hk.first_seen_ms != merged_hk.first_seen_ms
+                || orig_hk.last_seen_ms != merged_hk.last_seen_ms
+                || record_identity_key(original) != record_identity_key(merged)
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::SecretString;
+    use domain::model::{
+        Folder, FolderId, HostKeyId, HostPatternKind, MonitorSettings, PortableAppSettings,
+        PortableTerminalSettings, RemoteDesktopId, RemoteDesktopOptions, RemoteDesktopProtocol,
+        RemoteDesktopTransport, SharedFolderRule, SyncState, SyncVaultId, UiLocale, UiThemeMode,
+    };
+
+    use super::*;
+    use crate::crypto::init_vault_metadata;
+
+    fn folder_record(id: FolderId, name: &str, updated_at_ms: i64, device_id: &str) -> SyncRecord {
+        SyncRecord {
+            payload: SyncPayload::Folder(Folder {
+                id,
+                name: name.into(),
+                parent_id: None,
+                sort_order: 0,
+                created_at_ms: 1,
+                updated_at_ms,
+            }),
+            updated_at_ms,
+            device_id: device_id.into(),
+        }
+    }
+
+    fn rdp_record(
+        id: RemoteDesktopId,
+        host: &str,
+        shared_folders: Vec<SharedFolderRule>,
+        updated_at_ms: i64,
+        device_id: &str,
+    ) -> SyncRecord {
+        SyncRecord {
+            payload: SyncPayload::RemoteDesktop(RemoteDesktopProfile {
+                id,
+                server_id: None,
+                name: "Workstation".into(),
+                protocol: RemoteDesktopProtocol::Rdp,
+                host: host.into(),
+                port: 3389,
+                username: Some("alice".into()),
+                domain: None,
+                secret_ref: None,
+                transport: RemoteDesktopTransport::DirectTcp,
+                options: RemoteDesktopOptions {
+                    enable_clipboard: true,
+                    enable_audio: true,
+                    enable_dynamic_resize: true,
+                    shared_folders,
+                },
+                tls_fingerprint_sha256: Some("AA:BB".into()),
+                created_at_ms: 1,
+                updated_at_ms,
+            }),
+            updated_at_ms,
+            device_id: device_id.into(),
+        }
+    }
+
+    fn host_key_record(
+        row_id: HostKeyId,
+        trust_state: TrustState,
+        updated_at_ms: i64,
+        device_id: &str,
+    ) -> SyncRecord {
+        SyncRecord {
+            payload: SyncPayload::HostKey(HostKeyRecord {
+                id: row_id,
+                host_pattern_kind: HostPatternKind::Exact,
+                host: "Edge.Internal".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                public_key_blob: vec![1, 2, 3],
+                fingerprint_sha256: "SHA256:fixture".into(),
+                trust_state,
+                first_seen_ms: 10,
+                last_seen_ms: updated_at_ms,
+            }),
+            updated_at_ms,
+            device_id: device_id.into(),
+        }
+    }
+
+    async fn test_vault(horizon: i64) -> (VaultMetadata, crate::crypto::SyncVaultKey) {
+        let (meta, key) = init_vault_metadata(SecretString::new("merge-test-pass"))
+            .await
+            .unwrap();
+        let meta = meta.with_tombstone_horizon(&key, horizon).unwrap();
+        (meta, key)
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_equal_timestamp_tie_break_and_delete_vs_edit_rules() {
+        let (vault, _) = test_vault(0).await;
+        let state = Some(SyncState {
+            vault_id: vault.vault_id,
+            last_sync_at_ms: Some(100),
+            tombstone_horizon_ms: 0,
+        });
+
+        let concurrent_id = FolderId::generate();
+        let tie_id = FolderId::generate();
+        let dead_wins_id = FolderId::generate();
+        let live_wins_id = FolderId::generate();
+
+        let local = SyncSnapshot {
+            records: vec![
+                folder_record(concurrent_id, "Local Old", 150, "dev-a"),
+                folder_record(tie_id, "Local Tie Alpha", 200, "dev-a"),
+                folder_record(dead_wins_id, "Deleted Edit", 250, "dev-a"),
+                folder_record(live_wins_id, "Revived Edit", 350, "dev-a"),
+            ],
+            tombstones: vec![],
+            state: state.clone(),
+        };
+
+        let remote = SyncSnapshot {
+            records: vec![
+                folder_record(concurrent_id, "Remote Newer", 180, "dev-b"),
+                folder_record(tie_id, "Remote Tie Bravo", 200, "dev-b"),
+            ],
+            tombstones: vec![
+                SyncTombstone {
+                    entity_kind: SyncEntityKind::Folder,
+                    entity_id: dead_wins_id.as_canonical_string(),
+                    deleted_at_ms: 250,
+                    device_id: "dev-b".into(),
+                },
+                SyncTombstone {
+                    entity_kind: SyncEntityKind::Folder,
+                    entity_id: live_wins_id.as_canonical_string(),
+                    deleted_at_ms: 300,
+                    device_id: "dev-b".into(),
+                },
+            ],
+            state: None,
+        };
+
+        let outcome = merge_snapshots(&local, &remote, &vault, 500).unwrap();
+        assert_eq!(outcome.conflicts_resolved, 4);
+
+        // Newer remote timestamp wins; equal timestamp tie breaks lexicographically (`dev-b` > `dev-a`).
+        let merged_names: BTreeMap<String, String> = outcome
+            .merged_records
+            .iter()
+            .filter_map(|r| match &r.payload {
+                SyncPayload::Folder(f) => Some((f.id.as_canonical_string(), f.name.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            merged_names
+                .get(&concurrent_id.as_canonical_string())
+                .unwrap(),
+            "Remote Newer"
+        );
+        assert_eq!(
+            merged_names.get(&tie_id.as_canonical_string()).unwrap(),
+            "Remote Tie Bravo"
+        );
+        assert!(!merged_names.contains_key(&dead_wins_id.as_canonical_string()));
+        assert_eq!(
+            merged_names
+                .get(&live_wins_id.as_canonical_string())
+                .unwrap(),
+            "Revived Edit"
+        );
+        assert_eq!(
+            outcome.local_deletes,
+            vec![(SyncEntityKind::Folder, dead_wins_id.as_canonical_string())]
+        );
+        assert!(outcome.remote_deletes.iter().any(|(cat, kind, id)| {
+            *cat == RemoteDeleteCategory::Tombstone
+                && *kind == SyncEntityKind::Folder
+                && id == &live_wins_id.as_canonical_string()
+        }));
+    }
+
+    #[tokio::test]
+    async fn revoked_host_key_beats_newer_trusted_and_tombstones_across_device_uuids() {
+        let (vault, _) = test_vault(0).await;
+        let revoked_old = host_key_record(HostKeyId::generate(), TrustState::Revoked, 10, "dev-a");
+        let newer_trusted =
+            host_key_record(HostKeyId::generate(), TrustState::Trusted, 999, "dev-z");
+        let hk_entity_id = revoked_old.payload.entity_id();
+
+        let local = SyncSnapshot {
+            records: vec![newer_trusted],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::HostKey,
+                entity_id: hk_entity_id.clone(),
+                deleted_at_ms: 2_000,
+                device_id: "dev-z".into(),
+            }],
+            state: None,
+        };
+        let remote = SyncSnapshot {
+            records: vec![revoked_old],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::HostKey,
+                entity_id: hk_entity_id.clone(),
+                deleted_at_ms: 3_000,
+                device_id: "dev-y".into(),
+            }],
+            state: None,
+        };
+
+        let outcome = merge_snapshots(&local, &remote, &vault, 5_000).unwrap();
+        assert_eq!(outcome.merged_records.len(), 1);
+        match &outcome.merged_records[0].payload {
+            SyncPayload::HostKey(hk) => {
+                assert_eq!(hk.trust_state, TrustState::Revoked);
+                assert_eq!(hk.last_seen_ms, 999);
+            }
+            _ => panic!("expected host key"),
+        }
+        assert!(outcome.surviving_tombstones.is_empty());
+        assert!(outcome.local_deletes.is_empty());
+        assert!(outcome.remote_deletes.contains(&(
+            RemoteDeleteCategory::Tombstone,
+            SyncEntityKind::HostKey,
+            hk_entity_id
+        )));
+    }
+
+    #[tokio::test]
+    async fn tombstone_90_day_pruning_and_stale_device_rejoin_guard() {
+        let now_ms = 200 * 24 * 60 * 60 * 1000i64;
+        let expected_cutoff = now_ms - TOMBSTONE_RETENTION_MS;
+        let (vault, key) = test_vault(0).await;
+
+        let expired_id = FolderId::generate();
+        let fresh_id = FolderId::generate();
+        let local = SyncSnapshot {
+            records: vec![],
+            tombstones: vec![
+                SyncTombstone {
+                    entity_kind: SyncEntityKind::Folder,
+                    entity_id: expired_id.as_canonical_string(),
+                    deleted_at_ms: expected_cutoff - 1,
+                    device_id: "dev-a".into(),
+                },
+                SyncTombstone {
+                    entity_kind: SyncEntityKind::Folder,
+                    entity_id: fresh_id.as_canonical_string(),
+                    deleted_at_ms: expected_cutoff + 1_000,
+                    device_id: "dev-a".into(),
+                },
+            ],
+            state: Some(SyncState {
+                vault_id: vault.vault_id,
+                last_sync_at_ms: Some(now_ms - 1_000),
+                tombstone_horizon_ms: 0,
+            }),
+        };
+        let remote = SyncSnapshot {
+            records: vec![],
+            tombstones: vec![local.tombstones[0].clone()],
+            state: None,
+        };
+
+        let outcome = merge_snapshots(&local, &remote, &vault, now_ms).unwrap();
+        assert_eq!(outcome.pruned_tombstones.len(), 1);
+        assert_eq!(outcome.surviving_tombstones.len(), 1);
+        assert_eq!(outcome.prune_cutoff_ms, Some(expected_cutoff));
+        assert_eq!(outcome.next_tombstone_horizon_ms, expected_cutoff);
+        assert!(outcome.remote_deletes.contains(&(
+            RemoteDeleteCategory::Tombstone,
+            SyncEntityKind::Folder,
+            expired_id.as_canonical_string()
+        )));
+
+        // Advance vault horizon; stale returning device or different vault must trigger SyncRebootstrapRequired.
+        let advanced_vault = vault.with_tombstone_horizon(&key, expected_cutoff).unwrap();
+
+        let stale_local = SyncSnapshot {
+            records: vec![folder_record(expired_id, "Zombie Folder", 10, "stale-dev")],
+            tombstones: vec![],
+            state: Some(SyncState {
+                vault_id: advanced_vault.vault_id,
+                last_sync_at_ms: Some(expected_cutoff - 500),
+                tombstone_horizon_ms: 0,
+            }),
+        };
+        assert!(matches!(
+            merge_snapshots(
+                &stale_local,
+                &SyncSnapshot::default(),
+                &advanced_vault,
+                now_ms
+            ),
+            Err(DomainError::SyncRebootstrapRequired { .. })
+        ));
+
+        // Progress from an unrelated vault does NOT exempt this device from rebootstrap.
+        let other_vault_local = SyncSnapshot {
+            records: vec![],
+            tombstones: vec![],
+            state: Some(SyncState {
+                vault_id: SyncVaultId::generate(),
+                last_sync_at_ms: Some(now_ms),
+                tombstone_horizon_ms: expected_cutoff,
+            }),
+        };
+        assert!(matches!(
+            merge_snapshots(
+                &other_vault_local,
+                &SyncSnapshot::default(),
+                &advanced_vault,
+                now_ms
+            ),
+            Err(DomainError::SyncRebootstrapRequired { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_desktop_shared_folders_preserved_only_for_unchanged_peer() {
+        let (vault, _) = test_vault(0).await;
+        let id = RemoteDesktopId::generate();
+        let local_shares = vec![SharedFolderRule {
+            name: "LocalShare".into(),
+            local_path: "/tmp/share".into(),
+            read_only: true,
+        }];
+        let local_profile =
+            match rdp_record(id, "rdp.internal", local_shares.clone(), 100, "dev-a").payload {
+                SyncPayload::RemoteDesktop(p) => p,
+                _ => unreachable!(),
+            };
+
+        // Sync upload strips `shared_folders` cleanly.
+        let local = SyncSnapshot {
+            records: vec![rdp_record(
+                id,
+                "rdp.internal",
+                local_shares.clone(),
+                200,
+                "dev-a",
+            )],
+            tombstones: vec![],
+            state: None,
+        };
+        let outcome = merge_snapshots(&local, &SyncSnapshot::default(), &vault, 300).unwrap();
+        match &outcome.remote_puts[0] {
+            RemotePutAction::Record(rec) => match &rec.payload {
+                SyncPayload::RemoteDesktop(profile) => {
+                    assert!(profile.options.shared_folders.is_empty())
+                }
+                _ => panic!("expected rdp"),
+            },
+            _ => panic!("expected record put"),
+        }
+
+        // Local apply retains shares ONLY for unchanged peer, clears when host/peer changes.
+        let same_peer_incoming = match rdp_record(id, "rdp.internal", vec![], 250, "dev-b").payload
+        {
+            SyncPayload::RemoteDesktop(p) => p,
+            _ => unreachable!(),
+        };
+        let applied_same =
+            reconcile_remote_desktop_for_local_apply(&same_peer_incoming, Some(&local_profile));
+        assert_eq!(applied_same.options.shared_folders, local_shares);
+
+        let changed_peer_incoming =
+            match rdp_record(id, "changed.internal", vec![], 260, "dev-b").payload {
+                SyncPayload::RemoteDesktop(p) => p,
+                _ => unreachable!(),
+            };
+        let applied_changed =
+            reconcile_remote_desktop_for_local_apply(&changed_peer_incoming, Some(&local_profile));
+        assert!(applied_changed.options.shared_folders.is_empty());
+
+        // Portable settings check passes validation too.
+        let portable_rec = SyncRecord {
+            payload: SyncPayload::Settings(PortableAppSettings {
+                ui_locale: UiLocale::Vi,
+                ui_theme: UiThemeMode::Dark,
+                terminal: PortableTerminalSettings {
+                    font_family: "JetBrains Mono".into(),
+                    font_size: 14.0,
+                    theme_name: "torii-dark".into(),
+                    scrollback_lines: 5_000,
+                    paste_protection: true,
+                    osc52_policy: domain::model::Osc52Policy::Disabled,
+                },
+                monitor: MonitorSettings::default(),
+            }),
+            updated_at_ms: 100,
+            device_id: "dev-a".into(),
+        };
+        assert!(validate_sync_record(&portable_rec).is_ok());
+    }
+}

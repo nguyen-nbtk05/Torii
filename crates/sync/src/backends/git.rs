@@ -1,0 +1,949 @@
+//! Git CLI sync backend (`GIT_TERMINAL_PROMPT=0`, zero libgit2, never force-pushes).
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use domain::model::{PutPrecondition, SyncObject, SyncObjectMeta};
+use domain::traits::{BoxFuture, CancellationSignal, SyncBackend};
+use domain::{DomainError, DomainResult, SecretString};
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+use super::{run_cancellable, validate_remote_key};
+use crate::crypto::VAULT_META_KEY;
+
+/// Configuration for the Git CLI sync backend.
+pub struct GitBackendConfig {
+    pub remote_url: String,
+    pub branch: String,
+    pub local_directory: PathBuf,
+    pub credential: Option<SecretString>,
+}
+
+#[derive(Default)]
+struct GitWorkingState {
+    tree_synced: bool,
+    dirty_batch: bool,
+}
+
+/// Sync backend backed by the system `git` binary operating inside `<data_dir>/sync-git/`.
+pub struct GitBackend {
+    remote_url: String,
+    branch: String,
+    local_directory: PathBuf,
+    auth_header: Option<SecretString>,
+    state: Mutex<GitWorkingState>,
+}
+
+impl GitBackend {
+    /// Construct and validate a Git CLI sync backend instance.
+    pub fn new(config: GitBackendConfig) -> DomainResult<Self> {
+        if config.remote_url.trim().is_empty() || config.remote_url.contains('\0') {
+            return Err(DomainError::Validation(
+                "Git remote URL must not be empty".into(),
+            ));
+        }
+        if config.branch.trim().is_empty()
+            || config.branch.contains('\0')
+            || config.branch.starts_with('-')
+            || config.branch.contains(char::is_whitespace)
+        {
+            return Err(DomainError::Validation("Git branch name is invalid".into()));
+        }
+        if config.local_directory.as_os_str().is_empty() {
+            return Err(DomainError::Validation(
+                "Git local sync directory must not be empty".into(),
+            ));
+        }
+
+        let auth_header = config.credential.map(|cred| {
+            let encoded = STANDARD.encode(format!("x-access-token:{}", cred.expose_secret()));
+            SecretString::new(format!("Authorization: Basic {encoded}"))
+        });
+
+        Ok(Self {
+            remote_url: config.remote_url.trim().to_string(),
+            branch: config.branch.trim().to_string(),
+            local_directory: config.local_directory,
+            auth_header,
+            state: Mutex::new(GitWorkingState::default()),
+        })
+    }
+
+    async fn run_git(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        with_auth: bool,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<(i32, String, String)> {
+        cancel.check()?;
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if with_auth && let Some(header) = &self.auth_header {
+            // Pass HTTP credentials exclusively via environment configuration so nothing enters
+            // `git` CLI arguments or logs.
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.extraheader")
+                .env("GIT_CONFIG_VALUE_0", header.expose_secret());
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| DomainError::SyncBackend(format!("failed to execute git CLI: {err}")))?;
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+
+        let read_stdout = async move {
+            let mut out = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _read_res = tokio::io::AsyncReadExt::read_to_end(pipe, &mut out).await;
+            }
+            out
+        };
+        let read_stderr = async move {
+            let mut err = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _read_res = tokio::io::AsyncReadExt::read_to_end(pipe, &mut err).await;
+            }
+            err
+        };
+
+        let wait_fut = async {
+            let (status_res, out_bytes, err_bytes) =
+                tokio::join!(child.wait(), read_stdout, read_stderr);
+            (status_res, out_bytes, err_bytes)
+        };
+
+        let (status_res, out_bytes, err_bytes) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if let Err(kill_err) = child.kill().await {
+                    tracing::debug!(error = %kill_err, "failed to kill cancelled git process");
+                }
+                return Err(DomainError::Cancelled);
+            }
+            res = wait_fut => res,
+        };
+
+        let status = status_res
+            .map_err(|err| DomainError::SyncBackend(format!("git process wait failed: {err}")))?;
+        let code = status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+        Ok((code, stdout, stderr))
+    }
+
+    async fn run_git_checked(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        with_auth: bool,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<String> {
+        let (code, stdout, stderr) = self.run_git(cwd, args, with_auth, cancel).await?;
+        if code != 0 {
+            return Err(DomainError::SyncBackend(format!(
+                "git {} exited with code {code}: {}",
+                args.first().copied().unwrap_or("command"),
+                stderr.trim()
+            )));
+        }
+        Ok(stdout)
+    }
+
+    async fn ensure_repo_initialized(&self, cancel: &dyn CancellationSignal) -> DomainResult<()> {
+        tokio::fs::create_dir_all(&self.local_directory)
+            .await
+            .map_err(|err| {
+                DomainError::SyncBackend(format!(
+                    "failed to create Git sync directory '{}': {err}",
+                    self.local_directory.display()
+                ))
+            })?;
+
+        let git_dir = self.local_directory.join(".git");
+        if !git_dir.exists() {
+            self.run_git_checked(&self.local_directory, &["init"], false, cancel)
+                .await?;
+            let head_ref = format!("refs/heads/{}", self.branch);
+            self.run_git_checked(
+                &self.local_directory,
+                &["symbolic-ref", "HEAD", &head_ref],
+                false,
+                cancel,
+            )
+            .await?;
+            self.run_git_checked(
+                &self.local_directory,
+                &["config", "user.name", "Torii Sync"],
+                false,
+                cancel,
+            )
+            .await?;
+            self.run_git_checked(
+                &self.local_directory,
+                &["config", "user.email", "sync@torii.local"],
+                false,
+                cancel,
+            )
+            .await?;
+            self.run_git_checked(
+                &self.local_directory,
+                &["remote", "add", "origin", &self.remote_url],
+                false,
+                cancel,
+            )
+            .await?;
+        } else {
+            let (code, _, _) = self
+                .run_git(
+                    &self.local_directory,
+                    &["remote", "set-url", "origin", &self.remote_url],
+                    false,
+                    cancel,
+                )
+                .await?;
+            if code != 0 {
+                self.run_git_checked(
+                    &self.local_directory,
+                    &["remote", "add", "origin", &self.remote_url],
+                    false,
+                    cancel,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_working_tree_from_remote(
+        &self,
+        state: &mut GitWorkingState,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<()> {
+        self.ensure_repo_initialized(cancel).await?;
+        self.run_git_checked(
+            &self.local_directory,
+            &["fetch", "--prune", "origin"],
+            true,
+            cancel,
+        )
+        .await?;
+
+        let remote_ref = format!("refs/remotes/origin/{}", self.branch);
+        let (has_remote_branch, _, _) = self
+            .run_git(
+                &self.local_directory,
+                &["rev-parse", "--verify", &remote_ref],
+                false,
+                cancel,
+            )
+            .await?;
+
+        if has_remote_branch == 0 {
+            self.run_git_checked(
+                &self.local_directory,
+                &["checkout", "-B", &self.branch, &remote_ref],
+                false,
+                cancel,
+            )
+            .await?;
+        } else {
+            let head_ref = format!("refs/heads/{}", self.branch);
+            self.run_git_checked(
+                &self.local_directory,
+                &["symbolic-ref", "HEAD", &head_ref],
+                false,
+                cancel,
+            )
+            .await?;
+            let (has_head, _, _) = self
+                .run_git(
+                    &self.local_directory,
+                    &["rev-parse", "--verify", "HEAD"],
+                    false,
+                    cancel,
+                )
+                .await?;
+            if has_head == 0 {
+                self.run_git_checked(&self.local_directory, &["reset", "--hard"], false, cancel)
+                    .await?;
+            }
+        }
+        self.run_git_checked(&self.local_directory, &["clean", "-fd"], false, cancel)
+            .await?;
+        state.tree_synced = true;
+        state.dirty_batch = false;
+        Ok(())
+    }
+
+    async fn ensure_ready_for_read(
+        &self,
+        state: &mut GitWorkingState,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<()> {
+        if !state.tree_synced && !state.dirty_batch {
+            self.sync_working_tree_from_remote(state, cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn discard_uncommitted_batch(
+        &self,
+        state: &mut GitWorkingState,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<()> {
+        self.sync_working_tree_from_remote(state, cancel).await
+    }
+
+    fn resolve_safe_path(&self, key: &str) -> DomainResult<(String, PathBuf)> {
+        let clean = validate_remote_key(key)?;
+        let allowed =
+            clean == VAULT_META_KEY || (clean.starts_with("objects/") && clean.ends_with(".enc"));
+        if !allowed {
+            return Err(DomainError::Validation(format!(
+                "Git backend refuses unencrypted path '{key}'"
+            )));
+        }
+        let mut path = self.local_directory.clone();
+        for segment in clean.split('/') {
+            path.push(segment);
+        }
+        Ok((clean.to_string(), path))
+    }
+}
+
+impl SyncBackend for GitBackend {
+    fn test_connection<'a>(
+        &'a self,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(async move {
+            let _guard = self.state.lock().await;
+            tokio::fs::create_dir_all(&self.local_directory)
+                .await
+                .map_err(|err| {
+                    DomainError::SyncBackend(format!("failed to prepare Git sync directory: {err}"))
+                })?;
+            let _refs = self
+                .run_git_checked(
+                    &self.local_directory,
+                    &["ls-remote", "--heads", &self.remote_url],
+                    true,
+                    cancel,
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn list_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<Vec<SyncObjectMeta>>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            self.ensure_ready_for_read(&mut state, cancel).await?;
+            let root = self.local_directory.clone();
+            let prefix_owned = prefix.trim_start_matches('/').to_string();
+            let metas = run_cancellable(cancel, async move {
+                tokio::task::spawn_blocking(move || scan_git_working_tree(&root, &prefix_owned))
+                    .await
+                    .map_err(|err| DomainError::SyncBackend(format!("scan task failed: {err}")))?
+            })
+            .await?;
+            Ok(metas)
+        })
+    }
+
+    fn get_object<'a>(
+        &'a self,
+        key: &'a str,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<Option<SyncObject>>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            self.ensure_ready_for_read(&mut state, cancel).await?;
+            let (clean_key, path) = self.resolve_safe_path(key)?;
+            let contents = match tokio::fs::read(&path).await {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(DomainError::SyncBackend(format!(
+                        "failed to read Git sync object '{clean_key}': {err}"
+                    )));
+                }
+            };
+            let etag = sha256_etag(&contents);
+            Ok(Some(SyncObject {
+                meta: SyncObjectMeta {
+                    key: clean_key,
+                    etag,
+                    size_bytes: contents.len() as u64,
+                    modified_at_ms: None,
+                },
+                contents,
+            }))
+        })
+    }
+
+    fn put_object<'a>(
+        &'a self,
+        key: &'a str,
+        contents: &'a [u8],
+        precondition: PutPrecondition,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<SyncObjectMeta>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            self.ensure_ready_for_read(&mut state, cancel).await?;
+            let (clean_key, path) = self.resolve_safe_path(key)?;
+
+            let existing_bytes = match tokio::fs::read(&path).await {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(DomainError::SyncBackend(format!(
+                        "failed to inspect Git sync object '{clean_key}': {err}"
+                    )));
+                }
+            };
+
+            match &precondition {
+                PutPrecondition::CreateOnly if existing_bytes.is_some() => {
+                    self.discard_uncommitted_batch(&mut state, cancel).await?;
+                    return Err(DomainError::SyncConflict(format!(
+                        "Git sync object '{clean_key}' already exists"
+                    )));
+                }
+                PutPrecondition::IfMatch(expected_etag) => {
+                    let matches = existing_bytes
+                        .as_deref()
+                        .is_some_and(|bytes| sha256_etag(bytes) == *expected_etag);
+                    if !matches {
+                        self.discard_uncommitted_batch(&mut state, cancel).await?;
+                        return Err(DomainError::SyncConflict(format!(
+                            "Git sync object '{clean_key}' ETag mismatch"
+                        )));
+                    }
+                }
+                PutPrecondition::CreateOnly => {}
+            }
+
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                    DomainError::SyncBackend(format!("create Git sync object directory: {err}"))
+                })?;
+            }
+            tokio::fs::write(&path, contents).await.map_err(|err| {
+                DomainError::SyncBackend(format!("write Git sync object '{clean_key}': {err}"))
+            })?;
+            state.dirty_batch = true;
+
+            Ok(SyncObjectMeta {
+                key: clean_key,
+                etag: sha256_etag(contents),
+                size_bytes: contents.len() as u64,
+                modified_at_ms: None,
+            })
+        })
+    }
+
+    fn delete_object<'a>(
+        &'a self,
+        key: &'a str,
+        etag: &'a str,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            self.ensure_ready_for_read(&mut state, cancel).await?;
+            let (clean_key, path) = self.resolve_safe_path(key)?;
+            let existing = match tokio::fs::read(&path).await {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => {
+                    return Err(DomainError::SyncBackend(format!(
+                        "failed to inspect Git sync object '{clean_key}': {err}"
+                    )));
+                }
+            };
+            if !etag.is_empty()
+                && existing
+                    .as_deref()
+                    .is_some_and(|bytes| sha256_etag(bytes) != etag)
+            {
+                self.discard_uncommitted_batch(&mut state, cancel).await?;
+                return Err(DomainError::SyncConflict(format!(
+                    "Git conditional delete mismatch for '{clean_key}'"
+                )));
+            }
+            tokio::fs::remove_file(&path).await.map_err(|err| {
+                DomainError::SyncBackend(format!("remove Git sync object '{clean_key}': {err}"))
+            })?;
+            state.dirty_batch = true;
+            Ok(())
+        })
+    }
+
+    fn commit_batch<'a>(
+        &'a self,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            if !state.dirty_batch {
+                state.tree_synced = false;
+                return Ok(());
+            }
+
+            let status_out = self
+                .run_git_checked(
+                    &self.local_directory,
+                    &["status", "--porcelain=v1", "-uall"],
+                    false,
+                    cancel,
+                )
+                .await?;
+            for line in status_out.lines() {
+                let raw_path = line.get(3..).unwrap_or("").trim().trim_matches('"');
+                if raw_path.is_empty() {
+                    continue;
+                }
+                let path_part = raw_path.split(" -> ").last().unwrap_or(raw_path);
+                let allowed = path_part == VAULT_META_KEY
+                    || (path_part.starts_with("objects/") && path_part.ends_with(".enc"));
+                if !allowed {
+                    self.discard_uncommitted_batch(&mut state, cancel).await?;
+                    return Err(DomainError::SyncBackend(format!(
+                        "refusing to commit unencrypted path '{path_part}' in sync Git repo"
+                    )));
+                }
+            }
+
+            self.run_git_checked(
+                &self.local_directory,
+                &["add", "-A", "--", "."],
+                false,
+                cancel,
+            )
+            .await?;
+            let (diff_code, _, diff_err) = self
+                .run_git(
+                    &self.local_directory,
+                    &["diff", "--cached", "--quiet"],
+                    false,
+                    cancel,
+                )
+                .await?;
+            if diff_code == 0 {
+                state.dirty_batch = false;
+                state.tree_synced = false;
+                return Ok(());
+            }
+            if diff_code != 1 {
+                return Err(DomainError::SyncBackend(format!(
+                    "git diff --cached check failed: {}",
+                    diff_err.trim()
+                )));
+            }
+
+            self.run_git_checked(
+                &self.local_directory,
+                &["commit", "-m", "torii: encrypted sync update"],
+                false,
+                cancel,
+            )
+            .await?;
+
+            let refspec = format!("HEAD:refs/heads/{}", self.branch);
+            let (push_code, _, push_err) = self
+                .run_git(
+                    &self.local_directory,
+                    &["push", "origin", &refspec],
+                    true,
+                    cancel,
+                )
+                .await?;
+            if push_code != 0 {
+                let lower = push_err.to_ascii_lowercase();
+                let is_conflict = lower.contains("non-fast-forward")
+                    || lower.contains("fetch first")
+                    || lower.contains("rejected")
+                    || lower.contains("failed to push some refs");
+                self.sync_working_tree_from_remote(&mut state, cancel)
+                    .await?;
+                if is_conflict {
+                    return Err(DomainError::SyncConflict(
+                        "git remote advanced concurrently; fetch and re-merge required".into(),
+                    ));
+                }
+                return Err(DomainError::SyncBackend(format!(
+                    "git push failed: {}",
+                    push_err.trim()
+                )));
+            }
+
+            state.dirty_batch = false;
+            state.tree_synced = false;
+            Ok(())
+        })
+    }
+}
+
+fn sha256_etag(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn scan_git_working_tree(root: &Path, prefix: &str) -> DomainResult<Vec<SyncObjectMeta>> {
+    let mut out = Vec::new();
+    collect_files_recursive(root, root, prefix, &mut out)?;
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(out)
+}
+
+fn collect_files_recursive(
+    root: &Path,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<SyncObjectMeta>,
+) -> DomainResult<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(DomainError::SyncBackend(format!(
+                "failed to read sync directory '{}': {err}",
+                dir.display()
+            )));
+        }
+    };
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            DomainError::SyncBackend(format!("failed to iterate sync directory: {err}"))
+        })?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        if file_name == ".git" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files_recursive(root, &path, prefix, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|err| DomainError::SyncBackend(format!("relative path failed: {err}")))?;
+            let rel_str = rel
+                .iter()
+                .map(|part| part.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let allowed = rel_str == VAULT_META_KEY
+                || (rel_str.starts_with("objects/") && rel_str.ends_with(".enc"));
+            if !allowed {
+                continue;
+            }
+            if !prefix.is_empty() && !rel_str.starts_with(prefix) {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(|err| {
+                DomainError::SyncBackend(format!("read sync file '{rel_str}': {err}"))
+            })?;
+            out.push(SyncObjectMeta {
+                key: rel_str,
+                etag: sha256_etag(&bytes),
+                size_bytes: bytes.len() as u64,
+                modified_at_ms: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command as StdCommand;
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::SyncCancellation;
+    use crate::crypto::{
+        entity_object_key, init_vault_metadata, open_sync_record, seal_sync_record,
+    };
+    use crate::engine::SyncEngine;
+    use domain::model::{
+        Folder, FolderId, SyncEntityKind, SyncPayload, SyncRecord, SyncSnapshot, SyncState,
+    };
+
+    fn init_bare_repo(path: &Path) {
+        let out = StdCommand::new("git")
+            .args(["init", "--bare"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn git_bare_repo_multi_device_converges_handles_non_ff_and_leaks_zero_plaintext() {
+        let bare = tempdir().unwrap();
+        init_bare_repo(bare.path());
+        let bare_slash = bare.path().to_string_lossy().replace('\\', "/");
+        let remote_url = if bare_slash.starts_with('/') {
+            format!("file://{bare_slash}")
+        } else {
+            format!("file:///{bare_slash}")
+        };
+
+        let alpha_dir = tempdir().unwrap();
+        let bravo_dir = tempdir().unwrap();
+        let cancel = SyncCancellation(CancellationToken::new());
+
+        let alpha_backend = GitBackend::new(GitBackendConfig {
+            remote_url: remote_url.clone(),
+            branch: "main".into(),
+            local_directory: alpha_dir.path().to_path_buf(),
+            credential: None,
+        })
+        .unwrap();
+        let bravo_backend = GitBackend::new(GitBackendConfig {
+            remote_url,
+            branch: "main".into(),
+            local_directory: bravo_dir.path().to_path_buf(),
+            credential: None,
+        })
+        .unwrap();
+
+        alpha_backend.test_connection(&cancel).await.unwrap();
+        let passphrase = SecretString::new("git-e2ee-passphrase");
+        let engine_alpha = SyncEngine::new();
+        let engine_bravo = SyncEngine::new();
+
+        let folder_alpha_id = FolderId::generate();
+        let folder_bravo_id = FolderId::generate();
+        let snapshot_alpha = SyncSnapshot {
+            records: vec![SyncRecord {
+                payload: SyncPayload::Folder(Folder {
+                    id: folder_alpha_id,
+                    name: "SecretAlphaServerName".into(),
+                    parent_id: None,
+                    sort_order: 1,
+                    created_at_ms: 10,
+                    updated_at_ms: 100,
+                }),
+                updated_at_ms: 100,
+                device_id: "alpha".into(),
+            }],
+            tombstones: vec![],
+            state: None,
+        };
+
+        let plan_alpha_init = engine_alpha
+            .sync_once(&alpha_backend, &snapshot_alpha, &passphrase, 100, &cancel)
+            .await
+            .unwrap();
+        let vault_id = plan_alpha_init.state.vault_id;
+
+        // Bravo pulls initial vault + Alpha folder.
+        let plan_bravo_init = engine_bravo
+            .sync_once(
+                &bravo_backend,
+                &SyncSnapshot::default(),
+                &passphrase,
+                150,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_bravo_init.local_upserts.len(), 1);
+
+        // Concurrent updates:
+        // Simulate Bravo starting a batch at older remote commit BEFORE Alpha pushes C2!
+        let (meta, vault_key) = init_vault_metadata(passphrase.clone()).await.unwrap();
+        let _ = (meta, vault_key);
+        let obj_bytes_alpha = alpha_backend
+            .get_object("vault.meta.json", &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let (vault_meta, opened_key) =
+            crate::crypto::open_vault_metadata(passphrase.clone(), &obj_bytes_alpha.contents)
+                .await
+                .unwrap();
+
+        // Bravo writes a direct change into its checked-out working tree WITHOUT committing yet.
+        let _bravo_list = bravo_backend
+            .list_objects("objects/", &cancel)
+            .await
+            .unwrap();
+        let bravo_folder = SyncRecord {
+            payload: SyncPayload::Folder(Folder {
+                id: folder_bravo_id,
+                name: "SecretBravoFolderName".into(),
+                parent_id: None,
+                sort_order: 2,
+                created_at_ms: 20,
+                updated_at_ms: 220,
+            }),
+            updated_at_ms: 220,
+            device_id: "bravo".into(),
+        };
+        let sealed_bravo =
+            seal_sync_record(&opened_key, vault_meta.vault_id, &bravo_folder).unwrap();
+        bravo_backend
+            .put_object(
+                &entity_object_key(
+                    SyncEntityKind::Folder,
+                    &folder_bravo_id.as_canonical_string(),
+                ),
+                &sealed_bravo,
+                PutPrecondition::CreateOnly,
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        // Alpha concurrently commits and pushes a newer edit on `folder_alpha`!
+        let snapshot_alpha_next = SyncSnapshot {
+            records: vec![SyncRecord {
+                payload: SyncPayload::Folder(Folder {
+                    id: folder_alpha_id,
+                    name: "AlphaUpdatedName".into(),
+                    parent_id: None,
+                    sort_order: 1,
+                    created_at_ms: 10,
+                    updated_at_ms: 250,
+                }),
+                updated_at_ms: 250,
+                device_id: "alpha".into(),
+            }],
+            tombstones: vec![],
+            state: Some(SyncState {
+                vault_id,
+                last_sync_at_ms: Some(100),
+                tombstone_horizon_ms: 0,
+            }),
+        };
+        engine_alpha
+            .sync_once(
+                &alpha_backend,
+                &snapshot_alpha_next,
+                &passphrase,
+                250,
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        // Bravo's pending push now hits non-fast-forward rejection -> resets cleanly and returns SyncConflict!
+        assert!(matches!(
+            bravo_backend.commit_batch(&cancel).await,
+            Err(DomainError::SyncConflict(_))
+        ));
+
+        // Now Bravo runs SyncEngine::sync_once with its local folder -> refetches AlphaUpdatedName and converges!
+        let snapshot_bravo = SyncSnapshot {
+            records: vec![bravo_folder, plan_bravo_init.local_upserts[0].clone()],
+            tombstones: vec![],
+            state: Some(plan_bravo_init.state),
+        };
+        let plan_bravo_converge = engine_bravo
+            .sync_once(&bravo_backend, &snapshot_bravo, &passphrase, 300, &cancel)
+            .await
+            .unwrap();
+        assert!(plan_bravo_converge.local_upserts.iter().any(
+            |rec| matches!(&rec.payload, SyncPayload::Folder(f) if f.name == "AlphaUpdatedName")
+        ));
+
+        // Alpha syncs again and observes Bravo's folder cleanly.
+        let plan_alpha_final = engine_alpha
+            .sync_once(
+                &alpha_backend,
+                &SyncSnapshot {
+                    records: snapshot_alpha_next.records,
+                    tombstones: vec![],
+                    state: Some(SyncState {
+                        vault_id,
+                        last_sync_at_ms: Some(250),
+                        tombstone_horizon_ms: 0,
+                    }),
+                },
+                &passphrase,
+                350,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(
+            plan_alpha_final
+                .local_upserts
+                .iter()
+                .any(|rec| matches!(&rec.payload, SyncPayload::Folder(f) if f.name == "SecretBravoFolderName"))
+        );
+
+        // Inspect Git history & blobs in the bare repository: ZERO plaintext folder names exist in Git!
+        let log_out = StdCommand::new("git")
+            .args([
+                "--git-dir",
+                &bare.path().to_string_lossy(),
+                "log",
+                "--all",
+                "-p",
+            ])
+            .output()
+            .unwrap();
+        assert!(log_out.status.success());
+        let diff_text = String::from_utf8_lossy(&log_out.stdout);
+        assert!(!diff_text.contains("SecretAlphaServerName"));
+        assert!(!diff_text.contains("AlphaUpdatedName"));
+        assert!(!diff_text.contains("SecretBravoFolderName"));
+
+        // Verify decryption directly from an archived Git object file.
+        let raw_bravo_obj = alpha_backend
+            .get_object(
+                &entity_object_key(
+                    SyncEntityKind::Folder,
+                    &folder_bravo_id.as_canonical_string(),
+                ),
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let decrypted = open_sync_record(
+            &opened_key,
+            vault_id,
+            SyncEntityKind::Folder,
+            &folder_bravo_id.as_canonical_string(),
+            &raw_bravo_obj.contents,
+        )
+        .unwrap();
+        assert!(
+            matches!(decrypted.payload, SyncPayload::Folder(f) if f.name == "SecretBravoFolderName")
+        );
+    }
+}
