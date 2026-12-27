@@ -187,6 +187,7 @@ mod tests {
                 osc52_policy: Osc52Policy::WriteOnly,
                 ..TerminalSettings::default()
             },
+            ..AppSettings::default()
         };
         settings_repo.save(&settings).await.expect("save settings");
         assert_eq!(settings_repo.load().await.expect("load settings"), settings);

@@ -1,10 +1,12 @@
 //! Cross-crate abstraction traits (secret stores, repositories, SSH hooks, and sessions).
 
+pub mod command;
 pub mod repositories;
 pub mod secret_store;
 pub mod sftp;
 pub mod ssh;
 
+pub use command::{CommandOutput, CommandRunner};
 pub use repositories::{
     FolderRepository, HostKeyRepository, IdentityRepository, PortForwardRepository,
     ServerRepository, SettingsRepository, SnippetRepository,

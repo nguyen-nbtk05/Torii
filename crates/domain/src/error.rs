@@ -91,4 +91,13 @@ pub enum DomainError {
 
     #[error("missing snippet placeholder: {0}")]
     SnippetPlaceholderMissing(String),
+
+    #[error("monitor unavailable: {0}")]
+    MonitorUnavailable(String),
+
+    #[error("local PTY spawn failed: {0}")]
+    PtySpawnFailed(String),
+
+    #[error("local PTY I/O error: {0}")]
+    PtyIo(String),
 }
