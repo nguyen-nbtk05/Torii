@@ -9,22 +9,23 @@ use std::time::Duration;
 
 use domain::{DomainError, DomainResult, SecretString};
 use futures_util::{Sink, Stream};
-use http::Uri;
+use http::{HeaderName, HeaderValue};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::client::ClientRequestBuilder;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 /// Install the `ring`-backed `rustls` crypto provider once per process.
 ///
 /// Uses `ring` consistently across Windows and Linux to avoid requiring `NASM`
 /// for `aws-lc-sys` builds.
-#[allow(deprecated)]
 pub fn ensure_rustls_ring_provider() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
+        #[expect(deprecated, reason = "rustls 0.23.48 deprecated ring for lack of post-quantum TLS; the workspace deliberately selects ring for portable builds")]
         drop(rustls::crypto::ring::default_provider().install_default());
     });
 }
@@ -33,29 +34,38 @@ pub fn ensure_rustls_ring_provider() {
 pub fn build_service_token_headers(
     client_id: &str,
     client_secret: &SecretString,
-) -> Vec<(String, String)> {
+) -> Vec<(String, Zeroizing<String>)> {
     vec![
-        ("CF-Access-Client-Id".to_string(), client_id.to_string()),
+        (
+            "CF-Access-Client-Id".to_string(),
+            Zeroizing::new(client_id.to_string()),
+        ),
         (
             "CF-Access-Client-Secret".to_string(),
-            client_secret.expose_secret().to_string(),
+            Zeroizing::new(client_secret.expose_secret().to_string()),
         ),
     ]
 }
 
 /// Build HTTP upgrade headers carrying a validated Cloudflare Access application JWT.
-pub fn build_jwt_headers(jwt: &SecretString) -> Vec<(String, String)> {
+pub fn build_jwt_headers(jwt: &SecretString) -> Vec<(String, Zeroizing<String>)> {
     let token = jwt.expose_secret();
     vec![
-        ("Cf-Access-Token".to_string(), token.to_string()),
-        ("Cookie".to_string(), format!("CF_Authorization={token}")),
+        (
+            "Cf-Access-Token".to_string(),
+            Zeroizing::new(token.to_string()),
+        ),
+        (
+            "Cookie".to_string(),
+            Zeroizing::new(format!("CF_Authorization={token}")),
+        ),
     ]
 }
 
 /// Connect to `wss://<hostname>` with custom HTTP upgrade headers, timeout, and cancellation.
 pub async fn connect_cloudflare_ws(
     hostname: &str,
-    headers: &[(String, String)],
+    headers: &[(String, Zeroizing<String>)],
     timeout: Duration,
     cancel: CancellationToken,
 ) -> DomainResult<WebSocketStreamAdapter<MaybeTlsStream<TcpStream>>> {
@@ -79,18 +89,22 @@ pub async fn connect_cloudflare_ws(
 /// Connect to an explicit WebSocket URL (`wss://` in production, `ws://127.0.0.1` in tests).
 pub async fn connect_ws_url(
     ws_url: &str,
-    headers: &[(String, String)],
+    headers: &[(String, Zeroizing<String>)],
     timeout: Duration,
     cancel: CancellationToken,
 ) -> DomainResult<WebSocketStreamAdapter<MaybeTlsStream<TcpStream>>> {
     ensure_rustls_ring_provider();
-    let uri: Uri = ws_url.parse().map_err(|err| {
+    let mut request = ws_url.into_client_request().map_err(|err| {
         DomainError::Validation(format!("invalid WebSocket URL '{ws_url}': {err}"))
     })?;
 
-    let mut request = ClientRequestBuilder::new(uri);
     for (name, value) in headers {
-        request = request.with_header(name.clone(), value.clone());
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| DomainError::Validation("invalid WebSocket header name".into()))?;
+        let mut value = HeaderValue::from_str(value.as_str())
+            .map_err(|_| DomainError::Validation("invalid WebSocket header value".into()))?;
+        value.set_sensitive(true);
+        request.headers_mut().insert(name, value);
     }
 
     tokio::select! {

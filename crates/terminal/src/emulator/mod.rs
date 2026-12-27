@@ -310,6 +310,11 @@ impl TerminalEngine {
         grid::build_frame_snapshot(&self.term, &self.theme, self.generation)
     }
 
+    /// Number of rows the viewport is scrolled above the live terminal.
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
     /// Encode pasted clipboard text respecting bracketed paste mode.
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
         let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);

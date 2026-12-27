@@ -45,7 +45,16 @@ impl CloudflareAuthMode {
                     ));
                 }
             }
-            Self::InteractiveSso { jwt_ref, .. } => {
+            Self::InteractiveSso {
+                jwt_ref,
+                jwt_expires_at_ms,
+            } => {
+                if jwt_ref.is_some() != jwt_expires_at_ms.is_some() {
+                    return Err(DomainError::Validation(
+                        "Cloudflare JWT reference and expiry must be set or cleared together"
+                            .into(),
+                    ));
+                }
                 if let Some(reference) = jwt_ref
                     && reference.kind() != SecretKind::CloudflareJwt
                 {
@@ -185,6 +194,37 @@ impl<'de> Deserialize<'de> for TransportKind {
 }
 
 impl TransportKind {
+    /// Replace only Interactive SSO token metadata, preserving the transport hostname.
+    pub fn with_cloudflare_jwt(
+        &self,
+        jwt_ref: Option<SecretKeyRef>,
+        jwt_expires_at_ms: Option<i64>,
+    ) -> Result<Self, DomainError> {
+        let Self::CloudflareAccessWs {
+            hostname,
+            auth: CloudflareAuthMode::InteractiveSso { .. },
+        } = self
+        else {
+            return Err(DomainError::Validation(
+                "JWT metadata requires an Interactive SSO transport".into(),
+            ));
+        };
+        if jwt_ref.is_some() != jwt_expires_at_ms.is_some() {
+            return Err(DomainError::Validation(
+                "JWT reference and expiry must be set or cleared together".into(),
+            ));
+        }
+        let auth = CloudflareAuthMode::InteractiveSso {
+            jwt_ref,
+            jwt_expires_at_ms,
+        };
+        auth.validate()?;
+        Ok(Self::CloudflareAccessWs {
+            hostname: hostname.clone(),
+            auth,
+        })
+    }
+
     /// Return the canonical database discriminator stored in `servers.transport_kind`.
     pub const fn as_str(&self) -> &'static str {
         match self {

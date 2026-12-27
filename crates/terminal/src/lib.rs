@@ -71,6 +71,24 @@ mod tests {
     }
 
     #[test]
+    fn display_offset_tracks_scrollback_without_taking_snapshot() {
+        let mut engine = TerminalEngine::new(
+            20,
+            3,
+            100,
+            resolve_bundled_theme("torii-dark"),
+            Osc52Policy::Disabled,
+        );
+        engine.feed_bytes(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n");
+        assert_eq!(engine.display_offset(), 0);
+        engine.scroll_display(3);
+        assert_eq!(engine.display_offset(), 3);
+        assert_eq!(engine.display_offset(), engine.snapshot().display_offset);
+        engine.scroll_to_bottom();
+        assert_eq!(engine.display_offset(), 0);
+    }
+
+    #[test]
     fn enforces_paste_protection_and_bracketed_paste_sanitization() {
         assert_eq!(evaluate_paste("ls -la", true), PasteDecision::Allow);
         let decision = evaluate_paste("echo one\necho two\n", true);

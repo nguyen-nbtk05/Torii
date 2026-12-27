@@ -25,7 +25,7 @@ pub struct SidebarProps<'a> {
 }
 
 /// Render the collapsible left navigation sidebar.
-pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement {
+pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + use<> {
     let SidebarProps {
         active,
         collapsed,
@@ -67,6 +67,20 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement {
             "workspace",
             i18n.text("nav", "workspace"),
             (active_tab_count > 0).then_some(active_tab_count),
+        ),
+        (
+            NavSection::PortForwards,
+            "icons/arrow-left-right.svg",
+            "port-forwards",
+            i18n.text("nav", "port_forwards"),
+            None,
+        ),
+        (
+            NavSection::Snippets,
+            "icons/scroll-text.svg",
+            "snippets",
+            i18n.text("nav", "snippets"),
+            None,
         ),
         (
             NavSection::Settings,

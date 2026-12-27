@@ -2,10 +2,13 @@
 
 pub mod repositories;
 pub mod secret_store;
+pub mod sftp;
 pub mod ssh;
 
 pub use repositories::{
-    FolderRepository, HostKeyRepository, IdentityRepository, ServerRepository, SettingsRepository,
+    FolderRepository, HostKeyRepository, IdentityRepository, PortForwardRepository,
+    ServerRepository, SettingsRepository, SnippetRepository,
 };
 pub use secret_store::{BoxFuture, SecretKind, SecretStore};
+pub use sftp::{CancellationSignal, RemoteFileStore, TransferObserver};
 pub use ssh::{HostKeyVerifier, SshSessionHandle, TerminalByteSink, TerminalResize, UrlLauncher};

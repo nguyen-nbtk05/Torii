@@ -1,0 +1,261 @@
+//! Pure workspace pane tree and tool selection state.
+
+pub type PaneId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneTool {
+    Terminal,
+    Sftp,
+    Editor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePane {
+    pub id: PaneId,
+    pub tool: PaneTool,
+    pub terminal_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneNode {
+    Leaf(WorkspacePane),
+    Split {
+        id: PaneId,
+        axis: SplitAxis,
+        first: Box<PaneNode>,
+        second: Box<PaneNode>,
+    },
+}
+
+impl PaneNode {
+    pub fn pane(&self, id: PaneId) -> Option<&WorkspacePane> {
+        match self {
+            Self::Leaf(pane) if pane.id == id => Some(pane),
+            Self::Leaf(_) => None,
+            Self::Split { first, second, .. } => first.pane(id).or_else(|| second.pane(id)),
+        }
+    }
+
+    fn pane_mut(&mut self, id: PaneId) -> Option<&mut WorkspacePane> {
+        match self {
+            Self::Leaf(pane) if pane.id == id => Some(pane),
+            Self::Leaf(_) => None,
+            Self::Split { first, second, .. } => first.pane_mut(id).or_else(|| second.pane_mut(id)),
+        }
+    }
+
+    fn split(
+        &mut self,
+        target: PaneId,
+        branch_id: PaneId,
+        axis: SplitAxis,
+        new_pane: WorkspacePane,
+    ) -> bool {
+        match self {
+            Self::Leaf(pane) if pane.id == target => {
+                *self = Self::Split {
+                    id: branch_id,
+                    axis,
+                    first: Box::new(Self::Leaf(pane.clone())),
+                    second: Box::new(Self::Leaf(new_pane)),
+                };
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                first.split(target, branch_id, axis, new_pane.clone())
+                    || second.split(target, branch_id, axis, new_pane)
+            }
+        }
+    }
+
+    fn first_pane(&self) -> PaneId {
+        match self {
+            Self::Leaf(pane) => pane.id,
+            Self::Split { first, .. } => first.first_pane(),
+        }
+    }
+
+    fn first_terminal(&self) -> Option<u64> {
+        match self {
+            Self::Leaf(pane) => (pane.tool == PaneTool::Terminal)
+                .then_some(pane.terminal_id)
+                .flatten(),
+            Self::Split { first, second, .. } => {
+                first.first_terminal().or_else(|| second.first_terminal())
+            }
+        }
+    }
+
+    pub fn first_tool(&self, tool: PaneTool) -> Option<PaneId> {
+        match self {
+            Self::Leaf(pane) => (pane.tool == tool).then_some(pane.id),
+            Self::Split { first, second, .. } => {
+                first.first_tool(tool).or_else(|| second.first_tool(tool))
+            }
+        }
+    }
+
+    fn contains_terminal(&self, id: u64) -> bool {
+        match self {
+            Self::Leaf(pane) => pane.terminal_id == Some(id),
+            Self::Split { first, second, .. } => {
+                first.contains_terminal(id) || second.contains_terminal(id)
+            }
+        }
+    }
+
+    fn without(self, target: PaneId) -> Option<Self> {
+        match self {
+            Self::Leaf(pane) => (pane.id != target).then_some(Self::Leaf(pane)),
+            Self::Split {
+                id,
+                axis,
+                first,
+                second,
+            } => match (first.without(target), second.without(target)) {
+                (Some(first), Some(second)) => Some(Self::Split {
+                    id,
+                    axis,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Some(child), None) | (None, Some(child)) => Some(child),
+                (None, None) => None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceLayout {
+    pub root: PaneNode,
+    pub active: PaneId,
+    next_id: PaneId,
+    last_terminal: u64,
+}
+
+impl WorkspaceLayout {
+    pub fn new(terminal_id: u64) -> Self {
+        Self {
+            root: PaneNode::Leaf(WorkspacePane {
+                id: 1,
+                tool: PaneTool::Terminal,
+                terminal_id: Some(terminal_id),
+            }),
+            active: 1,
+            next_id: 2,
+            last_terminal: terminal_id,
+        }
+    }
+
+    pub fn select(&mut self, id: PaneId) -> bool {
+        let Some(pane) = self.root.pane(id) else {
+            return false;
+        };
+        self.active = id;
+        if pane.tool == PaneTool::Terminal
+            && let Some(terminal) = pane.terminal_id
+        {
+            self.last_terminal = terminal;
+        }
+        true
+    }
+
+    pub fn split(&mut self, id: PaneId, axis: SplitAxis, tool: PaneTool) -> Option<PaneId> {
+        let branch_id = self.next_id;
+        let new_id = branch_id.checked_add(1)?;
+        let next = new_id.checked_add(1)?;
+        if !self.root.split(
+            id,
+            branch_id,
+            axis,
+            WorkspacePane {
+                id: new_id,
+                tool,
+                terminal_id: None,
+            },
+        ) {
+            return None;
+        }
+        self.next_id = next;
+        self.active = new_id;
+        Some(new_id)
+    }
+
+    pub fn switch(&mut self, id: PaneId, tool: PaneTool) -> bool {
+        let Some(pane) = self.root.pane_mut(id) else {
+            return false;
+        };
+        pane.tool = tool;
+        self.select(id)
+    }
+
+    pub fn attach_terminal(&mut self, pane_id: PaneId, terminal_id: u64) -> bool {
+        let Some(pane) = self.root.pane_mut(pane_id) else {
+            return false;
+        };
+        pane.terminal_id = Some(terminal_id);
+        pane.tool = PaneTool::Terminal;
+        self.select(pane_id)
+    }
+
+    pub fn close(&mut self, id: PaneId) -> Option<WorkspacePane> {
+        let removed = self.root.pane(id)?.clone();
+        let remaining = self.root.clone().without(id)?;
+        self.root = remaining;
+        if self.active == id {
+            self.active = self.root.first_pane();
+        }
+        self.select(self.active);
+        Some(removed)
+    }
+
+    pub fn active_terminal(&self) -> Option<u64> {
+        if let Some(pane) = self.root.pane(self.active)
+            && pane.tool == PaneTool::Terminal
+        {
+            return pane.terminal_id;
+        }
+        if self.root.contains_terminal(self.last_terminal) {
+            return Some(self.last_terminal);
+        }
+        self.root.first_terminal()
+    }
+
+    pub fn terminal_attached(&self, id: u64) -> bool {
+        self.root.contains_terminal(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_switches_and_preserves_siblings_when_closing() {
+        let mut layout = WorkspaceLayout::new(11);
+        let files = layout
+            .split(1, SplitAxis::Horizontal, PaneTool::Sftp)
+            .unwrap();
+        let editor = layout
+            .split(files, SplitAxis::Vertical, PaneTool::Editor)
+            .unwrap();
+        assert_eq!(layout.active, editor);
+        assert!(layout.switch(files, PaneTool::Terminal));
+        assert!(layout.attach_terminal(files, 22));
+        assert_eq!(layout.active_terminal(), Some(22));
+        assert_eq!(layout.close(files).unwrap().terminal_id, Some(22));
+        assert_eq!(layout.root.pane(editor).unwrap().tool, PaneTool::Editor);
+        assert_eq!(layout.root.pane(1).unwrap().terminal_id, Some(11));
+        assert_eq!(layout.active_terminal(), Some(11));
+        assert!(layout.close(editor).is_some());
+        assert!(layout.close(1).is_none());
+    }
+}

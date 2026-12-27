@@ -240,6 +240,18 @@ pub(crate) fn read_chunked_secret_with_backend(
     }
 }
 
+fn delete_generation_chunks_checked(
+    backend: &dyn RawKeyringBackend,
+    base_key: &str,
+    manifest: &ChunkManifest,
+) -> DomainResult<()> {
+    for index in 0..manifest.count {
+        let key = chunk_entry_key(base_key, &manifest.generation, index);
+        backend.delete_key(&key)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn delete_chunked_secret_with_backend(
     backend: &dyn RawKeyringBackend,
     base_key: &str,
@@ -252,11 +264,12 @@ pub(crate) fn delete_chunked_secret_with_backend(
         }
         None => None,
     };
-    // Remove the base manifest entry first so concurrent readers never observe half-deleted chunks.
-    backend.delete_key(base_key)?;
+    // Delete every chunk before removing the manifest so a partial failure retains the
+    // generation metadata required for a subsequent retry.
     if let Some(manifest) = maybe_manifest {
-        cleanup_generation_chunks(backend, base_key, &manifest);
+        delete_generation_chunks_checked(backend, base_key, &manifest)?;
     }
+    backend.delete_key(base_key)?;
     Ok(())
 }
 

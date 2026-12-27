@@ -1,20 +1,25 @@
 //! Typed SQLite repositories implementing `crates/domain` persistence traits.
 
 pub mod known_hosts;
+mod port_forward;
+mod snippet;
+
+pub use port_forward::SqlitePortForwardRepository;
+pub use snippet::SqliteSnippetRepository;
 
 use std::str::FromStr;
 
 use domain::model::{
-    AppSettings, AuthMethod, Folder, FolderId, HostKeyId, HostKeyRecord, HostPatternKind, Identity,
-    IdentityId, KeepalivePolicy, SecretKeyRef, ServerId, ServerProfile, TransportKind, TrustState,
-    canonical_openssh_host,
+    AppSettings, AuthMethod, CloudflareAuthMode, Folder, FolderId, HostKeyId, HostKeyRecord,
+    HostPatternKind, Identity, IdentityId, KeepalivePolicy, SecretKeyRef, ServerId, ServerProfile,
+    TransportKind, TrustState, canonical_openssh_host,
 };
 use domain::traits::{
     BoxFuture, FolderRepository, HostKeyRepository, IdentityRepository, ServerRepository,
     SettingsRepository,
 };
 use domain::{DomainError, DomainResult};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::db::StorageHandle;
 use crate::repositories::known_hosts::{
@@ -361,6 +366,39 @@ fn read_server(row: &Row<'_>) -> rusqlite::Result<ServerProfile> {
 }
 
 impl ServerRepository for SqliteServerRepository {
+    fn compare_and_set_cloudflare_jwt<'a>(
+        &'a self,
+        id: ServerId,
+        expected: &'a TransportKind,
+        jwt_ref: Option<SecretKeyRef>,
+        jwt_expires_at_ms: Option<i64>,
+    ) -> BoxFuture<'a, DomainResult<bool>> {
+        let expected = expected.clone();
+        Box::pin(async move {
+            let updated = expected.with_cloudflare_jwt(jwt_ref, jwt_expires_at_ms)?;
+            self.handle.with_connection(move |conn| {
+                let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|err| map_sql_err("begin JWT metadata update", err))?;
+                let transport_json: Option<String> = transaction.query_row(
+                    "SELECT transport_config_json FROM servers WHERE id = ?1 AND transport_kind = 'cloudflare_access_ws'",
+                    [id.as_canonical_string()], |row| row.get(0),
+                ).optional().map_err(|err| map_sql_err("read JWT metadata", err))?;
+                let Some(transport_json) = transport_json else { return Ok(false); };
+                let current: TransportKind = serde_json::from_str(&transport_json)
+                    .map_err(|err| DomainError::Storage(format!("invalid stored transport: {err}")))?;
+                if current != expected {
+                    return Ok(false);
+                }
+                let updated_json = serde_json::to_string(&updated)
+                    .map_err(|err| DomainError::Storage(format!("serialize JWT metadata: {err}")))?;
+                transaction.execute("UPDATE servers SET transport_config_json = ?1 WHERE id = ?2", params![updated_json, id.as_canonical_string()])
+                    .map_err(|err| map_sql_err("update JWT metadata", err))?;
+                transaction.commit().map_err(|err| map_sql_err("commit JWT metadata", err))?;
+                Ok(true)
+            }).await
+        })
+    }
+
     fn list(&self) -> BoxFuture<'_, DomainResult<Vec<ServerProfile>>> {
         let handle = self.handle.clone();
         Box::pin(async move {
@@ -412,12 +450,58 @@ impl ServerRepository for SqliteServerRepository {
         let server = server.clone();
         Box::pin(async move {
             server.validate()?;
-            let transport_json = serde_json::to_string(&server.transport).map_err(|err| {
-                DomainError::Storage(format!("serialize transport config: {err}"))
-            })?;
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|err| map_sql_err("begin save server transaction", err))?;
+                    let existing_transport_json: Option<String> = tx
+                        .query_row(
+                            "SELECT transport_config_json FROM servers WHERE id = ?1",
+                            params![server.id.as_canonical_string()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| map_sql_err("read existing server transport", err))?;
+                    let mut effective_transport = server.transport.clone();
+                    if let Some(json) = existing_transport_json {
+                        let existing_transport: TransportKind = serde_json::from_str(&json)
+                            .map_err(|err| {
+                                DomainError::Storage(format!("invalid stored transport: {err}"))
+                            })?;
+                        if let (
+                            TransportKind::CloudflareAccessWs {
+                                hostname: existing_host,
+                                auth:
+                                    CloudflareAuthMode::InteractiveSso {
+                                        jwt_ref: existing_ref,
+                                        jwt_expires_at_ms: existing_expiry,
+                                    },
+                            },
+                            TransportKind::CloudflareAccessWs {
+                                hostname: incoming_host,
+                                auth: CloudflareAuthMode::InteractiveSso { .. },
+                            },
+                        ) = (&existing_transport, &effective_transport)
+                            && existing_host
+                                .trim()
+                                .eq_ignore_ascii_case(incoming_host.trim())
+                        {
+                            let (jwt_ref, jwt_expires_at_ms) =
+                                if existing_ref.is_some() == existing_expiry.is_some() {
+                                    (existing_ref.clone(), *existing_expiry)
+                                } else {
+                                    (None, None)
+                                };
+                            effective_transport = effective_transport
+                                .with_cloudflare_jwt(jwt_ref, jwt_expires_at_ms)?;
+                        }
+                    }
+                    let transport_json =
+                        serde_json::to_string(&effective_transport).map_err(|err| {
+                            DomainError::Storage(format!("serialize transport config: {err}"))
+                        })?;
+                    tx.execute(
                         "INSERT INTO servers (
                             id, folder_id, name, host, port, username, identity_id,
                             auth_method, secret_ref, passphrase_ref, transport_kind,
@@ -452,7 +536,7 @@ impl ServerRepository for SqliteServerRepository {
                                 .passphrase_ref
                                 .as_ref()
                                 .map(SecretKeyRef::as_key_string),
-                            server.transport.as_str(),
+                            effective_transport.as_str(),
                             transport_json,
                             server.keepalive.interval_secs as i64,
                             server.created_at_ms,
@@ -460,6 +544,8 @@ impl ServerRepository for SqliteServerRepository {
                         ],
                     )
                     .map_err(|err| map_sql_err("save server", err))?;
+                    tx.commit()
+                        .map_err(|err| map_sql_err("commit save server", err))?;
                     Ok(())
                 })
                 .await

@@ -4,6 +4,9 @@
 pub mod i18n;
 pub mod runtime;
 pub mod state;
+mod transfers;
+mod workflow;
+pub mod workspace;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -13,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use domain::model::{
     AppSettings, AuthMethod, CloudflareAuthMode, Folder, FolderId, HostKeyDecision, HostKeyPrompt,
-    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, Osc52Policy, SecretKeyRef,
-    SecretKind, ServerId, ServerProfile, TransportKind, UiLocale, UiThemeMode,
+    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, Osc52Policy, RemotePath,
+    SecretKeyRef, SecretKind, ServerId, ServerProfile, TransportKind, UiLocale, UiThemeMode,
 };
 use domain::traits::{
     BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, SecretStore,
@@ -28,11 +31,15 @@ use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
     Window, div, px, relative, rems, rgb,
 };
+use ssh::forward::ForwardManager;
+use ssh::sftp::{SftpFileStore, TransferEvent, TransferQueue};
+use ssh::snippet::BatchSnippetRunner;
 use ssh::{PoolDependencies, ResolvedAuth, ResolvedCredentials, SessionPool, ShellEvent};
 use storage::{
     CompositeSecretStore, DatabaseRecoveryNotice, OsKeyringSecretStore, SessionSecretCache,
     SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
-    SqliteServerRepository, SqliteSettingsRepository, StorageHandle, import_known_hosts_file,
+    SqlitePortForwardRepository, SqliteServerRepository, SqliteSettingsRepository,
+    SqliteSnippetRepository, StorageHandle, import_known_hosts_file,
 };
 use terminal::{
     DEFAULT_OUTPUT_BYTE_CEILING, DEFAULT_OUTPUT_QUEUE_CAPACITY, PasteDecision, TerminalEngine,
@@ -41,6 +48,8 @@ use terminal::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use self::transfers::TransferDrawer;
+use self::workspace::PaneId;
 use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
@@ -52,12 +61,16 @@ use crate::components::{
 };
 use crate::platform::{OsUrlLauncher, default_known_hosts_path};
 use crate::theme::apply_ui_theme;
+use crate::views::editor::RemoteEditorView;
+use crate::views::file_transfer::FileTransferView;
 use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view};
 use crate::views::identities::{IdentityEditorForm, render_identities_view};
+use crate::views::port_forward::PortForwardView;
 use crate::views::servers::{
     ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
 };
 use crate::views::settings::{SettingsCallbacks, SettingsForm, render_settings_view};
+use crate::views::snippets::SnippetsView;
 use crate::views::terminal::TerminalView;
 use crate::views::workspace::{WorkspaceCallbacks, render_workspace_view};
 
@@ -76,6 +89,12 @@ pub enum UiEvent {
         settings: AppSettings,
     },
     IdentitySaved {
+        folders: Vec<Folder>,
+        servers: Vec<ServerProfile>,
+        identities: Vec<Identity>,
+        settings: AppSettings,
+    },
+    FolderSaved {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
@@ -104,6 +123,16 @@ pub enum UiEvent {
     KeyringStatus(bool),
     KeyringUnavailable(String),
     Toast(String),
+    SendSnippetToTerminal(String),
+    OpenRemoteEditor {
+        workspace_id: u64,
+        pane_id: PaneId,
+        path: RemotePath,
+    },
+    Transfer {
+        label: String,
+        event: TransferEvent,
+    },
 }
 
 struct UiHostKeyVerifier {
@@ -134,6 +163,11 @@ pub struct AppServices {
     pub settings: SqliteSettingsRepository,
     pub secrets: CompositeSecretStore,
     pub pool: SessionPool,
+    pub forwards: SqlitePortForwardRepository,
+    pub snippets: SqliteSnippetRepository,
+    pub forward_manager: ForwardManager,
+    pub snippet_runner: BatchSnippetRunner,
+    pub transfer_queue: TransferQueue,
     pub ui_tx: mpsc::UnboundedSender<UiEvent>,
     pub recovery_notice: Option<DatabaseRecoveryNotice>,
 }
@@ -167,6 +201,10 @@ impl AppServices {
         )
         .with_url_launcher(Arc::new(OsUrlLauncher));
         let pool = SessionPool::new(pool_deps);
+        let forwards = SqlitePortForwardRepository::new(storage.clone());
+        let snippets = SqliteSnippetRepository::new(storage.clone());
+        let forward_manager = ForwardManager::new(pool.clone(), Arc::new(forwards.clone()));
+        let snippet_runner = BatchSnippetRunner::new(pool.clone());
 
         (
             Self {
@@ -178,11 +216,25 @@ impl AppServices {
                 settings,
                 secrets,
                 pool,
+                forwards,
+                snippets,
+                forward_manager,
+                snippet_runner,
+                transfer_queue: TransferQueue::new(),
                 ui_tx,
                 recovery_notice,
             },
             ui_rx,
         )
+    }
+
+    pub async fn remote_file_store(
+        &self,
+        server_id: ServerId,
+        cancel: CancellationToken,
+    ) -> DomainResult<SftpFileStore> {
+        let session = self.pool.acquire(server_id, cancel.clone()).await?;
+        SftpFileStore::open(&session, cancel).await
     }
 }
 
@@ -197,6 +249,12 @@ pub struct ToriiApp {
     settings_form: SettingsForm,
     search_input: Entity<InputState>,
     terminal_views: HashMap<u64, Entity<TerminalView>>,
+    file_views: HashMap<(u64, PaneId), Entity<FileTransferView>>,
+    editor_views: HashMap<(u64, PaneId), Entity<RemoteEditorView>>,
+    transfer_drawer: TransferDrawer,
+    pending_editor_open: Vec<(u64, PaneId, RemotePath)>,
+    port_forward_view: Entity<PortForwardView>,
+    snippets_view: Entity<SnippetsView>,
 }
 
 fn current_epoch_ms() -> i64 {
@@ -380,6 +438,10 @@ impl ToriiApp {
         })
         .detach();
 
+        let port_forward_view =
+            cx.new(|cx| PortForwardView::new(services.clone(), i18n.clone(), window, cx));
+        let snippets_view =
+            cx.new(|cx| SnippetsView::new(services.clone(), i18n.clone(), window, cx));
         let app = Self {
             services,
             state,
@@ -390,6 +452,12 @@ impl ToriiApp {
             settings_form,
             search_input,
             terminal_views: HashMap::new(),
+            file_views: HashMap::new(),
+            editor_views: HashMap::new(),
+            transfer_drawer: TransferDrawer::default(),
+            pending_editor_open: Vec::new(),
+            port_forward_view,
+            snippets_view,
         };
         app.reload_data();
         app
@@ -459,6 +527,7 @@ impl ToriiApp {
                 self.state.identities = identities;
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
+                self.refresh_workflow_context(cx);
             }
             UiEvent::ServerSaved {
                 folders,
@@ -472,6 +541,7 @@ impl ToriiApp {
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
                 self.state.clear_server_form = true;
+                self.refresh_workflow_context(cx);
             }
             UiEvent::IdentitySaved {
                 folders,
@@ -485,6 +555,22 @@ impl ToriiApp {
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
                 self.state.clear_identity_form = true;
+                self.refresh_workflow_context(cx);
+            }
+            UiEvent::FolderSaved {
+                folders,
+                servers,
+                identities,
+                settings,
+            } => {
+                self.state.folders = folders;
+                self.state.servers = servers;
+                self.state.identities = identities;
+                self.state.settings = settings;
+                self.i18n.set_locale(self.state.settings.ui_locale);
+                self.state.renaming_folder_id = None;
+                self.state.clear_folder_form = true;
+                self.refresh_workflow_context(cx);
             }
             UiEvent::HostKeyPromptRequested { prompt, responder } => {
                 self.state
@@ -549,6 +635,29 @@ impl ToriiApp {
             }
             UiEvent::Toast(message) => {
                 self.state.toast_message = Some(message);
+            }
+            UiEvent::OpenRemoteEditor {
+                workspace_id,
+                pane_id,
+                path,
+            } => {
+                self.pending_editor_open.push((workspace_id, pane_id, path));
+            }
+            UiEvent::Transfer { label, event } => self.transfer_drawer.apply(label, event),
+            UiEvent::SendSnippetToTerminal(text) => {
+                if let Some(id) = self.state.active_terminal_id()
+                    && self
+                        .state
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id == id && tab.status == TabStatus::Connected)
+                {
+                    self.state.active_section = NavSection::Workspace;
+                    self.handle_paste_request(id, text, cx);
+                } else {
+                    self.state.toast_message =
+                        Some(self.i18n.text("snippets", "no_active_terminal").to_string());
+                }
             }
         }
         cx.notify();
@@ -720,6 +829,7 @@ impl ToriiApp {
         apply_ui_theme(self.state.settings.ui_theme, window, cx);
         self.i18n.set_locale(self.state.settings.ui_locale);
         self.refresh_input_placeholders(window, cx);
+        self.refresh_workflow_context(cx);
         let settings = self.state.settings.clone();
         let services = self.services.clone();
         let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
@@ -766,7 +876,7 @@ impl ToriiApp {
             return;
         };
         let title = server.name.clone();
-        self.spawn_terminal_tab(server_id, title, Some((server, None)), window, cx);
+        self.spawn_terminal_tab(server_id, title, Some((server, None)), None, window, cx);
     }
 
     fn handle_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -861,7 +971,14 @@ impl ToriiApp {
         self.quick_connect
             .password
             .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-        self.spawn_terminal_tab(server_id, title, Some((profile, Some(creds))), window, cx);
+        self.spawn_terminal_tab(
+            server_id,
+            title,
+            Some((profile, Some(creds))),
+            None,
+            window,
+            cx,
+        );
     }
 
     fn spawn_terminal_tab(
@@ -869,10 +986,12 @@ impl ToriiApp {
         server_id: ServerId,
         title: String,
         target: Option<(ServerProfile, Option<ResolvedCredentials>)>,
+        workspace: Option<(u64, PaneId)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tab_id = self.state.allocate_tab_id();
+        let workspace_id = workspace.map_or(tab_id, |(id, _)| id);
         let theme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
         let engine = Arc::new(Mutex::new(TerminalEngine::new(
             100,
@@ -881,7 +1000,12 @@ impl ToriiApp {
             theme,
             self.state.settings.terminal.osc52_policy,
         )));
-        let is_ephemeral = matches!(target, Some((_, Some(_))));
+        let is_ephemeral = matches!(target, Some((_, Some(_))))
+            || self
+                .state
+                .tabs
+                .iter()
+                .any(|tab| tab.id == workspace_id && tab.is_ephemeral);
         let (output_tx, mut output_rx) =
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
         let ui_dirty_notify = Arc::new(tokio::sync::Notify::new());
@@ -938,6 +1062,7 @@ impl ToriiApp {
 
         self.state.open_tab(TerminalTab {
             id: tab_id,
+            workspace_id,
             server_id,
             is_ephemeral,
             title,
@@ -949,6 +1074,9 @@ impl ToriiApp {
             search_matches: Vec::new(),
             search_index: 0,
         });
+        if let Some((id, pane)) = workspace {
+            self.state.attach_terminal(id, pane, tab_id);
+        }
 
         let services = self.services.clone();
         let ingest_engine = engine.clone();
@@ -1044,7 +1172,16 @@ impl ToriiApp {
                 }
             };
 
-            let shell = match session.open_shell(100, 30, "xterm-256color").await {
+            let shell = match session
+                .open_shell_with_cancel(
+                    100,
+                    30,
+                    "xterm-256color",
+                    std::time::Duration::from_secs(15),
+                    io_cancel.clone(),
+                )
+                .await
+            {
                 Ok(shell) => shell,
                 Err(err) => {
                     let message = err.to_string();
@@ -1061,6 +1198,34 @@ impl ToriiApp {
                 tab_id,
                 status: TabStatus::Connected,
             }));
+            if workspace.is_none() && !is_ephemeral {
+                let manager = io_services.forward_manager.clone();
+                let tx = io_services.ui_tx.clone();
+                // Use an independent token so closing this terminal tab does not stop
+                // auto-started port forwards while the pooled SSH session remains live.
+                let forward_cancel = CancellationToken::new();
+                io_services.runtime.spawn(async move {
+                    match manager
+                        .start_auto_forwards_for_server(server_id, forward_cancel)
+                        .await
+                    {
+                        Ok(results) => {
+                            for (_, result) in results {
+                                if let Err(error) = result
+                                    && tx.send(UiEvent::Toast(error.to_string())).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if tx.send(UiEvent::Toast(error.to_string())).is_err() {
+                                tracing::debug!("workspace closed before forwarding status");
+                            }
+                        }
+                    }
+                });
+            }
 
             // Split reader and writer into independent tasks so full output backpressure
             // never blocks `Ctrl+C`, PTY resize, or channel close.
@@ -1170,17 +1335,33 @@ impl ToriiApp {
             return;
         }
         let now_ms = current_epoch_ms();
-        let parent_id = match self.state.folder_filter {
-            FolderFilter::Folder(id) => Some(id),
-            FolderFilter::All | FolderFilter::Ungrouped => None,
-        };
-        let folder = Folder {
-            id: FolderId::generate(),
-            name,
-            parent_id,
-            sort_order: self.state.folders.len() as i64,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
+        let renaming = self.state.renaming_folder_id.and_then(|id| {
+            self.state
+                .folders
+                .iter()
+                .find(|item| item.id == id)
+                .cloned()
+        });
+        let folder = match renaming {
+            Some(mut existing) => {
+                existing.name = name;
+                existing.updated_at_ms = now_ms;
+                existing
+            }
+            None => {
+                let parent_id = match self.state.folder_filter {
+                    FolderFilter::Folder(id) => Some(id),
+                    FolderFilter::All | FolderFilter::Ungrouped => None,
+                };
+                Folder {
+                    id: FolderId::generate(),
+                    name,
+                    parent_id,
+                    sort_order: self.state.folders.len() as i64,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                }
+            }
         };
         let services = self.services.clone();
         self.services.runtime.spawn(async move {
@@ -1188,7 +1369,7 @@ impl ToriiApp {
                 Ok(()) => {
                     let (folders, servers, identities, settings) =
                         Self::load_snapshot(&services).await;
-                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                    drop(services.ui_tx.send(UiEvent::FolderSaved {
                         folders,
                         servers,
                         identities,
@@ -1201,6 +1382,12 @@ impl ToriiApp {
     }
 
     fn clear_identity_form_fields(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.identity_form
+            .name
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        self.identity_form
+            .username
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
         self.identity_form
             .secret
             .update(cx, |input, input_cx| input.set_value("", window, input_cx));
@@ -1455,6 +1642,7 @@ impl ToriiApp {
                 let inherited_passphrase = existing.as_ref().and_then(|item| {
                     if auth_method == AuthMethod::PrivateKey
                         && item.auth_method == Some(AuthMethod::PrivateKey)
+                        && new_secret.is_none()
                     {
                         item.passphrase_ref.clone()
                     } else {
@@ -1832,6 +2020,28 @@ impl Render for ToriiApp {
                 }));
             });
         }
+        if self.state.clear_folder_form {
+            self.state.clear_folder_form = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.server_form.folder_name.update(app_cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                }));
+            });
+        }
+        if !self.pending_editor_open.is_empty() {
+            let pending = std::mem::take(&mut self.pending_editor_open);
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    for (workspace_id, pane_id, path) in pending {
+                        app.open_remote_editor(workspace_id, pane_id, path, window, app_cx);
+                    }
+                }));
+            });
+        }
         let is_dark = cx.theme().is_dark();
         let app_weak = cx.entity().downgrade();
 
@@ -1860,7 +2070,7 @@ impl Render for ToriiApp {
             SidebarProps {
                 active: self.state.active_section,
                 collapsed: self.state.sidebar_collapsed,
-                active_tab_count: self.state.tabs.len(),
+                active_tab_count: self.state.workspace_tab_count(),
                 i18n: &self.i18n,
                 is_dark,
                 on_select: on_select_section,
@@ -1943,10 +2153,43 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_rename_folder: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |folder_id, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                if let Some(folder) =
+                                    app.state.folders.iter().find(|item| item.id == folder_id)
+                                {
+                                    let existing_name = folder.name.clone();
+                                    app.state.renaming_folder_id = Some(folder_id);
+                                    app.server_form.folder_name.update(app_cx, |input, cx| {
+                                        input.set_value(existing_name, window, cx);
+                                    });
+                                    app_cx.notify();
+                                }
+                            }));
+                        })
+                    },
+                    on_cancel_rename_folder: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.renaming_folder_id = None;
+                                app.server_form.folder_name.update(app_cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
+                                app_cx.notify();
+                            }));
+                        })
+                    },
                     on_delete_folder: {
                         let weak = app_weak.clone();
                         Rc::new(move |folder_id, _window, cx| {
                             drop(weak.update(cx, |app, _app_cx| {
+                                if app.state.renaming_folder_id == Some(folder_id) {
+                                    app.state.renaming_folder_id = None;
+                                    app.state.clear_folder_form = true;
+                                }
                                 if app.state.folder_filter == FolderFilter::Folder(folder_id) {
                                     app.state.folder_filter = FolderFilter::All;
                                 }
@@ -2060,11 +2303,27 @@ impl Render for ToriiApp {
                                 let services = app.services.clone();
                                 let runtime = services.runtime.clone();
                                 runtime.spawn(async move {
+                                    let latest_profile = match services.servers.get(server_id).await
+                                    {
+                                        Ok(found) => found.or(removed_profile),
+                                        Err(err) => {
+                                            tracing::debug!(error = %err, "failed to load latest server before delete");
+                                            removed_profile
+                                        }
+                                    };
                                     if let Err(err) = services.servers.delete(server_id).await {
                                         drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
                                         return;
                                     }
-                                    if let Some(profile) = removed_profile {
+                                    if let Err(err) = services
+                                        .forward_manager
+                                        .stop_for_server(server_id)
+                                        .await
+                                    {
+                                        tracing::warn!(error = %err, %server_id, "failed stopping forwards for deleted server");
+                                    }
+                                    services.pool.disconnect(server_id).await;
+                                    if let Some(profile) = latest_profile {
                                         for secret_ref in [
                                             profile.secret_ref,
                                             profile.passphrase_ref,
@@ -2110,6 +2369,7 @@ impl Render for ToriiApp {
                     &self.state.identities,
                     self.state.folder_filter,
                     self.state.editing_server_id,
+                    self.state.renaming_folder_id,
                     &self.server_form,
                     self.state.keyring_unavailable_notice,
                     &self.i18n,
@@ -2193,7 +2453,9 @@ impl Render for ToriiApp {
                         Rc::new(move |tab_id, window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.active_tab_id = Some(tab_id);
-                                if let Some(view) = app.terminal_views.get(&tab_id).cloned() {
+                                if let Some(term_id) = app.state.active_terminal_id()
+                                    && let Some(view) = app.terminal_views.get(&term_id).cloned()
+                                {
                                     view.update(app_cx, |term_view, term_cx| {
                                         term_view.focus(window, term_cx);
                                     });
@@ -2206,6 +2468,13 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |tab_id, _window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
+                                if app.workspace_has_dirty(tab_id, app_cx) {
+                                    app.state.toast_message = Some(
+                                        app.i18n.text("editor", "close_dirty_pane").to_string(),
+                                    );
+                                    app_cx.notify();
+                                    return;
+                                }
                                 if let Some(removed) = app.state.close_tab(tab_id)
                                     && removed.is_ephemeral
                                     && !app
@@ -2220,7 +2489,7 @@ impl Render for ToriiApp {
                                         pool.disconnect(server_id).await;
                                     });
                                 }
-                                app.terminal_views.remove(&tab_id);
+                                app.remove_workspace_views(tab_id);
                                 app_cx.notify();
                             }));
                         })
@@ -2238,8 +2507,17 @@ impl Render for ToriiApp {
                                 if let Some((server_id, _title, is_ephemeral)) = target_info
                                     && !is_ephemeral
                                 {
+                                    if app.workspace_has_dirty(tab_id, app_cx) {
+                                        app.state.toast_message = Some(
+                                            app.i18n
+                                                .text("editor", "close_dirty_pane")
+                                                .to_string(),
+                                        );
+                                        app_cx.notify();
+                                        return;
+                                    }
                                     app.state.close_tab(tab_id);
-                                    app.terminal_views.remove(&tab_id);
+                                    app.remove_workspace_views(tab_id);
                                     app.open_saved_server(server_id, window, app_cx);
                                 }
                             }));
@@ -2250,7 +2528,7 @@ impl Render for ToriiApp {
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 let query = app.search_input.read(app_cx).value().to_string();
-                                if let Some(active_id) = app.state.active_tab_id
+                                if let Some(active_id) = app.state.active_terminal_id()
                                     && let Some(view) = app.terminal_views.get(&active_id).cloned()
                                 {
                                     let matches = view.read(app_cx).search(&query);
@@ -2271,7 +2549,7 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                let active_id = app.state.active_tab_id;
+                                let active_id = app.state.active_terminal_id();
                                 let selected = app.state.active_tab_mut().and_then(|tab| {
                                     if tab.search_matches.is_empty() {
                                         return None;
@@ -2298,7 +2576,7 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                let active_id = app.state.active_tab_id;
+                                let active_id = app.state.active_terminal_id();
                                 let selected = app.state.active_tab_mut().and_then(|tab| {
                                     if tab.search_matches.is_empty() {
                                         return None;
@@ -2322,7 +2600,7 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                let active_id = app.state.active_tab_id;
+                                let active_id = app.state.active_terminal_id();
                                 if let Some(tab) = app.state.active_tab_mut() {
                                     tab.search_open = false;
                                 }
@@ -2338,10 +2616,14 @@ impl Render for ToriiApp {
                         })
                     },
                 };
+                let pane_content = self.render_workspace_panes(cx);
+                let transfer_drawer = self.render_transfer_drawer(cx);
                 render_workspace_view(
                     &self.state.tabs,
                     self.state.active_tab_id,
-                    &self.terminal_views,
+                    self.state.active_terminal_id(),
+                    pane_content,
+                    transfer_drawer,
                     &self.search_input,
                     &self.i18n,
                     &callbacks,
@@ -2349,6 +2631,8 @@ impl Render for ToriiApp {
                 )
                 .into_any_element()
             }
+            NavSection::PortForwards => self.port_forward_view.clone().into_any_element(),
+            NavSection::Snippets => self.snippets_view.clone().into_any_element(),
             NavSection::Settings => {
                 let callbacks = SettingsCallbacks {
                     on_set_locale: {

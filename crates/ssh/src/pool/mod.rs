@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::model::{
@@ -26,8 +27,8 @@ use crate::transport::cloudflare_ws::{
     build_jwt_headers, build_service_token_headers, connect_cloudflare_ws,
 };
 use crate::transport::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, SessionLifecycle, SshClientHandler,
-    connect_direct_tcp, handshake_and_auth_with_lifecycle, proxy_jump,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, ForwardedRouteLease, SessionLifecycle,
+    SshClientHandler, connect_direct_tcp, handshake_and_auth_with_lifecycle, proxy_jump,
 };
 
 const JWT_EXPIRY_SAFETY_MARGIN_MS: i64 = 30_000;
@@ -287,6 +288,124 @@ impl PooledSession {
         self.entry.cancel.clone()
     }
 
+    pub async fn wait_disconnected(&self) {
+        self.entry.lifecycle.wait_disconnected().await;
+    }
+
+    pub(crate) fn register_forwarded_route(
+        &self,
+        address: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> DomainResult<(
+        ForwardedRouteLease,
+        tokio::sync::mpsc::Receiver<Channel<Msg>>,
+    )> {
+        self.entry
+            .lifecycle
+            .register_forwarded_route(address, port, cancel)
+    }
+
+    /// Request a remote listener and return its actual bound port.
+    /// Once dispatched, the reply is drained even on caller cancellation so a listener
+    /// established concurrently with cancellation can be explicitly closed.
+    pub async fn tcpip_forward(
+        &self,
+        address: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> DomainResult<u16> {
+        if cancel.is_cancelled() {
+            return Err(DomainError::Cancelled);
+        }
+        if !self.is_alive() {
+            return Err(DomainError::Transport("SSH session closed".into()));
+        }
+        let request = tokio::time::timeout(
+            self.entry.channel_timeout,
+            self.entry.handle.tcpip_forward(address, u32::from(port)),
+        );
+        tokio::pin!(request);
+        let response = tokio::select! {
+            _ = self.entry.cancel.cancelled() => return Err(DomainError::Transport("SSH session closed".into())),
+            response = &mut request => response,
+            _ = cancel.cancelled() => tokio::select! {
+                _ = self.entry.cancel.cancelled() => return Err(DomainError::Cancelled),
+                response = &mut request => response,
+            },
+        };
+        match response {
+            Ok(Ok(assigned)) => {
+                let bound_port = if port == 0 {
+                    u16::try_from(assigned)
+                        .ok()
+                        .filter(|value| *value != 0)
+                        .ok_or_else(|| {
+                            DomainError::Transport(
+                                "server returned an invalid forwarded port".into(),
+                            )
+                        })?
+                } else {
+                    port
+                };
+                if cancel.is_cancelled() {
+                    if let Err(error) = self
+                        .cancel_tcpip_forward(address, bound_port, CancellationToken::new())
+                        .await
+                    {
+                        tracing::warn!(%error, "failed to cancel remote listener after cancelled forwarding request");
+                    }
+                    return Err(DomainError::Cancelled);
+                }
+                Ok(bound_port)
+            }
+            Ok(Err(error)) if cancel.is_cancelled() => {
+                tracing::debug!(%error, "remote forwarding request ended after cancellation");
+                Err(DomainError::Cancelled)
+            }
+            Ok(Err(error)) => Err(DomainError::Transport(format!(
+                "remote forwarding request failed: {error}"
+            ))),
+            Err(_) => {
+                // The server may have processed the request without replying. For a fixed port
+                // attempt cleanup even when the request itself did not finish in time.
+                if port != 0
+                    && let Err(error) = self
+                        .cancel_tcpip_forward(address, port, CancellationToken::new())
+                        .await
+                {
+                    tracing::warn!(%error, "failed to cancel timed-out remote forwarding request");
+                }
+                if cancel.is_cancelled() {
+                    Err(DomainError::Cancelled)
+                } else {
+                    Err(DomainError::Timeout(
+                        "remote forwarding request timed out".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Cancel a remote listener without disconnecting the shared SSH session.
+    pub async fn cancel_tcpip_forward(
+        &self,
+        address: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> DomainResult<()> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DomainError::Cancelled),
+            _ = self.entry.cancel.cancelled() => Err(DomainError::Transport("SSH session closed".into())),
+            result = tokio::time::timeout(self.entry.channel_timeout, self.entry.handle.cancel_tcpip_forward(address, u32::from(port))) => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(DomainError::Transport(format!("failed to cancel remote listener: {error}"))),
+                Err(_) => Err(DomainError::Timeout("cancel remote forward timed out".into())),
+            },
+        }
+    }
+
     /// Open a new interactive PTY shell channel multiplexed over this shared transport.
     pub async fn open_shell(
         &self,
@@ -423,34 +542,42 @@ impl PooledSession {
                 Err(_) => return Err(DomainError::Timeout("opening exec channel timed out".into())),
             }
         };
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                drop(channel.close().await);
-                return Err(DomainError::Cancelled);
-            }
-            _ = self.entry.cancel.cancelled() => {
-                return Err(DomainError::Transport("SSH session closed".into()));
-            }
+        let request = tokio::select! {
+            _ = cancel.cancelled() => Err(DomainError::Cancelled),
+            _ = self.entry.cancel.cancelled() => Err(DomainError::Transport("SSH session closed".into())),
             res = tokio::time::timeout(
                 deadline.saturating_duration_since(Instant::now()),
                 channel.exec(true, command),
             ) => match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    return Err(DomainError::Transport(format!("failed to exec command: {err}")));
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(DomainError::Transport(format!("failed to exec command: {err}"))),
+                Err(_) => Err(DomainError::Timeout("remote exec request timed out".into())),
+            }
+        };
+        let result = match request {
+            Ok(()) => {
+                await_channel_reply(
+                    &mut channel,
+                    deadline,
+                    &self.entry.cancel,
+                    &cancel,
+                    "remote exec request",
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => Ok(channel),
+            Err(error) => {
+                match tokio::time::timeout(Duration::from_secs(2), channel.close()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(cleanup)) => tracing::debug!(%cleanup, "exec channel cleanup failed"),
+                    Err(_) => tracing::debug!("exec channel cleanup timed out"),
                 }
-                Err(_) => return Err(DomainError::Timeout("remote exec request timed out".into())),
+                Err(error)
             }
         }
-        await_channel_reply(
-            &mut channel,
-            deadline,
-            &self.entry.cancel,
-            &cancel,
-            "remote exec request",
-        )
-        .await?;
-        Ok(channel)
     }
 
     /// Open a named SSH subsystem channel (for example `"sftp"`).
@@ -574,6 +701,7 @@ pub struct SessionPool {
     sessions: Arc<RwLock<HashMap<ServerId, Arc<PooledSessionEntry>>>>,
     dial_locks: Arc<Mutex<HashMap<ServerId, Arc<Mutex<()>>>>>,
     cf_jwt_cache: Arc<RwLock<HashMap<String, (SecretString, i64)>>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 fn current_epoch_ms() -> i64 {
@@ -590,7 +718,13 @@ impl SessionPool {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             dial_locks: Arc::new(Mutex::new(HashMap::new())),
             cf_jwt_cache: Arc::new(RwLock::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Prevent new or pending acquisitions from caching sessions after shutdown begins.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
 
     async fn acquire_dial_guard(
@@ -659,6 +793,9 @@ impl SessionPool {
         server_id: ServerId,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DomainError::Cancelled);
+        }
         if cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
@@ -722,7 +859,7 @@ impl SessionPool {
         credentials: &ResolvedCredentials,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
-        if cancel.is_cancelled() {
+        if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
         server.validate()?;
@@ -747,15 +884,42 @@ impl SessionPool {
         bastion: Option<&PooledSession>,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
-        if cancel.is_cancelled() {
+        if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
         let base_cancel = CancellationToken::new();
         let (handle, lifecycle, session_cancel) = self
             .open_transport(server, credentials, bastion, cancel, base_cancel)
             .await?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            lifecycle.mark_disconnected();
+            session_cancel.cancel();
+            if !handle.is_closed() {
+                drop(
+                    handle
+                        .disconnect(Disconnect::ByApplication, "pool shutting down", "en")
+                        .await,
+                );
+            }
+            return Err(DomainError::Cancelled);
+        }
         let entry = self.build_entry(server, handle, lifecycle, session_cancel);
         let displaced = self.sessions.write().await.insert(server.id, entry.clone());
+        // Close again if shutdown raced right between the atomic check and map insertion.
+        if self.shutting_down.load(Ordering::Acquire) {
+            self.sessions.write().await.remove(&server.id);
+            entry.lifecycle.mark_disconnected();
+            entry.cancel.cancel();
+            if !entry.handle.is_closed() {
+                drop(
+                    entry
+                        .handle
+                        .disconnect(Disconnect::ByApplication, "pool shutting down", "en")
+                        .await,
+                );
+            }
+            return Err(DomainError::Cancelled);
+        }
         if let Some(old) = displaced
             && !Arc::ptr_eq(&old, &entry)
         {
@@ -810,7 +974,6 @@ impl SessionPool {
         &self,
         server_id: ServerId,
         hostname: &str,
-        existing_jwt_ref: Option<&SecretKeyRef>,
         token: SecretString,
         expires_at_ms: i64,
     ) {
@@ -819,28 +982,67 @@ impl SessionPool {
             .write()
             .await
             .insert(key, (token.clone(), expires_at_ms));
-        let reference = existing_jwt_ref
-            .cloned()
-            .unwrap_or_else(|| SecretKeyRef::generate(SecretKind::CloudflareJwt));
+        // Ephemeral connections use only the memory cache. Resolve persisted metadata
+        // before allocating a keyring entry so every new reference has a saved owner.
+        let profile = match self.deps.servers.get(server_id).await {
+            Ok(Some(profile)) => profile,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to load server for Cloudflare JWT persistence");
+                return;
+            }
+        };
+        let TransportKind::CloudflareAccessWs {
+            hostname: stored_hostname,
+            auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+        } = &profile.transport
+        else {
+            return;
+        };
+        if !stored_hostname.trim().eq_ignore_ascii_case(hostname.trim()) {
+            return;
+        }
+        // Write and atomically publish the new reference BEFORE deleting the old one so a
+        // keyring or CAS failure never loses the previous credential.
+        let previous = jwt_ref.clone();
+        let reference = SecretKeyRef::generate(SecretKind::CloudflareJwt);
         if let Err(err) = self.deps.secrets.set(&reference, token).await {
             tracing::debug!(error = %err, "failed to persist Cloudflare JWT to secret store");
             return;
         }
-        // Persist updated jwt_ref and expiration on the saved server profile so restarts reuse it.
-        if let Ok(Some(mut profile)) = self.deps.servers.get(server_id).await
-            && let TransportKind::CloudflareAccessWs {
-                auth:
-                    CloudflareAuthMode::InteractiveSso {
-                        jwt_ref,
-                        jwt_expires_at_ms,
-                    },
-                ..
-            } = &mut profile.transport
+        match self
+            .deps
+            .servers
+            .compare_and_set_cloudflare_jwt(
+                server_id,
+                &profile.transport,
+                Some(reference.clone()),
+                Some(expires_at_ms),
+            )
+            .await
         {
-            *jwt_ref = Some(reference);
-            *jwt_expires_at_ms = Some(expires_at_ms);
-            if let Err(err) = self.deps.servers.save(&profile).await {
+            Ok(true) => {
+                if let Some(old_ref) = previous {
+                    self.delete_cached_jwt(&old_ref).await;
+                }
+            }
+            Ok(false) => {
+                tracing::debug!("Cloudflare profile changed during JWT refresh");
+                self.delete_cached_jwt(&reference).await;
+            }
+            Err(err) => {
                 tracing::debug!(error = %err, "failed to persist Cloudflare JWT metadata");
+                self.delete_cached_jwt(&reference).await;
+            }
+        }
+    }
+
+    async fn delete_cached_jwt(&self, reference: &SecretKeyRef) -> bool {
+        match self.deps.secrets.delete(reference).await {
+            Ok(()) | Err(DomainError::SecretNotFound) => true,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to delete cached Cloudflare JWT");
+                false
             }
         }
     }
@@ -853,26 +1055,51 @@ impl SessionPool {
     ) {
         let key = hostname.trim().to_ascii_lowercase();
         self.cf_jwt_cache.write().await.remove(&key);
-        if let Some(reference) = existing_jwt_ref
-            && let Err(err) = self.deps.secrets.delete(reference).await
-        {
-            tracing::debug!(error = %err, "failed to delete evicted Cloudflare JWT");
-        }
-        if let Ok(Some(mut profile)) = self.deps.servers.get(server_id).await
-            && let TransportKind::CloudflareAccessWs {
-                auth:
-                    CloudflareAuthMode::InteractiveSso {
-                        jwt_ref,
-                        jwt_expires_at_ms,
-                    },
-                ..
-            } = &mut profile.transport
-        {
-            *jwt_ref = None;
-            *jwt_expires_at_ms = None;
-            if let Err(err) = self.deps.servers.save(&profile).await {
-                tracing::debug!(error = %err, "failed to clear evicted Cloudflare JWT metadata");
+        let mut persisted_ref = None;
+        match self.deps.servers.get(server_id).await {
+            Ok(Some(profile)) => {
+                if let TransportKind::CloudflareAccessWs {
+                    hostname: stored_hostname,
+                    auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+                } = &profile.transport
+                    && stored_hostname.trim().eq_ignore_ascii_case(hostname.trim())
+                {
+                    persisted_ref = jwt_ref.clone();
+                    // Retain the durable reference if keyring deletion fails, so cleanup can be retried.
+                    if let Some(reference) = jwt_ref
+                        && self.delete_cached_jwt(reference).await
+                    {
+                        match self
+                            .deps
+                            .servers
+                            .compare_and_set_cloudflare_jwt(
+                                server_id,
+                                &profile.transport,
+                                None,
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::debug!("Cloudflare profile changed during JWT eviction")
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = %err, "failed to clear evicted Cloudflare JWT metadata")
+                            }
+                        }
+                    }
+                }
             }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to load server for Cloudflare JWT eviction");
+            }
+        }
+        if let Some(reference) = existing_jwt_ref
+            && persisted_ref.as_ref() != Some(reference)
+        {
+            self.delete_cached_jwt(reference).await;
         }
     }
 
@@ -979,7 +1206,6 @@ impl SessionPool {
                                 self.store_cached_cf_jwt(
                                     server.id,
                                     hostname,
-                                    jwt_ref.as_ref(),
                                     bundle.app_token.clone(),
                                     bundle.expires_at_ms,
                                 )
@@ -1006,7 +1232,6 @@ impl SessionPool {
                                 self.store_cached_cf_jwt(
                                     server.id,
                                     hostname,
-                                    jwt_ref.as_ref(),
                                     bundle.app_token.clone(),
                                     bundle.expires_at_ms,
                                 )
@@ -1120,7 +1345,9 @@ impl SessionPool {
         }
     }
 
-    /// Disconnect all pooled sessions gracefully.
+    /// Disconnect all currently pooled sessions gracefully.
+    /// Call [`Self::begin_shutdown`] first during process exit to prevent pending
+    /// acquisitions from establishing new sessions.
     pub async fn shutdown(&self) {
         let entries: Vec<ServerId> = self.sessions.read().await.keys().copied().collect();
         for server_id in entries {
@@ -1152,6 +1379,8 @@ mod tests {
     struct MemoryPoolStores {
         servers: RwLock<HashMap<ServerId, ServerProfile>>,
         secrets: RwLock<HashMap<String, SecretString>>,
+        fail_secret_delete: std::sync::atomic::AtomicBool,
+        delete_server_on_secret_write: RwLock<Option<ServerId>>,
     }
 
     impl ServerRepository for MemoryPoolStores {
@@ -1168,6 +1397,27 @@ mod tests {
             Box::pin(async move {
                 self.servers.write().await.insert(server.id, server);
                 Ok(())
+            })
+        }
+
+        fn compare_and_set_cloudflare_jwt<'a>(
+            &'a self,
+            id: ServerId,
+            expected: &'a TransportKind,
+            jwt_ref: Option<SecretKeyRef>,
+            jwt_expires_at_ms: Option<i64>,
+        ) -> BoxFuture<'a, DomainResult<bool>> {
+            Box::pin(async move {
+                let updated = expected.with_cloudflare_jwt(jwt_ref, jwt_expires_at_ms)?;
+                let mut servers = self.servers.write().await;
+                let Some(server) = servers.get_mut(&id) else {
+                    return Ok(false);
+                };
+                if server.transport != *expected {
+                    return Ok(false);
+                }
+                server.transport = updated;
+                Ok(true)
             })
         }
 
@@ -1221,6 +1471,9 @@ mod tests {
             let key = reference.as_key_string();
             Box::pin(async move {
                 self.secrets.write().await.insert(key, value);
+                if let Some(id) = self.delete_server_on_secret_write.write().await.take() {
+                    self.servers.write().await.remove(&id);
+                }
                 Ok(())
             })
         }
@@ -1228,6 +1481,12 @@ mod tests {
         fn delete<'a>(&'a self, reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<()>> {
             let key = reference.as_key_string();
             Box::pin(async move {
+                if self
+                    .fail_secret_delete
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(DomainError::KeyringUnavailable);
+                }
                 self.secrets.write().await.remove(&key);
                 Ok(())
             })
@@ -1343,7 +1602,6 @@ mod tests {
             .store_cached_cf_jwt(
                 server_id,
                 hostname,
-                None,
                 SecretString::new("jwt-token-alpha"),
                 future_expiry,
             )
@@ -1392,9 +1650,33 @@ mod tests {
             .await;
         assert!(expired_hit.is_none());
 
+        // An unavailable keyring must retain a durable reference for retry.
+        stores
+            .fail_secret_delete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        pool_restarted
+            .evict_cached_cf_jwt(server_id, hostname, None)
+            .await;
+        assert_eq!(
+            ServerRepository::get(stores.as_ref(), server_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .transport,
+            reloaded.transport
+        );
+        assert!(
+            SecretStore::get(stores.as_ref(), &persisted_ref)
+                .await
+                .is_ok()
+        );
+        stores
+            .fail_secret_delete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
         // Eviction clears RAM cache, SecretStore entry, and persisted server metadata.
         pool_restarted
-            .evict_cached_cf_jwt(server_id, hostname, Some(&persisted_ref))
+            .evict_cached_cf_jwt(server_id, hostname, None)
             .await;
         assert!(
             pool_restarted
@@ -1422,5 +1704,67 @@ mod tests {
                 ..
             }
         ));
+
+        // The server can be removed while a new credential is being written to the keyring.
+        *stores.delete_server_on_secret_write.write().await = Some(server_id);
+        pool_restarted
+            .store_cached_cf_jwt(
+                server_id,
+                hostname,
+                SecretString::new("concurrent-fixture"),
+                future_expiry,
+            )
+            .await;
+        assert!(
+            ServerRepository::get(stores.as_ref(), server_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(stores.secrets.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_cloudflare_jwt_stays_in_memory() {
+        let stores = Arc::new(MemoryPoolStores::default());
+        let pool = make_pool(&stores);
+        let server_id = ServerId::generate();
+        let hostname = "temporary.example.test";
+        let expires_at_ms = current_epoch_ms() + 600_000;
+        pool.store_cached_cf_jwt(
+            server_id,
+            hostname,
+            SecretString::new("ephemeral-fixture"),
+            expires_at_ms,
+        )
+        .await;
+        assert!(stores.secrets.read().await.is_empty());
+        assert_eq!(
+            pool.lookup_cached_cf_jwt(hostname, None, None)
+                .await
+                .unwrap()
+                .expose_secret(),
+            "ephemeral-fixture"
+        );
+        pool.evict_cached_cf_jwt(server_id, hostname, None).await;
+        assert!(
+            pool.lookup_cached_cf_jwt(hostname, None, None)
+                .await
+                .is_none()
+        );
+        assert!(stores.secrets.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn begin_shutdown_rejects_new_acquisitions() {
+        let stores = Arc::new(MemoryPoolStores::default());
+        let pool = make_pool(&stores);
+        pool.begin_shutdown();
+        assert_eq!(
+            pool.acquire(ServerId::generate(), CancellationToken::new())
+                .await
+                .err(),
+            Some(DomainError::Cancelled)
+        );
     }
 }

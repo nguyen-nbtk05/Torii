@@ -132,12 +132,17 @@ pub async fn import_known_hosts_file(
     path: &Path,
     now_ms: i64,
 ) -> DomainResult<KnownHostsImportSummary> {
-    let content = fs::read_to_string(path).map_err(|err| {
-        DomainError::Storage(format!(
-            "failed to read known_hosts file '{}': {err}",
-            path.display()
-        ))
-    })?;
+    let path = path.to_path_buf();
+    let content = tokio::task::spawn_blocking(move || {
+        fs::read_to_string(&path).map_err(|err| {
+            DomainError::Storage(format!(
+                "failed to read known_hosts file '{}': {err}",
+                path.display()
+            ))
+        })
+    })
+    .await
+    .map_err(|err| DomainError::Storage(format!("known_hosts reader task failed: {err}")))??;
     import_known_hosts(handle, &content, now_ms).await
 }
 

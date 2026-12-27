@@ -2,7 +2,8 @@
 
 use crate::error::DomainResult;
 use crate::model::{
-    AppSettings, Folder, FolderId, HostKeyRecord, Identity, IdentityId, ServerId, ServerProfile,
+    AppSettings, Folder, FolderId, HostKeyRecord, Identity, IdentityId, PortForwardId,
+    PortForwardRule, SecretKeyRef, ServerId, ServerProfile, Snippet, SnippetId, TransportKind,
 };
 use crate::traits::secret_store::BoxFuture;
 
@@ -28,6 +29,15 @@ pub trait ServerRepository: Send + Sync {
     fn get<'a>(&'a self, id: ServerId) -> BoxFuture<'a, DomainResult<Option<ServerProfile>>>;
     fn save<'a>(&'a self, server: &'a ServerProfile) -> BoxFuture<'a, DomainResult<()>>;
     fn delete<'a>(&'a self, id: ServerId) -> BoxFuture<'a, DomainResult<()>>;
+    /// Atomically update only SSO JWT metadata when the saved transport still matches.
+    /// Returns false if the profile was deleted or its transport changed concurrently.
+    fn compare_and_set_cloudflare_jwt<'a>(
+        &'a self,
+        id: ServerId,
+        expected: &'a TransportKind,
+        jwt_ref: Option<SecretKeyRef>,
+        jwt_expires_at_ms: Option<i64>,
+    ) -> BoxFuture<'a, DomainResult<bool>>;
 }
 
 /// Persistence operations for trusted and revoked SSH host keys.
@@ -70,4 +80,24 @@ pub trait HostKeyRepository: Send + Sync {
 pub trait SettingsRepository: Send + Sync {
     fn load(&self) -> BoxFuture<'_, DomainResult<AppSettings>>;
     fn save<'a>(&'a self, settings: &'a AppSettings) -> BoxFuture<'a, DomainResult<()>>;
+}
+
+/// Persistence operations for saved snippets.
+pub trait SnippetRepository: Send + Sync {
+    fn list(&self) -> BoxFuture<'_, DomainResult<Vec<Snippet>>>;
+    fn get(&self, id: SnippetId) -> BoxFuture<'_, DomainResult<Option<Snippet>>>;
+    fn save<'a>(&'a self, snippet: &'a Snippet) -> BoxFuture<'a, DomainResult<()>>;
+    fn delete(&self, id: SnippetId) -> BoxFuture<'_, DomainResult<()>>;
+}
+
+/// Persistence operations for SSH port forwarding rules.
+pub trait PortForwardRepository: Send + Sync {
+    fn list(&self) -> BoxFuture<'_, DomainResult<Vec<PortForwardRule>>>;
+    fn list_by_server(
+        &self,
+        server_id: ServerId,
+    ) -> BoxFuture<'_, DomainResult<Vec<PortForwardRule>>>;
+    fn get(&self, id: PortForwardId) -> BoxFuture<'_, DomainResult<Option<PortForwardRule>>>;
+    fn save<'a>(&'a self, rule: &'a PortForwardRule) -> BoxFuture<'a, DomainResult<()>>;
+    fn delete(&self, id: PortForwardId) -> BoxFuture<'_, DomainResult<()>>;
 }
