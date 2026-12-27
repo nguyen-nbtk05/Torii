@@ -8,7 +8,7 @@ mod transfers;
 mod workflow;
 pub mod workspace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,8 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use domain::model::{
     AppSettings, AuthMethod, CloudflareAuthMode, Folder, FolderId, HostKeyDecision, HostKeyPrompt,
-    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, Osc52Policy, RemotePath,
-    SecretKeyRef, SecretKind, ServerId, ServerProfile, TransportKind, UiLocale, UiThemeMode,
+    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, LocalShellKind,
+    LocalShellProfile, Osc52Policy, RemotePath, SecretKeyRef, SecretKind, ServerId, ServerProfile,
+    TransportKind, UiLocale, UiThemeMode,
 };
 use domain::traits::{
     BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, SecretStore,
@@ -31,6 +32,7 @@ use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
     Window, div, px, relative, rems, rgb,
 };
+use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
 use ssh::sftp::{SftpFileStore, TransferEvent, TransferQueue};
 use ssh::snippet::BatchSnippetRunner;
@@ -42,8 +44,10 @@ use storage::{
     SqliteSnippetRepository, StorageHandle, import_known_hosts_file,
 };
 use terminal::{
-    DEFAULT_OUTPUT_BYTE_CEILING, DEFAULT_OUTPUT_QUEUE_CAPACITY, PasteDecision, TerminalEngine,
-    bounded_output_channel, evaluate_paste, resolve_bundled_theme,
+    DEFAULT_OUTPUT_BYTE_CEILING, DEFAULT_OUTPUT_QUEUE_CAPACITY, LocalPtyRegistry, OutputReceiver,
+    PasteDecision, ShellDiscovery, TerminalEngine, bounded_output_channel,
+    discover_local_shells_detailed, evaluate_paste, local_pty_config_from_profile,
+    resolve_bundled_theme,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -54,7 +58,7 @@ use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
     AppState, FolderFilter, NavSection, PendingHostKeyDialog, PendingPasteDialog, TabStatus,
-    TerminalInputCommand, TerminalTab,
+    TerminalInputCommand, TerminalTab, WorkspaceTabTarget,
 };
 use crate::components::{
     SidebarProps, render_host_key_dialog, render_paste_confirm_dialog, render_sidebar,
@@ -65,6 +69,7 @@ use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view};
 use crate::views::identities::{IdentityEditorForm, render_identities_view};
+use crate::views::monitor::MonitorView;
 use crate::views::port_forward::PortForwardView;
 use crate::views::servers::{
     ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
@@ -133,6 +138,83 @@ pub enum UiEvent {
         label: String,
         event: TransferEvent,
     },
+    MonitorControllerReady {
+        workspace_id: u64,
+        pane_id: PaneId,
+        generation: u64,
+        handle: MonitorControllerHandle,
+    },
+    MonitorEvent {
+        workspace_id: u64,
+        pane_id: PaneId,
+        generation: u64,
+        event: Box<MonitorEvent>,
+    },
+    LocalShellsDiscovered {
+        generation: u64,
+        discovery: ShellDiscovery,
+        show_fallback_toast: bool,
+    },
+}
+
+fn fallback_local_profile() -> LocalShellProfile {
+    #[cfg(windows)]
+    {
+        LocalShellProfile {
+            kind: LocalShellKind::Cmd,
+            display_name: "Command Prompt".into(),
+            program: "cmd.exe".into(),
+            args: Vec::new(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        LocalShellProfile {
+            kind: LocalShellKind::Sh,
+            display_name: "sh".into(),
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+        }
+    }
+}
+
+async fn discover_local_shells_async(override_program: Option<String>) -> ShellDiscovery {
+    match tokio::task::spawn_blocking(move || {
+        discover_local_shells_detailed(override_program.as_deref())
+    })
+    .await
+    {
+        Ok(discovery) => discovery,
+        Err(err) => {
+            tracing::warn!(error = %err, "local shell discovery task panicked");
+            ShellDiscovery {
+                profiles: vec![fallback_local_profile()],
+                fallback_override: None,
+            }
+        }
+    }
+}
+
+fn spawn_local_shell_discovery(
+    services: AppServices,
+    override_program: Option<String>,
+    generation: u64,
+    show_fallback_toast: bool,
+) {
+    drop(services.runtime.spawn(async move {
+        let discovery = discover_local_shells_async(override_program).await;
+        if services
+            .ui_tx
+            .send(UiEvent::LocalShellsDiscovered {
+                generation,
+                discovery,
+                show_fallback_toast,
+            })
+            .is_err()
+        {
+            tracing::debug!("UI closed before local shell discovery finished");
+        }
+    }));
 }
 
 struct UiHostKeyVerifier {
@@ -168,6 +250,7 @@ pub struct AppServices {
     pub forward_manager: ForwardManager,
     pub snippet_runner: BatchSnippetRunner,
     pub transfer_queue: TransferQueue,
+    pub local_ptys: LocalPtyRegistry,
     pub ui_tx: mpsc::UnboundedSender<UiEvent>,
     pub recovery_notice: Option<DatabaseRecoveryNotice>,
 }
@@ -205,6 +288,7 @@ impl AppServices {
         let snippets = SqliteSnippetRepository::new(storage.clone());
         let forward_manager = ForwardManager::new(pool.clone(), Arc::new(forwards.clone()));
         let snippet_runner = BatchSnippetRunner::new(pool.clone());
+        let local_ptys = LocalPtyRegistry::new();
 
         (
             Self {
@@ -221,6 +305,7 @@ impl AppServices {
                 forward_manager,
                 snippet_runner,
                 transfer_queue: TransferQueue::new(),
+                local_ptys,
                 ui_tx,
                 recovery_notice,
             },
@@ -251,10 +336,33 @@ pub struct ToriiApp {
     terminal_views: HashMap<u64, Entity<TerminalView>>,
     file_views: HashMap<(u64, PaneId), Entity<FileTransferView>>,
     editor_views: HashMap<(u64, PaneId), Entity<RemoteEditorView>>,
+    monitor_views: HashMap<(u64, PaneId), Entity<MonitorView>>,
+    monitor_handles: HashMap<(u64, PaneId), MonitorControllerHandle>,
+    monitor_pending: HashSet<(u64, PaneId)>,
+    monitor_acquire_cancels: HashMap<(u64, PaneId), CancellationToken>,
+    monitor_generations: HashMap<(u64, PaneId), u64>,
+    next_monitor_generation: u64,
+    monitor_auto_paused: HashSet<(u64, PaneId)>,
+    local_shells: Vec<LocalShellProfile>,
+    local_shell_discovery_gen: u64,
     transfer_drawer: TransferDrawer,
     pending_editor_open: Vec<(u64, PaneId, RemotePath)>,
     port_forward_view: Entity<PortForwardView>,
     snippets_view: Entity<SnippetsView>,
+}
+
+impl Drop for ToriiApp {
+    fn drop(&mut self) {
+        for tab in &self.state.tabs {
+            tab.cancel.cancel();
+        }
+        for cancel in self.monitor_acquire_cancels.values() {
+            cancel.cancel();
+        }
+        for handle in self.monitor_handles.values() {
+            handle.cancel();
+        }
+    }
 }
 
 fn current_epoch_ms() -> i64 {
@@ -399,6 +507,17 @@ impl ToriiApp {
                 InputState::new(window, cx)
                     .default_value(initial_settings.terminal.scrollback_lines.to_string())
             }),
+            local_shell_program: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(
+                        initial_settings
+                            .terminal
+                            .local_shell_program
+                            .clone()
+                            .unwrap_or_default(),
+                    )
+                    .placeholder(i18n.text("settings", "local_shell_placeholder").to_string())
+            }),
         };
 
         let search_input = cx.new(|cx| {
@@ -406,6 +525,8 @@ impl ToriiApp {
                 .placeholder(i18n.text("terminal", "search_placeholder").to_string())
         });
 
+        let initial_local_shell = initial_settings.terminal.local_shell_program.clone();
+        let discovered_local_shells = vec![fallback_local_profile()];
         let state = AppState {
             settings: initial_settings,
             db_recovery_path: services
@@ -416,7 +537,7 @@ impl ToriiApp {
             ..AppState::default()
         };
 
-        // Probe OS keyring availability off the UI thread so startup never blocks on D-Bus/CredMan.
+        // Probe OS keyring availability and local shells off the UI thread.
         let probe_tx = services.ui_tx.clone();
         services.runtime.spawn(async move {
             let available = tokio::task::spawn_blocking(OsKeyringSecretStore::is_available)
@@ -424,6 +545,13 @@ impl ToriiApp {
                 .unwrap_or(false);
             drop(probe_tx.send(UiEvent::KeyringStatus(available)));
         });
+        let initial_discovery_gen = 1u64;
+        spawn_local_shell_discovery(
+            services.clone(),
+            initial_local_shell,
+            initial_discovery_gen,
+            true,
+        );
 
         // Start background UI event consumer on GPUI's foreground executor.
         cx.spawn(async move |this, cx| {
@@ -454,6 +582,15 @@ impl ToriiApp {
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
             editor_views: HashMap::new(),
+            monitor_views: HashMap::new(),
+            monitor_handles: HashMap::new(),
+            monitor_pending: HashSet::new(),
+            monitor_acquire_cancels: HashMap::new(),
+            monitor_generations: HashMap::new(),
+            next_monitor_generation: 0,
+            monitor_auto_paused: HashSet::new(),
+            local_shells: discovered_local_shells,
+            local_shell_discovery_gen: initial_discovery_gen,
             transfer_drawer: TransferDrawer::default(),
             pending_editor_open: Vec::new(),
             port_forward_view,
@@ -522,12 +659,24 @@ impl ToriiApp {
                 identities,
                 settings,
             } => {
+                let shell_changed = self.state.settings.terminal.local_shell_program
+                    != settings.terminal.local_shell_program;
+                let local_shell = settings.terminal.local_shell_program.clone();
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
                 self.refresh_workflow_context(cx);
+                if shell_changed {
+                    self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
+                    spawn_local_shell_discovery(
+                        self.services.clone(),
+                        local_shell,
+                        self.local_shell_discovery_gen,
+                        true,
+                    );
+                }
             }
             UiEvent::ServerSaved {
                 folders,
@@ -581,7 +730,17 @@ impl ToriiApp {
                     });
             }
             UiEvent::TabStatusChanged { tab_id, status } => {
-                self.state.set_tab_status(tab_id, status);
+                self.state.set_tab_status(tab_id, status.clone());
+                if status == TabStatus::Connected
+                    && let Some(server_id) = self
+                        .state
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .and_then(|tab| tab.target.remote_server_id())
+                {
+                    self.on_remote_connected(server_id, cx);
+                }
             }
             UiEvent::TabTitleChanged { tab_id, title } => {
                 self.state.set_tab_title(tab_id, title);
@@ -644,6 +803,76 @@ impl ToriiApp {
                 self.pending_editor_open.push((workspace_id, pane_id, path));
             }
             UiEvent::Transfer { label, event } => self.transfer_drawer.apply(label, event),
+            UiEvent::MonitorControllerReady {
+                workspace_id,
+                pane_id,
+                generation,
+                handle,
+            } => {
+                let key = (workspace_id, pane_id);
+                if self.monitor_generations.get(&key) != Some(&generation) {
+                    handle.cancel();
+                    return;
+                }
+                self.monitor_pending.remove(&key);
+                self.monitor_acquire_cancels.remove(&key);
+                let pane_exists = self
+                    .state
+                    .workspace_layouts
+                    .get(&workspace_id)
+                    .and_then(|layout| layout.root.pane(pane_id))
+                    .is_some();
+                if pane_exists && self.monitor_views.contains_key(&key) {
+                    if let Some(previous) = self.monitor_handles.insert(key, handle.clone()) {
+                        previous.cancel();
+                    }
+                    if let Some(view) = self.monitor_views.get(&key).cloned() {
+                        view.update(cx, |view, _cx| view.set_handle(handle));
+                    }
+                    self.sync_monitor_visibility(cx);
+                } else {
+                    handle.cancel();
+                }
+            }
+            UiEvent::MonitorEvent {
+                workspace_id,
+                pane_id,
+                generation,
+                event,
+            } => {
+                let key = (workspace_id, pane_id);
+                if self.monitor_generations.get(&key) != Some(&generation) {
+                    return;
+                }
+                if matches!(event.phase, domain::model::MonitorPhase::Failed { .. }) {
+                    self.monitor_pending.remove(&key);
+                    self.monitor_acquire_cancels.remove(&key);
+                }
+                if let Some(view) = self.monitor_views.get(&key).cloned() {
+                    view.update(cx, |view, cx| view.apply_event(*event, cx));
+                }
+            }
+            UiEvent::LocalShellsDiscovered {
+                generation,
+                discovery,
+                show_fallback_toast,
+            } => {
+                if generation != self.local_shell_discovery_gen {
+                    return;
+                }
+                self.local_shells = if discovery.profiles.is_empty() {
+                    vec![fallback_local_profile()]
+                } else {
+                    discovery.profiles
+                };
+                if show_fallback_toast && let Some(program) = discovery.fallback_override {
+                    self.state.toast_message = Some(self.i18n.format(
+                        "local",
+                        "shell_fallback_notice",
+                        &[("program", &program)],
+                    ));
+                }
+            }
             UiEvent::SendSnippetToTerminal(text) => {
                 if let Some(id) = self.state.active_terminal_id()
                     && self
@@ -653,6 +882,7 @@ impl ToriiApp {
                         .any(|tab| tab.id == id && tab.status == TabStatus::Connected)
                 {
                     self.state.active_section = NavSection::Workspace;
+                    self.sync_monitor_visibility(cx);
                     self.handle_paste_request(id, text, cx);
                 } else {
                     self.state.toast_message =
@@ -817,6 +1047,15 @@ impl ToriiApp {
                 input_cx,
             );
         });
+        self.settings_form
+            .local_shell_program
+            .update(cx, |input, input_cx| {
+                input.set_placeholder(
+                    i18n.text("settings", "local_shell_placeholder").to_string(),
+                    window,
+                    input_cx,
+                );
+            });
         let scrolled_up = i18n.text("terminal", "scrolled_up_indicator").to_string();
         for view in self.terminal_views.values() {
             view.update(cx, |term_view, term_cx| {
@@ -833,10 +1072,39 @@ impl ToriiApp {
         let settings = self.state.settings.clone();
         let services = self.services.clone();
         let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
+        self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
+        let discovery_generation = self.local_shell_discovery_gen;
         self.services.runtime.spawn(async move {
             match services.settings.save(&settings).await {
-                Ok(()) => drop(services.ui_tx.send(UiEvent::Toast(saved_msg))),
-                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+                Ok(()) => {
+                    let discovery =
+                        discover_local_shells_async(settings.terminal.local_shell_program).await;
+                    let has_fallback = discovery.fallback_override.is_some();
+                    if services
+                        .ui_tx
+                        .send(UiEvent::LocalShellsDiscovered {
+                            generation: discovery_generation,
+                            discovery,
+                            show_fallback_toast: true,
+                        })
+                        .is_err()
+                    {
+                        tracing::debug!("UI closed before local shell discovery completed");
+                        return;
+                    }
+                    if !has_fallback && services.ui_tx.send(UiEvent::Toast(saved_msg)).is_err() {
+                        tracing::debug!("UI closed before settings saved toast");
+                    }
+                }
+                Err(err) => {
+                    if services
+                        .ui_tx
+                        .send(UiEvent::Toast(err.to_string()))
+                        .is_err()
+                    {
+                        tracing::debug!("UI closed before settings error toast");
+                    }
+                }
             }
         });
         // Update live terminal engines with new theme and OSC 52 policy.
@@ -1003,12 +1271,11 @@ impl ToriiApp {
         let is_ephemeral = matches!(target, Some((_, Some(_))))
             || self
                 .state
-                .tabs
+                .workspace_tabs
                 .iter()
-                .any(|tab| tab.id == workspace_id && tab.is_ephemeral);
-        let (output_tx, mut output_rx) =
+                .any(|tab| tab.id == workspace_id && tab.target.is_ephemeral());
+        let (output_tx, output_rx) =
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
-        let ui_dirty_notify = Arc::new(tokio::sync::Notify::new());
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
         let cancel = CancellationToken::new();
 
@@ -1063,8 +1330,10 @@ impl ToriiApp {
         self.state.open_tab(TerminalTab {
             id: tab_id,
             workspace_id,
-            server_id,
-            is_ephemeral,
+            target: WorkspaceTabTarget::Remote {
+                server_id,
+                is_ephemeral,
+            },
             title,
             status: TabStatus::Connecting,
             engine: engine.clone(),
@@ -1077,74 +1346,17 @@ impl ToriiApp {
         if let Some((id, pane)) = workspace {
             self.state.attach_terminal(id, pane, tab_id);
         }
+        self.sync_monitor_visibility(cx);
 
         let services = self.services.clone();
-        let ingest_engine = engine.clone();
-        let ingest_ui_tx = services.ui_tx.clone();
-        let ingest_input_tx = input_tx.clone();
-        let dirty_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let dirty_for_ingest = dirty_flag.clone();
-        let ingest_notify = ui_dirty_notify.clone();
-        let ingest_cancel = cancel.clone();
-        services.runtime.spawn(async move {
-            while let Some(batch) = output_rx.recv_batch(64).await {
-                let mut actions_title = None;
-                let mut clipboard_writes = Vec::new();
-                let mut pty_writes = Vec::new();
-                let mut clipboard_read_requested = false;
-                if let Ok(mut guard) = ingest_engine.lock() {
-                    for chunk in batch {
-                        let actions = guard.feed_bytes(&chunk);
-                        if let Some(new_title) = actions.title_changed {
-                            actions_title = Some(new_title);
-                        }
-                        clipboard_writes.extend(actions.clipboard_writes);
-                        pty_writes.extend(actions.pty_writes);
-                        clipboard_read_requested |= actions.clipboard_read_requested;
-                    }
-                }
-                for reply in pty_writes {
-                    drop(ingest_input_tx.send(TerminalInputCommand::Bytes(reply)));
-                }
-                if clipboard_read_requested {
-                    drop(ingest_ui_tx.send(UiEvent::ReadClipboardForTerminal { tab_id }));
-                }
-                if let Some(new_title) = actions_title {
-                    drop(ingest_ui_tx.send(UiEvent::TabTitleChanged {
-                        tab_id,
-                        title: new_title,
-                    }));
-                }
-                for text in clipboard_writes {
-                    drop(ingest_ui_tx.send(UiEvent::WriteClipboard(text)));
-                }
-                dirty_for_ingest.store(true, std::sync::atomic::Ordering::Release);
-                ingest_notify.notify_one();
-            }
-            drop(ingest_cancel);
-        });
-
-        // Notify immediately on the first dirty frame for zero echo latency, then
-        // coalesce bursts within a ~16 ms (~60 Hz) window.
-        let redraw_ui_tx = services.ui_tx.clone();
-        let redraw_notify = ui_dirty_notify;
-        let redraw_cancel = cancel.clone();
-        services.runtime.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = redraw_cancel.cancelled() => break,
-                    _ = redraw_notify.notified() => {
-                        if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                            drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
-                            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                            if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                                drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        Self::spawn_terminal_output_tasks(
+            &services,
+            tab_id,
+            engine.clone(),
+            input_tx.clone(),
+            output_rx,
+            cancel.clone(),
+        );
 
         let io_services = self.services.clone();
         let io_cancel = cancel.clone();
@@ -1230,7 +1442,8 @@ impl ToriiApp {
             // Split reader and writer into independent tasks so full output backpressure
             // never blocks `Ctrl+C`, PTY resize, or channel close.
             let (mut reader, writer) = shell.split();
-            let writer_cancel = io_cancel.clone();
+            let session_cancel = io_cancel.child_token();
+            let writer_cancel = session_cancel.clone();
             let writer_ui_tx = io_services.ui_tx.clone();
             let writer_task = tokio::spawn(async move {
                 loop {
@@ -1263,11 +1476,11 @@ impl ToriiApp {
 
             loop {
                 tokio::select! {
-                    _ = io_cancel.cancelled() => break,
+                    _ = session_cancel.cancelled() => break,
                     event = reader.read_event() => match event {
                         Some(ShellEvent::Data(data)) => {
                             tokio::select! {
-                                _ = io_cancel.cancelled() => break,
+                                _ = session_cancel.cancelled() => break,
                                 res = output_tx.send_chunk(Bytes::from(data)) => {
                                     if res.is_err() {
                                         break;
@@ -1281,7 +1494,10 @@ impl ToriiApp {
                 }
             }
 
-            io_cancel.cancel();
+            // Cancel only this child session token so queued output chunks finish
+            // draining into `TerminalEngine` on normal EOF (`tab.cancel` closes immediately).
+            session_cancel.cancel();
+            drop(output_tx);
             drop(writer_task.await);
             drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
                 tab_id,
@@ -1290,6 +1506,300 @@ impl ToriiApp {
         });
 
         cx.notify();
+    }
+
+    /// Open a local shell tab (optionally attached to a split pane) reusing the
+    /// exact terminal engine, view, and bounded output pipeline as SSH tabs.
+    pub(super) fn spawn_local_terminal_tab(
+        &mut self,
+        profile: LocalShellProfile,
+        workspace: Option<(u64, PaneId)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.state.allocate_tab_id();
+        let workspace_id = workspace.map_or(tab_id, |(id, _)| id);
+        let theme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(
+            100,
+            30,
+            self.state.settings.terminal.scrollback_lines,
+            theme,
+            self.state.settings.terminal.osc52_policy,
+        )));
+        let (output_tx, output_rx) =
+            bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
+        let cancel = CancellationToken::new();
+
+        let app_weak_for_paste = cx.entity().downgrade();
+        let on_paste: crate::views::terminal::PasteHandler = Arc::new(move |text, _window, cx| {
+            drop(app_weak_for_paste.update(cx, |app, app_cx| {
+                app.handle_paste_request(tab_id, text, app_cx);
+            }));
+        });
+        let app_weak_for_search = cx.entity().downgrade();
+        let on_toggle_search: crate::views::terminal::ToggleSearchHandler =
+            Arc::new(move |_window, cx| {
+                drop(app_weak_for_search.update(cx, |app, app_cx| {
+                    let mut closed = false;
+                    if let Some(tab) = app.state.tabs.iter_mut().find(|item| item.id == tab_id) {
+                        tab.search_open = !tab.search_open;
+                        closed = !tab.search_open;
+                    }
+                    if closed && let Some(view) = app.terminal_views.get(&tab_id).cloned() {
+                        view.update(app_cx, |term_view, term_cx| {
+                            term_view.focus_search_match(None, term_cx);
+                        });
+                    }
+                    app_cx.notify();
+                }));
+            });
+
+        let font_family = self.state.settings.terminal.font_family.clone();
+        let font_size = self.state.settings.terminal.font_size;
+        let scrolled_up_template = self
+            .i18n
+            .text("terminal", "scrolled_up_indicator")
+            .to_string();
+        let term_engine = engine.clone();
+        let term_input_tx = input_tx.clone();
+        let term_view = cx.new(|term_cx| {
+            TerminalView::new(
+                tab_id,
+                term_engine,
+                term_input_tx,
+                font_family,
+                font_size,
+                scrolled_up_template,
+                on_paste,
+                on_toggle_search,
+                term_cx,
+            )
+        });
+        term_view.update(cx, |view, view_cx| view.focus(window, view_cx));
+        self.terminal_views.insert(tab_id, term_view);
+
+        let title = profile.display_name.clone();
+        self.state.open_tab(TerminalTab {
+            id: tab_id,
+            workspace_id,
+            target: WorkspaceTabTarget::Local {
+                profile: profile.clone(),
+            },
+            title,
+            status: TabStatus::Connecting,
+            engine: engine.clone(),
+            input_tx: input_tx.clone(),
+            cancel: cancel.clone(),
+            search_open: false,
+            search_matches: Vec::new(),
+            search_index: 0,
+        });
+        if let Some((id, pane)) = workspace {
+            self.state.attach_terminal(id, pane, tab_id);
+        }
+        self.sync_monitor_visibility(cx);
+
+        let services = self.services.clone();
+        Self::spawn_terminal_output_tasks(
+            &services,
+            tab_id,
+            engine.clone(),
+            input_tx.clone(),
+            output_rx,
+            cancel.clone(),
+        );
+
+        // Local PTY spawning and I/O run entirely on the Tokio runtime and
+        // dedicated PTY threads; the GPUI thread never blocks on OS PTY calls.
+        let io_services = self.services.clone();
+        let io_cancel = cancel.clone();
+        self.services.runtime.spawn(async move {
+            let config = local_pty_config_from_profile(&profile, 100, 30);
+            let pty_registry = io_services.local_ptys.clone();
+            let spawn_outcome =
+                tokio::task::spawn_blocking(move || pty_registry.spawn(&config, output_tx)).await;
+            let session = match spawn_outcome {
+                Ok(Ok(session)) => session,
+                Ok(Err(error)) => {
+                    let message = error.to_string();
+                    drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                        tab_id,
+                        status: TabStatus::Error(message.clone()),
+                    }));
+                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    return;
+                }
+                Err(join_error) => {
+                    let message = join_error.to_string();
+                    drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                        tab_id,
+                        status: TabStatus::Error(message.clone()),
+                    }));
+                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    return;
+                }
+            };
+            if io_cancel.is_cancelled() {
+                let (_reader, writer) = session.split();
+                drop(writer.close());
+                return;
+            }
+            drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                tab_id,
+                status: TabStatus::Connected,
+            }));
+            let (reader, writer) = session.split();
+            let mut exited_naturally = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = io_cancel.cancelled() => {
+                        drop(writer.close());
+                        break;
+                    }
+                    cmd = input_rx.recv() => match cmd {
+                        Some(TerminalInputCommand::Bytes(bytes)) => {
+                            if let Err(err) = writer.write_input(&bytes) {
+                                tracing::debug!(error = %err, "local PTY write failed");
+                            }
+                        }
+                        Some(TerminalInputCommand::Resize { cols, rows }) => {
+                            if let Err(err) = writer.resize(cols, rows) {
+                                tracing::debug!(error = %err, "local PTY resize failed");
+                            }
+                        }
+                        Some(TerminalInputCommand::Close) | None => {
+                            drop(writer.close());
+                            break;
+                        }
+                    },
+                    _ = reader.wait_exit() => {
+                        exited_naturally = true;
+                        break;
+                    }
+                }
+            }
+            if exited_naturally {
+                // Allow a short drain so trailing output before normal exit reaches the queue
+                // without stalling if a background descendant retains the slave PTY.
+                tokio::select! {
+                    _ = io_cancel.cancelled() => {}
+                    _ = reader.wait_reader_done(std::time::Duration::from_millis(150)) => {}
+                }
+            }
+            drop(writer.close());
+            let reader_error = reader.take_error();
+            drop(reader);
+            let final_status = match reader_error {
+                Some(message) => {
+                    drop(io_services.ui_tx.send(UiEvent::Toast(message.clone())));
+                    TabStatus::Error(message)
+                }
+                None => TabStatus::Disconnected,
+            };
+            drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
+                tab_id,
+                status: final_status,
+            }));
+        });
+
+        cx.notify();
+    }
+
+    fn spawn_terminal_output_tasks(
+        services: &AppServices,
+        tab_id: u64,
+        engine: Arc<Mutex<TerminalEngine>>,
+        input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+        mut output_rx: OutputReceiver,
+        cancel: CancellationToken,
+    ) {
+        let ui_dirty_notify = Arc::new(tokio::sync::Notify::new());
+        let dirty_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dirty_for_ingest = dirty_flag.clone();
+        let ingest_notify = ui_dirty_notify.clone();
+        let ingest_ui_tx = services.ui_tx.clone();
+        let ingest_cancel = cancel.clone();
+        services.runtime.spawn(async move {
+            loop {
+                let batch = tokio::select! {
+                    biased;
+                    _ = ingest_cancel.cancelled() => break,
+                    batch = output_rx.recv_batch(64) => match batch {
+                        Some(batch) => batch,
+                        None => break,
+                    },
+                };
+                let mut actions_title = None;
+                let mut clipboard_writes = Vec::new();
+                let mut pty_writes = Vec::new();
+                let mut clipboard_read_requested = false;
+                if let Ok(mut guard) = engine.lock() {
+                    for chunk in batch {
+                        let actions = guard.feed_bytes(&chunk);
+                        if let Some(new_title) = actions.title_changed {
+                            actions_title = Some(new_title);
+                        }
+                        clipboard_writes.extend(actions.clipboard_writes);
+                        pty_writes.extend(actions.pty_writes);
+                        clipboard_read_requested |= actions.clipboard_read_requested;
+                    }
+                }
+                for reply in pty_writes {
+                    drop(input_tx.send(TerminalInputCommand::Bytes(reply)));
+                }
+                if clipboard_read_requested {
+                    drop(ingest_ui_tx.send(UiEvent::ReadClipboardForTerminal { tab_id }));
+                }
+                if let Some(new_title) = actions_title {
+                    drop(ingest_ui_tx.send(UiEvent::TabTitleChanged {
+                        tab_id,
+                        title: new_title,
+                    }));
+                }
+                for text in clipboard_writes {
+                    drop(ingest_ui_tx.send(UiEvent::WriteClipboard(text)));
+                }
+                dirty_for_ingest.store(true, std::sync::atomic::Ordering::Release);
+                ingest_notify.notify_one();
+            }
+        });
+
+        // Notify immediately on the first dirty frame for zero echo latency, then
+        // coalesce bursts within a ~16 ms (~60 Hz) window.
+        let redraw_ui_tx = services.ui_tx.clone();
+        services.runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ui_dirty_notify.notified() => {
+                        if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                            if dirty_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                                drop(redraw_ui_tx.send(UiEvent::TerminalDirty { tab_id }));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Open the default local shell, or the discovered profile at `index`.
+    pub(super) fn open_local_shell(
+        &mut self,
+        profile_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = profile_index
+            .and_then(|index| self.local_shells.get(index).cloned())
+            .or_else(|| self.local_shells.first().cloned())
+            .unwrap_or_else(fallback_local_profile);
+        self.spawn_local_terminal_tab(profile, None, window, cx);
     }
 
     fn handle_paste_request(&mut self, tab_id: u64, text: String, cx: &mut Context<Self>) {
@@ -2051,6 +2561,7 @@ impl Render for ToriiApp {
                 move |section: NavSection, _window: &mut Window, cx: &mut App| {
                     drop(weak.update(cx, |app, app_cx| {
                         app.state.active_section = section;
+                        app.sync_monitor_visibility(app_cx);
                         app_cx.notify();
                     }));
                 },
@@ -2073,8 +2584,17 @@ impl Render for ToriiApp {
                 active_tab_count: self.state.workspace_tab_count(),
                 i18n: &self.i18n,
                 is_dark,
+                has_local_tab: self.state.has_local_tab(),
                 on_select: on_select_section,
                 on_toggle_collapse,
+                on_open_local_shell: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.open_local_shell(None, window, app_cx);
+                        }));
+                    })
+                },
             },
             cx,
         );
@@ -2121,6 +2641,14 @@ impl Render for ToriiApp {
                         },
                     )
                 };
+                let on_open_local = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |index: usize, window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.open_local_shell(Some(index), window, app_cx);
+                        }));
+                    })
+                };
                 render_home_view(
                     &self.quick_connect,
                     &self.state.servers,
@@ -2130,6 +2658,9 @@ impl Render for ToriiApp {
                     on_select_jump,
                     on_quick_connect,
                     on_connect_server,
+                    &self.local_shells,
+                    self.state.has_local_tab(),
+                    on_open_local,
                     cx,
                 )
                 .into_any_element()
@@ -2362,6 +2893,14 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_open_local_shell: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |index: usize, window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_local_shell(Some(index), window, app_cx);
+                            }));
+                        })
+                    },
                 };
                 render_servers_view(
                     &self.state.folders,
@@ -2372,6 +2911,8 @@ impl Render for ToriiApp {
                     self.state.renaming_folder_id,
                     &self.server_form,
                     self.state.keyring_unavailable_notice,
+                    &self.local_shells,
+                    self.state.has_local_tab(),
                     &self.i18n,
                     &callbacks,
                     cx,
@@ -2453,6 +2994,7 @@ impl Render for ToriiApp {
                         Rc::new(move |tab_id, window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.active_tab_id = Some(tab_id);
+                                app.sync_monitor_visibility(app_cx);
                                 if let Some(term_id) = app.state.active_terminal_id()
                                     && let Some(view) = app.terminal_views.get(&term_id).cloned()
                                 {
@@ -2476,20 +3018,21 @@ impl Render for ToriiApp {
                                     return;
                                 }
                                 if let Some(removed) = app.state.close_tab(tab_id)
-                                    && removed.is_ephemeral
+                                    && removed.target.is_ephemeral()
+                                    && let Some(server_id) = removed.target.remote_server_id()
                                     && !app
                                         .state
-                                        .tabs
+                                        .workspace_tabs
                                         .iter()
-                                        .any(|item| item.server_id == removed.server_id)
+                                        .any(|item| item.target.remote_server_id() == Some(server_id))
                                 {
                                     let pool = app.services.pool.clone();
-                                    let server_id = removed.server_id;
                                     app.services.runtime.spawn(async move {
                                         pool.disconnect(server_id).await;
                                     });
                                 }
                                 app.remove_workspace_views(tab_id);
+                                app.sync_monitor_visibility(app_cx);
                                 app_cx.notify();
                             }));
                         })
@@ -2498,27 +3041,38 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |tab_id, window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                let target_info = app
+                                let target = app
                                     .state
-                                    .tabs
+                                    .workspace_tabs
                                     .iter()
                                     .find(|tab| tab.id == tab_id)
-                                    .map(|tab| (tab.server_id, tab.title.clone(), tab.is_ephemeral));
-                                if let Some((server_id, _title, is_ephemeral)) = target_info
-                                    && !is_ephemeral
-                                {
-                                    if app.workspace_has_dirty(tab_id, app_cx) {
-                                        app.state.toast_message = Some(
-                                            app.i18n
-                                                .text("editor", "close_dirty_pane")
-                                                .to_string(),
-                                        );
-                                        app_cx.notify();
-                                        return;
+                                    .map(|tab| tab.target.clone());
+                                match target {
+                                    Some(WorkspaceTabTarget::Remote {
+                                        server_id,
+                                        is_ephemeral: false,
+                                    }) => {
+                                        if app.workspace_has_dirty(tab_id, app_cx) {
+                                            app.state.toast_message = Some(
+                                                app.i18n
+                                                    .text("editor", "close_dirty_pane")
+                                                    .to_string(),
+                                            );
+                                            app_cx.notify();
+                                            return;
+                                        }
+                                        app.state.close_tab(tab_id);
+                                        app.remove_workspace_views(tab_id);
+                                        app.sync_monitor_visibility(app_cx);
+                                        app.open_saved_server(server_id, window, app_cx);
                                     }
-                                    app.state.close_tab(tab_id);
-                                    app.remove_workspace_views(tab_id);
-                                    app.open_saved_server(server_id, window, app_cx);
+                                    Some(WorkspaceTabTarget::Local { profile }) => {
+                                        app.state.close_tab(tab_id);
+                                        app.remove_workspace_views(tab_id);
+                                        app.sync_monitor_visibility(app_cx);
+                                        app.spawn_local_terminal_tab(profile, None, window, app_cx);
+                                    }
+                                    _ => {}
                                 }
                             }));
                         })
@@ -2619,6 +3173,7 @@ impl Render for ToriiApp {
                 let pane_content = self.render_workspace_panes(cx);
                 let transfer_drawer = self.render_transfer_drawer(cx);
                 render_workspace_view(
+                    &self.state.workspace_tabs,
                     &self.state.tabs,
                     self.state.active_tab_id,
                     self.state.active_terminal_id(),
@@ -2681,10 +3236,27 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_set_monitor_interval: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |interval_secs: u16, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.monitor.interval_secs =
+                                    interval_secs.clamp(1, 60);
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
                     on_save_terminal: {
                         let weak = app_weak.clone();
                         Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
+                                let local_shell = app
+                                    .settings_form
+                                    .local_shell_program
+                                    .read(app_cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
                                 let family = app
                                     .settings_form
                                     .font_family
@@ -2692,28 +3264,55 @@ impl Render for ToriiApp {
                                     .value()
                                     .trim()
                                     .to_string();
-                                let size_val = app
+                                let size_raw = app
                                     .settings_form
                                     .font_size
                                     .read(app_cx)
                                     .value()
                                     .trim()
-                                    .parse::<f32>()
-                                    .unwrap_or(13.5);
-                                let scrollback = app
+                                    .to_string();
+                                let scrollback_raw = app
                                     .settings_form
                                     .scrollback_lines
                                     .read(app_cx)
                                     .value()
                                     .trim()
-                                    .parse::<usize>()
-                                    .unwrap_or(10_000);
+                                    .to_string();
+                                let Ok(size_val) = size_raw.parse::<f32>() else {
+                                    app.state.toast_message = Some(
+                                        app.i18n
+                                            .text("settings", "invalid_font_size")
+                                            .to_string(),
+                                    );
+                                    app_cx.notify();
+                                    return;
+                                };
+                                let Ok(scrollback) = scrollback_raw.parse::<usize>() else {
+                                    app.state.toast_message = Some(
+                                        app.i18n
+                                            .text("settings", "invalid_scrollback")
+                                            .to_string(),
+                                    );
+                                    app_cx.notify();
+                                    return;
+                                };
+                                let mut candidate = app.state.settings.clone();
+                                candidate.terminal.local_shell_program = if local_shell.is_empty() {
+                                    None
+                                } else {
+                                    Some(local_shell)
+                                };
                                 if !family.is_empty() {
-                                    app.state.settings.terminal.font_family = family;
+                                    candidate.terminal.font_family = family;
                                 }
-                                app.state.settings.terminal.font_size = size_val.clamp(6.0, 72.0);
-                                app.state.settings.terminal.scrollback_lines =
-                                    scrollback.min(1_000_000);
+                                candidate.terminal.font_size = size_val;
+                                candidate.terminal.scrollback_lines = scrollback;
+                                if let Err(error) = candidate.validate() {
+                                    app.state.toast_message = Some(error.to_string());
+                                    app_cx.notify();
+                                    return;
+                                }
+                                app.state.settings = candidate;
                                 app.save_settings(window, app_cx);
                             }));
                         })

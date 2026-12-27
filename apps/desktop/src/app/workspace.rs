@@ -7,6 +7,14 @@ pub enum PaneTool {
     Terminal,
     Sftp,
     Editor,
+    Monitor,
+}
+
+impl PaneTool {
+    /// SSH-only tools are hidden on local-shell panes.
+    pub fn is_remote_only(self) -> bool {
+        matches!(self, Self::Sftp | Self::Editor | Self::Monitor)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +28,7 @@ pub struct WorkspacePane {
     pub id: PaneId,
     pub tool: PaneTool,
     pub terminal_id: Option<u64>,
+    pub is_local: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,11 +68,13 @@ impl PaneNode {
     ) -> bool {
         match self {
             Self::Leaf(pane) if pane.id == target => {
+                let mut inherited = new_pane;
+                inherited.is_local = pane.is_local;
                 *self = Self::Split {
                     id: branch_id,
                     axis,
                     first: Box::new(Self::Leaf(pane.clone())),
-                    second: Box::new(Self::Leaf(new_pane)),
+                    second: Box::new(Self::Leaf(inherited)),
                 };
                 true
             }
@@ -142,12 +153,13 @@ pub struct WorkspaceLayout {
 }
 
 impl WorkspaceLayout {
-    pub fn new(terminal_id: u64) -> Self {
+    pub fn new_with_kind(terminal_id: u64, is_local: bool) -> Self {
         Self {
             root: PaneNode::Leaf(WorkspacePane {
                 id: 1,
                 tool: PaneTool::Terminal,
                 terminal_id: Some(terminal_id),
+                is_local,
             }),
             active: 1,
             next_id: 2,
@@ -180,6 +192,7 @@ impl WorkspaceLayout {
                 id: new_id,
                 tool,
                 terminal_id: None,
+                is_local: false,
             },
         ) {
             return None;
@@ -193,6 +206,9 @@ impl WorkspaceLayout {
         let Some(pane) = self.root.pane_mut(id) else {
             return false;
         };
+        if pane.is_local && tool.is_remote_only() {
+            return false;
+        }
         pane.tool = tool;
         self.select(id)
     }
@@ -240,7 +256,7 @@ mod tests {
 
     #[test]
     fn splits_switches_and_preserves_siblings_when_closing() {
-        let mut layout = WorkspaceLayout::new(11);
+        let mut layout = WorkspaceLayout::new_with_kind(11, false);
         let files = layout
             .split(1, SplitAxis::Horizontal, PaneTool::Sftp)
             .unwrap();
@@ -257,5 +273,30 @@ mod tests {
         assert_eq!(layout.active_terminal(), Some(11));
         assert!(layout.close(editor).is_some());
         assert!(layout.close(1).is_none());
+    }
+
+    #[test]
+    fn monitor_tool_is_available_on_remote_panes() {
+        let mut layout = WorkspaceLayout::new_with_kind(11, false);
+        assert!(layout.switch(1, PaneTool::Monitor));
+        assert_eq!(layout.root.pane(1).unwrap().tool, PaneTool::Monitor);
+    }
+
+    #[test]
+    fn local_panes_hide_remote_only_tools_and_inherit_local_kind_on_split() {
+        let mut layout = WorkspaceLayout::new_with_kind(21, true);
+        assert!(layout.root.pane(1).unwrap().is_local);
+        assert!(!layout.switch(1, PaneTool::Sftp));
+        assert!(!layout.switch(1, PaneTool::Editor));
+        assert!(!layout.switch(1, PaneTool::Monitor));
+        assert_eq!(layout.root.pane(1).unwrap().tool, PaneTool::Terminal);
+
+        let sibling = layout
+            .split(1, SplitAxis::Horizontal, PaneTool::Terminal)
+            .expect("split local pane");
+        assert!(layout.root.pane(sibling).unwrap().is_local);
+        assert!(layout.attach_terminal(sibling, 22));
+        assert_eq!(layout.close(sibling).unwrap().terminal_id, Some(22));
+        assert_eq!(layout.root.pane(1).unwrap().terminal_id, Some(21));
     }
 }

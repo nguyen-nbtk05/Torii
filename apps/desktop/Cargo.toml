@@ -9,6 +9,10 @@ publish = false
 name = "torii"
 path = "src/main.rs"
 
+[[test]]
+name = "monitor_docker_lab"
+path = "../../tests/integration/monitor_docker_lab.rs"
+
 [dependencies]
 bytes.workspace = true
 directories.workspace = true

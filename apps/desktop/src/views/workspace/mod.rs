@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::app::i18n::I18n;
-use crate::app::state::{TabStatus, TerminalTab};
+use crate::app::state::{TabStatus, TerminalTab, WorkspaceTabEntry};
 use crate::app::workspace::{PaneId, PaneNode, PaneTool, SplitAxis, WorkspacePane};
 use crate::components::{ActionCallback, ValueCallback};
 
@@ -118,11 +118,15 @@ fn render_pane_node(
                 .bg(theme.muted)
                 .border_b(px(1.))
                 .border_color(theme.border);
-            for (tool, key) in [
-                (PaneTool::Terminal, "terminal"),
-                (PaneTool::Sftp, "sftp"),
-                (PaneTool::Editor, "editor"),
-            ] {
+            let mut tool_entries: Vec<(PaneTool, &str)> = vec![(PaneTool::Terminal, "terminal")];
+            if !pane.is_local {
+                tool_entries.extend([
+                    (PaneTool::Sftp, "sftp"),
+                    (PaneTool::Editor, "editor"),
+                    (PaneTool::Monitor, "monitor"),
+                ]);
+            }
+            for (tool, key) in tool_entries {
                 let cb = on_action.clone();
                 tools = tools.child(
                     Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-{key}").into()))
@@ -134,12 +138,14 @@ fn render_pane_node(
                         }),
                 );
             }
-            for key in ["monitor", "remote_desktop"] {
+            if !pane.is_local {
                 tools = tools.child(
-                    Button::new(gpui_kit::ElementId::Name(format!("pane-{id}-{key}").into()))
-                        .ghost()
-                        .disabled(true)
-                        .label(i18n.text("workspace", key).to_string()),
+                    Button::new(gpui_kit::ElementId::Name(
+                        format!("pane-{id}-remote_desktop").into(),
+                    ))
+                    .ghost()
+                    .disabled(true)
+                    .label(i18n.text("workspace", "remote_desktop").to_string()),
                 );
             }
             tools = tools.child(
@@ -200,10 +206,11 @@ fn render_pane_node(
     }
 }
 
-/// Render the multi-tab SSH workspace and active terminal viewport.
+/// Render the multi-tab SSH/local workspace and active terminal viewport.
 #[allow(clippy::too_many_arguments)]
 pub fn render_workspace_view(
-    tabs: &[TerminalTab],
+    workspace_tabs: &[WorkspaceTabEntry],
+    terminal_tabs: &[TerminalTab],
     active_tab_id: Option<u64>,
     active_terminal_id: Option<u64>,
     pane_content: Option<AnyElement>,
@@ -215,7 +222,7 @@ pub fn render_workspace_view(
 ) -> impl IntoElement {
     let theme = cx.theme();
 
-    if tabs.is_empty() {
+    if workspace_tabs.is_empty() {
         return v_flex()
             .size_full()
             .items_center()
@@ -240,7 +247,7 @@ pub fn render_workspace_view(
         .border_b(px(1.0))
         .border_color(theme.border);
 
-    for tab in tabs.iter().filter(|tab| tab.id == tab.workspace_id) {
+    for tab in workspace_tabs {
         let tab_id = tab.id;
         let active = active_tab_id == Some(tab_id);
         let select_cb = callbacks.on_select_tab.clone();
@@ -298,7 +305,7 @@ pub fn render_workspace_view(
         );
     }
 
-    let active_tab = active_tab_id.and_then(|id| tabs.iter().find(|tab| tab.id == id));
+    let active_tab = active_tab_id.and_then(|id| workspace_tabs.iter().find(|tab| tab.id == id));
     let mut body = v_flex().size_full().child(tab_bar);
 
     if let Some(tab) = active_tab {
@@ -319,7 +326,7 @@ pub fn render_workspace_view(
                             "{}: {message}",
                             i18n.text("common", "status_error")
                         )))
-                        .when(!tab.is_ephemeral, |row| {
+                        .when(!tab.target.is_ephemeral(), |row| {
                             row.child(
                                 Button::new("tab-reconnect-err")
                                     .label(i18n.text("common", "reconnect"))
@@ -350,7 +357,7 @@ pub fn render_workspace_view(
                                 .text_color(theme.muted_foreground)
                                 .child(i18n.text("common", "status_disconnected").to_string()),
                         )
-                        .when(!tab.is_ephemeral, |row| {
+                        .when(!tab.target.is_ephemeral(), |row| {
                             row.child(
                                 Button::new("tab-reconnect-disc")
                                     .primary()
@@ -366,7 +373,8 @@ pub fn render_workspace_view(
         }
     }
 
-    if let Some(tab) = active_terminal_id.and_then(|id| tabs.iter().find(|tab| tab.id == id))
+    if let Some(tab) =
+        active_terminal_id.and_then(|id| terminal_tabs.iter().find(|tab| tab.id == id))
         && tab.search_open
     {
         let match_label = if tab.search_matches.is_empty() {

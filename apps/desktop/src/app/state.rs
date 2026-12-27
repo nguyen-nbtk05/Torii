@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use domain::model::{
     AppSettings, Folder, HostKeyDecision, HostKeyPrompt, Identity, KnownHostsImportSummary,
-    ServerId, ServerProfile,
+    LocalShellProfile, ServerId, ServerProfile,
 };
 use terminal::{SearchMatch, TerminalEngine};
 use tokio::sync::{mpsc, oneshot};
@@ -43,12 +43,55 @@ pub enum TerminalInputCommand {
     Close,
 }
 
-/// State owned by one open SSH terminal tab in the workspace.
+/// Tab-bar header entry representing an open remote or local workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceTabEntry {
+    pub id: u64,
+    pub target: WorkspaceTabTarget,
+    pub title: String,
+    pub status: TabStatus,
+}
+
+/// Target of a workspace tab: a remote SSH server or a local shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceTabTarget {
+    Remote {
+        server_id: ServerId,
+        is_ephemeral: bool,
+    },
+    Local {
+        profile: LocalShellProfile,
+    },
+}
+
+impl WorkspaceTabTarget {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote {
+                is_ephemeral: true,
+                ..
+            }
+        )
+    }
+
+    pub fn remote_server_id(&self) -> Option<ServerId> {
+        match self {
+            Self::Remote { server_id, .. } => Some(*server_id),
+            Self::Local { .. } => None,
+        }
+    }
+}
+
+/// State owned by one open SSH or local terminal tab in the workspace.
 pub struct TerminalTab {
     pub id: u64,
     pub workspace_id: u64,
-    pub server_id: ServerId,
-    pub is_ephemeral: bool,
+    pub target: WorkspaceTabTarget,
     pub title: String,
     pub status: TabStatus,
     pub engine: Arc<Mutex<TerminalEngine>>,
@@ -93,6 +136,7 @@ pub struct AppState {
     pub folders: Vec<Folder>,
     pub servers: Vec<ServerProfile>,
     pub identities: Vec<Identity>,
+    pub workspace_tabs: Vec<WorkspaceTabEntry>,
     pub tabs: Vec<TerminalTab>,
     pub active_tab_id: Option<u64>,
     pub workspace_layouts: HashMap<u64, WorkspaceLayout>,
@@ -119,16 +163,28 @@ impl AppState {
         id
     }
 
+    pub fn has_local_tab(&self) -> bool {
+        self.workspace_tabs.iter().any(|tab| tab.target.is_local())
+    }
+
     /// Add a new terminal tab and focus it inside the workspace view.
     pub fn open_tab(&mut self, tab: TerminalTab) {
         let workspace_id = tab.workspace_id;
         if tab.id == workspace_id {
-            self.workspace_layouts
-                .insert(workspace_id, WorkspaceLayout::new(tab.id));
+            self.workspace_layouts.insert(
+                workspace_id,
+                WorkspaceLayout::new_with_kind(tab.id, tab.target.is_local()),
+            );
+            self.workspace_tabs.push(WorkspaceTabEntry {
+                id: workspace_id,
+                target: tab.target.clone(),
+                title: tab.title.clone(),
+                status: tab.status.clone(),
+            });
+            self.active_tab_id = Some(workspace_id);
+            self.active_section = NavSection::Workspace;
         }
         self.tabs.push(tab);
-        self.active_tab_id = Some(workspace_id);
-        self.active_section = NavSection::Workspace;
     }
 
     pub fn attach_terminal(
@@ -137,9 +193,14 @@ impl AppState {
         pane_id: PaneId,
         terminal_id: u64,
     ) -> bool {
-        self.workspace_layouts
+        let attached = self
+            .workspace_layouts
             .get_mut(&workspace_id)
-            .is_some_and(|layout| layout.attach_terminal(pane_id, terminal_id))
+            .is_some_and(|layout| layout.attach_terminal(pane_id, terminal_id));
+        if attached {
+            self.sync_workspace_status(workspace_id);
+        }
+        attached
     }
 
     pub fn active_terminal_id(&self) -> Option<u64> {
@@ -149,31 +210,51 @@ impl AppState {
     }
 
     pub fn workspace_tab_count(&self) -> usize {
-        self.workspace_layouts.len()
+        self.workspace_tabs.len()
     }
 
+    pub fn sync_workspace_status(&mut self, workspace_id: u64) {
+        let active_terminal = self
+            .workspace_layouts
+            .get(&workspace_id)
+            .and_then(WorkspaceLayout::active_terminal);
+        let status = active_terminal
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.workspace_id == workspace_id)
+            })
+            .map(|tab| tab.status.clone())
+            .unwrap_or(TabStatus::Connected);
+        if let Some(workspace) = self
+            .workspace_tabs
+            .iter_mut()
+            .find(|entry| entry.id == workspace_id)
+        {
+            workspace.status = status;
+        }
+    }
+
+    /// Close a single terminal pane session without closing the enclosing workspace.
     pub fn close_terminal(&mut self, terminal_id: u64) -> Option<TerminalTab> {
-        let index = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id == terminal_id && tab.workspace_id != terminal_id)?;
+        let index = self.tabs.iter().position(|tab| tab.id == terminal_id)?;
         let removed = self.tabs.remove(index);
         if removed.input_tx.send(TerminalInputCommand::Close).is_err() {
             tracing::debug!("terminal channel already closed");
         }
         removed.cancel.cancel();
+        self.sync_workspace_status(removed.workspace_id);
         Some(removed)
     }
 
-    /// Close a single terminal tab without disconnecting sibling tabs on the same server pool.
-    pub fn close_tab(&mut self, tab_id: u64) -> Option<TerminalTab> {
+    /// Close an entire workspace tab without disconnecting sibling tabs on the same server pool.
+    pub fn close_tab(&mut self, tab_id: u64) -> Option<WorkspaceTabEntry> {
         let index = self
-            .tabs
+            .workspace_tabs
             .iter()
-            .position(|tab| tab.id == tab_id && tab.workspace_id == tab_id)?;
-        let removed = self.tabs.remove(index);
-        drop(removed.input_tx.send(TerminalInputCommand::Close));
-        removed.cancel.cancel();
+            .position(|entry| entry.id == tab_id)?;
+        let removed = self.workspace_tabs.remove(index);
         self.workspace_layouts.remove(&tab_id);
         self.tabs.retain(|tab| {
             if tab.workspace_id == tab_id {
@@ -188,26 +269,46 @@ impl AppState {
         });
 
         if self.active_tab_id == Some(tab_id) {
-            self.active_tab_id = self
-                .tabs
-                .iter()
-                .rfind(|tab| tab.id == tab.workspace_id)
-                .map(|tab| tab.id);
+            self.active_tab_id = self.workspace_tabs.last().map(|entry| entry.id);
         }
         Some(removed)
     }
 
     /// Update the status badge for a specific tab.
     pub fn set_tab_status(&mut self, tab_id: u64, status: TabStatus) {
+        let mut workspace_id = None;
         if let Some(tab) = self.tabs.iter_mut().find(|item| item.id == tab_id) {
             tab.status = status;
+            workspace_id = Some(tab.workspace_id);
+        }
+        if let Some(id) = workspace_id {
+            self.sync_workspace_status(id);
         }
     }
 
-    /// Update the window/tab title when the remote shell emits OSC title sequences.
+    /// Update the window/tab title when the shell emits OSC title sequences.
     pub fn set_tab_title(&mut self, tab_id: u64, title: String) {
+        let mut workspace_id = None;
         if let Some(tab) = self.tabs.iter_mut().find(|item| item.id == tab_id) {
-            tab.title = title;
+            tab.title = title.clone();
+            workspace_id = Some(tab.workspace_id);
+        }
+        if let Some(ws_id) = workspace_id {
+            let active_terminal = self
+                .workspace_layouts
+                .get(&ws_id)
+                .and_then(WorkspaceLayout::active_terminal);
+            let is_only_terminal = self
+                .tabs
+                .iter()
+                .filter(|item| item.workspace_id == ws_id)
+                .count()
+                == 1;
+            if (tab_id == ws_id || active_terminal == Some(tab_id) || is_only_terminal)
+                && let Some(workspace) = self.workspace_tabs.iter_mut().find(|w| w.id == ws_id)
+            {
+                workspace.title = title;
+            }
         }
     }
 
@@ -244,11 +345,14 @@ mod tests {
             resolve_bundled_theme("torii-dark"),
             Osc52Policy::Disabled,
         );
+        let server_id = ServerId::generate();
         TerminalTab {
             id,
             workspace_id: id,
-            server_id: ServerId::generate(),
-            is_ephemeral: false,
+            target: WorkspaceTabTarget::Remote {
+                server_id,
+                is_ephemeral: false,
+            },
             title: format!("Tab {id}"),
             status: TabStatus::Connecting,
             engine: Arc::new(Mutex::new(engine)),
@@ -272,9 +376,69 @@ mod tests {
         assert_eq!(state.active_tab_id, Some(second_id));
 
         state.set_tab_status(first_id, TabStatus::Connected);
-        let removed = state.close_tab(second_id).expect("close active tab");
-        assert!(removed.cancel.is_cancelled());
+        state.close_tab(second_id).expect("close active tab");
         assert_eq!(state.active_tab_id, Some(first_id));
+        assert_eq!(state.tabs.len(), 1);
+        assert!(!state.tabs[0].cancel.is_cancelled());
+    }
+
+    #[test]
+    fn local_tab_target_is_tracked_and_closing_root_pane_terminates_its_pty() {
+        use domain::model::{LocalShellKind, LocalShellProfile};
+
+        let profile = LocalShellProfile {
+            kind: LocalShellKind::Custom,
+            display_name: "sh".into(),
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+        };
+        let mut root_tab = make_dummy_tab(7);
+        root_tab.target = WorkspaceTabTarget::Local {
+            profile: profile.clone(),
+        };
+        let mut split_tab = make_dummy_tab(8);
+        split_tab.workspace_id = 7;
+        split_tab.target = WorkspaceTabTarget::Local { profile };
+
+        let mut state = AppState::default();
+        state.open_tab(make_dummy_tab(3));
+        state.open_tab(root_tab);
+        let pane_two = state
+            .workspace_layouts
+            .get_mut(&7)
+            .unwrap()
+            .split(
+                1,
+                super::super::workspace::SplitAxis::Horizontal,
+                super::super::workspace::PaneTool::Terminal,
+            )
+            .unwrap();
+        state.open_tab(split_tab);
+        assert!(state.attach_terminal(7, pane_two, 8));
+        assert!(state.has_local_tab());
+
+        // Closing the root pane (terminal_id == workspace_id == 7) cancels terminal 7
+        // while keeping workspace 7 and split terminal 8 open.
+        let closed_pane_one = state
+            .workspace_layouts
+            .get_mut(&7)
+            .unwrap()
+            .close(1)
+            .expect("close pane 1");
+        assert_eq!(closed_pane_one.terminal_id, Some(7));
+        let removed_terminal = state.close_terminal(7).expect("close root pane terminal");
+        assert!(removed_terminal.cancel.is_cancelled());
+        assert!(state.has_local_tab());
+        assert_eq!(state.workspace_tabs.len(), 2);
+        assert!(
+            state
+                .tabs
+                .iter()
+                .any(|tab| tab.id == 8 && !tab.cancel.is_cancelled())
+        );
+
+        state.close_tab(7).expect("close local tab");
+        assert!(!state.has_local_tab());
         assert_eq!(state.tabs.len(), 1);
         assert!(!state.tabs[0].cancel.is_cancelled());
     }
@@ -303,5 +467,69 @@ mod tests {
         state.resolve_host_key(HostKeyDecision::Reject);
         assert!(state.pending_host_keys.is_empty());
         assert_eq!(rx_second.try_recv(), Ok(HostKeyDecision::Reject));
+    }
+
+    #[tokio::test]
+    async fn desktop_m3_settings_round_trip_through_sqlite_repository() {
+        use domain::model::{AppSettings, MonitorSettings};
+        use domain::traits::SettingsRepository;
+        use storage::{SqliteSettingsRepository, StorageHandle};
+
+        let storage = StorageHandle::open_in_memory().expect("open in-memory storage");
+        let repo = SqliteSettingsRepository::new(storage);
+
+        let mut settings = AppSettings::default();
+        settings.terminal.local_shell_program = Some("/bin/zsh".to_string());
+        settings.monitor = MonitorSettings {
+            interval_secs: 5,
+            history_capacity: 240,
+        };
+        settings.validate().expect("valid M3 settings");
+        repo.save(&settings).await.expect("save M3 settings");
+
+        let loaded = repo.load().await.expect("load saved M3 settings");
+        assert_eq!(
+            loaded.terminal.local_shell_program.as_deref(),
+            Some("/bin/zsh")
+        );
+        assert_eq!(loaded.monitor.interval_secs, 5);
+        assert_eq!(loaded.monitor.history_capacity, 240);
+    }
+
+    #[test]
+    fn switching_selected_pane_refreshes_workspace_status() {
+        let mut state = AppState::default();
+        state.open_tab(make_dummy_tab(10));
+        state.set_tab_status(10, TabStatus::Connected);
+
+        let mut split = make_dummy_tab(11);
+        split.workspace_id = 10;
+        let pane_two = state
+            .workspace_layouts
+            .get_mut(&10)
+            .expect("workspace layout")
+            .split(
+                1,
+                super::super::workspace::SplitAxis::Horizontal,
+                super::super::workspace::PaneTool::Terminal,
+            )
+            .expect("split pane");
+        state.open_tab(split);
+        assert!(state.attach_terminal(10, pane_two, 11));
+        state.set_tab_status(11, TabStatus::Disconnected);
+        assert_eq!(state.workspace_tabs[0].status, TabStatus::Disconnected);
+
+        // Selecting connected pane 1 shows Connected; selecting exited pane 2 restores Disconnected.
+        state.workspace_layouts.get_mut(&10).unwrap().select(1);
+        state.sync_workspace_status(10);
+        assert_eq!(state.workspace_tabs[0].status, TabStatus::Connected);
+
+        state
+            .workspace_layouts
+            .get_mut(&10)
+            .unwrap()
+            .select(pane_two);
+        state.sync_workspace_status(10);
+        assert_eq!(state.workspace_tabs[0].status, TabStatus::Disconnected);
     }
 }

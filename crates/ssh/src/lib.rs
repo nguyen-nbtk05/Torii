@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod forward;
+pub mod monitor_runner;
 pub mod pool;
 pub mod sftp;
 pub mod snippet;
@@ -16,6 +17,7 @@ pub use auth::host_key::{
     HostKeyChecker, TrustOnceCache, compute_sha256_fingerprint, matches_hashed_host,
 };
 pub use auth::{ResolvedAuth, ResolvedCredentials, authenticate_session, resolve_credentials};
+pub use monitor_runner::PooledCommandRunner;
 pub use pool::{
     PoolDependencies, PooledSession, SessionPool, ShellChannel, ShellEvent, ShellReader,
     ShellWriter,
