@@ -46,7 +46,7 @@ pub struct DirectCpu {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CpuRaw {
     pub aggregate: CpuCounters,
-    pub per_core: Vec<CpuCounters>,
+    pub per_core: Vec<(usize, CpuCounters)>,
     pub direct: Option<DirectCpu>,
 }
 

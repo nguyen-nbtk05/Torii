@@ -108,9 +108,13 @@ impl CancellationSignal for CancellationHandle {
                 if notified.as_mut().enable() || self.is_cancelled() {
                     return;
                 }
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                if let Some(parent) = &self.state.parent {
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = parent.cancelled() => {}
+                    }
+                } else {
+                    notified.await;
                 }
                 if self.is_cancelled() {
                     return;
@@ -133,7 +137,7 @@ pub enum SamplerRound {
 
 struct PreviousCounters {
     cpu: CpuCounters,
-    per_core: Vec<CpuCounters>,
+    per_core: BTreeMap<usize, CpuCounters>,
     net: BTreeMap<String, (u64, u64)>,
     uptime_secs: Option<f64>,
     sampled_at: Instant,
@@ -146,10 +150,17 @@ pub struct MonitorSampler {
     previous: Option<PreviousCounters>,
     hostname: String,
     os_release: String,
+    known_os_kind: Option<RemoteOsKind>,
     gpu_probes_enabled: bool,
     latest_gpu: GpuStatus,
     gpu_receiver: Option<mpsc::Receiver<GpuStatus>>,
     gpu_cancel: CancellationHandle,
+}
+
+impl Drop for MonitorSampler {
+    fn drop(&mut self) {
+        self.gpu_cancel.cancel();
+    }
 }
 
 impl MonitorSampler {
@@ -160,6 +171,7 @@ impl MonitorSampler {
             previous: None,
             hostname: String::new(),
             os_release: String::new(),
+            known_os_kind: None,
             gpu_probes_enabled: true,
             latest_gpu: GpuStatus::Probing,
             gpu_receiver: None,
@@ -187,10 +199,19 @@ impl MonitorSampler {
         self.previous = None;
         self.hostname.clear();
         self.os_release.clear();
+        self.known_os_kind = None;
+        self.gpu_cancel.cancel();
         self.gpu_probes_enabled = true;
         self.latest_gpu = GpuStatus::Probing;
         self.gpu_receiver = None;
         self.gpu_cancel = CancellationHandle::new();
+    }
+
+    fn disable_gpu_probes(&mut self) {
+        self.gpu_probes_enabled = false;
+        self.gpu_cancel.cancel();
+        self.gpu_receiver = None;
+        self.latest_gpu = GpuStatus::Unavailable;
     }
 
     fn poll_gpu(&mut self) {
@@ -255,7 +276,9 @@ impl MonitorSampler {
     ) -> DomainResult<SamplerRound> {
         cancel.check()?;
         self.poll_gpu();
-        self.maybe_spawn_gpu_probe();
+        if self.known_os_kind == Some(RemoteOsKind::Linux) {
+            self.maybe_spawn_gpu_probe();
+        }
 
         let include_static = self.hostname.is_empty() || self.os_release.is_empty();
         let output = self
@@ -278,6 +301,7 @@ impl MonitorSampler {
             "Darwin" => RemoteOsKind::Darwin,
             _ => {
                 if self.runner.is_alive() {
+                    self.disable_gpu_probes();
                     let reason = if platform.is_empty() {
                         "remote host returned no POSIX probe output"
                     } else {
@@ -291,6 +315,7 @@ impl MonitorSampler {
             }
         };
 
+        self.known_os_kind = Some(os_kind);
         let raw = match os_kind {
             RemoteOsKind::Linux => crate::parsers::linux::parse_core_sections(&sections),
             RemoteOsKind::Darwin => crate::parsers::darwin::parse_core_sections(&sections),
@@ -303,13 +328,15 @@ impl MonitorSampler {
             self.os_release = os_release.clone();
         }
         if os_kind == RemoteOsKind::Darwin {
-            self.gpu_probes_enabled = false;
+            self.disable_gpu_probes();
+        } else {
+            self.maybe_spawn_gpu_probe();
         }
         self.poll_gpu();
 
         let current = PreviousCounters {
             cpu: raw.cpu.aggregate.clone(),
-            per_core: raw.cpu.per_core.clone(),
+            per_core: raw.cpu.per_core.iter().cloned().collect(),
             net: raw
                 .net
                 .iter()
@@ -324,8 +351,10 @@ impl MonitorSampler {
             return Ok(SamplerRound::Baseline);
         };
 
-        let elapsed_secs = match (previous.uptime_secs, current.uptime_secs) {
-            (Some(prev_uptime), Some(cur_uptime)) if cur_uptime > prev_uptime => {
+        let elapsed_secs = match (os_kind, previous.uptime_secs, current.uptime_secs) {
+            (RemoteOsKind::Linux, Some(prev_uptime), Some(cur_uptime))
+                if cur_uptime > prev_uptime =>
+            {
                 cur_uptime - prev_uptime
             }
             _ => previous.sampled_at.elapsed().as_secs_f64(),
@@ -374,25 +403,30 @@ fn percent_of_delta(component_delta: u64, total_delta: u64) -> f32 {
 }
 
 fn delta_counters(previous: &CpuCounters, current: &CpuCounters) -> CpuUsage {
-    let total_delta = current.total().saturating_sub(previous.total());
-    let idle_percent = percent_of_delta(current.idle.saturating_sub(previous.idle), total_delta);
-    let total_percent = if total_delta == 0 {
-        0.0
-    } else {
-        (100.0 - idle_percent).clamp(0.0, 100.0)
-    };
+    let user_delta = current.user.saturating_sub(previous.user);
+    let nice_delta = current.nice.saturating_sub(previous.nice);
+    let system_delta = current.system.saturating_sub(previous.system);
+    let idle_delta = current.idle.saturating_sub(previous.idle);
+    let iowait_delta = current.iowait.saturating_sub(previous.iowait);
+    let irq_delta = current.irq.saturating_sub(previous.irq);
+    let softirq_delta = current.softirq.saturating_sub(previous.softirq);
+    let steal_delta = current.steal.saturating_sub(previous.steal);
+    let total_delta = user_delta
+        .saturating_add(nice_delta)
+        .saturating_add(system_delta)
+        .saturating_add(idle_delta)
+        .saturating_add(iowait_delta)
+        .saturating_add(irq_delta)
+        .saturating_add(softirq_delta)
+        .saturating_add(steal_delta);
+    let idle_and_iowait = idle_delta.saturating_add(iowait_delta);
+    let busy_delta = total_delta.saturating_sub(idle_and_iowait);
     CpuUsage {
-        total_percent,
-        user_percent: percent_of_delta(current.user.saturating_sub(previous.user), total_delta),
-        system_percent: percent_of_delta(
-            current.system.saturating_sub(previous.system),
-            total_delta,
-        ),
-        iowait_percent: percent_of_delta(
-            current.iowait.saturating_sub(previous.iowait),
-            total_delta,
-        ),
-        nice_percent: percent_of_delta(current.nice.saturating_sub(previous.nice), total_delta),
+        total_percent: percent_of_delta(busy_delta, total_delta),
+        user_percent: percent_of_delta(user_delta, total_delta),
+        system_percent: percent_of_delta(system_delta, total_delta),
+        iowait_percent: percent_of_delta(iowait_delta, total_delta),
+        nice_percent: percent_of_delta(nice_delta, total_delta),
         per_core: Vec::new(),
     }
 }
@@ -413,21 +447,21 @@ fn compute_cpu_usage(
         };
     }
     let mut usage = delta_counters(&previous.cpu, &current.cpu);
-    usage.per_core = previous
+    usage.per_core = current
         .per_core
         .iter()
-        .zip(current.per_core.iter())
-        .enumerate()
-        .map(|(index, (prev, cur))| {
-            let core = delta_counters(prev, cur);
-            domain::model::CoreUsage {
-                core_index: index,
-                total_percent: core.total_percent,
-                user_percent: core.user_percent,
-                system_percent: core.system_percent,
-                iowait_percent: core.iowait_percent,
-                nice_percent: core.nice_percent,
-            }
+        .filter_map(|(&index, cur)| {
+            previous.per_core.get(&index).map(|prev| {
+                let core = delta_counters(prev, cur);
+                domain::model::CoreUsage {
+                    core_index: index,
+                    total_percent: core.total_percent,
+                    user_percent: core.user_percent,
+                    system_percent: core.system_percent,
+                    iowait_percent: core.iowait_percent,
+                    nice_percent: core.nice_percent,
+                }
+            })
         })
         .collect();
     usage
@@ -440,7 +474,7 @@ fn compute_network_rates(
 ) -> Vec<NetworkInterfaceRate> {
     let mut rates = Vec::new();
     for (interface, (rx, tx)) in &current.net {
-        if interface == "lo" {
+        if matches!(interface.as_str(), "lo" | "lo0") {
             continue;
         }
         let (prev_rx, prev_tx) = previous.net.get(interface).copied().unwrap_or((*rx, *tx));
@@ -564,6 +598,7 @@ pub struct MonitorEvent {
 pub struct MonitorControllerHandle {
     commands: mpsc::UnboundedSender<MonitorCommand>,
     cancel: CancellationHandle,
+    runner: Arc<dyn CommandRunner>,
 }
 
 impl MonitorControllerHandle {
@@ -595,6 +630,11 @@ impl MonitorControllerHandle {
         self.cancel.is_cancelled()
     }
 
+    /// Return whether the controller loop and its underlying SSH transport are alive.
+    pub fn is_alive(&self) -> bool {
+        !self.commands.is_closed() && !self.cancel.is_cancelled() && self.runner.is_alive()
+    }
+
     fn send(&self, command: MonitorCommand) {
         let _send_result = self.commands.send(command);
     }
@@ -623,15 +663,17 @@ impl MonitorController {
         let handle = MonitorControllerHandle {
             commands: commands_tx,
             cancel: cancel.clone(),
+            runner: runner.clone(),
         };
+        let interval_secs = settings.interval_secs.clamp(1, 60);
         let mut sampler = MonitorSampler::new(runner.clone());
-        sampler.set_probe_timeout(probe_timeout_for_interval(settings.interval_secs));
+        sampler.set_probe_timeout(probe_timeout_for_interval(interval_secs));
         (
             Self {
                 sampler,
                 runner,
                 ring: MonitorRingBuffer::new(settings.history_capacity),
-                interval_secs: settings.interval_secs.clamp(1, 60),
+                interval_secs,
                 paused: false,
                 command_rx,
                 cancel,
@@ -645,7 +687,13 @@ impl MonitorController {
         self.cancel.clone()
     }
 
-    fn apply_command(&mut self, command: MonitorCommand) -> bool {
+    fn handle_command(
+        &mut self,
+        command: MonitorCommand,
+        failures: &mut u32,
+        unavailable_reason: &mut Option<String>,
+        delay: &mut Duration,
+    ) -> bool {
         match command {
             MonitorCommand::Pause => {
                 self.paused = true;
@@ -653,10 +701,14 @@ impl MonitorController {
             }
             MonitorCommand::Resume => {
                 self.paused = false;
+                *delay = Duration::ZERO;
                 true
             }
             MonitorCommand::Retry => {
                 self.paused = false;
+                *failures = 0;
+                *unavailable_reason = None;
+                *delay = Duration::ZERO;
                 self.sampler.reset_connection();
                 true
             }
@@ -664,9 +716,13 @@ impl MonitorController {
                 self.interval_secs = interval_secs.clamp(1, 60);
                 self.sampler
                     .set_probe_timeout(probe_timeout_for_interval(self.interval_secs));
-                true
+                *delay = (*delay).min(Duration::from_secs(u64::from(self.interval_secs)));
+                false
             }
             MonitorCommand::ResetConnection => {
+                *failures = 0;
+                *unavailable_reason = None;
+                *delay = Duration::ZERO;
                 self.sampler.reset_connection();
                 true
             }
@@ -689,21 +745,42 @@ impl MonitorController {
     }
 
     /// Wait `delay`, processing commands and cancellation promptly.
-    /// Returns `true` when sampling should continue immediately.
-    async fn wait_delay(&mut self, delay: Duration) -> bool {
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => false,
-            command = self.command_rx.recv() => {
-                match command {
-                    Some(command) => {
-                        self.apply_command(command);
-                        true
-                    }
-                    None => false,
-                }
+    /// Returns `true` when the loop should continue, `false` to exit.
+    async fn wait_delay(
+        &mut self,
+        delay: &mut Duration,
+        failures: &mut u32,
+        unavailable_reason: &mut Option<String>,
+    ) -> bool {
+        let started_at = tokio::time::Instant::now();
+        let mut deadline = started_at + *delay;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return true;
             }
-            _ = tokio::time::sleep(delay) => true,
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return false,
+                command = self.command_rx.recv() => match command {
+                    Some(MonitorCommand::SetInterval(interval_secs)) => {
+                        self.handle_command(
+                            MonitorCommand::SetInterval(interval_secs),
+                            failures,
+                            unavailable_reason,
+                            delay,
+                        );
+                        deadline = deadline.min(started_at + Duration::from_secs(u64::from(self.interval_secs)));
+                    }
+                    Some(command) => {
+                        if self.handle_command(command, failures, unavailable_reason, delay) {
+                            return true;
+                        }
+                    }
+                    None => return false,
+                },
+                _ = tokio::time::sleep_until(deadline) => return true,
+            }
         }
     }
 
@@ -714,7 +791,7 @@ impl MonitorController {
         }
         let mut failures: u32 = 0;
         let mut has_last_sample = false;
-        let mut delay = Duration::from_millis(1);
+        let mut delay = Duration::ZERO;
         let mut unavailable_reason: Option<String> = None;
 
         while !self.cancel.is_cancelled() {
@@ -727,18 +804,13 @@ impl MonitorController {
                         biased;
                         _ = self.cancel.cancelled() => break false,
                         command = self.command_rx.recv() => match command {
-                            Some(MonitorCommand::Resume) => {
-                                self.paused = false;
-                                break true;
-                            }
-                            Some(MonitorCommand::Retry) => {
-                                self.paused = false;
-                                self.sampler.reset_connection();
-                                unavailable_reason = None;
-                                break true;
-                            }
-                            Some(other) => {
-                                self.apply_command(other);
+                            Some(command) => {
+                                self.handle_command(
+                                    command,
+                                    &mut failures,
+                                    &mut unavailable_reason,
+                                    &mut delay,
+                                );
                                 if !self.paused {
                                     break true;
                                 }
@@ -749,6 +821,14 @@ impl MonitorController {
                 };
                 if !resumed {
                     break;
+                }
+                let resume_phase = if has_last_sample {
+                    MonitorPhase::Connected
+                } else {
+                    MonitorPhase::Connecting
+                };
+                if !self.emit(&events, resume_phase, None).await {
+                    return;
                 }
                 continue;
             }
@@ -771,18 +851,16 @@ impl MonitorController {
                         biased;
                         _ = self.cancel.cancelled() => break false,
                         command = self.command_rx.recv() => match command {
-                            Some(MonitorCommand::Retry) => {
-                                self.sampler.reset_connection();
-                                unavailable_reason = None;
-                                break true;
-                            }
-                            Some(MonitorCommand::ResetConnection) => {
-                                self.sampler.reset_connection();
-                                unavailable_reason = None;
-                                break true;
-                            }
-                            Some(other) => {
-                                self.apply_command(other);
+                            Some(command) => {
+                                self.handle_command(
+                                    command,
+                                    &mut failures,
+                                    &mut unavailable_reason,
+                                    &mut delay,
+                                );
+                                if unavailable_reason.is_none() {
+                                    break true;
+                                }
                             }
                             None => break false,
                         },
@@ -791,11 +869,24 @@ impl MonitorController {
                 if !retrying {
                     break;
                 }
+                if !self.paused {
+                    let retry_phase = if has_last_sample {
+                        MonitorPhase::Connected
+                    } else {
+                        MonitorPhase::Connecting
+                    };
+                    if !self.emit(&events, retry_phase, None).await {
+                        return;
+                    }
+                }
                 continue;
             }
 
             if !delay.is_zero() {
-                if !self.wait_delay(delay).await {
+                if !self
+                    .wait_delay(&mut delay, &mut failures, &mut unavailable_reason)
+                    .await
+                {
                     break;
                 }
                 if self.paused || unavailable_reason.is_some() {
@@ -807,7 +898,11 @@ impl MonitorController {
             }
 
             let child = self.cancel.child();
-            match self.sampler.sample_once(&child).await {
+            let round_result = self.sampler.sample_once(&child).await;
+            if self.cancel.is_cancelled() || matches!(round_result, Err(DomainError::Cancelled)) {
+                break;
+            }
+            match round_result {
                 Ok(SamplerRound::Baseline) => {
                     failures = 0;
                     if !self.emit(&events, MonitorPhase::Connected, None).await {
@@ -834,7 +929,11 @@ impl MonitorController {
                 Err(error) => {
                     failures = failures.saturating_add(1);
                     let alive = self.runner.is_alive();
-                    if failures == 1 && alive && has_last_sample {
+                    if failures == 1
+                        && alive
+                        && has_last_sample
+                        && matches!(error, DomainError::Timeout(_))
+                    {
                         if !self
                             .emit(
                                 &events,
@@ -955,9 +1054,9 @@ mod tests {
         }
     }
 
-    fn core_output(cpu_line: &str, uptime: u64, eth_rx: u64) -> CommandOutput {
+    fn core_output_with_tx(cpu_line: &str, uptime: u64, eth_rx: u64, eth_tx: u64) -> CommandOutput {
         let text = format!(
-            "===TORII_SECTION:platform===\nLinux\n===TORII_SECTION:hostname===\ntesthost\n===TORII_SECTION:os-release===\nPRETTY_NAME=\"Ubuntu 24.04\"\n===TORII_SECTION:uptime===\n{uptime} 100.0\n===TORII_SECTION:cpu===\n{cpu_line}\ncpu0 50 0 50 400 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0\n===TORII_SECTION:mem===\nMemTotal:       1000 kB\nMemAvailable:    400 kB\nMemFree:         100 kB\nBuffers:          50 kB\nCached:          150 kB\nSwapTotal:       200 kB\nSwapFree:         50 kB\n===TORII_SECTION:loadavg===\n0.10 0.20 0.30 2/123 999\n===TORII_SECTION:disks===\nFilesystem 1K-blocks Used Available Use% Mounted on\noverlay 1000000 500000 500000 50% /\n===TORII_SECTION:net===\n              lo: 1000 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0\n            uplink: {eth_rx} 0 0 0 0 0 0 0 3000 0 0 0 0 0 0 0\n===TORII_SECTION:procs-cpu===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n===TORII_SECTION:procs-mem===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n"
+            "===TORII_SECTION:platform===\nLinux\n===TORII_SECTION:hostname===\ntesthost\n===TORII_SECTION:os-release===\nPRETTY_NAME=\"Ubuntu 24.04\"\n===TORII_SECTION:uptime===\n{uptime} 100.0\n===TORII_SECTION:cpu===\n{cpu_line}\ncpu0 50 0 50 400 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0\n===TORII_SECTION:mem===\nMemTotal:       1000 kB\nMemAvailable:    400 kB\nMemFree:         100 kB\nBuffers:          50 kB\nCached:          150 kB\nSwapTotal:       200 kB\nSwapFree:         50 kB\n===TORII_SECTION:loadavg===\n0.10 0.20 0.30 2/123 999\n===TORII_SECTION:disks===\nFilesystem 1K-blocks Used Available Use% Mounted on\noverlay 1000000 500000 500000 50% /\n===TORII_SECTION:net===\n              lo: 1000 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0\n            uplink: {eth_rx} 0 0 0 0 0 0 0 {eth_tx} 0 0 0 0 0 0 0\n===TORII_SECTION:procs-cpu===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n===TORII_SECTION:procs-mem===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 init\n"
         );
         CommandOutput {
             stdout: text.into_bytes(),
@@ -967,6 +1066,10 @@ mod tests {
         }
     }
 
+    fn core_output(cpu_line: &str, uptime: u64, eth_rx: u64) -> CommandOutput {
+        core_output_with_tx(cpu_line, uptime, eth_rx, 3000)
+    }
+
     fn never_cancel() -> CancellationHandle {
         CancellationHandle::new()
     }
@@ -974,9 +1077,30 @@ mod tests {
     #[tokio::test]
     async fn baseline_then_status_delta_math_and_counter_reset_clamp() {
         let runner = FakeRunner::new(vec![
-            Ok(core_output("cpu 100 0 100 800 0 0 0 0", 100, 6_000)),
-            Ok(core_output("cpu 200 0 200 800 0 0 0 0", 160, 12_000)),
-            Ok(core_output("cpu 10 0 10 10 0 0 0 0", 220, 12_000)),
+            Ok(core_output_with_tx(
+                "cpu 100 0 100 800 0 0 0 0",
+                100,
+                6_000,
+                3_000,
+            )),
+            Ok(core_output_with_tx(
+                "cpu 200 0 200 800 0 0 0 0",
+                160,
+                12_000,
+                9_000,
+            )),
+            Ok(core_output_with_tx(
+                "cpu 200 0 200 800 100 0 0 0",
+                220,
+                12_000,
+                9_000,
+            )),
+            Ok(core_output_with_tx(
+                "cpu 10 0 10 10 0 0 0 0",
+                280,
+                12_000,
+                9_000,
+            )),
         ]);
         let mut sampler = MonitorSampler::new(runner);
         let cancel = never_cancel();
@@ -999,6 +1123,15 @@ mod tests {
             .find(|entry| entry.interface == "uplink")
             .expect("uplink rate");
         assert_eq!(uplink.rx_bytes_per_sec, 100.0);
+        assert_eq!(uplink.tx_bytes_per_sec, 100.0);
+
+        // Pure iowait delta increases iowait_percent without counting as busy CPU.
+        let iowait_round = sampler.sample_once(&cancel).await.expect("iowait round");
+        let SamplerRound::Status(iowait_sample) = iowait_round else {
+            panic!("expected Status on iowait round");
+        };
+        assert_eq!(iowait_sample.cpu.iowait_percent, 100.0);
+        assert_eq!(iowait_sample.cpu.total_percent, 0.0);
 
         let reset = sampler.sample_once(&cancel).await.expect("reset round");
         let SamplerRound::Status(sample) = reset else {
@@ -1006,6 +1139,59 @@ mod tests {
         };
         assert_eq!(sample.cpu.total_percent, 0.0);
         assert!((0.0..=100.0).contains(&sample.cpu.user_percent));
+    }
+
+    #[tokio::test]
+    async fn darwin_disables_gpu_and_excludes_lo0_using_instant_elapsed() {
+        let darwin_output = |rx: u64, tx: u64, now_epoch: u64| {
+            CommandOutput {
+            stdout: format!(
+                "===TORII_SECTION:platform===\nDarwin\n===TORII_SECTION:hostname===\nmacmini\n\
+                 ===TORII_SECTION:os-release===\nProductName: macOS\nProductVersion: 14.5\n\
+                 ===TORII_SECTION:uptime===\n{{ sec = 1700000000, usec = 0 }}\n{now_epoch}\n\
+                 ===TORII_SECTION:cpu===\nCPU usage: 10.0% user, 5.0% sys, 85.0% idle\n\
+                 ===TORII_SECTION:mem===\nMach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1000.\n17179869184\n\
+                 ===TORII_SECTION:loadavg===\n{{ 1.00 1.00 1.00 }}\n===TORII_SECTION:disks===\nFilesystem 1K-blocks Used Available Use% Mounted on\n/dev/disk3s1 1000 500 500 50% /\n\
+                 ===TORII_SECTION:net===\nName Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\n\
+                 lo0 16384 <Link#1> 10 0 {rx} 10 0 {tx} 0\n\
+                 en0 1500 <Link#6> a8:20:66:01:02:03 10 0 {rx} 10 0 {tx} 0\n\
+                 ===TORII_SECTION:procs-cpu===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 launchd\n\
+                 ===TORII_SECTION:procs-mem===\nPID USER %CPU %MEM RSS COMMAND\n1 root 1.0 0.5 2048 launchd\n"
+            )
+            .into_bytes(),
+            stderr: Vec::new(),
+            exit_code: Some(0),
+            truncated: false,
+        }
+        };
+        let runner = FakeRunner::new(vec![
+            Ok(darwin_output(1_000, 2_000, 1_700_000_100)),
+            // Same second epoch (now_epoch unchanged): Instant fallback must still compute non-zero rates.
+            Ok(darwin_output(5_000, 8_000, 1_700_000_100)),
+        ]);
+        let calls = runner.clone();
+        let mut sampler = MonitorSampler::new(runner);
+        let cancel = never_cancel();
+        assert!(matches!(
+            sampler.sample_once(&cancel).await.expect("baseline"),
+            SamplerRound::Baseline
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let SamplerRound::Status(sample) = sampler.sample_once(&cancel).await.expect("status")
+        else {
+            panic!("expected Status");
+        };
+        assert_eq!(calls.gpu_calls.load(Ordering::Acquire), 0);
+        assert!(!sampler.gpu_probes_enabled());
+        assert_eq!(sample.gpu, GpuStatus::Unavailable);
+        assert!(sample.network.iter().all(|entry| entry.interface != "lo0"));
+        let primary_iface = sample
+            .network
+            .iter()
+            .find(|entry| entry.interface == "en0")
+            .expect("en0 rate");
+        assert!(primary_iface.rx_bytes_per_sec > 0.0);
+        assert!(primary_iface.tx_bytes_per_sec > 0.0);
     }
 
     #[tokio::test]
@@ -1048,20 +1234,27 @@ mod tests {
         let runner = FakeRunner::new(vec![
             Ok(core_output("cpu 100 0 100 800 0 0 0 0", 100, 6_000)),
             Ok(core_output("cpu 200 0 200 800 0 0 0 0", 160, 12_000)),
+            Ok(core_output("cpu 300 0 300 800 0 0 0 0", 220, 18_000)),
         ]);
         *runner.gpu_delay.lock().unwrap_or_else(|e| e.into_inner()) = Duration::from_millis(400);
+        let calls = runner.clone();
         let mut sampler = MonitorSampler::new(runner);
         let cancel = never_cancel();
         let _ = sampler.sample_once(&cancel).await.expect("baseline");
+        // Allow the spawned GPU probe task to begin running its 400ms delay before measuring core rounds.
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let started = Instant::now();
         let round = sampler.sample_once(&cancel).await.expect("status");
         assert!(matches!(round, SamplerRound::Status(_)));
+        let round_two = sampler.sample_once(&cancel).await.expect("status 2");
+        assert!(matches!(round_two, SamplerRound::Status(_)));
         assert!(
             started.elapsed() < Duration::from_millis(300),
-            "core round blocked on hung GPU probe: {:?}",
+            "core rounds blocked on hung GPU probe: {:?}",
             started.elapsed()
         );
         assert!(matches!(sampler.latest_gpu(), GpuStatus::Probing));
+        assert_eq!(calls.gpu_calls.load(Ordering::Acquire), 1);
     }
 
     #[tokio::test]
@@ -1193,7 +1386,7 @@ mod tests {
             let _ = event;
         }
         handle.pause();
-        handle.set_interval(1);
+        handle.set_interval(2);
         tokio::time::sleep(Duration::from_millis(1400)).await;
         let mut sampled_during_pause = false;
         while let Ok(event) = events_rx.try_recv() {
@@ -1206,6 +1399,7 @@ mod tests {
         }
         assert!(!sampled_during_pause, "no sample may publish while paused");
 
+        let resumed_at = Instant::now();
         handle.resume();
         let mut saw_sample = false;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1218,7 +1412,108 @@ mod tests {
             }
         }
         assert!(saw_sample, "expected sample after resume");
+        assert!(
+            resumed_at.elapsed() < Duration::from_millis(800),
+            "resume should sample immediately without sleeping old delay"
+        );
         handle.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn controller_non_timeout_error_enters_failed_and_retry_clears_paused_unavailable() {
+        let runner = FakeRunner::new(vec![
+            Ok(core_output("cpu 100 0 100 800 0 0 0 0", 100, 6_000)),
+            Ok(core_output("cpu 200 0 200 800 0 0 0 0", 160, 12_000)),
+            Err(DomainError::Transport("link error".into())),
+            Ok(CommandOutput::default()),
+            Ok(core_output("cpu 300 0 300 800 0 0 0 0", 220, 18_000)),
+        ]);
+        let settings = MonitorSettings {
+            interval_secs: 1,
+            history_capacity: 120,
+        };
+        let (controller, handle) = MonitorController::new(runner, &settings);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(controller.run(events_tx));
+
+        let mut saw_failed_without_checking = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let Some(event) = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+                .await
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            assert!(
+                !matches!(event.phase, MonitorPhase::Checking { .. }),
+                "non-timeout error must not enter Checking"
+            );
+            if matches!(event.phase, MonitorPhase::Failed { .. }) {
+                saw_failed_without_checking = true;
+                break;
+            }
+        }
+        assert!(saw_failed_without_checking);
+
+        // Retry resets failure counter and pulls the next scripted Unavailable round.
+        handle.retry();
+        let mut saw_unavailable = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let Some(event) = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+                .await
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            if matches!(event.phase, MonitorPhase::Unavailable { .. }) {
+                saw_unavailable = true;
+                break;
+            }
+        }
+        assert!(saw_unavailable);
+
+        // Pause while Unavailable, then Retry must clear BOTH paused and unavailable.
+        handle.pause();
+        handle.retry();
+        let mut recovered = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let Some(event) = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+                .await
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            if matches!(event.phase, MonitorPhase::Connected) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered);
+
+        handle.cancel();
+        let mut saw_closed = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let Some(event) = tokio::time::timeout(Duration::from_millis(500), events_rx.recv())
+                .await
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            if matches!(event.phase, MonitorPhase::Closed) {
+                saw_closed = true;
+                break;
+            }
+        }
+        assert!(saw_closed);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

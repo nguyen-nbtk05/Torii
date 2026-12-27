@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use domain::model::{MemoryUsage, RemoteOsKind};
 
-use super::linux::{parse_core_sections as _linux_sections, parse_df_kp, top_processes};
+use super::linux::{parse_df_kp, top_processes};
 use super::{DirectCpu, RawCoreSample, parse_f32_token, parse_u64_token, sections::split_sections};
 
 /// Parse the dynamic page size from a `vm_stat` header line.
@@ -30,7 +30,7 @@ pub fn parse_vm_stat_page_size(text: &str) -> u64 {
 }
 
 fn parse_vm_size_token(token: &str) -> Option<u64> {
-    // Handles values such as "2048.00M", "1.50G", or plain kibibytes "512".
+    // Handles values such as "2048.00M", "1.50G", "1.00T", "512.00B", or "512K".
     let mut digits = String::new();
     let mut unit = 'K';
     for ch in token.trim().chars() {
@@ -42,12 +42,18 @@ fn parse_vm_size_token(token: &str) -> Option<u64> {
         }
     }
     let value: f64 = digits.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
     let kibibytes = match unit.to_ascii_uppercase() {
+        'T' => value * 1024.0 * 1024.0 * 1024.0,
         'G' => value * 1024.0 * 1024.0,
         'M' => value * 1024.0,
+        'K' => value,
+        'B' => value / 1024.0,
         _ => value,
     };
-    Some(kibibytes as u64)
+    Some(kibibytes.clamp(0.0, u64::MAX as f64) as u64)
 }
 
 /// Parse the Darwin `mem` section (`vm_stat` + `hw.memsize` + `vm.swapusage`).
@@ -102,11 +108,17 @@ pub fn parse_darwin_memory(text: &str) -> MemoryUsage {
             continue;
         }
     }
-    let page_kib = |name: &str| -> u64 { pages.get(name).copied().unwrap_or(0) * page_size / 1024 };
+    let page_kib = |name: &str| -> u64 {
+        let count = pages.get(name).copied().unwrap_or(0);
+        let bytes = u128::from(count).saturating_mul(u128::from(page_size));
+        (bytes / 1024).min(u128::from(u64::MAX)) as u64
+    };
     let free_kib = page_kib("free");
     let inactive_kib = page_kib("inactive");
     let speculative_kib = page_kib("speculative");
-    let available_kib = free_kib + inactive_kib + speculative_kib;
+    let available_kib = free_kib
+        .saturating_add(inactive_kib)
+        .saturating_add(speculative_kib);
     MemoryUsage {
         total_kib,
         used_kib: total_kib.saturating_sub(available_kib),
@@ -218,26 +230,31 @@ pub fn parse_sw_vers(text: &str) -> Option<String> {
     }
 }
 
-/// Parse `netstat -ibn` rows, deduplicating `<Link#...>` interface rows.
+/// Parse `netstat -ibn` `<Link#...>` interface rows, reading `Ibytes` and `Obytes`.
 ///
-/// `netstat -ibn` reports packet (not byte) counters on macOS; those
-/// cumulative counters feed the same delta-rate pipeline as Linux bytes.
+/// macOS emits an 11-column `<Link#...>` row when `Address` is present and a
+/// 10-column row when `Address` is empty (`lo0`, `utun0`); indexing from the
+/// trailing `Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll` columns handles both.
 pub fn parse_netstat_ibn(text: &str) -> Vec<super::NetRaw> {
     let mut seen: Vec<String> = Vec::new();
     let mut interfaces = Vec::new();
     for line in text.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 7 || tokens[0] == "Name" {
+        if tokens.len() < 10 || tokens[0] == "Name" {
+            continue;
+        }
+        if !tokens.get(2).is_some_and(|t| t.starts_with("<Link#")) {
             continue;
         }
         let interface = tokens[0].to_string();
-        if tokens.iter().any(|t| t.contains("<Link#")) {
-            continue;
-        }
         if seen.contains(&interface) {
             continue;
         }
-        let (Some(rx), Some(tx)) = (parse_u64_token(tokens[4]), parse_u64_token(tokens[6])) else {
+        let len = tokens.len();
+        let (Some(rx), Some(tx)) = (
+            parse_u64_token(tokens[len - 5]),
+            parse_u64_token(tokens[len - 2]),
+        ) else {
             continue;
         };
         seen.push(interface.clone());
@@ -260,40 +277,38 @@ pub fn parse_core(text: &str) -> RawCoreSample {
 pub fn parse_core_sections(sections: &BTreeMap<String, String>) -> RawCoreSample {
     let section = |name: &str| sections.get(name).map(String::as_str).unwrap_or("");
     let (load_one_min, load_five_min, load_fifteen_min) = parse_darwin_loadavg(section("loadavg"));
-    let mut raw = _linux_sections(sections);
-    // The Linux parser only supplied placeholders for Darwin-specific
-    // sections; overwrite them with Darwin semantics.
-    raw.os_kind = RemoteOsKind::Darwin;
-    raw.os_release = parse_sw_vers(section("os-release")).or_else(|| {
-        section("os-release")
+    RawCoreSample {
+        os_kind: RemoteOsKind::Darwin,
+        os_release: parse_sw_vers(section("os-release")).or_else(|| {
+            section("os-release")
+                .trim()
+                .lines()
+                .next()
+                .map(str::to_string)
+        }),
+        hostname: section("hostname")
             .trim()
             .lines()
             .next()
-            .map(str::to_string)
-    });
-    raw.hostname = section("hostname")
-        .trim()
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string);
-    raw.uptime_secs = parse_darwin_uptime(section("uptime"));
-    raw.load_one_min = load_one_min;
-    raw.load_five_min = load_five_min;
-    raw.load_fifteen_min = load_fifteen_min;
-    raw.running_procs = 0;
-    raw.total_procs = 0;
-    raw.cpu = super::CpuRaw {
-        aggregate: Default::default(),
-        per_core: Vec::new(),
-        direct: parse_darwin_cpu(section("cpu")),
-    };
-    raw.memory = parse_darwin_memory(section("mem"));
-    raw.disks = parse_df_kp(section("disks"));
-    raw.net = parse_netstat_ibn(section("net"));
-    raw.processes = top_processes(section("procs-cpu"), section("procs-mem"));
-    raw
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string),
+        uptime_secs: parse_darwin_uptime(section("uptime")),
+        load_one_min,
+        load_five_min,
+        load_fifteen_min,
+        running_procs: 0,
+        total_procs: 0,
+        cpu: super::CpuRaw {
+            aggregate: Default::default(),
+            per_core: Vec::new(),
+            direct: parse_darwin_cpu(section("cpu")),
+        },
+        memory: parse_darwin_memory(section("mem")),
+        disks: parse_df_kp(section("disks")),
+        net: parse_netstat_ibn(section("net")),
+        processes: top_processes(section("procs-cpu"), section("procs-mem")),
+    }
 }
 
 #[cfg(test)]
@@ -354,15 +369,36 @@ mod tests {
 
     #[test]
     fn netstat_link_rows_are_deduplicated() {
-        let text = "Name  Mtu Network       Address            Ipkts Ierrs     Opkts Oerrs Coll\n\
-            lo0   16384 <Link#1>    lo0                  111     0       222     0     0\n\
-            lo0   16384 127.0.0.1   127.0.0.1            111     0       222     0     0\n\
-            en0   1500  <Link#2>    en0                  333     0       444     0     0\n\
-            en0   1500  192.168.1.0/24 192.168.1.5        333     0       444     0     0\n";
+        let text = "Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n\
+            lo0        16384 <Link#1>                         1000     0     500000     1000     0     500000     0\n\
+            lo0        16384 127.0.0.1     127.0.0.1          1000     0     500000     1000     0     500000     0\n\
+            en0        1500  <Link#6>      a8:20:66:01:02:03  2000     0    9876543     1500     0    1234567     0\n\
+            en0        1500  <Link#6>      a8:20:66:01:02:03  9999     0    9999999     9999     0    9999999     0\n\
+            en0        1500  192.168.1.0/24 192.168.1.5       2000     0    9876543     1500     0    1234567     0\n\
+            utun0      1380  <Link#12>                         100     0      20000       50     0      10000     0\n";
         let net = parse_netstat_ibn(text);
-        assert_eq!(net.len(), 2);
+        assert_eq!(net.len(), 3);
+        assert_eq!(net[0].interface, "lo0");
+        assert_eq!(net[0].rx_bytes, 500_000);
+        assert_eq!(net[0].tx_bytes, 500_000);
         assert_eq!(net[1].interface, "en0");
-        assert_eq!(net[1].rx_bytes, 333);
-        assert_eq!(net[1].tx_bytes, 444);
+        assert_eq!(net[1].rx_bytes, 9_876_543);
+        assert_eq!(net[1].tx_bytes, 1_234_567);
+        assert_eq!(net[2].interface, "utun0");
+        assert_eq!(net[2].rx_bytes, 20_000);
+        assert_eq!(net[2].tx_bytes, 10_000);
+    }
+
+    #[test]
+    fn vm_size_tokens_and_page_overflow_are_safe() {
+        assert_eq!(parse_vm_size_token("512.00B"), Some(0));
+        assert_eq!(parse_vm_size_token("2048.00B"), Some(2));
+        assert_eq!(parse_vm_size_token("1.00T"), Some(1_073_741_824));
+        let huge = format!(
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: {}.\n",
+            u64::MAX
+        );
+        let parsed = parse_darwin_memory(&huge);
+        assert_eq!(parsed.available_kib, 0);
     }
 }

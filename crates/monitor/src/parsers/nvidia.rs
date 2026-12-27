@@ -27,33 +27,35 @@ fn parse_optional_f32(token: &str) -> Option<f32> {
 /// [`GpuStatus::Error`] so failures never masquerade as healthy zeroes.
 /// `[N/A]` / `[Not Supported]` temperature and fan fields become `None`.
 pub fn parse_gpu_output(stdout: &str, stderr: &str) -> GpuStatus {
-    if stdout.contains(NO_GPU_SENTINEL) {
+    if stdout.lines().any(|line| line.trim() == NO_GPU_SENTINEL) {
         return GpuStatus::Unavailable;
     }
     let mut devices: Vec<GpuMetric> = Vec::new();
     let mut driver_version = String::new();
     for line in stdout.lines() {
         let line = line.trim();
-        if line.is_empty() || line.contains(NO_GPU_SENTINEL) {
+        if line.is_empty() || line == NO_GPU_SENTINEL {
             continue;
         }
         let columns: Vec<&str> = line.split(',').map(str::trim).collect();
         if columns.len() < 9 {
             continue;
         }
+        // Split from both ends so a GPU model name containing commas never shifts trailing metrics.
+        let metric_start = columns.len() - 6;
         if driver_version.is_empty() {
             driver_version = columns[0].to_string();
         }
         devices.push(GpuMetric {
             uuid: columns[1].to_string(),
-            name: columns[2].to_string(),
-            memory_total_mib: parse_optional_u64(columns[3]),
-            memory_used_mib: parse_optional_u64(columns[4]),
-            gpu_utilization_percent: parse_optional_f32(columns[5]),
-            memory_utilization_percent: parse_optional_f32(columns[6]),
-            temperature_celsius: parse_optional_u64(columns[7])
+            name: columns[2..metric_start].join(", "),
+            memory_total_mib: parse_optional_u64(columns[metric_start]),
+            memory_used_mib: parse_optional_u64(columns[metric_start + 1]),
+            gpu_utilization_percent: parse_optional_f32(columns[metric_start + 2]),
+            memory_utilization_percent: parse_optional_f32(columns[metric_start + 3]),
+            temperature_celsius: parse_optional_u64(columns[metric_start + 4])
                 .map(|v| v.min(u64::from(u32::MAX)) as u32),
-            fan_speed_percent: parse_optional_u64(columns[8])
+            fan_speed_percent: parse_optional_u64(columns[metric_start + 5])
                 .map(|v| v.min(u64::from(u32::MAX)) as u32),
         });
     }
@@ -108,6 +110,22 @@ mod tests {
         match parse_gpu_output(output, "") {
             GpuStatus::Available { devices, .. } => {
                 assert_eq!(devices[0].temperature_celsius, None);
+                assert_eq!(devices[0].fan_speed_percent, None);
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gpu_name_with_comma_keeps_trailing_metrics_aligned() {
+        let output = "550.90, GPU-uuid-3, NVIDIA H100, 80GB SXM, 81559, 10240, 75, 40, 62, [N/A]\n";
+        match parse_gpu_output(output, "") {
+            GpuStatus::Available { devices, .. } => {
+                assert_eq!(devices[0].name, "NVIDIA H100, 80GB SXM");
+                assert_eq!(devices[0].memory_total_mib, Some(81559));
+                assert_eq!(devices[0].memory_used_mib, Some(10240));
+                assert_eq!(devices[0].gpu_utilization_percent, Some(75.0));
+                assert_eq!(devices[0].temperature_celsius, Some(62));
                 assert_eq!(devices[0].fan_speed_percent, None);
             }
             other => panic!("expected Available, got {other:?}"),

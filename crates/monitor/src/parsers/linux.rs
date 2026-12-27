@@ -9,7 +9,9 @@ use super::{
     sections::split_sections,
 };
 
-const PSEUDO_FILESYSTEMS: [&str; 6] = ["tmpfs", "devtmpfs", "squashfs", "proc", "sysfs", "none"];
+const PSEUDO_FILESYSTEMS: [&str; 9] = [
+    "tmpfs", "devtmpfs", "squashfs", "proc", "sysfs", "none", "udev", "shm", "devfs",
+];
 
 /// Parse `/proc/stat` `cpu` aggregate and per-core lines into jiffy counters.
 pub fn parse_cpu_stat(text: &str) -> CpuRaw {
@@ -19,13 +21,17 @@ pub fn parse_cpu_stat(text: &str) -> CpuRaw {
         let Some(name) = tokens.next() else {
             continue;
         };
-        if !name.starts_with("cpu") {
+        let is_valid_cpu = name == "cpu"
+            || name
+                .strip_prefix("cpu")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if !is_valid_cpu {
             continue;
         }
-        let values: Vec<u64> = tokens
-            .take(8)
-            .map(|token| parse_u64_token(token).unwrap_or(0))
-            .collect();
+        let values: Vec<u64> = tokens.take(8).filter_map(parse_u64_token).collect();
+        if values.len() < 4 {
+            continue;
+        }
         let mut padded = values;
         padded.resize(8, 0);
         let counters = CpuCounters {
@@ -40,8 +46,11 @@ pub fn parse_cpu_stat(text: &str) -> CpuRaw {
         };
         if name == "cpu" {
             raw.aggregate = counters;
-        } else {
-            raw.per_core.push(counters);
+        } else if let Some(index) = name
+            .strip_prefix("cpu")
+            .and_then(|rest| rest.parse::<usize>().ok())
+        {
+            raw.per_core.push((index, counters));
         }
     }
     raw
@@ -60,9 +69,12 @@ pub fn parse_meminfo(text: &str) -> MemoryUsage {
         }
     }
     let total = fields.get("MemTotal").copied().unwrap_or(0);
-    let fallback_available = fields.get("MemFree").copied().unwrap_or(0)
-        + fields.get("Buffers").copied().unwrap_or(0)
-        + fields.get("Cached").copied().unwrap_or(0);
+    let fallback_available = fields
+        .get("MemFree")
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(fields.get("Buffers").copied().unwrap_or(0))
+        .saturating_add(fields.get("Cached").copied().unwrap_or(0));
     let available = match fields.get("MemAvailable").copied() {
         Some(value) if total == 0 || value <= total => value,
         _ => fallback_available.min(total),
@@ -162,18 +174,15 @@ pub fn parse_net_dev(text: &str) -> Vec<NetRaw> {
             continue;
         };
         let interface = name.trim().to_string();
-        if interface.is_empty()
-            || interface.contains(' ')
-                && !line
-                    .trim_start()
-                    .starts_with(|ch: char| ch.is_alphanumeric())
-        {
+        if interface.is_empty() || interface.contains(char::is_whitespace) {
             continue;
         }
         let tokens: Vec<&str> = counters.split_whitespace().collect();
+        // `/proc/net/dev` lists 8 receive fields (`bytes` at index 0) followed
+        // by transmit `bytes` at index 8.
         let (Some(rx), Some(tx)) = (
             tokens.first().and_then(|t| parse_u64_token(t)),
-            tokens.get(1).and_then(|t| parse_u64_token(t)),
+            tokens.get(8).and_then(|t| parse_u64_token(t)),
         ) else {
             continue;
         };
@@ -186,77 +195,148 @@ pub fn parse_net_dev(text: &str) -> Vec<NetRaw> {
     interfaces
 }
 
-/// Extract `PRETTY_NAME` from `/etc/os-release`, stripping matching quotes.
-pub fn parse_os_release(text: &str) -> Option<String> {
-    for line in text.lines() {
-        if let Some(value) = line.trim().strip_prefix("PRETTY_NAME=") {
-            let value = value.trim();
-            let unquoted = if value.len() >= 2
-                && ((value.starts_with('"') && value.ends_with('"'))
-                    || (value.starts_with('\'') && value.ends_with('\'')))
-            {
-                &value[1..value.len() - 1]
-            } else {
-                value
-            };
-            if !unquoted.trim().is_empty() {
-                return Some(unquoted.trim().to_string());
-            }
-        }
-    }
-    None
+fn unquote_os_release_value(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    let unquoted = if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    let trimmed = unquoted.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Parse GNU (`%CPU/%MEM/RSS` columns) or BusyBox (`PID USER TIME COMMAND`) `ps`.
+/// Extract `PRETTY_NAME` (or `NAME` + `VERSION` fallback) from `/etc/os-release`.
+pub fn parse_os_release(text: &str) -> Option<String> {
+    let mut pretty = None;
+    let mut name = None;
+    let mut version = None;
+    let mut version_id = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("PRETTY_NAME=") {
+            pretty = unquote_os_release_value(value);
+        } else if let Some(value) = trimmed.strip_prefix("NAME=") {
+            name = unquote_os_release_value(value);
+        } else if let Some(value) = trimmed.strip_prefix("VERSION=") {
+            version = unquote_os_release_value(value);
+        } else if let Some(value) = trimmed.strip_prefix("VERSION_ID=") {
+            version_id = unquote_os_release_value(value);
+        }
+    }
+    if pretty.is_some() {
+        return pretty;
+    }
+    match (name, version.or(version_id)) {
+        (Some(name), Some(ver)) => Some(format!("{name} {ver}")),
+        (Some(name), None) => Some(name),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsFormat {
+    Unknown,
+    Gnu,
+    BusyBoxFourCol,
+    BusyBoxFiveCol,
+}
+
+/// Parse GNU (`%CPU/%MEM/RSS` columns) or BusyBox (`PID USER TIME COMMAND` /
+/// `PID USER VSZ STAT COMMAND`) `ps`.
 ///
 /// Missing BusyBox columns stay `None`; this parser never fabricates `0.0`.
 pub fn parse_ps(text: &str) -> Vec<TopProcess> {
     let mut processes = Vec::new();
-    let mut has_percent_columns = false;
+    let mut format = PsFormat::Unknown;
     for line in text.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
         }
         if tokens[0] == "PID" {
-            has_percent_columns = tokens.contains(&"%CPU");
+            format = if tokens.contains(&"%CPU") {
+                PsFormat::Gnu
+            } else if tokens.contains(&"STAT") && tokens.len() >= 5 {
+                PsFormat::BusyBoxFiveCol
+            } else {
+                PsFormat::BusyBoxFourCol
+            };
             continue;
         }
         let Some(pid) = tokens[0].parse::<u32>().ok() else {
             continue;
         };
-        if has_percent_columns {
-            if tokens.len() < 6 {
-                continue;
+        match format {
+            PsFormat::Gnu => {
+                if tokens.len() < 6 {
+                    continue;
+                }
+                processes.push(TopProcess {
+                    pid,
+                    user: tokens[1].to_string(),
+                    command: tokens[5..].join(" "),
+                    cpu_percent: parse_f32_token(tokens[2]),
+                    memory_percent: parse_f32_token(tokens[3]),
+                    resident_kib: parse_u64_token(tokens[4]),
+                });
             }
-            processes.push(TopProcess {
-                pid,
-                user: tokens[1].to_string(),
-                command: tokens[5..].join(" "),
-                cpu_percent: parse_f32_token(tokens[2]),
-                memory_percent: parse_f32_token(tokens[3]),
-                resident_kib: parse_u64_token(tokens[4]),
-            });
-        } else if tokens.len() >= 4 && tokens[1].parse::<u32>().is_err() {
-            // BusyBox plain `ps`: PID USER TIME COMMAND...
-            processes.push(TopProcess {
-                pid,
-                user: tokens[1].to_string(),
-                command: tokens[3..].join(" "),
-                cpu_percent: None,
-                memory_percent: None,
-                resident_kib: None,
-            });
-        } else if tokens.len() >= 6 {
-            // Headerless GNU-shaped rows.
-            processes.push(TopProcess {
-                pid,
-                user: tokens[1].to_string(),
-                command: tokens[5..].join(" "),
-                cpu_percent: parse_f32_token(tokens[2]),
-                memory_percent: parse_f32_token(tokens[3]),
-                resident_kib: parse_u64_token(tokens[4]),
-            });
+            PsFormat::BusyBoxFiveCol => {
+                if tokens.len() < 5 {
+                    continue;
+                }
+                processes.push(TopProcess {
+                    pid,
+                    user: tokens[1].to_string(),
+                    command: tokens[4..].join(" "),
+                    cpu_percent: None,
+                    memory_percent: None,
+                    resident_kib: None,
+                });
+            }
+            PsFormat::BusyBoxFourCol => {
+                if tokens.len() < 4 {
+                    continue;
+                }
+                processes.push(TopProcess {
+                    pid,
+                    user: tokens[1].to_string(),
+                    command: tokens[3..].join(" "),
+                    cpu_percent: None,
+                    memory_percent: None,
+                    resident_kib: None,
+                });
+            }
+            PsFormat::Unknown => {
+                if tokens.len() >= 6
+                    && let (Some(cpu), Some(mem), Some(rss)) = (
+                        parse_f32_token(tokens[2]),
+                        parse_f32_token(tokens[3]),
+                        parse_u64_token(tokens[4]),
+                    )
+                {
+                    processes.push(TopProcess {
+                        pid,
+                        user: tokens[1].to_string(),
+                        command: tokens[5..].join(" "),
+                        cpu_percent: Some(cpu),
+                        memory_percent: Some(mem),
+                        resident_kib: Some(rss),
+                    });
+                } else if tokens.len() >= 4 {
+                    processes.push(TopProcess {
+                        pid,
+                        user: tokens[1].to_string(),
+                        command: tokens[3..].join(" "),
+                        cpu_percent: None,
+                        memory_percent: None,
+                        resident_kib: None,
+                    });
+                }
+            }
         }
     }
     processes
@@ -309,8 +389,14 @@ pub fn parse_core_sections(sections: &BTreeMap<String, String>) -> RawCoreSample
     RawCoreSample {
         os_kind: RemoteOsKind::Linux,
         hostname: nonempty(section("hostname")),
-        os_release: parse_os_release(section("os-release"))
-            .or_else(|| nonempty(section("os-release"))),
+        os_release: parse_os_release(section("os-release")).or_else(|| {
+            let text = section("os-release");
+            if text.contains('=') {
+                None
+            } else {
+                nonempty(text)
+            }
+        }),
         uptime_secs: parse_uptime(section("uptime")),
         load_one_min,
         load_five_min,
@@ -371,6 +457,20 @@ mod tests {
             parse_os_release("NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n").as_deref(),
             Some("Ubuntu 24.04 LTS")
         );
+        assert_eq!(
+            parse_os_release("NAME=\"Alpine Linux\"\nVERSION_ID=3.20\n").as_deref(),
+            Some("Alpine Linux 3.20")
+        );
+        let malformed_cpu =
+            parse_cpu_stat("cpu_foo 1 2 3 4\ncpu 10 20 30 40\ncpu0 5 5\ncpu2 10 0 10 80\n");
+        assert_eq!(malformed_cpu.per_core.len(), 1);
+        assert_eq!(malformed_cpu.per_core[0].0, 2);
+        let overflow_mem = parse_meminfo(&format!(
+            "MemTotal: {} kB\nMemFree: {} kB\nBuffers: 100 kB\nCached: 100 kB\n",
+            u64::MAX,
+            u64::MAX - 10
+        ));
+        assert_eq!(overflow_mem.available_kib, u64::MAX);
     }
 
     #[test]
@@ -378,6 +478,8 @@ mod tests {
         let text = "Filesystem     1K-blocks    Used Available Use% Mounted on\n\
             overlay          1000000  500000    500000  50% /\n\
             tmpfs             100000   10000     90000  10% /run\n\
+            udev              100000       0    100000   0% /dev\n\
+            shm                65536       0     65536   0% /dev/shm\n\
             overlay           2000000 1000000   1000000  50% /var/lib/docker\n\
             /dev/sda1       3000000 2550000    450000  85% /data volume\n\
             proc                 0       0         0    - /proc\n";
@@ -400,6 +502,7 @@ mod tests {
         assert_eq!(net.len(), 2);
         assert_eq!(net[1].interface, "eth0");
         assert_eq!(net[1].rx_bytes, 6000);
+        assert_eq!(net[1].tx_bytes, 3000);
 
         let gnu = parse_ps(
             "PID USER     %CPU %MEM    RSS COMMAND\n    1 root      1.5  0.5  2048 /sbin/init arg\n",
@@ -413,6 +516,15 @@ mod tests {
         assert_eq!(busybox[0].cpu_percent, None);
         assert_eq!(busybox[0].memory_percent, None);
         assert_eq!(busybox[0].resident_kib, None);
+
+        let busybox_vsz = parse_ps(
+            "PID USER       VSZ STAT COMMAND\n    1 1000      1234 S    /bin/sh -i\n   42 65534     2048 S    sleep 30\n",
+        );
+        assert_eq!(busybox_vsz.len(), 2);
+        assert_eq!(busybox_vsz[0].user, "1000");
+        assert_eq!(busybox_vsz[0].command, "/bin/sh -i");
+        assert_eq!(busybox_vsz[1].user, "65534");
+        assert_eq!(busybox_vsz[1].command, "sleep 30");
 
         let malformed = parse_ps("nonsense line here\n\nPID USER TIME COMMAND\nx y z\n");
         assert!(malformed.is_empty());

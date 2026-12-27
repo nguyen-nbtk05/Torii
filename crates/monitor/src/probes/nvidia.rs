@@ -36,6 +36,8 @@ mod tests {
             assert!(script.contains(column), "missing column {column}");
         }
         assert!(script.contains("csv,noheader,nounits"));
+        assert!(!script.contains('\n'));
+        assert!(!script.contains('\r'));
         assert!(!script.to_lowercase().contains("sleep"));
     }
 }
