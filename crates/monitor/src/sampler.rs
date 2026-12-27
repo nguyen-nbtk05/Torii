@@ -257,6 +257,9 @@ impl MonitorSampler {
                 )
                 .await
             {
+                Ok(output) if output.truncated => GpuStatus::Error {
+                    message: "GPU probe output exceeded 1 MiB limit".into(),
+                },
                 Ok(output) => crate::parsers::nvidia::parse_gpu_output(
                     &String::from_utf8_lossy(&output.stdout),
                     &String::from_utf8_lossy(&output.stderr),
@@ -290,6 +293,11 @@ impl MonitorSampler {
                 cancel,
             )
             .await?;
+        if output.truncated {
+            return Err(DomainError::MonitorUnavailable(
+                "core monitor probe output exceeded 1 MiB limit".into(),
+            ));
+        }
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         let sections = split_sections(&text);
         let platform = sections
@@ -315,12 +323,17 @@ impl MonitorSampler {
             }
         };
 
-        self.known_os_kind = Some(os_kind);
         let raw = match os_kind {
             RemoteOsKind::Linux => crate::parsers::linux::parse_core_sections(&sections),
             RemoteOsKind::Darwin => crate::parsers::darwin::parse_core_sections(&sections),
             _ => RawCoreSample::default(),
         };
+        if !raw.cpu.is_present() || raw.memory.total_kib == 0 {
+            return Err(DomainError::MonitorUnavailable(
+                "missing required CPU or memory readings in core probe output".into(),
+            ));
+        }
+        self.known_os_kind = Some(os_kind);
         if let Some(hostname) = &raw.hostname {
             self.hostname = hostname.clone();
         }
@@ -803,6 +816,7 @@ impl MonitorController {
                     tokio::select! {
                         biased;
                         _ = self.cancel.cancelled() => break false,
+                        _ = events.closed() => break false,
                         command = self.command_rx.recv() => match command {
                             Some(command) => {
                                 self.handle_command(
@@ -850,6 +864,7 @@ impl MonitorController {
                     tokio::select! {
                         biased;
                         _ = self.cancel.cancelled() => break false,
+                        _ = events.closed() => break false,
                         command = self.command_rx.recv() => match command {
                             Some(command) => {
                                 self.handle_command(
@@ -858,7 +873,7 @@ impl MonitorController {
                                     &mut unavailable_reason,
                                     &mut delay,
                                 );
-                                if unavailable_reason.is_none() {
+                                if unavailable_reason.is_none() || self.paused {
                                     break true;
                                 }
                             }
@@ -893,13 +908,65 @@ impl MonitorController {
                     continue;
                 }
             }
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || events.is_closed() {
                 break;
             }
 
-            let child = self.cancel.child();
-            let round_result = self.sampler.sample_once(&child).await;
-            if self.cancel.is_cancelled() || matches!(round_result, Err(DomainError::Cancelled)) {
+            let probe_cancel = self.cancel.child();
+            let mut deferred_commands: Vec<MonitorCommand> = Vec::new();
+            let mut aborted_by_command = false;
+            let round_result = {
+                let sample_fut = self.sampler.sample_once(&probe_cancel);
+                tokio::pin!(sample_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => {
+                            probe_cancel.cancel();
+                            let _cancelled = sample_fut.await;
+                            break Err(DomainError::Cancelled);
+                        }
+                        _ = events.closed() => {
+                            probe_cancel.cancel();
+                            let _closed = sample_fut.await;
+                            return;
+                        }
+                        command = self.command_rx.recv() => match command {
+                            Some(command) => {
+                                deferred_commands.push(command);
+                                if matches!(
+                                    command,
+                                    MonitorCommand::Pause
+                                        | MonitorCommand::Retry
+                                        | MonitorCommand::ResetConnection
+                                ) {
+                                    aborted_by_command = true;
+                                    probe_cancel.cancel();
+                                }
+                            }
+                            None => {
+                                probe_cancel.cancel();
+                                let _closed = sample_fut.await;
+                                return;
+                            }
+                        },
+                        result = &mut sample_fut => break result,
+                    }
+                }
+            };
+            for command in deferred_commands {
+                self.handle_command(command, &mut failures, &mut unavailable_reason, &mut delay);
+            }
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            if events.is_closed() {
+                return;
+            }
+            if aborted_by_command || self.paused || unavailable_reason.is_some() {
+                continue;
+            }
+            if matches!(round_result, Err(DomainError::Cancelled)) {
                 break;
             }
             match round_result {
@@ -997,6 +1064,7 @@ mod tests {
     struct FakeRunner {
         alive: AtomicBool,
         core_responses: tokio::sync::Mutex<VecDeque<DomainResult<CommandOutput>>>,
+        core_delay: std::sync::Mutex<Duration>,
         gpu_output: tokio::sync::Mutex<CommandOutput>,
         gpu_delay: std::sync::Mutex<Duration>,
         gpu_calls: AtomicUsize,
@@ -1008,6 +1076,7 @@ mod tests {
             Arc::new(Self {
                 alive: AtomicBool::new(true),
                 core_responses: tokio::sync::Mutex::new(responses.into()),
+                core_delay: std::sync::Mutex::new(Duration::ZERO),
                 gpu_output: tokio::sync::Mutex::new(CommandOutput {
                     stdout: b"===TORII_NO_GPU===\n".to_vec(),
                     stderr: Vec::new(),
@@ -1027,7 +1096,7 @@ mod tests {
             command: &'a str,
             _timeout: Duration,
             _max_output_bytes: usize,
-            _cancel: &'a dyn CancellationSignal,
+            cancel: &'a dyn CancellationSignal,
         ) -> BoxFuture<'a, DomainResult<CommandOutput>> {
             Box::pin(async move {
                 if command.contains("nvidia-smi") {
@@ -1040,6 +1109,16 @@ mod tests {
                     Ok(output)
                 } else {
                     self.core_calls.fetch_add(1, Ordering::AcqRel);
+                    let delay = *self.core_delay.lock().unwrap_or_else(|e| e.into_inner());
+                    if !delay.is_zero() {
+                        let deadline = tokio::time::Instant::now() + delay;
+                        while tokio::time::Instant::now() < deadline {
+                            if cancel.is_cancelled() {
+                                return Err(DomainError::Cancelled);
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
                     self.core_responses
                         .lock()
                         .await
@@ -1362,7 +1441,10 @@ mod tests {
         }
         assert!(saw_failed, "expected Failed phase");
         handle.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("controller task must finish after cancellation")
+            .expect("controller task must not panic");
     }
 
     #[tokio::test]
@@ -1515,5 +1597,128 @@ mod tests {
         }
         assert!(saw_closed);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_and_incomplete_linux_outputs_without_overwriting_baseline() {
+        let baseline = core_output("cpu 100 0 100 800 0 0 0 0", 100, 6_000);
+        let mut truncated = core_output("cpu 200 0 200 800 0 0 0 0", 160, 12_000);
+        truncated.truncated = true;
+        let missing_cpu = Ok(CommandOutput {
+            stdout: b"===TORII_SECTION:platform===\nLinux\n===TORII_SECTION:mem===\nMemTotal: 1000 kB\nMemAvailable: 500 kB\n".to_vec(),
+            stderr: Vec::new(),
+            exit_code: Some(0),
+            truncated: false,
+        });
+        let missing_mem = Ok(CommandOutput {
+            stdout: b"===TORII_SECTION:platform===\nLinux\n===TORII_SECTION:cpu===\ncpu 200 0 200 800 0 0 0 0\n".to_vec(),
+            stderr: Vec::new(),
+            exit_code: Some(0),
+            truncated: false,
+        });
+        let healthy_after = core_output("cpu 200 0 200 800 0 0 0 0", 160, 12_000);
+        let runner = FakeRunner::new(vec![
+            Ok(baseline),
+            Ok(truncated),
+            missing_cpu,
+            missing_mem,
+            Ok(healthy_after),
+        ]);
+        *runner.gpu_output.lock().await = CommandOutput {
+            stdout: b"0, GPU-0, NVIDIA GeForce, 550.0, 2000, 8000, 50, 60, 40\n".to_vec(),
+            stderr: Vec::new(),
+            exit_code: Some(0),
+            truncated: true,
+        };
+        let mut sampler = MonitorSampler::new(runner);
+        let cancel = never_cancel();
+        assert!(matches!(
+            sampler.sample_once(&cancel).await.expect("baseline"),
+            SamplerRound::Baseline
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(sampler.sample_once(&cancel).await.is_err());
+        assert!(sampler.sample_once(&cancel).await.is_err());
+        assert!(sampler.sample_once(&cancel).await.is_err());
+
+        let SamplerRound::Status(sample) =
+            sampler.sample_once(&cancel).await.expect("healthy after")
+        else {
+            panic!("expected Status using preserved baseline");
+        };
+        assert!((sample.network[0].rx_bytes_per_sec - 100.0).abs() < 1.0);
+        assert!(matches!(sample.gpu, GpuStatus::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn pause_during_unavailable_and_during_active_probe_takes_effect_promptly() {
+        let runner = FakeRunner::new(vec![
+            Ok(CommandOutput::default()),
+            Ok(core_output("cpu 100 0 100 800 0 0 0 0", 100, 6_000)),
+        ]);
+        let settings = MonitorSettings {
+            interval_secs: 1,
+            history_capacity: 120,
+        };
+        let (controller, handle) = MonitorController::new(runner.clone(), &settings);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(controller.run(events_tx));
+
+        let mut saw_unavailable = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(500), events_rx.recv()).await
+                && matches!(event.phase, MonitorPhase::Unavailable { .. })
+            {
+                saw_unavailable = true;
+                break;
+            }
+        }
+        assert!(saw_unavailable);
+
+        // Pausing while Unavailable must immediately emit MonitorPhase::Paused.
+        handle.pause();
+        let mut saw_paused = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(500), events_rx.recv()).await
+                && matches!(event.phase, MonitorPhase::Paused)
+            {
+                saw_paused = true;
+                break;
+            }
+        }
+        assert!(saw_paused, "expected Paused immediately from Unavailable");
+
+        // Slow next core probe when retrying, then interrupt with Pause mid-probe.
+        *runner.core_delay.lock().unwrap_or_else(|e| e.into_inner()) = Duration::from_millis(600);
+        let started = Instant::now();
+        handle.retry();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        handle.pause();
+
+        let mut saw_paused_again = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(500), events_rx.recv()).await
+                && matches!(event.phase, MonitorPhase::Paused)
+            {
+                saw_paused_again = true;
+                break;
+            }
+        }
+        assert!(saw_paused_again);
+        assert!(started.elapsed() < Duration::from_millis(400));
+
+        // Dropping event receiver while Paused must end controller task promptly.
+        drop(events_rx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("paused controller exits when event consumer closes")
+            .expect("controller task join clean");
     }
 }

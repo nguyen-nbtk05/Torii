@@ -45,9 +45,17 @@ pub struct DirectCpu {
 /// Raw CPU payload before counter-delta conversion by the sampler.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CpuRaw {
+    pub aggregate_present: bool,
     pub aggregate: CpuCounters,
     pub per_core: Vec<(usize, CpuCounters)>,
     pub direct: Option<DirectCpu>,
+}
+
+impl CpuRaw {
+    /// Return whether a valid CPU measurement was parsed from the probe.
+    pub fn is_present(&self) -> bool {
+        self.aggregate_present || self.direct.is_some()
+    }
 }
 
 /// One raw network counter pair before rate conversion.
@@ -85,4 +93,9 @@ pub(crate) fn parse_f32_token(token: &str) -> Option<f32> {
 /// Parse a helper unsigned token without panicking on malformed input.
 pub(crate) fn parse_u64_token(token: &str) -> Option<u64> {
     token.parse::<u64>().ok()
+}
+
+/// Parse a helper signed token without panicking on malformed input.
+pub(crate) fn parse_i64_token(token: &str) -> Option<i64> {
+    token.parse::<i64>().ok()
 }

@@ -58,6 +58,8 @@ pub fn core_probe_script(include_static: bool) -> String {
     );
     push_section_header(&mut parts, "disks");
     parts.push("df -kP 2>/dev/null".to_string());
+    push_section_header(&mut parts, "mounts");
+    parts.push("if [ \"$OS\" = \"Linux\" ]; then cat /proc/mounts 2>/dev/null; fi".to_string());
     push_section_header(&mut parts, "net");
     parts.push(
         "if [ \"$OS\" = \"Linux\" ]; then cat /proc/net/dev 2>/dev/null; \
@@ -105,6 +107,7 @@ mod tests {
             "mem",
             "loadavg",
             "disks",
+            "mounts",
             "net",
             "procs-cpu",
             "procs-mem",

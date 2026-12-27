@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use domain::model::{DiskMount, MemoryUsage, RemoteOsKind, TopProcess, TopProcesses};
 
 use super::{
-    CpuCounters, CpuRaw, NetRaw, RawCoreSample, parse_f32_token, parse_u64_token,
+    CpuCounters, CpuRaw, NetRaw, RawCoreSample, parse_f32_token, parse_i64_token, parse_u64_token,
     sections::split_sections,
 };
 
@@ -45,6 +45,7 @@ pub fn parse_cpu_stat(text: &str) -> CpuRaw {
             steal: padded[7],
         };
         if name == "cpu" {
+            raw.aggregate_present = true;
             raw.aggregate = counters;
         } else if let Some(index) = name
             .strip_prefix("cpu")
@@ -120,13 +121,43 @@ pub fn parse_loadavg(text: &str) -> (f32, f32, f32, u32, u32) {
     (load(0), load(1), load(2), running, total)
 }
 
+fn unescape_proc_mount_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Map unescaped Linux mount points to their kernel filesystem type from `/proc/mounts`.
+pub fn parse_proc_mounts(text: &str) -> BTreeMap<String, String> {
+    let mut types = BTreeMap::new();
+    for line in text.lines() {
+        let mut tokens = line.split_whitespace();
+        let (Some(_source), Some(target), Some(fstype)) =
+            (tokens.next(), tokens.next(), tokens.next())
+        else {
+            continue;
+        };
+        types.insert(unescape_proc_mount_path(target), fstype.to_string());
+    }
+    types
+}
+
 /// Parse `df -kP` output, skipping pseudo-filesystems and non-root overlays.
 ///
 /// The `/` root mount is preserved even when its filesystem is `overlay`
 /// (typical inside containers), and mount points containing spaces survive.
 pub fn parse_df_kp(text: &str) -> Vec<DiskMount> {
+    parse_df_kp_with_mounts(text, None)
+}
+
+/// Parse `df -kP` output using `/proc/mounts` filesystem types when available
+/// so device-backed pseudo mounts (for example `/dev/loop0` SquashFS snaps)
+/// are filtered by actual filesystem type rather than source name alone.
+pub fn parse_df_kp_with_mounts(df_text: &str, mounts_text: Option<&str>) -> Vec<DiskMount> {
+    let mount_types = mounts_text.map(parse_proc_mounts).unwrap_or_default();
     let mut disks = Vec::new();
-    for line in text.lines() {
+    for line in df_text.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.len() < 6 || tokens[0] == "Filesystem" {
             continue;
@@ -134,26 +165,32 @@ pub fn parse_df_kp(text: &str) -> Vec<DiskMount> {
         let filesystem = tokens[0].to_string();
         let mount_point = tokens[5..].join(" ");
         let is_root = mount_point == "/";
-        if PSEUDO_FILESYSTEMS.contains(&filesystem.as_str()) && !is_root {
+        let fs_type = mount_types
+            .get(&mount_point)
+            .map(String::as_str)
+            .unwrap_or(filesystem.as_str());
+        if (PSEUDO_FILESYSTEMS.contains(&fs_type)
+            || PSEUDO_FILESYSTEMS.contains(&filesystem.as_str()))
+            && !is_root
+        {
             continue;
         }
-        if filesystem == "overlay" && !is_root {
+        if (fs_type == "overlay" || filesystem == "overlay") && !is_root {
             continue;
         }
         let (Some(total_kib), Some(used_kib), Some(available_kib)) = (
             parse_u64_token(tokens[1]),
             parse_u64_token(tokens[2]),
-            parse_u64_token(tokens[3]),
+            parse_i64_token(tokens[3]).map(|value| value.max(0) as u64),
         ) else {
             continue;
         };
-        let used_percent = parse_f32_token(tokens[4].trim_end_matches('%')).unwrap_or_else(|| {
-            if total_kib > 0 {
+        let used_percent =
+            parse_f32_token(tokens[4].trim_end_matches('%')).unwrap_or(if total_kib > 0 {
                 (used_kib as f32 * 100.0) / total_kib as f32
             } else {
                 0.0
-            }
-        });
+            });
         disks.push(DiskMount {
             filesystem,
             mount_point,
@@ -405,7 +442,10 @@ pub fn parse_core_sections(sections: &BTreeMap<String, String>) -> RawCoreSample
         total_procs,
         cpu: parse_cpu_stat(section("cpu")),
         memory: parse_meminfo(section("mem")),
-        disks: parse_df_kp(section("disks")),
+        disks: parse_df_kp_with_mounts(
+            section("disks"),
+            sections.get("mounts").map(String::as_str),
+        ),
         net: parse_net_dev(section("net")),
         processes: top_processes(section("procs-cpu"), section("procs-mem")),
     }
@@ -481,14 +521,23 @@ mod tests {
             udev              100000       0    100000   0% /dev\n\
             shm                65536       0     65536   0% /dev/shm\n\
             overlay           2000000 1000000   1000000  50% /var/lib/docker\n\
+            /dev/loop0         65536   65536         0 100% /snap/core/1\n\
             /dev/sda1       3000000 2550000    450000  85% /data volume\n\
+            /dev/sdb1       1000000  970000    -20000 100% /tight\n\
             proc                 0       0         0    - /proc\n";
-        let disks = parse_df_kp(text);
-        assert_eq!(disks.len(), 2);
+        let mounts = "overlay / overlay rw 0 0\n\
+            /dev/loop0 /snap/core/1 squashfs ro 0 0\n\
+            /dev/sda1 /data\\040volume ext4 rw 0 0\n\
+            /dev/sdb1 /tight ext4 rw 0 0\n";
+        let disks = parse_df_kp_with_mounts(text, Some(mounts));
+        assert_eq!(disks.len(), 3);
         assert_eq!(disks[0].mount_point, "/");
         assert_eq!(disks[0].filesystem, "overlay");
         assert_eq!(disks[1].mount_point, "/data volume");
         assert_eq!(disks[1].used_percent, 85.0);
+        assert_eq!(disks[2].mount_point, "/tight");
+        assert_eq!(disks[2].available_kib, 0);
+        assert_eq!(disks[2].used_percent, 100.0);
     }
 
     #[test]

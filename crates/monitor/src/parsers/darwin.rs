@@ -300,6 +300,7 @@ pub fn parse_core_sections(sections: &BTreeMap<String, String>) -> RawCoreSample
         running_procs: 0,
         total_procs: 0,
         cpu: super::CpuRaw {
+            aggregate_present: false,
             aggregate: Default::default(),
             per_core: Vec::new(),
             direct: parse_darwin_cpu(section("cpu")),
