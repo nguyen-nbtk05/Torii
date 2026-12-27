@@ -30,6 +30,28 @@ mod tests {
     }
 
     #[test]
+    fn new_secret_kinds_round_trip() {
+        for (kind, prefix) in [
+            (SecretKind::RemoteDesktopPassword, "remote_desktop_password"),
+            (SecretKind::SyncPassphrase, "sync_passphrase"),
+            (SecretKind::SyncBackendSecret, "sync_backend_secret"),
+        ] {
+            assert_eq!(kind.as_str(), prefix);
+            assert_eq!(prefix.parse::<SecretKind>().unwrap(), kind);
+            assert_eq!(
+                serde_json::from_str::<SecretKind>(&serde_json::to_string(&kind).unwrap()).unwrap(),
+                kind
+            );
+            let reference = SecretKeyRef::generate(kind);
+            assert_eq!(
+                SecretKeyRef::parse(&reference.as_key_string()).unwrap(),
+                reference
+            );
+        }
+        assert!("master_password".parse::<SecretKind>().is_err());
+    }
+
+    #[test]
     fn validates_folder_and_server_invariants() {
         let folder_id = FolderId::generate();
         let invalid_folder = Folder {

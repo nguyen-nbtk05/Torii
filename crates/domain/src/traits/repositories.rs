@@ -3,7 +3,8 @@
 use crate::error::DomainResult;
 use crate::model::{
     AppSettings, Folder, FolderId, HostKeyRecord, Identity, IdentityId, PortForwardId,
-    PortForwardRule, SecretKeyRef, ServerId, ServerProfile, Snippet, SnippetId, TransportKind,
+    PortForwardRule, RemoteDesktopId, RemoteDesktopProfile, SecretKeyRef, ServerId, ServerProfile,
+    Snippet, SnippetId, SyncState, SyncTombstone, TransportKind,
 };
 use crate::traits::secret_store::BoxFuture;
 
@@ -100,4 +101,32 @@ pub trait PortForwardRepository: Send + Sync {
     fn get(&self, id: PortForwardId) -> BoxFuture<'_, DomainResult<Option<PortForwardRule>>>;
     fn save<'a>(&'a self, rule: &'a PortForwardRule) -> BoxFuture<'a, DomainResult<()>>;
     fn delete(&self, id: PortForwardId) -> BoxFuture<'_, DomainResult<()>>;
+}
+
+/// Persistence operations for standalone and SSH-linked remote desktop profiles.
+pub trait RemoteDesktopRepository: Send + Sync {
+    fn list(&self) -> BoxFuture<'_, DomainResult<Vec<RemoteDesktopProfile>>>;
+    fn list_by_server(
+        &self,
+        server_id: ServerId,
+    ) -> BoxFuture<'_, DomainResult<Vec<RemoteDesktopProfile>>>;
+    fn get(&self, id: RemoteDesktopId)
+    -> BoxFuture<'_, DomainResult<Option<RemoteDesktopProfile>>>;
+    fn save<'a>(&'a self, profile: &'a RemoteDesktopProfile) -> BoxFuture<'a, DomainResult<()>>;
+    fn delete(&self, id: RemoteDesktopId) -> BoxFuture<'_, DomainResult<()>>;
+}
+
+/// Persistence of device-local and reconciled deletion history.
+pub trait SyncTombstoneRepository: Send + Sync {
+    fn list(&self) -> BoxFuture<'_, DomainResult<Vec<SyncTombstone>>>;
+    fn save<'a>(&'a self, tombstone: &'a SyncTombstone) -> BoxFuture<'a, DomainResult<()>>;
+    /// Prune expired tombstones only below the confirmed remote vault horizon.
+    fn prune_before(&self, cutoff_ms: i64) -> BoxFuture<'_, DomainResult<usize>>;
+}
+
+/// Persistence of the last successful sync and the observed remote vault horizon.
+pub trait SyncStateRepository: Send + Sync {
+    fn load(&self) -> BoxFuture<'_, DomainResult<SyncState>>;
+    /// Save only a horizon already authenticated and published by the remote vault.
+    fn save<'a>(&'a self, state: &'a SyncState) -> BoxFuture<'a, DomainResult<()>>;
 }

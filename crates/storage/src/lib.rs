@@ -16,8 +16,9 @@ pub use repositories::known_hosts::{
 };
 pub use repositories::{
     SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
-    SqlitePortForwardRepository, SqliteServerRepository, SqliteSettingsRepository,
-    SqliteSnippetRepository,
+    SqlitePortForwardRepository, SqliteRemoteDesktopRepository, SqliteServerRepository,
+    SqliteSettingsRepository, SqliteSnippetRepository, SqliteSyncStateRepository,
+    SqliteSyncTombstoneRepository,
 };
 
 #[cfg(test)]

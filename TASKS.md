@@ -25,7 +25,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 2 — `crates/domain` M4 contracts & `crates/storage` schema version 3
 
-- [ ] **2.1 Add M4 remote desktop, backup, and E2EE sync models, traits, IDs, settings, and errors in `crates/domain`**
+- [x] **2.1 Add M4 remote desktop, backup, and E2EE sync models, traits, IDs, settings, and errors in `crates/domain`**
   - **Scope:** `crates/domain/src/model/{ids.rs,remote_desktop.rs,sync.rs,backup.rs,settings.rs,mod.rs}`, `crates/domain/src/traits/{sync.rs,repositories.rs,mod.rs}`, `crates/domain/src/error.rs`, `crates/domain/src/lib.rs`.
   - **Invariants:**
     - `ids.rs`: add `RemoteDesktopId` and extend `SecretKind` with `RemoteDesktopPassword` (`remote_desktop_password`), `SyncPassphrase` (`sync_passphrase`), and `SyncBackendSecret` (`sync_backend_secret`). Master vault passwords are never stored in `SecretStore` and therefore have no `SecretKind`.
@@ -37,7 +37,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `error.rs`: add `RemoteDesktopProtocol(String)`, `RemoteDesktopAuthFailed(String)`, `RemoteDesktopTlsMismatch { expected_fingerprint, presented_fingerprint }`, `BackupFormatInvalid(String)`, `BackupAuthenticationFailed`, `VaultLocked`, `SyncBackend(String)`, `SyncConflict(String)`, `SyncRebootstrapRequired { last_sync_at_ms, tombstone_horizon_ms }`, and `SyncCrypto(String)`.
   - **Acceptance tests:** Unit tests in `crates/domain` covering `RemoteDesktopProfile::validate()`, `SharedFolderRule::validate()`, `SecretKind` string round-trips, legacy M1/M2/M3 `AppSettings` JSON deserialization with defaults, unknown-field rejection on new settings/options structs, `Arc<dyn SyncBackend>` object safety, and `cargo xtask quality` confirming `crates/domain` adds zero runtime I/O deps.
 
-- [ ] **2.2 Implement SQLite schema version 3 migration, remote desktop repository, and sync tombstone tracking in `crates/storage`**
+- [x] **2.2 Implement SQLite schema version 3 migration, remote desktop repository, and sync tombstone tracking in `crates/storage`**
   - **Scope:** `crates/storage/src/db/migrations.rs`, `crates/storage/src/repositories/{remote_desktop.rs,sync_tombstone.rs,sync_state.rs,mod.rs}`, existing delete paths across repositories, `crates/storage/src/lib.rs`.
   - **Invariants:**
     - Forward `BEGIN IMMEDIATE` migration upgrading `PRAGMA user_version = 2` to `3`, creating `remote_desktops` (with `CHECK (protocol IN ('vnc', 'rdp'))` and `CHECK (port BETWEEN 1 AND 65535)`), `sync_tombstones`, `sync_state`, and indexes `idx_remote_desktops_server_id` and `idx_sync_tombstones_deleted_at`.

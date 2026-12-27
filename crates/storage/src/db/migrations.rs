@@ -1,10 +1,12 @@
 //! Deterministic forward-only SQLite migrations keyed by `PRAGMA user_version`.
 
+use domain::model::{HostKeyNaturalKey, HostPatternKind, SyncEntityKind};
 use domain::{DomainError, DomainResult};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// Current supported SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const INITIAL_SCHEMA_SQL: &str = r#"
 CREATE TABLE folders (
@@ -102,8 +104,128 @@ CREATE INDEX idx_snippets_folder_id ON snippets(folder_id);
 CREATE INDEX idx_port_forwards_server_id ON port_forwards(server_id);
 "#;
 
+const REMOTE_SYNC_SCHEMA_SQL: &str = r#"
+CREATE TABLE remote_desktops (
+    id TEXT PRIMARY KEY,
+    server_id TEXT REFERENCES servers(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    protocol TEXT NOT NULL CHECK (protocol IN ('vnc', 'rdp')),
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    username TEXT,
+    domain TEXT,
+    secret_ref TEXT,
+    transport_json TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    tls_fingerprint_sha256 TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE sync_tombstones (
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    deleted_at_ms INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    PRIMARY KEY (entity_kind, entity_id)
+);
+
+CREATE TABLE sync_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_remote_desktops_server_id ON remote_desktops(server_id);
+CREATE INDEX idx_sync_tombstones_deleted_at ON sync_tombstones(deleted_at_ms);
+"#;
+
+/// Install the canonical host-key identity function on every storage connection, including
+/// connections opening an already-migrated database.
+fn register_sync_functions(connection: &Connection) -> DomainResult<()> {
+    connection
+        .create_scalar_function(
+            "host_key_sync_entity_id",
+            5,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_INNOCUOUS,
+            |context| {
+                let kind = context
+                    .get::<String>(0)?
+                    .parse::<HostPatternKind>()
+                    .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+                let key = HostKeyNaturalKey::new(
+                    kind,
+                    &context.get::<String>(1)?,
+                    context.get::<u16>(2)?,
+                    &context.get::<String>(3)?,
+                    &context.get::<String>(4)?,
+                );
+                Ok(key.sync_entity_id())
+            },
+        )
+        .map_err(|err| DomainError::Storage(format!("register host-key sync identity: {err}")))
+}
+
+/// Tracking lives at the table boundary so cascades, known_hosts imports and replacement of
+/// trusted host keys obey the same transaction semantics as ordinary repository edits.
+fn create_sync_tracking_triggers(transaction: &Transaction<'_>) -> DomainResult<()> {
+    for (table, kind, updated_at) in [
+        ("folders", SyncEntityKind::Folder, "updated_at_ms"),
+        ("identities", SyncEntityKind::Identity, "updated_at_ms"),
+        ("servers", SyncEntityKind::Server, "updated_at_ms"),
+        ("host_keys", SyncEntityKind::HostKey, "last_seen_ms"),
+        ("snippets", SyncEntityKind::Snippet, "updated_at_ms"),
+        (
+            "port_forwards",
+            SyncEntityKind::PortForward,
+            "updated_at_ms",
+        ),
+        (
+            "remote_desktops",
+            SyncEntityKind::RemoteDesktop,
+            "updated_at_ms",
+        ),
+    ] {
+        let (old_id, new_id) = if kind == SyncEntityKind::HostKey {
+            (
+                "host_key_sync_entity_id(OLD.host_pattern_kind, OLD.host, OLD.port, OLD.algorithm, OLD.fingerprint_sha256)",
+                "host_key_sync_entity_id(NEW.host_pattern_kind, NEW.host, NEW.port, NEW.algorithm, NEW.fingerprint_sha256)",
+            )
+        } else {
+            ("OLD.id", "NEW.id")
+        };
+        let kind = kind.as_str();
+        transaction.execute_batch(&format!(r#"
+            CREATE TRIGGER sync_{table}_delete AFTER DELETE ON {table} BEGIN
+                INSERT INTO sync_tombstones (entity_kind, entity_id, deleted_at_ms, device_id)
+                SELECT '{kind}', {old_id}, MAX(CAST(unixepoch('subsec') * 1000 AS INTEGER), OLD.{updated_at}), device_id
+                FROM (SELECT json_extract(value_json, '$.sync.device_id') AS device_id FROM app_settings WHERE key = 'app_settings')
+                WHERE typeof(device_id) = 'text' AND length(trim(device_id)) > 0
+                ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
+                    deleted_at_ms = excluded.deleted_at_ms, device_id = excluded.device_id
+                WHERE excluded.deleted_at_ms > sync_tombstones.deleted_at_ms
+                    OR (excluded.deleted_at_ms = sync_tombstones.deleted_at_ms AND excluded.device_id > sync_tombstones.device_id);
+            END;
+
+            CREATE TRIGGER sync_{table}_insert AFTER INSERT ON {table} BEGIN
+                DELETE FROM sync_tombstones WHERE entity_kind = '{kind}' AND entity_id = {new_id}
+                    AND deleted_at_ms < NEW.{updated_at};
+            END;
+
+            CREATE TRIGGER sync_{table}_update AFTER UPDATE ON {table} BEGIN
+                DELETE FROM sync_tombstones WHERE entity_kind = '{kind}' AND entity_id = {new_id}
+                    AND deleted_at_ms < NEW.{updated_at};
+            END;
+        "#)).map_err(|err| DomainError::Storage(format!("create sync tracking triggers for {table}: {err}")))?;
+    }
+    Ok(())
+}
+
 /// Apply all pending schema migrations forward inside transactions.
 pub fn run_migrations(connection: &mut Connection) -> DomainResult<()> {
+    register_sync_functions(connection)?;
     // Serialize concurrent openers before reading the version so migrations cannot race.
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -136,6 +258,16 @@ pub fn run_migrations(connection: &mut Connection) -> DomainResult<()> {
             .map_err(|err| {
                 DomainError::Storage(format!("failed to apply workflow schema: {err}"))
             })?;
+    }
+    if current_version < 3 {
+        transaction
+            .execute_batch(REMOTE_SYNC_SCHEMA_SQL)
+            .map_err(|err| {
+                DomainError::Storage(format!(
+                    "failed to apply remote desktop and sync schema: {err}"
+                ))
+            })?;
+        create_sync_tracking_triggers(&transaction)?;
         transaction
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|err| {
@@ -189,7 +321,7 @@ mod tests {
         .collect();
         run_migrations(&mut connection).unwrap();
         run_migrations(&mut connection).unwrap();
-        assert_eq!(version(&connection), 2);
+        assert_eq!(version(&connection), SCHEMA_VERSION);
         for (query, expected) in [
             "SELECT * FROM folders",
             "SELECT * FROM servers",
@@ -200,8 +332,8 @@ mod tests {
         {
             assert_eq!(snapshot_row(&connection, query), expected);
         }
-        let objects: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('snippets', 'port_forwards', 'idx_snippets_folder_id', 'idx_port_forwards_server_id')", [], |row| row.get(0)).unwrap();
-        assert_eq!(objects, 4);
+        let objects: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('snippets', 'port_forwards', 'idx_snippets_folder_id', 'idx_port_forwards_server_id', 'remote_desktops', 'sync_tombstones', 'sync_state', 'idx_remote_desktops_server_id', 'idx_sync_tombstones_deleted_at')", [], |row| row.get(0)).unwrap();
+        assert_eq!(objects, 9);
     }
 
     fn snapshot_row(connection: &Connection, query: &str) -> String {
@@ -220,7 +352,59 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         run_migrations(&mut connection).unwrap();
         assert_eq!(version(&connection), SCHEMA_VERSION);
+        assert_eq!(version(&connection), 3);
+    }
+
+    #[test]
+    fn upgrades_workflow_schema_preserving_all_prior_tables() {
+        let mut connection = initial_database();
+        connection.execute_batch(WORKFLOW_SCHEMA_SQL).unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection.execute_batch(r#"
+            PRAGMA foreign_keys = ON;
+            INSERT INTO folders (id, name, created_at_ms, updated_at_ms) VALUES ('folder', 'Folder', 1, 2);
+            INSERT INTO identities (id, name, username, auth_method, created_at_ms, updated_at_ms) VALUES ('identity', 'Identity', 'user', 'ssh_agent', 1, 2);
+            INSERT INTO servers (id, folder_id, name, host, identity_id, transport_kind, transport_config_json, created_at_ms, updated_at_ms) VALUES ('server', 'folder', 'Server', 'localhost', 'identity', 'direct_tcp', '{"kind":"direct_tcp"}', 1, 2);
+            INSERT INTO host_keys (id, host, port, algorithm, public_key_blob, fingerprint_sha256, first_seen_ms, last_seen_ms) VALUES ('hostkey', 'localhost', 22, 'ssh-ed25519', X'01', 'SHA256:fixture', 1, 2);
+            INSERT INTO app_settings VALUES ('app_settings', '{}', 1);
+            INSERT INTO snippets (id, folder_id, name, command, created_at_ms, updated_at_ms) VALUES ('snippet', 'folder', 'Snippet', 'date', 1, 2);
+            INSERT INTO port_forwards (id, server_id, name, kind, bind_port, target_host, target_port, created_at_ms, updated_at_ms) VALUES ('forward', 'server', 'Forward', 'local', 8080, 'localhost', 80, 1, 2);
+        "#).unwrap();
+        let tables = [
+            "folders",
+            "identities",
+            "servers",
+            "host_keys",
+            "app_settings",
+            "snippets",
+            "port_forwards",
+        ];
+        let snapshots: Vec<_> = tables
+            .iter()
+            .map(|table| snapshot_row(&connection, &format!("SELECT * FROM {table}")))
+            .collect();
+        run_migrations(&mut connection).unwrap();
+        assert_eq!(version(&connection), 3);
+        for (table, snapshot) in tables.iter().zip(snapshots) {
+            assert_eq!(
+                snapshot_row(&connection, &format!("SELECT * FROM {table}")),
+                snapshot
+            );
+        }
+    }
+
+    #[test]
+    fn failed_remote_sync_migration_rolls_back_to_workflow_schema() {
+        let mut connection = initial_database();
+        connection.execute_batch(WORKFLOW_SCHEMA_SQL).unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection
+            .execute_batch("CREATE TABLE sync_state (key TEXT PRIMARY KEY);")
+            .unwrap();
+        assert!(run_migrations(&mut connection).is_err());
         assert_eq!(version(&connection), 2);
+        let new_tables: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('remote_desktops', 'sync_tombstones')", [], |row| row.get(0)).unwrap();
+        assert_eq!(new_tables, 0);
     }
 
     #[test]
