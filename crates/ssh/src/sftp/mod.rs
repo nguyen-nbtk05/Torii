@@ -338,6 +338,15 @@ impl RemoteFileStore for SftpFileStore {
     ) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(self.atomic_write(path, contents, posix_mode, cancel))
     }
+    fn write_file_create_new<'a>(
+        &'a self,
+        path: &'a RemotePath,
+        contents: &'a [u8],
+        posix_mode: Option<u32>,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(self.atomic_create_new(path, contents, posix_mode, cancel))
+    }
     fn write_file_in_place<'a>(
         &'a self,
         path: &'a RemotePath,

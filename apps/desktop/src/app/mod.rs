@@ -94,6 +94,12 @@ pub enum UiEvent {
         identities: Vec<Identity>,
         settings: AppSettings,
     },
+    FolderSaved {
+        folders: Vec<Folder>,
+        servers: Vec<ServerProfile>,
+        identities: Vec<Identity>,
+        settings: AppSettings,
+    },
     HostKeyPromptRequested {
         prompt: HostKeyPrompt,
         responder: oneshot::Sender<HostKeyDecision>,
@@ -551,6 +557,21 @@ impl ToriiApp {
                 self.state.clear_identity_form = true;
                 self.refresh_workflow_context(cx);
             }
+            UiEvent::FolderSaved {
+                folders,
+                servers,
+                identities,
+                settings,
+            } => {
+                self.state.folders = folders;
+                self.state.servers = servers;
+                self.state.identities = identities;
+                self.state.settings = settings;
+                self.i18n.set_locale(self.state.settings.ui_locale);
+                self.state.renaming_folder_id = None;
+                self.state.clear_folder_form = true;
+                self.refresh_workflow_context(cx);
+            }
             UiEvent::HostKeyPromptRequested { prompt, responder } => {
                 self.state
                     .pending_host_keys
@@ -808,6 +829,7 @@ impl ToriiApp {
         apply_ui_theme(self.state.settings.ui_theme, window, cx);
         self.i18n.set_locale(self.state.settings.ui_locale);
         self.refresh_input_placeholders(window, cx);
+        self.refresh_workflow_context(cx);
         let settings = self.state.settings.clone();
         let services = self.services.clone();
         let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
@@ -1311,7 +1333,7 @@ impl ToriiApp {
             return;
         }
         let now_ms = current_epoch_ms();
-        let renaming = self.state.renaming_folder_id.take().and_then(|id| {
+        let renaming = self.state.renaming_folder_id.and_then(|id| {
             self.state
                 .folders
                 .iter()
@@ -1345,7 +1367,7 @@ impl ToriiApp {
                 Ok(()) => {
                     let (folders, servers, identities, settings) =
                         Self::load_snapshot(&services).await;
-                    drop(services.ui_tx.send(UiEvent::DataLoaded {
+                    drop(services.ui_tx.send(UiEvent::FolderSaved {
                         folders,
                         servers,
                         identities,
@@ -1996,6 +2018,17 @@ impl Render for ToriiApp {
                 }));
             });
         }
+        if self.state.clear_folder_form {
+            self.state.clear_folder_form = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.server_form.folder_name.update(app_cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                }));
+            });
+        }
         if !self.pending_editor_open.is_empty() {
             let pending = std::mem::take(&mut self.pending_editor_open);
             let weak = cx.entity().downgrade();
@@ -2135,6 +2168,18 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_cancel_rename_folder: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.renaming_folder_id = None;
+                                app.server_form.folder_name.update(app_cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
+                                app_cx.notify();
+                            }));
+                        })
+                    },
                     on_delete_folder: {
                         let weak = app_weak.clone();
                         Rc::new(move |folder_id, _window, cx| {
@@ -2252,11 +2297,27 @@ impl Render for ToriiApp {
                                 let services = app.services.clone();
                                 let runtime = services.runtime.clone();
                                 runtime.spawn(async move {
+                                    let latest_profile = match services.servers.get(server_id).await
+                                    {
+                                        Ok(found) => found.or(removed_profile),
+                                        Err(err) => {
+                                            tracing::debug!(error = %err, "failed to load latest server before delete");
+                                            removed_profile
+                                        }
+                                    };
                                     if let Err(err) = services.servers.delete(server_id).await {
                                         drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
                                         return;
                                     }
-                                    if let Some(profile) = removed_profile {
+                                    if let Err(err) = services
+                                        .forward_manager
+                                        .stop_for_server(server_id)
+                                        .await
+                                    {
+                                        tracing::warn!(error = %err, %server_id, "failed stopping forwards for deleted server");
+                                    }
+                                    services.pool.disconnect(server_id).await;
+                                    if let Some(profile) = latest_profile {
                                         for secret_ref in [
                                             profile.secret_ref,
                                             profile.passphrase_ref,
@@ -2302,6 +2363,7 @@ impl Render for ToriiApp {
                     &self.state.identities,
                     self.state.folder_filter,
                     self.state.editing_server_id,
+                    self.state.renaming_folder_id,
                     &self.server_form,
                     self.state.keyring_unavailable_notice,
                     &self.i18n,
@@ -2439,6 +2501,15 @@ impl Render for ToriiApp {
                                 if let Some((server_id, _title, is_ephemeral)) = target_info
                                     && !is_ephemeral
                                 {
+                                    if app.workspace_has_dirty(tab_id, app_cx) {
+                                        app.state.toast_message = Some(
+                                            app.i18n
+                                                .text("editor", "close_dirty_pane")
+                                                .to_string(),
+                                        );
+                                        app_cx.notify();
+                                        return;
+                                    }
                                     app.state.close_tab(tab_id);
                                     app.remove_workspace_views(tab_id);
                                     app.open_saved_server(server_id, window, app_cx);

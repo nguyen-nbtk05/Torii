@@ -176,14 +176,24 @@ impl RemoteDocumentSession {
         {
             // SFTP timestamps have one-second granularity. Even matching size
             // and timestamp cannot establish equality, so check the actual bytes.
-            let bytes = metadata
+            let bytes = match metadata
                 .read(
                     store,
                     &self.path,
                     self.read_limit_for(self.baseline.size),
                     cancel,
                 )
-                .await?;
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(DomainError::RemoteFileTooLarge { size_bytes, .. }) => {
+                    return Err(DomainError::RemoteConflict {
+                        expected_sha256: self.baseline.sha256.clone(),
+                        actual_sha256: format!("size-{size_bytes}-exceeds-limit"),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             ensure_same_content(&self.baseline.sha256, &digest(&bytes))?;
         }
 
@@ -281,7 +291,7 @@ impl RemoteDocumentSession {
         }
         let bytes = self.buffer.to_bytes();
         store
-            .write_file_atomic(&new_path, &bytes, self.baseline.posix_mode, cancel)
+            .write_file_create_new(&new_path, &bytes, self.baseline.posix_mode, cancel)
             .await?;
         let baseline = self.verify_save(store, &new_path, &bytes, cancel).await?;
         self.language = detect_language(&new_path, self.buffer.text());

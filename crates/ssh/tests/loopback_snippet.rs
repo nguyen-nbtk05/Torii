@@ -249,6 +249,13 @@ impl server::Handler for ExecHandler {
                         return;
                     }
                 }
+                "medium" => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    drop(handle.data(channel, b"sibling-ok\n".to_vec()).await);
+                    if handle.exit_status_request(channel, 0).await.is_err() {
+                        return;
+                    }
+                }
                 _ => {
                     if handle.exit_status_request(channel, 1).await.is_err() {
                         return;
@@ -382,6 +389,10 @@ async fn batch_runner_enforces_concurrency_cap_truncation_exit_codes_timeout_and
         }
     }
     let big_result = big_result.unwrap();
+    assert_eq!(
+        big_result.status,
+        BatchExecutionStatus::Completed { exit_code: Some(0) }
+    );
     assert!(big_result.truncated);
     assert_eq!(
         big_result.stdout.len() + big_result.stderr.len(),
@@ -429,32 +440,46 @@ async fn batch_runner_enforces_concurrency_cap_truncation_exit_codes_timeout_and
         BatchExecutionStatus::TimedOut
     );
 
-    // 5) Cancelling 1 server leaves sibling running, then batch cancel stops all.
+    // 5a) Cancelling 1 server leaves its sibling to complete independently.
     let long_runner = BatchSnippetRunner::new(pool.clone())
         .with_limits(4, Duration::from_secs(10))
         .unwrap();
     let mut single_cancel_run = long_runner
-        .run("slow".into(), vec![ids[0], ids[1]])
+        .run("medium".into(), vec![ids[0], ids[1]])
         .unwrap();
     single_cancel_run.control.cancel_server(ids[0]);
-    let mut statuses = HashMap::new();
-    let mut canceled_batch = false;
+    let mut single_statuses = HashMap::new();
     while let Some(event) = single_cancel_run.events.recv().await {
         if let BatchSnippetEvent::Finished(result) = event {
-            statuses.insert(result.server_id, result.status);
-            if result.server_id == ids[0] && !canceled_batch {
-                // Cancel the remaining server via batch-wide cancel_all.
-                single_cancel_run.control.cancel_all();
-                canceled_batch = true;
-            }
+            single_statuses.insert(result.server_id, result.status);
         }
     }
     assert_eq!(
-        statuses.get(&ids[0]),
+        single_statuses.get(&ids[0]),
         Some(&BatchExecutionStatus::Cancelled)
     );
     assert_eq!(
-        statuses.get(&ids[1]),
+        single_statuses.get(&ids[1]),
+        Some(&BatchExecutionStatus::Completed { exit_code: Some(0) })
+    );
+
+    // 5b) Batch-wide cancel_all cancels every target in a separate run.
+    let mut batch_cancel_run = long_runner
+        .run("slow".into(), vec![ids[0], ids[1]])
+        .unwrap();
+    batch_cancel_run.control.cancel_all();
+    let mut batch_statuses = HashMap::new();
+    while let Some(event) = batch_cancel_run.events.recv().await {
+        if let BatchSnippetEvent::Finished(result) = event {
+            batch_statuses.insert(result.server_id, result.status);
+        }
+    }
+    assert_eq!(
+        batch_statuses.get(&ids[0]),
+        Some(&BatchExecutionStatus::Cancelled)
+    );
+    assert_eq!(
+        batch_statuses.get(&ids[1]),
         Some(&BatchExecutionStatus::Cancelled)
     );
 

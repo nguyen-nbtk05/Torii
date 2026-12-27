@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::model::{
@@ -700,6 +701,7 @@ pub struct SessionPool {
     sessions: Arc<RwLock<HashMap<ServerId, Arc<PooledSessionEntry>>>>,
     dial_locks: Arc<Mutex<HashMap<ServerId, Arc<Mutex<()>>>>>,
     cf_jwt_cache: Arc<RwLock<HashMap<String, (SecretString, i64)>>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 fn current_epoch_ms() -> i64 {
@@ -716,7 +718,13 @@ impl SessionPool {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             dial_locks: Arc::new(Mutex::new(HashMap::new())),
             cf_jwt_cache: Arc::new(RwLock::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Prevent new or pending acquisitions from caching sessions after shutdown begins.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
 
     async fn acquire_dial_guard(
@@ -785,6 +793,9 @@ impl SessionPool {
         server_id: ServerId,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DomainError::Cancelled);
+        }
         if cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
@@ -848,7 +859,7 @@ impl SessionPool {
         credentials: &ResolvedCredentials,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
-        if cancel.is_cancelled() {
+        if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
         server.validate()?;
@@ -873,15 +884,42 @@ impl SessionPool {
         bastion: Option<&PooledSession>,
         cancel: CancellationToken,
     ) -> DomainResult<PooledSession> {
-        if cancel.is_cancelled() {
+        if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
         let base_cancel = CancellationToken::new();
         let (handle, lifecycle, session_cancel) = self
             .open_transport(server, credentials, bastion, cancel, base_cancel)
             .await?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            lifecycle.mark_disconnected();
+            session_cancel.cancel();
+            if !handle.is_closed() {
+                drop(
+                    handle
+                        .disconnect(Disconnect::ByApplication, "pool shutting down", "en")
+                        .await,
+                );
+            }
+            return Err(DomainError::Cancelled);
+        }
         let entry = self.build_entry(server, handle, lifecycle, session_cancel);
         let displaced = self.sessions.write().await.insert(server.id, entry.clone());
+        // Close again if shutdown raced right between the atomic check and map insertion.
+        if self.shutting_down.load(Ordering::Acquire) {
+            self.sessions.write().await.remove(&server.id);
+            entry.lifecycle.mark_disconnected();
+            entry.cancel.cancel();
+            if !entry.handle.is_closed() {
+                drop(
+                    entry
+                        .handle
+                        .disconnect(Disconnect::ByApplication, "pool shutting down", "en")
+                        .await,
+                );
+            }
+            return Err(DomainError::Cancelled);
+        }
         if let Some(old) = displaced
             && !Arc::ptr_eq(&old, &entry)
         {
@@ -1307,7 +1345,9 @@ impl SessionPool {
         }
     }
 
-    /// Disconnect all pooled sessions gracefully.
+    /// Disconnect all currently pooled sessions gracefully.
+    /// Call [`Self::begin_shutdown`] first during process exit to prevent pending
+    /// acquisitions from establishing new sessions.
     pub async fn shutdown(&self) {
         let entries: Vec<ServerId> = self.sessions.read().await.keys().copied().collect();
         for server_id in entries {
@@ -1713,5 +1753,18 @@ mod tests {
                 .is_none()
         );
         assert!(stores.secrets.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn begin_shutdown_rejects_new_acquisitions() {
+        let stores = Arc::new(MemoryPoolStores::default());
+        let pool = make_pool(&stores);
+        pool.begin_shutdown();
+        assert_eq!(
+            pool.acquire(ServerId::generate(), CancellationToken::new())
+                .await
+                .err(),
+            Some(DomainError::Cancelled)
+        );
     }
 }

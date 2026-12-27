@@ -446,26 +446,37 @@ async fn exercises_sftp_forwarding_and_batch_exec_against_docker_openssh() {
         .await
         .expect("connect to Docker bastion");
 
-    // 1) SFTP atomic write + read + remove against OpenSSH internal-sftp.
+    // 1) SFTP atomic write + read + remove against OpenSSH internal-sftp using an isolated path.
     let sftp = SftpFileStore::open(&session, CancellationToken::new())
         .await
         .expect("open SFTP subsystem");
     let signal = SftpCancellation(CancellationToken::new());
-    let remote_file = RemotePath::new("/tmp/torii-m2-smoke.txt").expect("valid remote path");
-    sftp.write_file_atomic(&remote_file, b"m2-initial", Some(0o640), &signal)
-        .await
-        .expect("create remote file");
-    sftp.write_file_atomic(&remote_file, b"m2-updated", Some(0o640), &signal)
-        .await
-        .expect("atomic replace via posix-rename@openssh.com");
-    let read_back = sftp
-        .read_file_bytes(&remote_file, Some(1024), &signal)
-        .await
-        .expect("read back");
-    assert_eq!(read_back, b"m2-updated");
-    sftp.remove_file(&remote_file, &signal)
-        .await
-        .expect("cleanup remote file");
+    let remote_file = RemotePath::new(format!(
+        "/tmp/torii-m2-smoke-{}.txt",
+        domain::model::TransferId::generate()
+    ))
+    .expect("valid remote path");
+    let sftp_task = sftp.clone();
+    let remote_task = remote_file.clone();
+    let signal_task = signal.clone();
+    let sftp_outcome = tokio::spawn(async move {
+        sftp_task
+            .write_file_atomic(&remote_task, b"m2-initial", Some(0o640), &signal_task)
+            .await
+            .expect("create remote file");
+        sftp_task
+            .write_file_atomic(&remote_task, b"m2-updated", Some(0o640), &signal_task)
+            .await
+            .expect("atomic replace via posix-rename@openssh.com");
+        let read_back = sftp_task
+            .read_file_bytes(&remote_task, Some(1024), &signal_task)
+            .await
+            .expect("read back");
+        assert_eq!(read_back, b"m2-updated");
+    })
+    .await;
+    drop(sftp.remove_file(&remote_file, &signal).await);
+    sftp_outcome.expect("SFTP smoke assertions failed");
 
     // 2) Local forwarding (-L) to target:22 SSH banner over bastion.
     let free = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -503,7 +514,63 @@ async fn exercises_sftp_forwarding_and_batch_exec_against_docker_openssh() {
     assert_eq!(&banner, b"SSH-");
     forwards.stop(local_rule.id).await.expect("stop -L");
 
-    // 3) Dynamic SOCKS5 (-D) to target:22 SSH banner.
+    // 3) Remote forwarding (-R) from bastion back to a local echo listener.
+    let echo_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let (mut socket, _) = echo_listener.accept().await.expect("accept -R peer");
+        let mut received = [0u8; 4];
+        socket.read_exact(&mut received).await.expect("read ping");
+        assert_eq!(&received, b"ping");
+        socket
+            .write_all(b"torii-remote-ok")
+            .await
+            .expect("write marker");
+        socket.flush().await.expect("flush marker");
+        socket.shutdown().await.expect("shutdown marker");
+    });
+    let remote_port = 28_901u16;
+    let remote_rule = PortForwardRule {
+        id: PortForwardId::generate(),
+        server_id: bastion.id,
+        name: "Docker remote echo".into(),
+        kind: ForwardKind::Remote,
+        bind_host: "127.0.0.1".into(),
+        bind_port: remote_port,
+        target_host: Some("127.0.0.1".into()),
+        target_port: Some(echo_port),
+        auto_start_on_connect: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    forwards
+        .start(remote_rule.clone(), false, CancellationToken::new())
+        .await
+        .expect("start -R");
+    let mut reverse_stream = session
+        .open_direct_tcpip("127.0.0.1", remote_port)
+        .await
+        .expect("dial -R listener through bastion")
+        .into_stream();
+    reverse_stream
+        .write_all(b"ping")
+        .await
+        .expect("send ping over -R");
+    reverse_stream.flush().await.expect("flush ping over -R");
+    let mut remote_reply = [0u8; 15];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reverse_stream.read_exact(&mut remote_reply),
+    )
+    .await
+    .expect("remote forward reply timeout")
+    .expect("read remote forward reply");
+    assert_eq!(&remote_reply, b"torii-remote-ok");
+    drop(reverse_stream);
+    echo_task.await.expect("echo task finished cleanly");
+    forwards.stop(remote_rule.id).await.expect("stop -R");
+
+    // 4) Dynamic SOCKS5 (-D) to target:22 SSH banner.
     let free = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let socks_port = free.local_addr().unwrap().port();
     drop(free);
@@ -542,7 +609,7 @@ async fn exercises_sftp_forwarding_and_batch_exec_against_docker_openssh() {
     assert_eq!(&banner, b"SSH-");
     forwards.shutdown().await.expect("shutdown forwards");
 
-    // 4) Batch snippet exec with bounded timeout.
+    // 5) Batch snippet exec with bounded timeout.
     let runner = BatchSnippetRunner::new(pool.clone())
         .with_limits(2, std::time::Duration::from_secs(10))
         .expect("limits");

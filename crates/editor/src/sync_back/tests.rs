@@ -191,6 +191,24 @@ impl RemoteFileStore for FakeStore {
         })
     }
 
+    fn write_file_create_new<'a>(
+        &'a self,
+        path: &'a RemotePath,
+        contents: &'a [u8],
+        posix_mode: Option<u32>,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(async move {
+            cancel.check()?;
+            if self.0.lock().unwrap().files.contains_key(path) {
+                return Err(DomainError::Conflict(format!(
+                    "remote destination '{path}' already exists"
+                )));
+            }
+            self.write(path, contents, posix_mode, true)
+        })
+    }
+
     fn write_file_in_place<'a>(
         &'a self,
         path: &'a RemotePath,
@@ -468,4 +486,32 @@ async fn failed_verification_and_cancellation_leave_dirty_buffer_and_old_baselin
     );
     assert_eq!(session.buffer().text(), "other");
     assert_eq!(store.0.lock().unwrap().atomic_writes, 1);
+}
+
+#[tokio::test]
+async fn save_as_uses_create_only_and_oversized_remote_surfaces_conflict() {
+    let (store, mut session) = open_fixture(false).await;
+    let dest = RemotePath::new("/tmp/concurrent.txt").unwrap();
+    store.create(&dest, b"existing", 2, false);
+    assert!(matches!(
+        session.save_as(&store, dest.clone(), "mine", &CANCEL).await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert_eq!(store.current(&dest).bytes, b"existing");
+
+    let oversized = vec![b'z'; DEFAULT_MAX_OPEN_BYTES as usize + 1];
+    store.create(session.path(), &oversized, 99, false);
+    assert!(matches!(
+        session
+            .save(
+                &store,
+                "local-edit",
+                ConflictPolicy::Check,
+                WriteMode::AtomicDefault,
+                &CANCEL
+            )
+            .await,
+        Err(DomainError::RemoteConflict { .. })
+    ));
+    assert!(session.buffer().is_dirty());
 }

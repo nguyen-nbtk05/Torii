@@ -108,6 +108,7 @@ pub struct AppState {
     pub renaming_folder_id: Option<domain::model::FolderId>,
     pub clear_server_form: bool,
     pub clear_identity_form: bool,
+    pub clear_folder_form: bool,
 }
 
 impl AppState {

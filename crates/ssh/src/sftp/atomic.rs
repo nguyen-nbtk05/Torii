@@ -157,4 +157,60 @@ impl SftpFileStore {
         .await;
         self.cleanup_remote_temp(&temporary, result).await
     }
+
+    pub(super) async fn atomic_create_new(
+        &self,
+        path: &RemotePath,
+        contents: &[u8],
+        posix_mode: Option<u32>,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<()> {
+        match self.attributes(path, cancel).await {
+            Ok(_) => {
+                return Err(DomainError::Conflict(format!(
+                    "remote destination '{path}' already exists"
+                )));
+            }
+            Err(DomainError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let (temporary, mut file) = self.create_remote_temp(path, cancel).await?;
+        let result = self.write_contents(&mut file, contents, cancel).await;
+        let close = file.close().await.map_err(map_io_error);
+        let result = async {
+            finish_with_cleanup(result, close)?;
+            if let Some(permissions) = posix_mode {
+                self.request(
+                    cancel,
+                    self.session.set_metadata(
+                        temporary.as_str(),
+                        FileAttributes {
+                            permissions: Some(permissions & 0o7777),
+                            ..FileAttributes::default()
+                        },
+                    ),
+                )
+                .await?;
+            }
+            cancel.check()?;
+            // Standard SSH_FXP_RENAME never overwrites an existing file on OpenSSH sftp-server.
+            // If rename fails and the destination now exists, surface a conflict without clobbering it.
+            match self
+                .session
+                .rename(temporary.as_str(), path.as_str())
+                .await
+                .map_err(map_sftp_error)
+            {
+                Ok(()) => Ok(()),
+                Err(error) => match self.attributes(path, cancel).await {
+                    Ok(_) => Err(DomainError::Conflict(format!(
+                        "remote destination '{path}' already exists"
+                    ))),
+                    Err(_) => Err(error),
+                },
+            }
+        }
+        .await;
+        self.cleanup_remote_temp(&temporary, result).await
+    }
 }

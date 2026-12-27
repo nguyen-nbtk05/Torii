@@ -9,7 +9,8 @@ use domain::{DomainError, DomainResult};
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{local, remote::RemoteForward};
+use super::local;
+use super::remote::{RemoteCleanupTarget, RemoteForward};
 use crate::pool::SessionPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,18 +22,33 @@ pub enum ForwardRuntimeState {
 }
 
 struct RuleRuntime {
+    server_id: ServerId,
     cancel: CancellationToken,
     state: watch::Sender<ForwardRuntimeState>,
     finished: watch::Sender<Option<DomainResult<()>>>,
+    pending_cleanup: Mutex<Option<RemoteCleanupTarget>>,
 }
 
 impl RuleRuntime {
-    fn new(cancel: CancellationToken) -> Self {
+    fn new(server_id: ServerId, cancel: CancellationToken) -> Self {
         Self {
+            server_id,
             cancel,
             state: watch::channel(ForwardRuntimeState::Starting).0,
             finished: watch::channel(None).0,
+            pending_cleanup: Mutex::new(None),
         }
+    }
+
+    async fn retry_pending_cleanup(&self) -> DomainResult<()> {
+        let target = self.pending_cleanup.lock().await.take();
+        if let Some(target) = target
+            && let Err(error) = target.cancel().await
+        {
+            *self.pending_cleanup.lock().await = Some(target);
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn wait(&self) -> DomainResult<()> {
@@ -102,16 +118,20 @@ impl ForwardManager {
         if cancel.is_cancelled() {
             return Err(DomainError::Cancelled);
         }
-        let entry = Arc::new(RuleRuntime::new(cancel.child_token()));
+        let entry = Arc::new(RuleRuntime::new(rule.server_id, cancel.child_token()));
         {
             let mut rules = self.rules.lock().await;
-            if rules
-                .get(&rule.id)
-                .is_some_and(|entry| entry.finished.borrow().is_none())
-            {
-                return Err(DomainError::Conflict(
-                    "port forwarding rule is already running".into(),
-                ));
+            if let Some(existing) = rules.get(&rule.id) {
+                if existing.finished.borrow().is_none() {
+                    return Err(DomainError::Conflict(
+                        "port forwarding rule is already running".into(),
+                    ));
+                }
+                if existing.pending_cleanup.lock().await.is_some() {
+                    return Err(DomainError::Conflict(
+                        "previous remote forwarding listener cleanup is still pending".into(),
+                    ));
+                }
             }
             rules.insert(rule.id, entry.clone());
         }
@@ -128,14 +148,43 @@ impl ForwardManager {
             return Ok(());
         };
         if entry.finished.borrow().is_some() {
+            entry.retry_pending_cleanup().await?;
             entry.state.send_replace(ForwardRuntimeState::Stopped);
             return Ok(());
         }
         entry.cancel.cancel();
-        match entry.wait().await {
-            Ok(()) | Err(DomainError::Cancelled) => Ok(()),
+        let wait_result = entry.wait().await;
+        entry.retry_pending_cleanup().await?;
+        match wait_result {
+            Ok(()) | Err(DomainError::Cancelled) => {
+                entry.state.send_replace(ForwardRuntimeState::Stopped);
+                Ok(())
+            }
             Err(error) => Err(error),
         }
+    }
+
+    /// Stop every active or pending-cleanup forward bound to `server_id`.
+    pub async fn stop_for_server(&self, server_id: ServerId) -> DomainResult<()> {
+        let ids: Vec<_> = self
+            .rules
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| entry.server_id == server_id)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut first_error = Ok(());
+        for id in ids {
+            if let Err(error) = self.stop(id).await {
+                if first_error.is_ok() {
+                    first_error = Err(error);
+                } else {
+                    tracing::warn!(%error, %id, "failed stopping forward for deleted server");
+                }
+            }
+        }
+        first_error
     }
 
     pub async fn restart(
@@ -188,13 +237,27 @@ impl ForwardManager {
         let mut results = Vec::new();
         for rule in rules.into_iter().filter(|rule| rule.auto_start_on_connect) {
             let id = rule.id;
+            // Re-verify the persisted rule right before starting so a concurrent edit or deletion
+            // cannot launch an outdated forwarding configuration.
+            let latest = match self.repository.get(id).await {
+                Ok(Some(current))
+                    if current.auto_start_on_connect && current.server_id == server_id =>
+                {
+                    current
+                }
+                Ok(_) => continue,
+                Err(err) => {
+                    results.push((id, Err(err)));
+                    continue;
+                }
+            };
             let outcome = if matches!(
                 self.state(id).await,
                 ForwardRuntimeState::Active { .. } | ForwardRuntimeState::Starting
             ) {
                 Ok(())
             } else {
-                self.start(rule, true, cancel.child_token()).await
+                self.start(latest, true, cancel.child_token()).await
             };
             results.push((id, outcome));
         }
@@ -202,26 +265,29 @@ impl ForwardManager {
     }
 
     pub async fn shutdown(&self) -> DomainResult<()> {
-        let entries: Vec<_> = self
-            .rules
-            .lock()
-            .await
-            .values()
-            .filter(|entry| entry.finished.borrow().is_none())
-            .cloned()
-            .collect();
+        let entries: Vec<_> = self.rules.lock().await.values().cloned().collect();
         for entry in &entries {
-            entry.cancel.cancel();
+            if entry.finished.borrow().is_none() {
+                entry.cancel.cancel();
+            }
         }
         let mut outcome = Ok(());
         for entry in entries {
-            if let Err(error) = entry.wait().await
+            if entry.finished.borrow().is_none()
+                && let Err(error) = entry.wait().await
                 && error != DomainError::Cancelled
             {
                 if outcome.is_ok() {
                     outcome = Err(error);
                 } else {
                     tracing::warn!(%error, "forwarding shutdown failed");
+                }
+            }
+            if let Err(error) = entry.retry_pending_cleanup().await {
+                if outcome.is_ok() {
+                    outcome = Err(error);
+                } else {
+                    tracing::warn!(%error, "forwarding remote cleanup failed during shutdown");
                 }
             }
         }
@@ -255,9 +321,18 @@ async fn run_worker(
             ForwardKind::Remote => {
                 let remote = RemoteForward::start(&session, &rule, entry.cancel.clone()).await?;
                 notify_ready(&entry, &mut ready);
-                remote
+                match remote
                     .serve(rule, session, entry.state.clone(), entry.cancel.clone())
                     .await
+                {
+                    Ok(()) => Ok(()),
+                    Err((error, cleanup_target)) => {
+                        if let Some(target) = cleanup_target {
+                            *entry.pending_cleanup.lock().await = Some(target);
+                        }
+                        Err(error)
+                    }
+                }
             }
         }
     }

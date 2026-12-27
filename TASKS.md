@@ -195,7 +195,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Clear non-secret `identity_form` inputs (`name`, `username`) after successful identity save; add Folder Rename inline action in `views/servers/`.
   - **Acceptance tests:** `TerminalEngine::display_offset` unit test and full workspace `cargo test --workspace --all-targets`.
 
-- [ ] **7.6 Extend Docker OpenSSH lab for M2 live interoperability**
+- [x] **7.6 Extend Docker OpenSSH lab for M2 live interoperability**
   - **Scope:** `tests/docker/sshd/Dockerfile`, `tests/integration/ssh_docker_lab.rs`.
   - **Invariants:**
     - Enable `AllowTcpForwarding yes` and `Subsystem sftp internal-sftp` in `/etc/ssh/sshd_config.d/lab.conf` while keeping ports bound strictly to `127.0.0.1`.

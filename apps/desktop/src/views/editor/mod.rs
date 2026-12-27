@@ -11,17 +11,19 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled,
-    Window, div, px, relative, rems, rgb,
+    App, AppContext, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, Window, div, px, relative, rems, rgb,
 };
-use ssh::sftp::SftpCancellation;
+use ssh::sftp::{SftpCancellation, TransferRequest};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::AppServices;
 use crate::app::i18n::I18n;
+use crate::app::{AppServices, UiEvent};
+use crate::platform::downloads_dir;
 
 struct OpenDocument {
+    id: u64,
     session: RemoteDocumentSession,
     editor: Entity<EditorState>,
     saved_text: String,
@@ -34,13 +36,21 @@ impl OpenDocument {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum SaveOrigin {
+    Save,
+    SaveAs { destination: RemotePath },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum EditorModal {
     Conflict {
+        doc_id: u64,
         path: RemotePath,
         expected: String,
         actual: String,
     },
     InPlace {
+        doc_id: u64,
         path: RemotePath,
         reason: String,
     },
@@ -49,7 +59,11 @@ enum EditorModal {
         size: u64,
         limit: u64,
     },
+    BinaryFile {
+        path: RemotePath,
+    },
     CloseDirty {
+        doc_id: u64,
         path: RemotePath,
     },
 }
@@ -60,13 +74,17 @@ enum ViewEvent {
         result: DomainResult<RemoteDocumentSession>,
     },
     Saved {
+        doc_id: u64,
         path: RemotePath,
+        origin: SaveOrigin,
         result: DomainResult<RemoteDocumentSession>,
     },
     Reloaded {
-        path: RemotePath,
+        doc_id: u64,
+        started_text: String,
         result: DomainResult<RemoteDocumentSession>,
     },
+    DownloadError(String),
 }
 
 /// Multi-document remote editor pane using verified SFTP save-back.
@@ -75,7 +93,9 @@ pub struct RemoteEditorView {
     server_id: ServerId,
     i18n: I18n,
     documents: Vec<OpenDocument>,
+    next_doc_id: u64,
     active_index: Option<usize>,
+    focus_handle: FocusHandle,
     save_as_input: Entity<InputState>,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
@@ -117,7 +137,9 @@ impl RemoteEditorView {
             server_id,
             i18n: i18n.clone(),
             documents: Vec::new(),
+            next_doc_id: 1,
             active_index: None,
+            focus_handle: cx.focus_handle(),
             save_as_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(i18n.text("editor", "save_as_placeholder").to_string())
@@ -208,7 +230,10 @@ impl RemoteEditorView {
                             .line_number(true)
                             .default_value(initial_text)
                     });
+                    let id = self.next_doc_id;
+                    self.next_doc_id = self.next_doc_id.saturating_add(1);
                     self.documents.push(OpenDocument {
+                        id,
                         session,
                         editor,
                         saved_text: text,
@@ -226,17 +251,17 @@ impl RemoteEditorView {
                     }
                 }
             },
-            ViewEvent::Saved { path, result } => match result {
+            ViewEvent::Saved {
+                doc_id,
+                path,
+                origin,
+                result,
+            } => match result {
                 Ok(session) => {
                     let saved_text = session.buffer().text().to_owned();
-                    let target_index = self
-                        .documents
-                        .iter()
-                        .position(|doc| doc.session.path() == &path)
-                        .or(self.active_index);
-                    if let Some(index) = target_index
-                        && let Some(doc) = self.documents.get_mut(index)
-                    {
+                    let saved_path = session.path().clone();
+                    // Never fall back to active_index: discard completions for closed documents.
+                    if let Some(doc) = self.documents.iter_mut().find(|doc| doc.id == doc_id) {
                         doc.session = session;
                         doc.saved_text = saved_text;
                     }
@@ -244,36 +269,52 @@ impl RemoteEditorView {
                     self.status = Some(self.i18n.format(
                         "editor",
                         "saved",
-                        &[("path", path.as_str())],
+                        &[("path", saved_path.as_str())],
                     ));
                 }
-                Err(err) => {
-                    if let Some(modal) = classify_save_error(path, &err) {
-                        self.modal = Some(modal);
-                    } else {
-                        self.error = Some(err.to_string());
+                Err(err) => match origin {
+                    SaveOrigin::Save => {
+                        if let Some(modal) = classify_save_error(doc_id, path, &err) {
+                            self.modal = Some(modal);
+                        } else {
+                            self.error = Some(err.to_string());
+                        }
                     }
-                }
+                    SaveOrigin::SaveAs { destination } => {
+                        // Never present an ordinary-save in-place fallback for a failed Save As.
+                        self.error = Some(format!("{destination}: {err}"));
+                    }
+                },
             },
-            ViewEvent::Reloaded { path, result } => match result {
+            ViewEvent::Reloaded {
+                doc_id,
+                started_text,
+                result,
+            } => match result {
                 Ok(session) => {
                     let reloaded_text = session.buffer().text().to_owned();
-                    if let Some(doc) = self
-                        .documents
-                        .iter_mut()
-                        .find(|doc| doc.session.path() == &path)
-                    {
-                        doc.session = session;
-                        doc.saved_text = reloaded_text.clone();
-                        doc.editor.update(cx, |editor, cx| {
-                            editor.set_value(reloaded_text, window, cx);
-                        });
+                    if let Some(doc) = self.documents.iter_mut().find(|doc| doc.id == doc_id) {
+                        let current_text = doc.editor.read(cx).value().to_string();
+                        if can_apply_reload(&started_text, &current_text) {
+                            doc.session = session;
+                            doc.saved_text = reloaded_text.clone();
+                            doc.editor.update(cx, |editor, cx| {
+                                editor.set_value(reloaded_text, window, cx);
+                            });
+                            self.error = None;
+                            self.status = None;
+                        } else {
+                            // Keep edits made while the reload request was in flight.
+                            self.status =
+                                Some(self.i18n.text("editor", "conflict_title").to_string());
+                        }
                     }
-                    self.error = None;
-                    self.status = None;
                 }
                 Err(err) => self.error = Some(err.to_string()),
             },
+            ViewEvent::DownloadError(message) => {
+                self.error = Some(message);
+            }
         }
         cx.notify();
     }
@@ -284,10 +325,24 @@ impl RemoteEditorView {
         write_mode: WriteMode,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.active_index else {
+        let Some(doc_id) = self
+            .active_index
+            .and_then(|idx| self.documents.get(idx))
+            .map(|doc| doc.id)
+        else {
             return;
         };
-        let Some(doc) = self.documents.get(index) else {
+        self.save_doc(doc_id, conflict_policy, write_mode, cx);
+    }
+
+    fn save_doc(
+        &mut self,
+        doc_id: u64,
+        conflict_policy: ConflictPolicy,
+        write_mode: WriteMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.documents.iter().find(|doc| doc.id == doc_id) else {
             return;
         };
         let mut session = doc.session.clone();
@@ -311,7 +366,15 @@ impl RemoteEditorView {
                 Ok(session)
             }
             .await;
-            if events.send(ViewEvent::Saved { path, result }).is_err() {
+            if events
+                .send(ViewEvent::Saved {
+                    doc_id,
+                    path,
+                    origin: SaveOrigin::Save,
+                    result,
+                })
+                .is_err()
+            {
                 tracing::debug!("editor pane closed before save completed");
             }
         });
@@ -319,10 +382,7 @@ impl RemoteEditorView {
     }
 
     fn save_as_active(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.active_index else {
-            return;
-        };
-        let Some(doc) = self.documents.get(index) else {
+        let Some(doc) = self.active_index.and_then(|idx| self.documents.get(idx)) else {
             return;
         };
         let raw_dest = self.save_as_input.read(cx).value().trim().to_owned();
@@ -334,9 +394,11 @@ impl RemoteEditorView {
                 return;
             }
         };
+        let doc_id = doc.id;
         let mut session = doc.session.clone();
         let text = doc.editor.read(cx).value().to_string();
         let old_path = session.path().clone();
+        let dest_for_event = dest.clone();
         self.busy = true;
         self.error = None;
         let services = self.services.clone();
@@ -355,7 +417,11 @@ impl RemoteEditorView {
             .await;
             if events
                 .send(ViewEvent::Saved {
+                    doc_id,
                     path: old_path,
+                    origin: SaveOrigin::SaveAs {
+                        destination: dest_for_event,
+                    },
                     result,
                 })
                 .is_err()
@@ -366,15 +432,12 @@ impl RemoteEditorView {
         cx.notify();
     }
 
-    fn reload_path(&mut self, path: RemotePath, cx: &mut Context<Self>) {
-        let Some(doc) = self
-            .documents
-            .iter()
-            .find(|doc| doc.session.path() == &path)
-        else {
+    fn reload_doc(&mut self, doc_id: u64, cx: &mut Context<Self>) {
+        let Some(doc) = self.documents.iter().find(|doc| doc.id == doc_id) else {
             return;
         };
         let mut session = doc.session.clone();
+        let started_text = doc.editor.read(cx).value().to_string();
         self.busy = true;
         self.error = None;
         let services = self.services.clone();
@@ -391,8 +454,62 @@ impl RemoteEditorView {
                 Ok(session)
             }
             .await;
-            if events.send(ViewEvent::Reloaded { path, result }).is_err() {
+            if events
+                .send(ViewEvent::Reloaded {
+                    doc_id,
+                    started_text,
+                    result,
+                })
+                .is_err()
+            {
                 tracing::debug!("editor pane closed before reload completed");
+            }
+        });
+        cx.notify();
+    }
+
+    fn download_rejected(&mut self, path: RemotePath, cx: &mut Context<Self>) {
+        let name = path.file_name().unwrap_or("download").to_owned();
+        let local = downloads_dir().join(&name);
+        let label = format!("↓ {name}");
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let events = self.events.clone();
+        services.runtime.clone().spawn(async move {
+            let result = async {
+                let cancel = CancellationToken::new();
+                let store = services.remote_file_store(server_id, cancel).await?;
+                let (_id, mut rx) = services.transfer_queue.enqueue(
+                    store,
+                    TransferRequest::Download {
+                        remote: path,
+                        local,
+                        recursive: false,
+                    },
+                )?;
+                let ui_tx = services.ui_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(event) = rx.recv().await {
+                        if ui_tx
+                            .send(UiEvent::Transfer {
+                                label: label.clone(),
+                                event,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                Ok::<(), DomainError>(())
+            }
+            .await;
+            if let Err(err) = result
+                && events
+                    .send(ViewEvent::DownloadError(err.to_string()))
+                    .is_err()
+            {
+                tracing::debug!("editor pane closed before download error surfaced");
             }
         });
         cx.notify();
@@ -449,7 +566,8 @@ impl RemoteEditorView {
         let Some(doc) = self.documents.get(index) else {
             return;
         };
-        if let Some(modal) = dirty_close_modal(doc.session.path().clone(), doc.is_dirty(cx)) {
+        if let Some(modal) = dirty_close_modal(doc.id, doc.session.path().clone(), doc.is_dirty(cx))
+        {
             self.modal = Some(modal);
             cx.notify();
             return;
@@ -480,7 +598,18 @@ impl Render for RemoteEditorView {
             });
         }
         let theme = cx.theme();
-        let mut root = v_flex().size_full().overflow_hidden();
+        let mut root = v_flex()
+            .size_full()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "s"
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                {
+                    cx.stop_propagation();
+                    view.save_active(ConflictPolicy::Check, WriteMode::AtomicDefault, cx);
+                }
+            }));
 
         // Tab strip for open remote files.
         let mut tab_bar = h_flex()
@@ -543,6 +672,7 @@ impl Render for RemoteEditorView {
         if let Some(modal) = &self.modal {
             let card = match modal {
                 EditorModal::Conflict {
+                    doc_id,
                     path,
                     expected,
                     actual,
@@ -556,7 +686,7 @@ impl Render for RemoteEditorView {
                             ("actual", &actual[..actual.len().min(12)]),
                         ],
                     );
-                    let reload_path = path.clone();
+                    let target_doc_id = *doc_id;
                     v_flex()
                         .gap(rems(0.4))
                         .child(
@@ -584,16 +714,17 @@ impl Render for RemoteEditorView {
                                         .label(self.i18n.text("editor", "reload_remote"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.modal = None;
-                                            view.reload_path(reload_path.clone(), cx);
+                                            view.reload_doc(target_doc_id, cx);
                                         })),
                                 )
                                 .child(
                                     Button::new("ed-conflict-overwrite")
                                         .danger()
                                         .label(self.i18n.text("editor", "overwrite_remote"))
-                                        .on_click(cx.listener(|view, _, _, cx| {
+                                        .on_click(cx.listener(move |view, _, _, cx| {
                                             view.modal = None;
-                                            view.save_active(
+                                            view.save_doc(
+                                                target_doc_id,
                                                 ConflictPolicy::ForceOverwrite,
                                                 WriteMode::AtomicDefault,
                                                 cx,
@@ -602,12 +733,17 @@ impl Render for RemoteEditorView {
                                 ),
                         )
                 }
-                EditorModal::InPlace { path, reason } => {
+                EditorModal::InPlace {
+                    doc_id,
+                    path,
+                    reason,
+                } => {
                     let message = self.i18n.format(
                         "editor",
                         "in_place_message",
                         &[("path", path.as_str()), ("reason", reason)],
                     );
+                    let target_doc_id = *doc_id;
                     v_flex()
                         .gap(rems(0.4))
                         .child(
@@ -634,9 +770,10 @@ impl Render for RemoteEditorView {
                                     Button::new("ed-inplace-confirm")
                                         .danger()
                                         .label(self.i18n.text("editor", "write_in_place"))
-                                        .on_click(cx.listener(|view, _, _, cx| {
+                                        .on_click(cx.listener(move |view, _, _, cx| {
                                             view.modal = None;
-                                            view.save_active(
+                                            view.save_doc(
+                                                target_doc_id,
                                                 ConflictPolicy::Check,
                                                 WriteMode::InPlaceConfirmed,
                                                 cx,
@@ -658,6 +795,7 @@ impl Render for RemoteEditorView {
                         ],
                     );
                     let open_path = path.clone();
+                    let download_path = path.clone();
                     v_flex()
                         .gap(rems(0.4))
                         .child(
@@ -681,6 +819,14 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
+                                    Button::new("ed-large-download")
+                                        .label(self.i18n.text("sftp", "download"))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.modal = None;
+                                            view.download_rejected(download_path.clone(), cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("ed-large-confirm")
                                         .primary()
                                         .label(self.i18n.text("editor", "open_anyway"))
@@ -691,12 +837,43 @@ impl Render for RemoteEditorView {
                                 ),
                         )
                 }
-                EditorModal::CloseDirty { path } => {
+                EditorModal::BinaryFile { path } => {
+                    let name = path.file_name().unwrap_or(path.as_str());
+                    let message = self.i18n.format("sftp", "binary_notice", &[("name", name)]);
+                    let download_path = path.clone();
+                    v_flex()
+                        .gap(rems(0.4))
+                        .child(div().text_xs().child(message))
+                        .child(
+                            h_flex()
+                                .gap(rems(0.35))
+                                .justify_end()
+                                .child(
+                                    Button::new("ed-binary-cancel")
+                                        .ghost()
+                                        .label(self.i18n.text("common", "cancel"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-binary-download")
+                                        .primary()
+                                        .label(self.i18n.text("sftp", "download"))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.modal = None;
+                                            view.download_rejected(download_path.clone(), cx);
+                                        })),
+                                ),
+                        )
+                }
+                EditorModal::CloseDirty { doc_id, path } => {
                     let name = path.file_name().unwrap_or(path.as_str());
                     let message =
                         self.i18n
                             .format("editor", "dirty_close_confirm", &[("name", name)]);
-                    let target_path = path.clone();
+                    let target_doc_id = *doc_id;
                     v_flex()
                         .gap(rems(0.4))
                         .child(div().text_xs().child(message))
@@ -722,7 +899,7 @@ impl Render for RemoteEditorView {
                                             if let Some(idx) = view
                                                 .documents
                                                 .iter()
-                                                .position(|doc| doc.session.path() == &target_path)
+                                                .position(|doc| doc.id == target_doc_id)
                                             {
                                                 view.remove_document(idx, cx);
                                             }
@@ -763,7 +940,7 @@ impl Render for RemoteEditorView {
                 .into_any_element();
         };
 
-        let active_path = active_doc.session.path().clone();
+        let active_doc_id = active_doc.id;
         let active_language = active_doc.session.language();
         let line_ending = format!("{:?}", active_doc.session.buffer().line_ending()).to_uppercase();
         let editor_entity = active_doc.editor.clone();
@@ -797,7 +974,7 @@ impl Render for RemoteEditorView {
                             .label(self.i18n.text("editor", "reload"))
                             .disabled(self.busy)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.reload_path(active_path.clone(), cx);
+                                view.reload_doc(active_doc_id, cx);
                             })),
                     )
                     .child(div().w(px(160.0)).child(Input::new(&self.save_as_input)))
@@ -870,6 +1047,10 @@ fn is_text_dirty(current: &str, saved: &str) -> bool {
     current != saved
 }
 
+fn can_apply_reload(started_text: &str, current_text: &str) -> bool {
+    started_text == current_text
+}
+
 fn classify_open_error(path: RemotePath, error: &DomainError) -> Option<EditorModal> {
     match error {
         DomainError::RemoteFileTooLarge {
@@ -880,21 +1061,24 @@ fn classify_open_error(path: RemotePath, error: &DomainError) -> Option<EditorMo
             size: *size_bytes,
             limit: *limit_bytes,
         }),
+        DomainError::BinaryFileUnsupported => Some(EditorModal::BinaryFile { path }),
         _ => None,
     }
 }
 
-fn classify_save_error(path: RemotePath, error: &DomainError) -> Option<EditorModal> {
+fn classify_save_error(doc_id: u64, path: RemotePath, error: &DomainError) -> Option<EditorModal> {
     match error {
         DomainError::RemoteConflict {
             expected_sha256,
             actual_sha256,
         } => Some(EditorModal::Conflict {
+            doc_id,
             path,
             expected: expected_sha256.clone(),
             actual: actual_sha256.clone(),
         }),
         DomainError::AtomicWriteUnavailable { reason } => Some(EditorModal::InPlace {
+            doc_id,
             path,
             reason: reason.clone(),
         }),
@@ -902,8 +1086,8 @@ fn classify_save_error(path: RemotePath, error: &DomainError) -> Option<EditorMo
     }
 }
 
-fn dirty_close_modal(path: RemotePath, is_dirty: bool) -> Option<EditorModal> {
-    is_dirty.then_some(EditorModal::CloseDirty { path })
+fn dirty_close_modal(doc_id: u64, path: RemotePath, is_dirty: bool) -> Option<EditorModal> {
+    is_dirty.then_some(EditorModal::CloseDirty { doc_id, path })
 }
 
 fn active_after_remove(remaining_len: usize, removed_index: usize) -> Option<usize> {
@@ -919,10 +1103,12 @@ mod tests {
         let path = RemotePath::new("/etc/hosts").unwrap();
         assert!(!is_text_dirty("abc\n", "abc\n"));
         assert!(is_text_dirty("abc\r\n", "abc\n"));
-        assert_eq!(dirty_close_modal(path.clone(), false), None);
+        assert!(can_apply_reload("abc", "abc"));
+        assert!(!can_apply_reload("abc", "edited-while-loading"));
+        assert_eq!(dirty_close_modal(7, path.clone(), false), None);
         assert_eq!(
-            dirty_close_modal(path.clone(), true),
-            Some(EditorModal::CloseDirty { path })
+            dirty_close_modal(7, path.clone(), true),
+            Some(EditorModal::CloseDirty { doc_id: 7, path })
         );
     }
 
@@ -945,10 +1131,11 @@ mod tests {
         );
         assert_eq!(
             classify_open_error(path.clone(), &DomainError::BinaryFileUnsupported),
-            None
+            Some(EditorModal::BinaryFile { path: path.clone() })
         );
         assert_eq!(
             classify_save_error(
+                42,
                 path.clone(),
                 &DomainError::RemoteConflict {
                     expected_sha256: "aaa".into(),
@@ -956,6 +1143,7 @@ mod tests {
                 }
             ),
             Some(EditorModal::Conflict {
+                doc_id: 42,
                 path: path.clone(),
                 expected: "aaa".into(),
                 actual: "bbb".into(),
@@ -963,18 +1151,20 @@ mod tests {
         );
         assert_eq!(
             classify_save_error(
+                42,
                 path.clone(),
                 &DomainError::AtomicWriteUnavailable {
                     reason: "symlink".into(),
                 }
             ),
             Some(EditorModal::InPlace {
+                doc_id: 42,
                 path: path.clone(),
                 reason: "symlink".into(),
             })
         );
         assert_eq!(
-            classify_save_error(path, &DomainError::SftpProtocol("io failure".into())),
+            classify_save_error(42, path, &DomainError::SftpProtocol("io failure".into())),
             None
         );
     }

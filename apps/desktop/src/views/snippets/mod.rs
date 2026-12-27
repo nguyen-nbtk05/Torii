@@ -50,6 +50,8 @@ struct ServerResultCard {
 enum ViewEvent {
     Loaded(DomainResult<Vec<Snippet>>),
     Saved(DomainResult<()>),
+    BatchStarted(BatchSnippetControl),
+    BatchError(String),
     Batch(BatchSnippetEvent),
 }
 
@@ -61,8 +63,10 @@ pub struct SnippetsView {
     folders: Vec<Folder>,
     snippets: Vec<Snippet>,
     selected_targets: HashSet<ServerId>,
+    folder_filter: Option<Option<FolderId>>,
     form: SnippetForm,
     form_open: bool,
+    saving: bool,
     pending_run: Option<PendingRun>,
     control: Option<BatchSnippetControl>,
     results: Vec<ServerResultCard>,
@@ -117,8 +121,10 @@ impl SnippetsView {
             folders: Vec::new(),
             snippets: Vec::new(),
             selected_targets: HashSet::new(),
+            folder_filter: None,
             form,
             form_open: false,
+            saving: false,
             pending_run: None,
             control: None,
             results: Vec::new(),
@@ -165,14 +171,27 @@ impl SnippetsView {
                 self.snippets = snippets;
                 self.error = None;
             }
-            ViewEvent::Loaded(Err(err)) | ViewEvent::Saved(Err(err)) => {
+            ViewEvent::Loaded(Err(err)) => {
+                self.error = Some(err.to_string());
+            }
+            ViewEvent::Saved(Err(err)) => {
+                self.saving = false;
                 self.error = Some(err.to_string());
             }
             ViewEvent::Saved(Ok(())) => {
+                self.saving = false;
                 self.form_open = false;
                 self.form.editing = None;
                 self.error = None;
                 self.reload(cx);
+            }
+            ViewEvent::BatchStarted(control) => {
+                self.control = Some(control);
+                self.error = None;
+            }
+            ViewEvent::BatchError(message) => {
+                self.control = None;
+                self.error = Some(message);
             }
             ViewEvent::Batch(batch_event) => match batch_event {
                 BatchSnippetEvent::Status { server_id, status } => {
@@ -257,6 +276,9 @@ impl SnippetsView {
     }
 
     fn save_form(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let name = self.form.name.read(cx).value().trim().to_owned();
         let description = self.form.description.read(cx).value().trim().to_owned();
         let command = self.form.command.read(cx).value().to_string();
@@ -303,6 +325,8 @@ impl SnippetsView {
             cx.notify();
             return;
         }
+        self.saving = true;
+        self.error = None;
         let repo = self.services.snippets.clone();
         let events = self.events.clone();
         self.services.runtime.clone().spawn(async move {
@@ -401,21 +425,31 @@ impl SnippetsView {
             return;
         }
         self.results.clear();
+        self.control = None;
+        self.error = None;
         let runner = self.services.snippet_runner.clone();
         let events = self.events.clone();
-        match runner.run(rendered, targets) {
-            Ok(mut run) => {
-                self.control = Some(run.control);
-                self.services.runtime.clone().spawn(async move {
+        // Start BatchSnippetRunner inside the shared Tokio runtime because GPUI click handlers
+        // have no entered Tokio context.
+        self.services.runtime.clone().spawn(async move {
+            match runner.run(rendered, targets) {
+                Ok(mut run) => {
+                    if events.send(ViewEvent::BatchStarted(run.control)).is_err() {
+                        return;
+                    }
                     while let Some(event) = run.events.recv().await {
                         if events.send(ViewEvent::Batch(event)).is_err() {
                             break;
                         }
                     }
-                });
+                }
+                Err(err) => {
+                    if events.send(ViewEvent::BatchError(err.to_string())).is_err() {
+                        tracing::debug!("snippets view closed before batch error surfaced");
+                    }
+                }
             }
-            Err(err) => self.error = Some(err.to_string()),
-        }
+        });
         cx.notify();
     }
 }
@@ -606,6 +640,7 @@ impl Render for SnippetsView {
                             .child(
                                 Button::new("snippet-form-save")
                                     .primary()
+                                    .disabled(self.saving)
                                     .label(self.i18n.text("common", "save"))
                                     .on_click(cx.listener(|view, _, _, cx| view.save_form(cx))),
                             ),
@@ -647,8 +682,63 @@ impl Render for SnippetsView {
         }
         root = root.child(target_row);
 
+        // Folder filter row making saved folder assignments visible and filterable.
+        let mut filter_row = h_flex().gap(rems(0.35)).flex_wrap().items_center().child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(self.i18n.text("snippets", "folder").to_string()),
+        );
+        let all_active = self.folder_filter.is_none();
+        filter_row = filter_row.child(
+            Button::new("snippet-filter-all")
+                .label(self.i18n.text("servers", "all_servers"))
+                .when(all_active, ButtonVariants::primary)
+                .when(!all_active, ButtonVariants::ghost)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.folder_filter = None;
+                    cx.notify();
+                })),
+        );
+        let ungrouped_active = self.folder_filter == Some(None);
+        filter_row = filter_row.child(
+            Button::new("snippet-filter-ungrouped")
+                .label(self.i18n.text("servers", "ungrouped"))
+                .when(ungrouped_active, ButtonVariants::primary)
+                .when(!ungrouped_active, ButtonVariants::ghost)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.folder_filter = Some(None);
+                    cx.notify();
+                })),
+        );
+        for folder in &self.folders {
+            let fid = folder.id;
+            let active = self.folder_filter == Some(Some(fid));
+            filter_row = filter_row.child(
+                Button::new(ElementId::Name(format!("snippet-filter-{fid}").into()))
+                    .label(folder.name.clone())
+                    .when(active, ButtonVariants::primary)
+                    .when(!active, ButtonVariants::ghost)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.folder_filter = Some(Some(fid));
+                        cx.notify();
+                    })),
+            );
+        }
+        root = root.child(filter_row);
+
+        let visible_snippets: Vec<&Snippet> = self
+            .snippets
+            .iter()
+            .filter(|snippet| match self.folder_filter {
+                None => true,
+                Some(None) => snippet.folder_id.is_none(),
+                Some(Some(fid)) => snippet.folder_id == Some(fid),
+            })
+            .collect();
+
         // Saved snippets list.
-        if self.snippets.is_empty() {
+        if visible_snippets.is_empty() {
             root = root.child(
                 div()
                     .p(rems(0.75))
@@ -657,11 +747,33 @@ impl Render for SnippetsView {
                     .child(self.i18n.text("snippets", "empty").to_string()),
             );
         } else {
-            for snippet in &self.snippets {
+            for snippet in visible_snippets {
                 let id = snippet.id;
                 let run_item = snippet.clone();
                 let term_item = snippet.clone();
                 let edit_item = snippet.clone();
+                let folder_badge = snippet
+                    .folder_id
+                    .and_then(|fid| self.folders.iter().find(|folder| folder.id == fid))
+                    .map(|folder| folder.name.clone());
+                let mut title_row = h_flex().gap(rems(0.35)).items_center().child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(snippet.name.clone()),
+                );
+                if let Some(label) = folder_badge {
+                    title_row = title_row.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme.accent)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    );
+                }
                 root = root.child(
                     h_flex()
                         .p(rems(0.75))
@@ -672,20 +784,12 @@ impl Render for SnippetsView {
                         .border(px(1.0))
                         .border_color(theme.border)
                         .child(
-                            v_flex()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(snippet.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(snippet.command.clone()),
-                                ),
+                            v_flex().gap(px(2.0)).child(title_row).child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(snippet.command.clone()),
+                            ),
                         )
                         .child(
                             h_flex()

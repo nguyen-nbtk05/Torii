@@ -48,6 +48,7 @@ pub struct ServersViewCallbacks {
     pub on_select_filter: ValueCallback<FolderFilter>,
     pub on_add_folder: ActionCallback,
     pub on_rename_folder: ValueCallback<FolderId>,
+    pub on_cancel_rename_folder: ActionCallback,
     pub on_delete_folder: ValueCallback<FolderId>,
     pub on_set_identity: ValueCallback<Option<IdentityId>>,
     pub on_set_auth: ValueCallback<AuthMethod>,
@@ -69,6 +70,7 @@ pub fn render_servers_view(
     identities: &[Identity],
     folder_filter: FolderFilter,
     editing_server_id: Option<ServerId>,
+    renaming_folder_id: Option<FolderId>,
     form: &ServerEditorForm,
     keyring_unavailable: bool,
     i18n: &I18n,
@@ -155,11 +157,32 @@ pub fn render_servers_view(
     }
 
     let add_folder_cb = callbacks.on_add_folder.clone();
-    folder_list = folder_list.child(Input::new(&form.folder_name)).child(
+    let cancel_rename_cb = callbacks.on_cancel_rename_folder.clone();
+    let is_renaming = renaming_folder_id.is_some();
+    let mut folder_actions = h_flex().gap(rems(0.25)).items_center().child(
         Button::new("add-folder-btn")
-            .label(i18n.text("servers", "add_folder"))
+            .when(is_renaming, ButtonVariants::primary)
+            .label(i18n.text(
+                "servers",
+                if is_renaming {
+                    "rename_folder"
+                } else {
+                    "add_folder"
+                },
+            ))
             .on_click(move |_event, window, cx| add_folder_cb(window, cx)),
     );
+    if is_renaming {
+        folder_actions = folder_actions.child(
+            Button::new("cancel-rename-folder-btn")
+                .ghost()
+                .label(i18n.text("common", "cancel"))
+                .on_click(move |_event, window, cx| cancel_rename_cb(window, cx)),
+        );
+    }
+    folder_list = folder_list
+        .child(Input::new(&form.folder_name))
+        .child(folder_actions);
 
     let filtered_servers: Vec<&ServerProfile> = servers
         .iter()

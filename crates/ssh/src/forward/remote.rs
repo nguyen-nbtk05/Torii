@@ -14,6 +14,23 @@ use super::{ConnectionGuard, ForwardRuntimeState, drain_connections, pipe_stream
 use crate::pool::PooledSession;
 use crate::transport::{ForwardedRouteLease, connect_direct_tcp};
 
+pub(super) struct RemoteCleanupTarget {
+    pub(super) session: PooledSession,
+    pub(super) bind_host: String,
+    pub(super) port: u16,
+}
+
+impl RemoteCleanupTarget {
+    pub(super) async fn cancel(&self) -> DomainResult<()> {
+        if self.session.cancellation_token().is_cancelled() {
+            return Ok(());
+        }
+        self.session
+            .cancel_tcpip_forward(&self.bind_host, self.port, CancellationToken::new())
+            .await
+    }
+}
+
 pub(super) struct RemoteForward {
     lease: ForwardedRouteLease,
     incoming: mpsc::Receiver<Channel<Msg>>,
@@ -44,7 +61,7 @@ impl RemoteForward {
         session: PooledSession,
         state: watch::Sender<ForwardRuntimeState>,
         cancel: CancellationToken,
-    ) -> DomainResult<()> {
+    ) -> Result<(), (DomainError, Option<RemoteCleanupTarget>)> {
         let Self {
             lease,
             mut incoming,
@@ -86,16 +103,21 @@ impl RemoteForward {
         }
         drain_connections(&streams_cancel, &mut connections).await;
         if session_cancel.is_cancelled() {
-            return result;
+            return result.map_err(|error| (error, None));
         }
-        let cleanup = session
-            .cancel_tcpip_forward(&rule.bind_host, port, CancellationToken::new())
-            .await;
+        let target = RemoteCleanupTarget {
+            session,
+            bind_host: rule.bind_host.clone(),
+            port,
+        };
+        let cleanup = target.cancel().await;
         match (result, cleanup) {
-            (Ok(()), result) | (result, Ok(())) => result,
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(error)) => Err((error, Some(target))),
+            (Err(error), Ok(())) => Err((error, None)),
             (Err(error), Err(cleanup)) => {
                 tracing::warn!(%cleanup, "remote forwarding listener cleanup failed");
-                Err(error)
+                Err((error, Some(target)))
             }
         }
     }

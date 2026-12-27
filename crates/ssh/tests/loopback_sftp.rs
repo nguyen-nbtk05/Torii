@@ -1204,6 +1204,7 @@ async fn queue_enforces_three_active_jobs_and_cancel_wakes_paused_or_pending_job
     queue.cancel(jobs[0].0).unwrap();
     gate.add_permits(256);
     for (index, (_, receiver)) in jobs[..3].iter_mut().enumerate() {
+        let mut saw_terminal = false;
         while let Some(event) = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
             .await
             .unwrap()
@@ -1211,16 +1212,22 @@ async fn queue_enforces_three_active_jobs_and_cancel_wakes_paused_or_pending_job
             match event {
                 TransferEvent::Cancelled { .. } => {
                     assert_eq!(index, 0);
+                    saw_terminal = true;
                     break;
                 }
                 TransferEvent::Completed { .. } => {
                     assert_ne!(index, 0);
+                    saw_terminal = true;
                     break;
                 }
                 TransferEvent::Failed { error, .. } => panic!("transfer failed: {error}"),
                 _ => {}
             }
         }
+        assert!(
+            saw_terminal,
+            "event channel closed before terminal event for job {index}"
+        );
     }
     assert!(!local.path().join("file-0").exists());
     assert!(local.path().join("file-1").exists());

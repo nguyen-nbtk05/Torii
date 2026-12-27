@@ -437,6 +437,62 @@ impl FileTransferView {
         cx.notify();
     }
 
+    fn enqueue_local_upload(&mut self, local: PathBuf, cx: &mut Context<Self>) {
+        if let Err(err) = validate_upload_leaf(&self.current_path, &local) {
+            self.error = Some(match err {
+                DomainError::Validation(_) => {
+                    self.i18n.text("sftp", "local_path_required").to_string()
+                }
+                other => other.to_string(),
+            });
+            cx.notify();
+            return;
+        }
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let current_dir = self.current_path.clone();
+        let events = self.events.clone();
+        services.runtime.clone().spawn(async move {
+            let result = async {
+                let is_dir_path = local.clone();
+                let is_dir = tokio::task::spawn_blocking(move || is_dir_path.is_dir())
+                    .await
+                    .map_err(|err| DomainError::Storage(format!("inspect local path: {err}")))?;
+                let (request, label) = build_upload_request(&current_dir, local, is_dir)?;
+                let cancel = CancellationToken::new();
+                let store = services.remote_file_store(server_id, cancel).await?;
+                let (_id, mut rx) = services.transfer_queue.enqueue(store, request)?;
+                let ui_tx = services.ui_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(event) = rx.recv().await {
+                        if ui_tx
+                            .send(UiEvent::Transfer {
+                                label: label.clone(),
+                                event,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                Ok(())
+            }
+            .await;
+            if let Err(err) = result
+                && events
+                    .send(ViewEvent::OpDone {
+                        refresh: false,
+                        result: Err(err),
+                    })
+                    .is_err()
+            {
+                tracing::debug!("SFTP view closed before upload error surfaced");
+            }
+        });
+        cx.notify();
+    }
+
     fn trigger_upload(&mut self, cx: &mut Context<Self>) {
         let local_raw = self.local_path_input.read(cx).value().trim().to_owned();
         if local_raw.is_empty() {
@@ -444,36 +500,12 @@ impl FileTransferView {
             cx.notify();
             return;
         }
-        let local = PathBuf::from(local_raw);
-        let is_dir = local.is_dir();
-        match build_upload_request(&self.current_path, local, is_dir) {
-            Ok((request, label)) => self.enqueue_transfer(request, label, cx),
-            Err(DomainError::Validation(_)) => {
-                self.error = Some(self.i18n.text("sftp", "local_path_required").into());
-                cx.notify();
-            }
-            Err(err) => {
-                self.error = Some(err.to_string());
-                cx.notify();
-            }
-        }
+        self.enqueue_local_upload(PathBuf::from(local_raw), cx);
     }
 
     fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let mut last_error = None;
         for path in paths {
-            let is_dir = path.is_dir();
-            match build_upload_request(&self.current_path, path.clone(), is_dir) {
-                Ok((request, label)) => self.enqueue_transfer(request, label, cx),
-                Err(DomainError::Validation(_)) => {
-                    last_error = Some(self.i18n.text("sftp", "local_path_required").to_string());
-                }
-                Err(err) => last_error = Some(err.to_string()),
-            }
-        }
-        if let Some(err) = last_error {
-            self.error = Some(err);
-            cx.notify();
+            self.enqueue_local_upload(path.clone(), cx);
         }
     }
 
@@ -896,17 +928,25 @@ impl Render for FileTransferView {
     }
 }
 
-fn build_upload_request(
+fn validate_upload_leaf(
     current_dir: &RemotePath,
-    local: PathBuf,
-    is_dir: bool,
-) -> DomainResult<(TransferRequest, String)> {
+    local: &std::path::Path,
+) -> DomainResult<(String, RemotePath)> {
     let name = local
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| DomainError::Validation("missing local file name".into()))?;
     let remote = current_dir.join(name)?;
+    Ok((name.to_owned(), remote))
+}
+
+fn build_upload_request(
+    current_dir: &RemotePath,
+    local: PathBuf,
+    is_dir: bool,
+) -> DomainResult<(TransferRequest, String)> {
+    let (name, remote) = validate_upload_leaf(current_dir, &local)?;
     let label = format!("↑ {name}");
     Ok((
         TransferRequest::Upload {

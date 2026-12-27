@@ -397,6 +397,19 @@ mod tests {
         assert_eq!(
             loaded.transport,
             expected
+                .with_cloudflare_jwt(Some(reference.clone()), Some(100))
+                .unwrap()
+        );
+        // Ordinary save with stale JWT metadata for the same SSO hostname preserves the rotated pair.
+        let mut stale_edit = profile.clone();
+        stale_edit.name = "EditedAgain".into();
+        stale_edit.transport = expected.clone();
+        servers.save(&stale_edit).await.unwrap();
+        let after_stale_save = servers.get(profile.id).await.unwrap().unwrap();
+        assert_eq!(after_stale_save.name, "EditedAgain");
+        assert_eq!(
+            after_stale_save.transport,
+            expected
                 .with_cloudflare_jwt(Some(reference), Some(100))
                 .unwrap()
         );
@@ -721,6 +734,53 @@ mod tests {
 
         // Delete removes base manifest and all chunk entries.
         keyring::delete_chunked_secret_with_backend(&backend, key).expect("delete secret");
+        assert!(backend.entries.lock().expect("lock").is_empty());
+
+        // Failing chunk deletion keeps the manifest so a retry can still clean up all chunks.
+        let retry_secret = "R".repeat(4500);
+        keyring::write_chunked_secret_with_backend(
+            &backend,
+            key,
+            Zeroizing::new(retry_secret.as_bytes().to_vec()),
+        )
+        .expect("write secret for delete retry test");
+        struct FailDeleteBackend<'a> {
+            inner: &'a FakeRawBackend,
+            fail_chunks: bool,
+        }
+        impl<'a> keyring::RawKeyringBackend for FailDeleteBackend<'a> {
+            fn read_bytes(&self, k: &str) -> DomainResult<Option<Vec<u8>>> {
+                self.inner.read_bytes(k)
+            }
+            fn write_bytes(&self, k: &str, b: &[u8]) -> DomainResult<()> {
+                self.inner.write_bytes(k, b)
+            }
+            fn delete_key(&self, k: &str) -> DomainResult<()> {
+                if self.fail_chunks && k.contains(":chunk:") {
+                    return Err(DomainError::KeyringUnavailable);
+                }
+                self.inner.delete_key(k)
+            }
+        }
+        let fail_backend = FailDeleteBackend {
+            inner: &backend,
+            fail_chunks: true,
+        };
+        assert_eq!(
+            keyring::delete_chunked_secret_with_backend(&fail_backend, key)
+                .expect_err("chunk delete failure must propagate"),
+            DomainError::KeyringUnavailable
+        );
+        assert!(
+            backend.entries.lock().expect("lock").contains_key(key),
+            "manifest must remain when chunk deletion fails"
+        );
+        let ok_backend = FailDeleteBackend {
+            inner: &backend,
+            fail_chunks: false,
+        };
+        keyring::delete_chunked_secret_with_backend(&ok_backend, key)
+            .expect("retry delete succeeds");
         assert!(backend.entries.lock().expect("lock").is_empty());
     }
 }

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use domain::model::snippet::placeholder_spans;
 use domain::model::{BatchExecutionStatus, ServerId};
+use domain::traits::SshSessionHandle;
 use domain::{DomainError, DomainResult};
 use russh::ChannelMsg;
 use tokio::sync::{Semaphore, mpsc};
@@ -286,7 +287,15 @@ impl BatchSnippetRunner {
                     Some(ChannelMsg::ExitStatus { exit_status }) => { exit_code = Some(exit_status); continue; }
                     Some(ChannelMsg::ExitSignal { .. }) => return Err(DomainError::Transport("remote snippet terminated by signal".into())),
                     Some(ChannelMsg::Failure) => return Err(DomainError::Transport("remote snippet request failed".into())),
-                    Some(ChannelMsg::Close) | None => return Ok(exit_code),
+                    Some(ChannelMsg::Close) => return Ok(exit_code),
+                    None => {
+                        if !session.is_alive() || session_cancel.is_cancelled() {
+                            return Err(DomainError::Transport(
+                                "SSH session disconnected during snippet".into(),
+                            ));
+                        }
+                        return Ok(exit_code);
+                    }
                     Some(_) => continue,
                 };
                 let captured = result.capture(stream, &bytes);

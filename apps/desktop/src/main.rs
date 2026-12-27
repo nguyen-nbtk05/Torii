@@ -88,8 +88,18 @@ fn main() {
         });
 
     shutdown_runtime.block_on(async {
-        if let Err(err) = shutdown_forwards.shutdown().await {
-            tracing::warn!(error = %err, "port forwarding shutdown failed");
+        shutdown_pool.begin_shutdown();
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shutdown_forwards.shutdown(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(error = %err, "port forwarding shutdown failed"),
+            Err(_) => {
+                tracing::warn!("port forwarding shutdown timed out; continuing pool shutdown")
+            }
         }
         shutdown_pool.shutdown().await;
     });

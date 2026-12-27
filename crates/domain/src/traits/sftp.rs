@@ -63,6 +63,13 @@ pub trait RemoteFileStore: Send + Sync {
         posix_mode: Option<u32>,
         cancel: &'a dyn CancellationSignal,
     ) -> BoxFuture<'a, DomainResult<()>>;
+    fn write_file_create_new<'a>(
+        &'a self,
+        path: &'a RemotePath,
+        contents: &'a [u8],
+        posix_mode: Option<u32>,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>>;
     fn write_file_in_place<'a>(
         &'a self,
         path: &'a RemotePath,

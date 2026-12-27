@@ -146,12 +146,30 @@ impl SftpFileStore {
                     "remote download source must be a regular file".into(),
                 ));
             }
-            let mut target = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .await
-                .map_err(local_io)?;
+            cancel.check()?;
+            let checked_before_open = guarded_local_path(root, relative).await?;
+            if checked_before_open != destination {
+                return Err(DomainError::PathTraversalRejected(
+                    local.display().to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            let existing_mode = match fs::symlink_metadata(&destination).await {
+                Ok(meta) if meta.file_type().is_file() => {
+                    use std::os::unix::fs::PermissionsExt;
+                    Some(meta.permissions().mode() & 0o7777)
+                }
+                Ok(_) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(local_io(error)),
+            };
+            let mut open_options = fs::OpenOptions::new();
+            open_options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                open_options.mode(0o600);
+            }
+            let mut target = open_options.open(&temporary).await.map_err(local_io)?;
             created = true;
             let mut chunk = vec![0; SFTP_CHUNK_BYTES];
             let mut copied = 0_u64;
@@ -176,6 +194,13 @@ impl SftpFileStore {
             }
             target.flush().await.map_err(local_io)?;
             target.sync_all().await.map_err(local_io)?;
+            #[cfg(unix)]
+            if let Some(mode) = existing_mode {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode))
+                    .await
+                    .map_err(local_io)?;
+            }
             Ok(())
         }
         .await;

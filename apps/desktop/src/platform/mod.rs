@@ -24,6 +24,14 @@ pub fn database_path() -> PathBuf {
     app_data_dir().join("torii.db")
 }
 
+/// Resolve the user's default download directory without blocking filesystem inspection.
+pub fn downloads_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .unwrap_or_else(app_data_dir)
+}
+
 /// Return the platform user's `~/.ssh/known_hosts` path if detectable.
 pub fn default_known_hosts_path() -> Option<PathBuf> {
     #[cfg(windows)]
