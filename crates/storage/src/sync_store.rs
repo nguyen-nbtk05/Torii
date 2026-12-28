@@ -180,16 +180,22 @@ pub async fn collect_local_sync_snapshot_with_baseline(
             continue;
         }
         let mut entries = BTreeMap::new();
+        let mut missing_secret = false;
         for secret_ref in refs {
             match secret_store.get(&secret_ref).await {
                 Ok(secret) => {
                     entries.insert(secret_ref, secret);
                 }
-                Err(DomainError::SecretNotFound) => {}
+                Err(DomainError::SecretNotFound) => {
+                    missing_secret = true;
+                }
                 Err(err) => return Err(err),
             }
         }
-        if !entries.is_empty() {
+        // Never publish a partial bundle: a missing local secret would strip the
+        // complete remote entries during merge. Skipping the record preserves
+        // whatever complete bundle the vault already holds.
+        if !missing_secret && !entries.is_empty() {
             records.push(SyncRecord {
                 payload: SyncPayload::SecretBundle {
                     id: bundle_id,

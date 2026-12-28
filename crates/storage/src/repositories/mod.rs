@@ -1231,13 +1231,27 @@ impl SettingsRepository for SqliteSettingsRepository {
                 .as_millis() as i64;
             handle
                 .with_connection(move |conn| {
+                    // The stored revision is the sync revision for portable settings:
+                    // device-local-only changes (sync setup, vault toggle, local shell)
+                    // must not advance it, or a fresh device saving defaults could
+                    // supersede another device's customized portable preferences.
+                    let existing = read_app_settings_entry(conn)?;
+                    let revision_ms = match &existing {
+                        Some((existing_settings, existing_ms))
+                            if existing_settings.portable() == settings.portable() =>
+                        {
+                            *existing_ms
+                        }
+                        None if settings.portable() == AppSettings::default().portable() => 0,
+                        _ => now_ms,
+                    };
                     conn.execute(
                         "INSERT INTO app_settings (key, value_json, updated_at_ms)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT(key) DO UPDATE SET
                              value_json = excluded.value_json,
                              updated_at_ms = excluded.updated_at_ms",
-                        params![APP_SETTINGS_KEY, json, now_ms],
+                        params![APP_SETTINGS_KEY, json, revision_ms],
                     )
                     .map_err(|err| map_sql_err("save app settings", err))?;
                     Ok(())
@@ -1264,6 +1278,51 @@ mod sync_host_key_tests {
             first_seen_ms: 10,
             last_seen_ms: 20,
         }
+    }
+
+    #[tokio::test]
+    async fn settings_save_only_advances_revision_for_portable_changes() {
+        use domain::model::UiThemeMode;
+        use domain::traits::SettingsRepository;
+
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let repo = SqliteSettingsRepository::new(handle.clone());
+        let revision = |handle: &StorageHandle| {
+            let handle = handle.clone();
+            async move {
+                handle
+                    .with_connection(|conn| {
+                        Ok(read_app_settings_entry(conn)?.map(|(_, updated)| updated))
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // A first save of default portable preferences carries revision 0 so it
+        // can never supersede a customized vault revision from another device.
+        repo.save(&AppSettings::default()).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(0));
+
+        // Device-local-only changes keep the revision.
+        let mut device_local = AppSettings::default();
+        device_local.sync.device_id = Some("device-a".into());
+        device_local.use_local_vault = true;
+        device_local.terminal.local_shell_program = Some("/bin/sh".into());
+        repo.save(&device_local).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(0));
+
+        // A portable change advances the revision, and later device-local-only
+        // saves preserve it.
+        let mut customized = device_local.clone();
+        customized.ui_theme = UiThemeMode::Dark;
+        repo.save(&customized).await.unwrap();
+        let advanced = revision(&handle).await.unwrap();
+        assert!(advanced > 0);
+        customized.sync.device_id = Some("device-b".into());
+        customized.terminal.local_shell_program = Some("/bin/bash".into());
+        repo.save(&customized).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(advanced));
     }
 
     #[tokio::test]

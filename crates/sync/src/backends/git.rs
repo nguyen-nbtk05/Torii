@@ -22,6 +22,14 @@ use crate::crypto::VAULT_META_KEY;
 
 const MAX_GIT_SYNC_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GIT_PIPE_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound for one git child process; on expiry the child is terminated and
+/// the sync cycle fails with SyncBackend so its locks can be released.
+const GIT_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Grace period between the graceful stop request and the hard kill on cancel/timeout.
+#[cfg(unix)]
+const GIT_TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Age after which a leftover `.git/*.lock` file is considered stale and removable.
+const GIT_STALE_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Configuration for the Git CLI sync backend.
 pub struct GitBackendConfig {
@@ -178,10 +186,15 @@ impl GitBackend {
         let (status, out_bytes, err_bytes) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                if let Err(kill_err) = child.kill().await {
-                    tracing::debug!(error = %kill_err, "failed to kill cancelled git process");
-                }
+                terminate_git_child(&mut child).await;
                 return Err(DomainError::Cancelled);
+            }
+            _ = tokio::time::sleep(GIT_PROCESS_TIMEOUT) => {
+                terminate_git_child(&mut child).await;
+                return Err(DomainError::SyncBackend(format!(
+                    "git command timed out after {}s",
+                    GIT_PROCESS_TIMEOUT.as_secs()
+                )));
             }
             result = wait_fut => result.map_err(|err| DomainError::SyncBackend(format!("git process or pipe failed: {err}")))?,
         };
@@ -434,6 +447,10 @@ impl GitBackend {
     ) -> DomainResult<()> {
         *state = GitWorkingState::default();
         self.ensure_repo_initialized(cancel).await?;
+        // Ownership is verified by ensure_repo_initialized and every caller holds
+        // the state mutex, so no operation in this process is using the repo now;
+        // clear only long-stale lock files a killed predecessor may have left.
+        remove_stale_git_lock_files(&self.local_directory, std::time::SystemTime::now());
         self.run_git_checked(
             &self.local_directory,
             &["fetch", "--prune", "origin"],
@@ -766,7 +783,7 @@ impl SyncBackend for GitBackend {
                 let status_out = self
                     .run_git_checked(
                         &self.local_directory,
-                        &["status", "--porcelain=v1", "-z", "-uall"],
+                        &["status", "--porcelain=v1", "-z", "-uall", "--ignored"],
                         false,
                         cancel,
                     )
@@ -778,7 +795,7 @@ impl SyncBackend for GitBackend {
 
                 self.run_git_checked(
                     &self.local_directory,
-                    &["add", "-A", "--", "."],
+                    &["add", "-A", "-f", "--", "."],
                     false,
                     cancel,
                 )
@@ -858,6 +875,49 @@ impl SyncBackend for GitBackend {
             *state = GitWorkingState::default();
             result
         })
+    }
+}
+
+/// Ask a git child to stop gracefully first (SIGTERM on Unix, where git can
+/// release its index/refs locks cleanly), wait a short grace period, and only
+/// then hard-kill it. Windows has no graceful std equivalent, so kill directly.
+async fn terminate_git_child(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            // SAFETY: pid comes from the still-running child we just spawned.
+            let signalled = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0;
+            if signalled
+                && tokio::time::timeout(GIT_TERMINATE_GRACE, child.wait())
+                    .await
+                    .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    if let Err(kill_err) = child.kill().await {
+        tracing::debug!(error = %kill_err, "failed to kill git process");
+    }
+}
+
+/// Remove leftover git lock files older than [`GIT_STALE_LOCK_AGE`]. Callers must
+/// already hold the backend state mutex (so no sibling operation in this process
+/// is using the repository) and have verified repository ownership.
+fn remove_stale_git_lock_files(root: &Path, now: std::time::SystemTime) {
+    let git_dir = root.join(".git");
+    for name in ["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock"] {
+        let lock_path = git_dir.join(name);
+        let Ok(metadata) = std::fs::metadata(&lock_path) else {
+            continue;
+        };
+        let stale = metadata.modified().is_ok_and(|modified| {
+            now.duration_since(modified)
+                .is_ok_and(|age| age >= GIT_STALE_LOCK_AGE)
+        });
+        if stale && let Err(err) = std::fs::remove_file(&lock_path) {
+            tracing::debug!(error = %err, lock = %lock_path.display(), "failed to remove stale git lock file");
+        }
     }
 }
 
@@ -1150,10 +1210,29 @@ mod tests {
     }
 
     #[test]
+    fn stale_git_lock_files_are_removed_only_when_aged() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let lock = git_dir.join("index.lock");
+        std::fs::write(&lock, b"").unwrap();
+        let now = std::time::SystemTime::now();
+        remove_stale_git_lock_files(dir.path(), now);
+        assert!(lock.exists(), "a fresh lock file must be retained");
+        remove_stale_git_lock_files(
+            dir.path(),
+            now + GIT_STALE_LOCK_AGE + std::time::Duration::from_secs(1),
+        );
+        assert!(!lock.exists(), "an aged lock file must be removed");
+    }
+
+    #[test]
     fn porcelain_status_rejects_plaintext_and_both_rename_paths() {
         assert!(validate_git_status("?? objects/folder/key.enc\0").is_ok());
+        assert!(validate_git_status("!! objects/folder/key.enc\0").is_ok());
         assert!(validate_git_status("R  objects/folder/new.enc\0objects/folder/old.enc\0").is_ok());
         for status in [
+            "!! plaintext-notes.txt\0",
             "?? plaintext -> objects/folder/key.enc\0",
             "R  objects/folder/new.enc\0password.txt\0",
             "R  objects/folder/new.enc\0",

@@ -169,6 +169,20 @@ impl SyncEngine {
                     merge_snapshots(local, &remote_snapshot, &vault_session.metadata, now_ms)?
                 };
 
+                // The vault horizon may have advanced (with pruning) after our
+                // listing but before publication; publishing from the stale merge
+                // could resurrect a record the new horizon has forgotten. Recheck
+                // and bail out before any record or tombstone upload.
+                recheck_vault_horizon(
+                    backend,
+                    passphrase,
+                    &vault_session.metadata,
+                    rebootstrap_revoked_keys.is_some(),
+                    local,
+                    cancel,
+                )
+                .await?;
+
                 let uploaded = self
                     .publish_merge_outcome(
                         backend,
@@ -290,6 +304,48 @@ impl SyncEngine {
 
         backend.commit_batch(cancel).await?;
         Ok(uploaded)
+    }
+}
+
+async fn recheck_vault_horizon(
+    backend: &dyn SyncBackend,
+    passphrase: &SecretString,
+    used_metadata: &VaultMetadata,
+    is_rebootstrap: bool,
+    local: &SyncSnapshot,
+    cancel: &dyn CancellationSignal,
+) -> DomainResult<()> {
+    let effective_last_sync = match &local.state {
+        Some(state) if state.vault_id == used_metadata.vault_id => {
+            state.last_sync_at_ms.unwrap_or(0)
+        }
+        _ => 0,
+    };
+    let Some(meta_obj) = backend.get_object(VAULT_META_KEY, cancel).await? else {
+        return Err(if is_rebootstrap {
+            DomainError::SyncConflict("vault metadata disappeared during sync; retrying".into())
+        } else {
+            DomainError::SyncRebootstrapRequired {
+                last_sync_at_ms: effective_last_sync,
+                tombstone_horizon_ms: used_metadata.tombstone_horizon_ms,
+            }
+        });
+    };
+    let (fresh_metadata, _) = open_vault_metadata(passphrase.clone(), &meta_obj.contents).await?;
+    if fresh_metadata.vault_id == used_metadata.vault_id
+        && fresh_metadata.tombstone_horizon_ms == used_metadata.tombstone_horizon_ms
+    {
+        return Ok(());
+    }
+    if is_rebootstrap {
+        Err(DomainError::SyncConflict(
+            "vault horizon changed during rebootstrap; retrying with fresh metadata".into(),
+        ))
+    } else {
+        Err(DomainError::SyncRebootstrapRequired {
+            last_sync_at_ms: effective_last_sync,
+            tombstone_horizon_ms: fresh_metadata.tombstone_horizon_ms,
+        })
     }
 }
 
@@ -788,6 +844,138 @@ mod tests {
             merged_plan.local_upserts.iter().any(|rec| {
                 matches!(&rec.payload, domain::model::SyncPayload::Folder(f) if f.name == "ConcurrentRemote")
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn horizon_advance_after_listing_blocks_publication_and_requires_rebootstrap() {
+        let inner = Arc::new(MemoryConflictBackend::new());
+        let engine = SyncEngine::new();
+        let passphrase = SecretString::new("horizon-recheck-pass");
+        let cancel = SyncCancellation(CancellationToken::new());
+        let seeded = engine
+            .sync_once(
+                inner.as_ref(),
+                &SyncSnapshot::default(),
+                &passphrase,
+                100,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let meta_obj = inner
+            .get_object(VAULT_META_KEY, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let (metadata, vault_key) = open_vault_metadata(passphrase.clone(), &meta_obj.contents)
+            .await
+            .unwrap();
+
+        struct HorizonAdvanceOnceBackend {
+            inner: Arc<MemoryConflictBackend>,
+            advanced_meta: Vec<u8>,
+            swapped: std::sync::atomic::AtomicBool,
+        }
+        impl SyncBackend for HorizonAdvanceOnceBackend {
+            fn test_connection<'a>(
+                &'a self,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.inner.test_connection(c)
+            }
+            fn list_objects<'a>(
+                &'a self,
+                p: &'a str,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<Vec<SyncObjectMeta>>> {
+                self.inner.list_objects(p, c)
+            }
+            fn get_object<'a>(
+                &'a self,
+                k: &'a str,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<Option<SyncObject>>> {
+                Box::pin(async move {
+                    // The recheck is the second metadata read of the cycle; serve
+                    // an advanced horizon there while the listing/initial load saw 0.
+                    if k == VAULT_META_KEY && self.swapped.swap(true, Ordering::SeqCst) {
+                        return Ok(Some(SyncObject {
+                            meta: SyncObjectMeta {
+                                key: k.to_string(),
+                                etag: "etag-advanced".into(),
+                                size_bytes: self.advanced_meta.len() as u64,
+                                modified_at_ms: None,
+                            },
+                            contents: self.advanced_meta.clone(),
+                        }));
+                    }
+                    self.inner.get_object(k, c).await
+                })
+            }
+            fn put_object<'a>(
+                &'a self,
+                k: &'a str,
+                bytes: &'a [u8],
+                pre: PutPrecondition,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<SyncObjectMeta>> {
+                self.inner.put_object(k, bytes, pre, c)
+            }
+            fn delete_object<'a>(
+                &'a self,
+                k: &'a str,
+                etag: &'a str,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.inner.delete_object(k, etag, c)
+            }
+            fn commit_batch<'a>(
+                &'a self,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.inner.commit_batch(c)
+            }
+        }
+
+        let advanced = metadata
+            .with_tombstone_horizon(&vault_key, 999_000)
+            .unwrap();
+        let backend = HorizonAdvanceOnceBackend {
+            inner: inner.clone(),
+            advanced_meta: serde_json::to_vec(&advanced).unwrap(),
+            swapped: std::sync::atomic::AtomicBool::new(false),
+        };
+        let folder_id = FolderId::generate();
+        let local = SyncSnapshot {
+            records: vec![SyncRecord {
+                payload: domain::model::SyncPayload::Folder(Folder {
+                    id: folder_id,
+                    name: "MustNotUpload".into(),
+                    parent_id: None,
+                    sort_order: 0,
+                    created_at_ms: 10,
+                    updated_at_ms: 200,
+                }),
+                updated_at_ms: 200,
+                device_id: "local".into(),
+            }],
+            tombstones: vec![],
+            state: Some(seeded.state),
+        };
+        let err = engine
+            .sync_once(&backend, &local, &passphrase, 300, &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::SyncRebootstrapRequired { .. }),
+            "got: {err}"
+        );
+        let folder_key =
+            entity_object_key(SyncEntityKind::Folder, &folder_id.as_canonical_string());
+        assert!(
+            !inner.objects.lock().await.contains_key(&folder_key),
+            "no record may be published from the stale merge"
         );
     }
 

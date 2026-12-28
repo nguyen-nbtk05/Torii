@@ -386,8 +386,24 @@ impl ToriiApp {
                 }
                 current.tls_fingerprint_sha256 = Some(fingerprint_sha256);
                 current.updated_at_ms = current_epoch_ms().max(current.updated_at_ms.saturating_add(1));
-                if let Err(err) = services.remote_desktops.save(&current).await {
-                    tracing::warn!(error = %err, "failed persisting learned RDP TLS fingerprint");
+                match services.remote_desktops.save(&current).await {
+                    Ok(()) => {
+                        // Publish the persisted profiles so the UI copy tracks what
+                        // is actually stored, not only the optimistic local update.
+                        match services.remote_desktops.list().await {
+                            Ok(profiles) => {
+                                drop(services.ui_tx.send(UiEvent::RemoteDesktopProfilesUpdated(
+                                    profiles,
+                                )));
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed reloading remote desktop profiles after TLS fingerprint save");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed persisting learned RDP TLS fingerprint");
+                    }
                 }
             });
             self.refresh_workflow_context(cx);

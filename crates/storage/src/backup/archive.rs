@@ -18,7 +18,7 @@ use domain::{DomainError, DomainResult, SecretString};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -1094,6 +1094,178 @@ fn remap_settings_refs(
     used
 }
 
+/// Restored portable preferences applied over this device's own settings, keeping
+/// device-local configuration (vault selection, auto-lock, sync setup including
+/// device_id and Git local_directory, and local shell program) untouched so secret
+/// writes staged under the current routing stay readable after the restore.
+fn preserved_device_local_settings(
+    restored: &AppSettings,
+    local: Option<&AppSettings>,
+) -> DomainResult<AppSettings> {
+    let base = local.cloned().unwrap_or_default();
+    base.with_portable(&restored.portable())
+}
+
+/// When the archive carries a reference but no usable secret for it, retain this
+/// device's existing reference for the same field when its kind is compatible.
+/// Without a compatible local reference, keep the archive reference and warn.
+fn preserve_missing_option_ref(
+    slot: &mut Option<SecretKeyRef>,
+    available: &BTreeMap<String, ZeroizedSecretText>,
+    local: Option<SecretKeyRef>,
+    label: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(current) = slot.clone() else {
+        return;
+    };
+    if available.contains_key(&current.as_key_string()) {
+        return;
+    }
+    match local {
+        Some(local_ref) if local_ref.kind() == current.kind() => {
+            *slot = Some(local_ref);
+        }
+        _ => warnings.push(format!(
+            "backup archive has no usable credential for {label} ({}); no compatible local credential exists to retain",
+            current.kind()
+        )),
+    }
+}
+
+fn preserve_identity_refs(
+    identity: &mut Identity,
+    local: Option<&Identity>,
+    available: &BTreeMap<String, ZeroizedSecretText>,
+    warnings: &mut Vec<String>,
+) {
+    preserve_missing_option_ref(
+        &mut identity.secret_ref,
+        available,
+        local.and_then(|item| item.secret_ref.clone()),
+        &format!("identity '{}' secret", identity.name),
+        warnings,
+    );
+    preserve_missing_option_ref(
+        &mut identity.passphrase_ref,
+        available,
+        local.and_then(|item| item.passphrase_ref.clone()),
+        &format!("identity '{}' passphrase", identity.name),
+        warnings,
+    );
+}
+
+fn preserve_server_refs(
+    server: &mut ServerProfile,
+    local: Option<&ServerProfile>,
+    available: &BTreeMap<String, ZeroizedSecretText>,
+    warnings: &mut Vec<String>,
+) {
+    preserve_missing_option_ref(
+        &mut server.secret_ref,
+        available,
+        local.and_then(|item| item.secret_ref.clone()),
+        &format!("server '{}' secret", server.name),
+        warnings,
+    );
+    preserve_missing_option_ref(
+        &mut server.passphrase_ref,
+        available,
+        local.and_then(|item| item.passphrase_ref.clone()),
+        &format!("server '{}' passphrase", server.name),
+        warnings,
+    );
+    let local_token = local.and_then(|item| match &item.transport {
+        TransportKind::CloudflareAccessWs {
+            auth: CloudflareAuthMode::ServiceToken { secret_ref, .. },
+            ..
+        } => Some(secret_ref.clone()),
+        _ => None,
+    });
+    let local_jwt = local.and_then(|item| match &item.transport {
+        TransportKind::CloudflareAccessWs {
+            auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+            ..
+        } => jwt_ref.clone(),
+        _ => None,
+    });
+    if let TransportKind::CloudflareAccessWs { auth, .. } = &mut server.transport {
+        match auth {
+            CloudflareAuthMode::ServiceToken { secret_ref, .. } => {
+                if !available.contains_key(&secret_ref.as_key_string()) {
+                    match local_token {
+                        Some(local_ref) if local_ref.kind() == secret_ref.kind() => {
+                            *secret_ref = local_ref;
+                        }
+                        _ => warnings.push(format!(
+                            "backup archive has no usable credential for server '{}' Cloudflare token ({}); no compatible local credential exists to retain",
+                            server.name,
+                            secret_ref.kind()
+                        )),
+                    }
+                }
+            }
+            CloudflareAuthMode::InteractiveSso { jwt_ref, .. } => {
+                preserve_missing_option_ref(
+                    jwt_ref,
+                    available,
+                    local_jwt,
+                    &format!("server '{}' Cloudflare JWT", server.name),
+                    warnings,
+                );
+            }
+        }
+    }
+}
+
+fn preserve_remote_desktop_refs(
+    profile: &mut RemoteDesktopProfile,
+    local: Option<&RemoteDesktopProfile>,
+    available: &BTreeMap<String, ZeroizedSecretText>,
+    warnings: &mut Vec<String>,
+) {
+    preserve_missing_option_ref(
+        &mut profile.secret_ref,
+        available,
+        local.and_then(|item| item.secret_ref.clone()),
+        &format!("remote desktop '{}' password", profile.name),
+        warnings,
+    );
+}
+
+fn local_identity(conn: &Connection, entity_id: &str) -> DomainResult<Option<Identity>> {
+    conn.query_row(
+        "SELECT id, name, username, auth_method, secret_ref, passphrase_ref, created_at_ms, updated_at_ms FROM identities WHERE id = ?1",
+        [entity_id],
+        read_identity,
+    )
+    .optional()
+    .map_err(|err| map_sql_err("load local identity for backup merge", err))
+}
+
+fn local_server(conn: &Connection, entity_id: &str) -> DomainResult<Option<ServerProfile>> {
+    conn.query_row(
+        "SELECT id, folder_id, name, host, port, username, identity_id, auth_method, secret_ref, passphrase_ref, transport_kind, transport_config_json, keepalive_interval_secs, created_at_ms, updated_at_ms FROM servers WHERE id = ?1",
+        [entity_id],
+        read_server,
+    )
+    .optional()
+    .map_err(|err| map_sql_err("load local server for backup merge", err))
+}
+
+fn local_remote_desktop(
+    conn: &Connection,
+    entity_id: &str,
+) -> DomainResult<Option<RemoteDesktopProfile>> {
+    conn.query_row(
+        "SELECT id, server_id, name, protocol, host, port, username, domain, secret_ref, transport_json, options_json, tls_fingerprint_sha256, created_at_ms, updated_at_ms FROM remote_desktops WHERE id = ?1",
+        [entity_id],
+        read_profile,
+    )
+    .optional()
+    .map_err(|err| map_sql_err("load local remote desktop for backup merge", err))
+}
+
 struct ReplaceDbOutcome {
     summary: BackupSummary,
     superseded_refs: Vec<SecretKeyRef>,
@@ -1108,6 +1280,68 @@ async fn apply_replace_restore(
 
     if handle.database_path().is_some() {
         create_pre_restore_snapshot(handle).await?;
+    }
+
+    // Preserve this device's settings selection and any local credential whose
+    // archive counterpart has no usable secret, before staging anything. This
+    // keeps staged writes (routed by the current selection) and the final
+    // persisted references consistent, and stops superseded-cleanup from
+    // deleting a still-referenced local credential.
+    let mut preservation_warnings = Vec::new();
+    if let Some(entry) = &mut payload.settings {
+        let local = handle
+            .with_connection(|conn| read_app_settings_entry(conn))
+            .await?;
+        entry.settings = preserved_device_local_settings(
+            &entry.settings,
+            local.as_ref().map(|(settings, _)| settings),
+        )?;
+    }
+    {
+        use domain::traits::{IdentityRepository, RemoteDesktopRepository, ServerRepository};
+        let local_identities = crate::SqliteIdentityRepository::new(handle.clone())
+            .list()
+            .await?;
+        let local_by_id: HashMap<_, _> = local_identities
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect();
+        for identity in &mut payload.identities {
+            let local = local_by_id.get(&identity.id);
+            preserve_identity_refs(
+                identity,
+                local,
+                &payload.secrets,
+                &mut preservation_warnings,
+            );
+        }
+        let local_servers = crate::SqliteServerRepository::new(handle.clone())
+            .list()
+            .await?;
+        let local_by_id: HashMap<_, _> = local_servers
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect();
+        for server in &mut payload.servers {
+            let local = local_by_id.get(&server.id);
+            preserve_server_refs(server, local, &payload.secrets, &mut preservation_warnings);
+        }
+        let local_profiles = crate::SqliteRemoteDesktopRepository::new(handle.clone())
+            .list()
+            .await?;
+        let local_by_id: HashMap<_, _> = local_profiles
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect();
+        for profile in &mut payload.remote_desktops {
+            let local = local_by_id.get(&profile.id);
+            preserve_remote_desktop_refs(
+                profile,
+                local,
+                &payload.secrets,
+                &mut preservation_warnings,
+            );
+        }
     }
 
     let refs_needed: BTreeSet<SecretKeyRef> = collect_referenced_secrets(&payload)
@@ -1145,7 +1379,7 @@ async fn apply_replace_restore(
         remote_desktops: payload.remote_desktops.len(),
         includes_settings: payload.settings.is_some(),
         secrets: staged_map_len,
-        warnings: Vec::new(),
+        warnings: preservation_warnings,
     };
 
     let db_result = handle
@@ -1453,6 +1687,13 @@ fn merge_database_contents(
     }
 
     for identity in &mut payload.identities {
+        let local = local_identity(&tx, &identity.id.as_canonical_string())?;
+        preserve_identity_refs(
+            identity,
+            local.as_ref(),
+            &payload.secrets,
+            &mut summary.warnings,
+        );
         let mut staged_for_row = remap_identity_refs(identity, staged_map);
         if upsert_identity_if_newer(&tx, identity)? {
             summary.identities += 1;
@@ -1463,8 +1704,35 @@ fn merge_database_contents(
     }
 
     for server in &mut payload.servers {
+        let local = local_server(&tx, &server.id.as_canonical_string())?;
+        preserve_server_refs(
+            server,
+            local.as_ref(),
+            &payload.secrets,
+            &mut summary.warnings,
+        );
         let mut staged_for_row = remap_server_refs(server, staged_map);
-        if upsert_server_if_newer(&tx, server)? {
+        let upserted = upsert_server_if_newer(&tx, server)?;
+        if upserted {
+            // A restored server that a newer local tombstone deletes would vanish
+            // on the next sync despite reporting success; surface the conflict
+            // instead of relying on tombstone retention to resolve it later.
+            let conflicting_tombstone: Option<i64> = tx
+                .query_row(
+                    "SELECT deleted_at_ms FROM sync_tombstones WHERE entity_kind = 'server' AND entity_id = ?1",
+                    [server.id.as_canonical_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| map_sql_err("load server tombstone for backup merge", err))?;
+            if conflicting_tombstone.is_some_and(|deleted_at| deleted_at >= server.updated_at_ms) {
+                return Err(DomainError::SyncConflict(format!(
+                    "backup server '{}' conflicts with a newer local deletion tombstone",
+                    server.name
+                )));
+            }
+        }
+        if upserted {
             summary.servers += 1;
             applied_secrets.extend(staged_for_row.drain(..));
         } else {
@@ -1491,6 +1759,13 @@ fn merge_database_contents(
     }
 
     for profile in &mut payload.remote_desktops {
+        let local = local_remote_desktop(&tx, &profile.id.as_canonical_string())?;
+        preserve_remote_desktop_refs(
+            profile,
+            local.as_ref(),
+            &payload.secrets,
+            &mut summary.warnings,
+        );
         let mut staged_for_row = remap_remote_desktop_refs(profile, staged_map);
         if upsert_remote_desktop_if_newer(&tx, profile)? {
             summary.remote_desktops += 1;
@@ -1501,6 +1776,8 @@ fn merge_database_contents(
     }
 
     if let Some(entry) = &mut payload.settings {
+        let local_settings = read_app_settings_entry(&tx)?.map(|(settings, _)| settings);
+        entry.settings = preserved_device_local_settings(&entry.settings, local_settings.as_ref())?;
         let mut staged_for_row = remap_settings_refs(&mut entry.settings, staged_map);
         if upsert_settings_if_newer(&tx, entry)? {
             summary.includes_settings = true;
@@ -2222,6 +2499,171 @@ mod tests {
         settings_repo.save(&settings).await.unwrap();
 
         (server, desktop, server_secret, hk)
+    }
+
+    async fn seed_target_with_local_server(
+        handle: &StorageHandle,
+        secrets: &dyn SecretStore,
+        template: &ServerProfile,
+    ) -> SecretKeyRef {
+        let local_ref = SecretKeyRef::generate(SecretKind::Password);
+        secrets
+            .set(&local_ref, SecretString::new("local-working-secret"))
+            .await
+            .unwrap();
+        let mut local = template.clone();
+        local.folder_id = None;
+        local.identity_id = None;
+        local.secret_ref = Some(local_ref.clone());
+        local.passphrase_ref = None;
+        local.updated_at_ms = 50;
+        SqliteServerRepository::new(handle.clone())
+            .save(&local)
+            .await
+            .unwrap();
+        let mut settings = AppSettings {
+            ui_locale: UiLocale::En,
+            use_local_vault: true,
+            ..AppSettings::default()
+        };
+        settings.sync.device_id = Some("target-device".into());
+        settings.terminal.local_shell_program = Some("target-shell".into());
+        SqliteSettingsRepository::new(handle.clone())
+            .save(&settings)
+            .await
+            .unwrap();
+        local_ref
+    }
+
+    #[tokio::test]
+    async fn restore_without_secrets_preserves_local_credential_and_device_settings() {
+        let src_db = StorageHandle::open_in_memory().unwrap();
+        let src_secrets = SessionSecretCache::new();
+        let (server, _desktop, _secret_ref, _hk) =
+            populate_sample_workspace(&src_db, &src_secrets, 100, "backup-secret").await;
+        let passphrase = SecretString::new("backup-passphrase-alpha");
+        let (archive_bytes, _) = export_backup(
+            &src_db,
+            &src_secrets,
+            &passphrase,
+            BackupExportOptions {
+                include_secrets: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        for mode in [BackupRestoreMode::Merge, BackupRestoreMode::Replace] {
+            let target_db = StorageHandle::open_in_memory().unwrap();
+            let target_secrets = SessionSecretCache::new();
+            let local_ref =
+                seed_target_with_local_server(&target_db, &target_secrets, &server).await;
+            let summary = restore_backup(
+                &target_db,
+                &target_secrets,
+                &passphrase,
+                mode,
+                &archive_bytes,
+            )
+            .await
+            .unwrap();
+            let restored = SqliteServerRepository::new(target_db.clone())
+                .get(server.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                restored.secret_ref,
+                Some(local_ref.clone()),
+                "{mode:?} restore must retain the working local credential"
+            );
+            assert_eq!(
+                target_secrets
+                    .get(&local_ref)
+                    .await
+                    .unwrap()
+                    .expose_secret(),
+                "local-working-secret",
+                "{mode:?} restore must not delete the retained local credential"
+            );
+            assert!(
+                !summary
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("'App Node'")),
+                "{mode:?} warnings: {:?}",
+                summary.warnings
+            );
+            let settings = SqliteSettingsRepository::new(target_db.clone())
+                .load()
+                .await
+                .unwrap();
+            assert!(
+                settings.use_local_vault,
+                "{mode:?} restore keeps vault selection"
+            );
+            assert_eq!(settings.sync.device_id.as_deref(), Some("target-device"));
+            assert_eq!(
+                settings.terminal.local_shell_program.as_deref(),
+                Some("target-shell")
+            );
+            assert_eq!(
+                settings.ui_locale,
+                UiLocale::Vi,
+                "portable prefs still restore"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_restore_rejects_server_conflicting_with_newer_tombstone() {
+        let src_db = StorageHandle::open_in_memory().unwrap();
+        let src_secrets = SessionSecretCache::new();
+        let (server, _desktop, _secret_ref, _hk) =
+            populate_sample_workspace(&src_db, &src_secrets, 100, "backup-secret").await;
+        let passphrase = SecretString::new("backup-passphrase-alpha");
+        let (archive_bytes, _) = export_backup(
+            &src_db,
+            &src_secrets,
+            &passphrase,
+            BackupExportOptions {
+                include_secrets: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let target_db = StorageHandle::open_in_memory().unwrap();
+        let target_secrets = SessionSecretCache::new();
+        let server_entity_id = server.id.as_canonical_string();
+        target_db
+            .with_connection(move |conn| {
+                conn.execute(
+                    "INSERT INTO sync_tombstones (entity_kind, entity_id, deleted_at_ms, device_id) VALUES ('server', ?1, 150, 'peer')",
+                    [server_entity_id],
+                )
+                .map_err(|err| map_sql_err("insert server tombstone", err))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err = restore_backup(
+            &target_db,
+            &target_secrets,
+            &passphrase,
+            BackupRestoreMode::Merge,
+            &archive_bytes,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DomainError::SyncConflict(_)), "got: {err}");
+        assert!(
+            SqliteServerRepository::new(target_db.clone())
+                .get(server.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -733,8 +733,10 @@ where
     let mut write_buf = WriteBuf::new();
 
     let close_reason: Option<String> = 'session: loop {
+        // No `biased` ordering: a continuously ready read_pdu must not starve
+        // clipboard, command, or resize branches; tokio picks randomly among
+        // ready branches while cancellation stays selectable.
         tokio::select! {
-            biased;
             _ = cancel.cancelled() => {
                 send_graceful_shutdown(&mut active_stage, &mut framed).await;
                 break 'session None;
@@ -961,8 +963,12 @@ where
                         else {
                             break 'session None;
                         };
-                        if let Err(err) = res {
-                            break 'session Some(err);
+                        match res {
+                            Ok(true) => {
+                                publish_decoded_image(&image, &mailbox, &event_tx);
+                            }
+                            Ok(false) => {}
+                            Err(err) => break 'session Some(err),
                         }
                     }
                     RemoteDesktopCommand::CtrlAltDel => {
@@ -982,8 +988,12 @@ where
                         else {
                             break 'session None;
                         };
-                        if let Err(err) = res {
-                            break 'session Some(err);
+                        match res {
+                            Ok(true) => {
+                                publish_decoded_image(&image, &mailbox, &event_tx);
+                            }
+                            Ok(false) => {}
+                            Err(err) => break 'session Some(err),
                         }
                     }
                     RemoteDesktopCommand::Clipboard(text) => {
@@ -1244,8 +1254,7 @@ fn translate_to_fastpath_events(event: &RemoteInputEvent) -> Vec<FastPathInputEv
             let x_pos = (*x).min(u32::from(u16::MAX)) as u16;
             let y_pos = (*y).min(u32::from(u16::MAX)) as u16;
             let mut out = Vec::new();
-            if *delta_y != 0 {
-                let units = (*delta_y).clamp(-256, 255) as i16;
+            for units in wheel_rotation_chunks(*delta_y) {
                 out.push(FastPathInputEvent::MouseEvent(MousePdu {
                     flags: PointerFlags::VERTICAL_WHEEL,
                     number_of_wheel_rotation_units: units,
@@ -1253,8 +1262,7 @@ fn translate_to_fastpath_events(event: &RemoteInputEvent) -> Vec<FastPathInputEv
                     y_position: y_pos,
                 }));
             }
-            if *delta_x != 0 {
-                let units = (*delta_x).clamp(-256, 255) as i16;
+            for units in wheel_rotation_chunks(*delta_x) {
                 out.push(FastPathInputEvent::MouseEvent(MousePdu {
                     flags: PointerFlags::HORIZONTAL_WHEEL,
                     number_of_wheel_rotation_units: units,
@@ -1265,6 +1273,25 @@ fn translate_to_fastpath_events(event: &RemoteInputEvent) -> Vec<FastPathInputEv
             out
         }
     }
+}
+
+/// Scale scroll steps by the classic 120-units-per-notch wheel delta and split the
+/// total into chunks inside the signed 9-bit per-event range (-256..=255) so large
+/// deltas are preserved across multiple wheel events instead of being clamped.
+fn wheel_rotation_chunks(delta_steps: i32) -> Vec<i16> {
+    let mut remaining = i64::from(delta_steps) * 120;
+    let mut chunks = Vec::new();
+    while remaining > 0 {
+        let chunk = remaining.min(255);
+        chunks.push(chunk as i16);
+        remaining -= chunk;
+    }
+    while remaining < 0 {
+        let chunk = remaining.max(-256);
+        chunks.push(chunk as i16);
+        remaining -= chunk;
+    }
+    chunks
 }
 
 fn ctrl_alt_del_fastpath_events() -> Vec<FastPathInputEvent> {
@@ -1323,7 +1350,7 @@ async fn send_rdp_input<S>(
     framed: &mut TokioFramed<S>,
     event: &RemoteInputEvent,
     use_fastpath: bool,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
@@ -1337,27 +1364,32 @@ async fn send_fastpath_or_slowpath<S>(
     framed: &mut TokioFramed<S>,
     events: &[FastPathInputEvent],
     use_fastpath: bool,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
     if events.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     if use_fastpath {
         let outputs = active_stage
             .process_fastpath_input(image, events)
             .map_err(|err| format!("RDP fast-path input encoding failed: {err}"))?;
+        let mut image_changed = false;
         for output in outputs {
-            if let ActiveStageOutput::ResponseFrame(frame) = output {
-                framed
-                    .write_all(&frame)
-                    .await
-                    .map_err(|err| format!("RDP input write failed: {err}"))?;
+            match output {
+                ActiveStageOutput::ResponseFrame(frame) => {
+                    framed
+                        .write_all(&frame)
+                        .await
+                        .map_err(|err| format!("RDP input write failed: {err}"))?;
+                }
+                ActiveStageOutput::GraphicsUpdate(_) => image_changed = true,
+                _ => {}
             }
         }
-        return Ok(());
+        return Ok(image_changed);
     }
 
     let slow_events: Vec<InputEvent> = events
@@ -1365,8 +1397,14 @@ where
         .filter_map(fastpath_to_slowpath_event)
         .collect();
     if slow_events.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    // Keep software-pointer rendering in sync on the slow path too, exactly like
+    // process_fastpath_input does, so the changed image can be published now.
+    let pointer_output = active_stage
+        .process_input_pointer(image, events)
+        .map_err(|err| format!("RDP slow-path pointer processing failed: {err}"))?;
+    let image_changed = matches!(pointer_output, Some(ActiveStageOutput::GraphicsUpdate(_)));
     let mut buf = WriteBuf::new();
     active_stage
         .encode_static(&mut buf, ShareDataPdu::Input(InputEventPdu(slow_events)))
@@ -1374,12 +1412,28 @@ where
     framed
         .write_all(buf.filled())
         .await
-        .map_err(|err| format!("RDP input write failed: {err}"))
+        .map_err(|err| format!("RDP input write failed: {err}"))?;
+    Ok(image_changed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_deltas_scale_by_120_and_split_beyond_single_event_range() {
+        assert!(wheel_rotation_chunks(0).is_empty());
+        assert_eq!(wheel_rotation_chunks(1), vec![120]);
+        assert_eq!(wheel_rotation_chunks(2), vec![240]);
+        assert_eq!(wheel_rotation_chunks(3), vec![255, 105]);
+        assert_eq!(wheel_rotation_chunks(-1), vec![-120]);
+        assert_eq!(wheel_rotation_chunks(-3), vec![-256, -104]);
+        let total: i32 = wheel_rotation_chunks(10)
+            .iter()
+            .map(|v| i32::from(*v))
+            .sum();
+        assert_eq!(total, 1200);
+    }
 
     #[test]
     fn display_control_clamps_axes_keeps_even_width_and_scales_within_area_caps() {

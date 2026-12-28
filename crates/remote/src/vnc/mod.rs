@@ -23,6 +23,10 @@ use crate::keymap::{keysym_for_key, unicode_char_to_keysym, vnc_ctrl_alt_del_seq
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 const POLL_IDLE_SLEEP: Duration = Duration::from_millis(5);
+/// Bounds on each session-loop batch so a continuous server event stream cannot
+/// starve cancellation or queued input/disconnect commands.
+const MAX_EVENTS_PER_DRAIN: usize = 64;
+const MAX_COMMANDS_PER_BATCH: usize = 16;
 const VNC_MOUSE_LEFT_MASK: u8 = 1 << 0;
 const VNC_MOUSE_MIDDLE_MASK: u8 = 1 << 1;
 const VNC_MOUSE_RIGHT_MASK: u8 = 1 << 2;
@@ -406,12 +410,19 @@ async fn run_vnc_session_loop(
     let mut last_dirty_rect: Option<DirtyRect> = None;
 
     let close_reason: Option<String> = 'session: loop {
-        // Drain all queued VNC events non-blockingly without holding VncInner lock across waits.
+        // Drain a bounded batch of queued VNC events non-blockingly without
+        // holding the VncInner lock across waits. Cancellation is rechecked on
+        // every iteration so a continuous event stream cannot starve it.
         let mut drained_any = false;
+        let mut drained_count = 0usize;
         loop {
+            if cancel.is_cancelled() {
+                break 'session None;
+            }
             match client.poll_event().await {
                 Ok(Some(ev)) => {
                     drained_any = true;
+                    drained_count += 1;
                     match handle_vnc_event(
                         ev,
                         &mut surface,
@@ -423,6 +434,9 @@ async fn run_vnc_session_loop(
                         Ok(None) => {}
                         Ok(Some(err_msg)) => break 'session Some(err_msg),
                         Err(err) => break 'session Some(err.to_string()),
+                    }
+                    if drained_count >= MAX_EVENTS_PER_DRAIN {
+                        break;
                     }
                 }
                 Ok(None) => break,
@@ -454,7 +468,41 @@ async fn run_vnc_session_loop(
             }
         }
 
-        if drained_any {
+        // Service a bounded batch of queued commands (input, clipboard, resize,
+        // disconnect) between event drains so they are handled within a bounded
+        // time even while the server keeps sending events.
+        let mut serviced_any = false;
+        for _ in 0..MAX_COMMANDS_PER_BATCH {
+            if cancel.is_cancelled() {
+                break 'session None;
+            }
+            let cmd = match cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => break 'session None,
+            };
+            serviced_any = true;
+            let cmd_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break 'session None,
+                outcome = handle_command(
+                    cmd,
+                    &client,
+                    &surface,
+                    &mut button_mask,
+                    clipboard_enabled,
+                    &event_tx,
+                    &resize_warn_tx,
+                ) => outcome,
+            };
+            match cmd_outcome {
+                Ok(true) => break 'session None,
+                Ok(false) => {}
+                Err(err) => break 'session Some(err.to_string()),
+            }
+        }
+
+        if drained_any || serviced_any {
             tokio::task::yield_now().await;
             continue;
         }

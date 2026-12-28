@@ -108,7 +108,9 @@ pub enum UiEvent {
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
         remote_desktops: Vec<RemoteDesktopProfile>,
-        settings: AppSettings,
+        // None when the settings load failed; handlers must keep the current
+        // settings and vault routing instead of falling back to defaults.
+        settings: Option<AppSettings>,
         vault_status: VaultUiStatus,
         vault_initialized: bool,
         vault_unlocked: bool,
@@ -117,19 +119,19 @@ pub enum UiEvent {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
-        settings: AppSettings,
+        settings: Option<AppSettings>,
     },
     IdentitySaved {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
-        settings: AppSettings,
+        settings: Option<AppSettings>,
     },
     FolderSaved {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
-        settings: AppSettings,
+        settings: Option<AppSettings>,
     },
     HostKeyPromptRequested {
         prompt: HostKeyPrompt,
@@ -797,7 +799,12 @@ impl ToriiApp {
 
     async fn load_snapshot(
         services: &AppServices,
-    ) -> (Vec<Folder>, Vec<ServerProfile>, Vec<Identity>, AppSettings) {
+    ) -> (
+        Vec<Folder>,
+        Vec<ServerProfile>,
+        Vec<Identity>,
+        Option<AppSettings>,
+    ) {
         let folders = match services.folders.list().await {
             Ok(list) => list,
             Err(err) => {
@@ -820,10 +827,12 @@ impl ToriiApp {
             }
         };
         let settings = match services.settings.load().await {
-            Ok(cfg) => cfg,
+            Ok(cfg) => Some(cfg),
             Err(err) => {
+                // Preserve the failure: substituting defaults would silently flip
+                // vault routing and sync configuration the user actually saved.
                 tracing::warn!(error = %err, "failed to load settings");
-                AppSettings::default()
+                None
             }
         };
         (folders, servers, identities, settings)
@@ -832,6 +841,10 @@ impl ToriiApp {
     fn spawn_reload_data(services: AppServices) {
         let runtime = services.runtime.clone();
         runtime.spawn(async move {
+            // Hold the settings lock from load through send so a concurrent
+            // vault-switch or sync-config commit cannot interleave a stale
+            // snapshot after its own commit event.
+            let _settings_guard = services.settings_lock.lock().await;
             let (folders, servers, identities, settings) = Self::load_snapshot(&services).await;
             let remote_desktops = match services.remote_desktops.list().await {
                 Ok(list) => list,
@@ -875,29 +888,6 @@ impl ToriiApp {
                 vault_initialized,
                 vault_unlocked,
             } => {
-                let shell_changed = self.state.settings.terminal.local_shell_program
-                    != settings.terminal.local_shell_program;
-                let local_shell = settings.terminal.local_shell_program.clone();
-                let sync_changed = self.state.settings.sync != settings.sync;
-                let settings_changed = self.state.settings.terminal != settings.terminal
-                    || self.state.settings.monitor != settings.monitor
-                    || self.state.settings.ui_locale != settings.ui_locale
-                    || self.state.settings.ui_theme != settings.ui_theme
-                    || self.state.settings.local_vault_auto_lock_mins
-                        != settings.local_vault_auto_lock_mins;
-                let monitor_changed = self.state.settings.monitor != settings.monitor;
-                if settings_changed {
-                    self.state.settings_refresh_form = true;
-                }
-                {
-                    let _rt_guard = self.services.runtime.handle().enter();
-                    self.services
-                        .persistent_store
-                        .set_use_local_vault(settings.use_local_vault);
-                    self.services
-                        .persistent_store
-                        .set_auto_lock_mins(settings.local_vault_auto_lock_mins);
-                }
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
@@ -905,36 +895,64 @@ impl ToriiApp {
                 self.state.vault_status = vault_status;
                 self.state.local_vault_initialized = vault_initialized;
                 self.state.local_vault_unlocked = vault_unlocked;
-                self.state.settings = settings;
-                self.i18n.set_locale(self.state.settings.ui_locale);
+                // On settings-load failure keep the current settings, vault routing,
+                // auto-lock timeout, and scheduler configuration untouched.
+                if let Some(settings) = settings {
+                    let shell_changed = self.state.settings.terminal.local_shell_program
+                        != settings.terminal.local_shell_program;
+                    let local_shell = settings.terminal.local_shell_program.clone();
+                    let sync_changed = self.state.settings.sync != settings.sync;
+                    let settings_changed = self.state.settings.terminal != settings.terminal
+                        || self.state.settings.monitor != settings.monitor
+                        || self.state.settings.ui_locale != settings.ui_locale
+                        || self.state.settings.ui_theme != settings.ui_theme
+                        || self.state.settings.local_vault_auto_lock_mins
+                            != settings.local_vault_auto_lock_mins;
+                    let monitor_changed = self.state.settings.monitor != settings.monitor;
+                    if settings_changed {
+                        self.state.settings_refresh_form = true;
+                    }
+                    {
+                        let _rt_guard = self.services.runtime.handle().enter();
+                        self.services
+                            .persistent_store
+                            .set_use_local_vault(settings.use_local_vault);
+                        self.services
+                            .persistent_store
+                            .set_auto_lock_mins(settings.local_vault_auto_lock_mins);
+                    }
+                    self.state.settings = settings;
+                    self.i18n.set_locale(self.state.settings.ui_locale);
+                    if monitor_changed {
+                        let interval_secs = self.state.settings.monitor.interval_secs;
+                        for view in self.monitor_views.values() {
+                            view.update(cx, |view, cx| view.set_interval(interval_secs, cx));
+                        }
+                        for handle in self.monitor_handles.values() {
+                            handle.set_interval(interval_secs);
+                        }
+                    }
+                    if sync_changed {
+                        self.state.sync_refresh_form = true;
+                        self.services.sync_scheduler.reconfigure(
+                            &self.services.runtime,
+                            self.services.clone(),
+                            self.services.persistent_store.clone(),
+                            self.state.settings.sync.clone(),
+                        );
+                    }
+                    if shell_changed {
+                        self.local_shell_discovery_gen =
+                            self.local_shell_discovery_gen.wrapping_add(1);
+                        spawn_local_shell_discovery(
+                            self.services.clone(),
+                            local_shell,
+                            self.local_shell_discovery_gen,
+                            true,
+                        );
+                    }
+                }
                 self.refresh_workflow_context(cx);
-                if monitor_changed {
-                    let interval_secs = self.state.settings.monitor.interval_secs;
-                    for view in self.monitor_views.values() {
-                        view.update(cx, |view, cx| view.set_interval(interval_secs, cx));
-                    }
-                    for handle in self.monitor_handles.values() {
-                        handle.set_interval(interval_secs);
-                    }
-                }
-                if sync_changed {
-                    self.state.sync_refresh_form = true;
-                    self.services.sync_scheduler.reconfigure(
-                        &self.services.runtime,
-                        self.services.clone(),
-                        self.services.persistent_store.clone(),
-                        self.state.settings.sync.clone(),
-                    );
-                }
-                if shell_changed {
-                    self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
-                    spawn_local_shell_discovery(
-                        self.services.clone(),
-                        local_shell,
-                        self.local_shell_discovery_gen,
-                        true,
-                    );
-                }
             }
             UiEvent::ServerSaved {
                 folders,
@@ -945,8 +963,10 @@ impl ToriiApp {
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
-                self.state.settings = settings;
-                self.i18n.set_locale(self.state.settings.ui_locale);
+                if let Some(settings) = settings {
+                    self.state.settings = settings;
+                    self.i18n.set_locale(self.state.settings.ui_locale);
+                }
                 self.state.clear_server_form = true;
                 self.refresh_workflow_context(cx);
             }
@@ -959,8 +979,10 @@ impl ToriiApp {
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
-                self.state.settings = settings;
-                self.i18n.set_locale(self.state.settings.ui_locale);
+                if let Some(settings) = settings {
+                    self.state.settings = settings;
+                    self.i18n.set_locale(self.state.settings.ui_locale);
+                }
                 self.state.clear_identity_form = true;
                 self.refresh_workflow_context(cx);
             }
@@ -973,8 +995,10 @@ impl ToriiApp {
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
-                self.state.settings = settings;
-                self.i18n.set_locale(self.state.settings.ui_locale);
+                if let Some(settings) = settings {
+                    self.state.settings = settings;
+                    self.i18n.set_locale(self.state.settings.ui_locale);
+                }
                 self.state.renaming_folder_id = None;
                 self.state.clear_folder_form = true;
                 self.refresh_workflow_context(cx);

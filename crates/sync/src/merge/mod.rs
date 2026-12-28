@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use domain::model::{
     HostKeyRecord, RemoteDesktopProfile, RemoteDesktopTransport, SyncEntityKind, SyncPayload,
-    SyncRecord, SyncSnapshot, SyncTombstone, TOMBSTONE_RETENTION_MS, TransportKind, TrustState,
+    SyncRecord, SyncSnapshot, SyncTombstone, TOMBSTONE_RETENTION_MS, TrustState,
 };
 use domain::{DomainError, DomainResult};
 
@@ -214,6 +214,11 @@ pub fn merge_snapshots(
         local_upserts.push(revised.clone());
         remote_puts.push(RemotePutAction::Record(Box::new(revised)));
     }
+    let repair_removed_keys: BTreeSet<EntityKey> = repairs
+        .removed
+        .iter()
+        .map(|tombstone| (tombstone.entity_kind, tombstone.entity_id.clone()))
+        .collect();
     for tombstone in repairs.removed {
         let key = (tombstone.entity_kind, tombstone.entity_id.clone());
         local_upserts
@@ -247,6 +252,31 @@ pub fn merge_snapshots(
     }
 
     let cutoff_ms = now_ms.saturating_sub(TOMBSTONE_RETENTION_MS);
+    // A local tombstone that is already expired, was never published to the
+    // remote vault, and would delete a live remote record must not be pruned in
+    // the same cycle that deletes that record: the deletion would be forgotten
+    // before the advanced horizon becomes visible to racing peers, letting them
+    // resurrect the record. Require rebootstrap instead. Tombstones synthesized
+    // by relation repairs reuse old record timestamps and are excluded.
+    if cutoff_ms > 0 {
+        for (key, tombstone) in &local_tombstones {
+            if tombstone.deleted_at_ms >= cutoff_ms
+                || repair_removed_keys.contains(key)
+                || remote_tombstones.contains_key(key)
+                || !remote_records.contains_key(key)
+            {
+                continue;
+            }
+            let (winning_rec, _) =
+                pick_winning_record(local_records.get(key), remote_records.get(key));
+            if winning_rec.is_some_and(|rec| tombstone.deleted_at_ms >= rec.updated_at_ms) {
+                return Err(DomainError::SyncRebootstrapRequired {
+                    last_sync_at_ms: effective_last_sync,
+                    tombstone_horizon_ms: vault.tombstone_horizon_ms.max(cutoff_ms),
+                });
+            }
+        }
+    }
     let mut surviving_tombstones = Vec::new();
     let mut pruned_tombstones = Vec::new();
 
@@ -393,9 +423,9 @@ fn record_references(record: &SyncRecord) -> Vec<EntityKey> {
             if let Some(identity_id) = server.identity_id {
                 refs.push((SyncEntityKind::Identity, identity_id.as_canonical_string()));
             }
-            if let TransportKind::ProxyJump { jump_server_id } = server.transport {
-                refs.push((SyncEntityKind::Server, jump_server_id.as_canonical_string()));
-            }
+            // ProxyJump transport references intentionally do not defer: a server
+            // whose jump hub has not been listed yet is still applied locally and
+            // simply stays unavailable until the hub arrives.
             refs
         }
         SyncPayload::Snippet(snippet) => snippet
@@ -411,11 +441,8 @@ fn record_references(record: &SyncRecord) -> Vec<EntityKey> {
             if let Some(server_id) = profile.server_id {
                 refs.push((SyncEntityKind::Server, server_id.as_canonical_string()));
             }
-            if let RemoteDesktopTransport::SshTunnel { server_id } = profile.transport
-                && !refs.contains(&(SyncEntityKind::Server, server_id.as_canonical_string()))
-            {
-                refs.push((SyncEntityKind::Server, server_id.as_canonical_string()));
-            }
+            // SshTunnel transport references intentionally do not defer either;
+            // only the optional server_id link above participates in deferral.
             refs
         }
         SyncPayload::SecretBundle { id, .. } => {
@@ -566,7 +593,7 @@ fn sanitize_relations(
                 return false;
             }
             SyncPayload::RemoteDesktop(profile) => {
-                if rebootstrap && matches!(profile.transport, RemoteDesktopTransport::SshTunnel { server_id } if !servers.contains(&server_id)) {
+                if rebootstrap && matches!(profile.transport, RemoteDesktopTransport::SshTunnel { server_id } if !servers.contains(&server_id) && deleted.contains(&(SyncEntityKind::Server, server_id.as_canonical_string()))) {
                     repairs.removed.push(deletion_for(record));
                     return false;
                 }
@@ -1689,8 +1716,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_unpublished_local_tombstone_deleting_remote_record_requires_rebootstrap() {
+        let (vault, _) = test_vault(0).await;
+        let folder_id = FolderId::generate();
+        let now_ms = 200 * 24 * 60 * 60 * 1000i64;
+        let cutoff = now_ms - TOMBSTONE_RETENTION_MS;
+        let local = SyncSnapshot {
+            records: vec![],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::Folder,
+                entity_id: folder_id.as_canonical_string(),
+                deleted_at_ms: cutoff - 1_000,
+                device_id: "dev-a".into(),
+            }],
+            state: Some(SyncState {
+                vault_id: vault.vault_id,
+                last_sync_at_ms: Some(now_ms - 1_000),
+                tombstone_horizon_ms: 0,
+            }),
+        };
+        let remote = SyncSnapshot {
+            records: vec![folder_record(folder_id, "Live", cutoff - 2_000, "dev-b")],
+            tombstones: vec![],
+            state: None,
+        };
+        assert!(matches!(
+            merge_snapshots(&local, &remote, &vault, now_ms),
+            Err(DomainError::SyncRebootstrapRequired { .. })
+        ));
+
+        // The same tombstone present on the remote prunes normally instead.
+        let remote = SyncSnapshot {
+            records: vec![folder_record(folder_id, "Live", cutoff - 2_000, "dev-b")],
+            tombstones: vec![local.tombstones[0].clone()],
+            state: None,
+        };
+        let outcome = merge_snapshots(&local, &remote, &vault, now_ms).unwrap();
+        assert_eq!(outcome.pruned_tombstones.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_tunnel_server_without_tombstone_is_neither_deferred_nor_removed() {
+        let (vault, _) = test_vault(0).await;
+        let dead_server_id = ServerId::generate();
+        let profile_id = RemoteDesktopId::generate();
+        let mut profile = rdp_record(profile_id, "localhost", vec![], 100, "dev-a");
+        if let SyncPayload::RemoteDesktop(p) = &mut profile.payload {
+            p.server_id = None;
+            p.transport = RemoteDesktopTransport::SshTunnel {
+                server_id: dead_server_id,
+            };
+        }
+        let local = SyncSnapshot {
+            records: vec![profile.clone()],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &SyncSnapshot::default(), &vault, 1_000).unwrap();
+        assert!(
+            outcome
+                .merged_records
+                .iter()
+                .any(|rec| rec.payload.entity_id() == profile_id.as_canonical_string())
+        );
+        // Not deferred: the profile is published as-is (already present locally,
+        // so it needs no local upsert) instead of being withheld from the cycle.
+        assert!(outcome.remote_puts.iter().any(|action| matches!(
+            action,
+            RemotePutAction::Record(rec) if rec.payload.entity_id() == profile_id.as_canonical_string()
+        )));
+
+        let remote = SyncSnapshot {
+            records: vec![profile],
+            ..Default::default()
+        };
+        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        assert!(
+            outcome
+                .local_upserts
+                .iter()
+                .any(|rec| rec.payload.entity_id() == profile_id.as_canonical_string()),
+            "rebootstrap keeps the profile until a tombstone confirms the tunnel server is gone"
+        );
+    }
+
+    #[tokio::test]
     async fn old_agent_server_without_secret_never_advances_tombstone_horizon() {
-        use domain::model::{AuthMethod, ServerProfile};
+        use domain::model::{AuthMethod, ServerProfile, TransportKind};
 
         let (vault, _) = test_vault(0).await;
         let updated_at_ms = 1_000_000;
