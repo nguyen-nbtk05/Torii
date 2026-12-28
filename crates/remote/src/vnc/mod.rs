@@ -27,6 +27,7 @@ const POLL_IDLE_SLEEP: Duration = Duration::from_millis(5);
 /// starve cancellation or queued input/disconnect commands.
 const MAX_EVENTS_PER_DRAIN: usize = 64;
 const MAX_COMMANDS_PER_BATCH: usize = 16;
+const MAX_RESIZE_WARNINGS_PER_BATCH: usize = 16;
 const VNC_MOUSE_LEFT_MASK: u8 = 1 << 0;
 const VNC_MOUSE_MIDDLE_MASK: u8 = 1 << 1;
 const VNC_MOUSE_RIGHT_MASK: u8 = 1 << 2;
@@ -499,6 +500,19 @@ async fn run_vnc_session_loop(
                 Ok(true) => break 'session None,
                 Ok(false) => {}
                 Err(err) => break 'session Some(err.to_string()),
+            }
+        }
+
+        // Deliver a bounded batch of queued resize warnings before the shortcut
+        // continue, so they are not starved while events/commands keep arriving.
+        for _ in 0..MAX_RESIZE_WARNINGS_PER_BATCH {
+            match resize_warn_rx.try_recv() {
+                Ok(warn) => {
+                    emit_event(&event_tx, RemoteDesktopEvent::Warning(warn));
+                }
+                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                    break;
+                }
             }
         }
 

@@ -1175,20 +1175,46 @@ fn preserve_server_refs(
         &format!("server '{}' passphrase", server.name),
         warnings,
     );
-    let local_token = local.and_then(|item| match &item.transport {
-        TransportKind::CloudflareAccessWs {
-            auth: CloudflareAuthMode::ServiceToken { secret_ref, .. },
-            ..
-        } => Some(secret_ref.clone()),
+    // A local service-token secret may only stand in for the archived one when it
+    // was issued for the same hostname and client ID; a token for a different
+    // Cloudflare application would authenticate against the wrong audience.
+    let local_token = local.and_then(|item| match (&item.transport, &server.transport) {
+        (
+            TransportKind::CloudflareAccessWs {
+                hostname: local_hostname,
+                auth:
+                    CloudflareAuthMode::ServiceToken {
+                        client_id: local_client_id,
+                        secret_ref,
+                    },
+            },
+            TransportKind::CloudflareAccessWs {
+                hostname: archived_hostname,
+                auth:
+                    CloudflareAuthMode::ServiceToken {
+                        client_id: archived_client_id,
+                        ..
+                    },
+            },
+        ) if local_hostname == archived_hostname && local_client_id == archived_client_id => {
+            Some(secret_ref.clone())
+        }
         _ => None,
     });
-    let local_jwt = local.and_then(|item| match &item.transport {
+    let (local_jwt, local_jwt_expires_at_ms) = match local.and_then(|item| match &item.transport {
         TransportKind::CloudflareAccessWs {
-            auth: CloudflareAuthMode::InteractiveSso { jwt_ref, .. },
+            auth:
+                CloudflareAuthMode::InteractiveSso {
+                    jwt_ref,
+                    jwt_expires_at_ms,
+                },
             ..
-        } => jwt_ref.clone(),
+        } => Some((jwt_ref.clone(), *jwt_expires_at_ms)),
         _ => None,
-    });
+    }) {
+        Some((jwt_ref, expires_at_ms)) => (jwt_ref, expires_at_ms),
+        None => (None, None),
+    };
     if let TransportKind::CloudflareAccessWs { auth, .. } = &mut server.transport {
         match auth {
             CloudflareAuthMode::ServiceToken { secret_ref, .. } => {
@@ -1205,14 +1231,23 @@ fn preserve_server_refs(
                     }
                 }
             }
-            CloudflareAuthMode::InteractiveSso { jwt_ref, .. } => {
+            CloudflareAuthMode::InteractiveSso {
+                jwt_ref,
+                jwt_expires_at_ms,
+            } => {
+                let archived_ref = jwt_ref.clone();
                 preserve_missing_option_ref(
                     jwt_ref,
                     available,
-                    local_jwt,
+                    local_jwt.clone(),
                     &format!("server '{}' Cloudflare JWT", server.name),
                     warnings,
                 );
+                // A retained local JWT must keep its own expiry; pairing it with
+                // the archived expiry would misstate when it stops being valid.
+                if *jwt_ref != archived_ref && *jwt_ref == local_jwt {
+                    *jwt_expires_at_ms = local_jwt_expires_at_ms;
+                }
             }
         }
     }
@@ -2499,6 +2534,93 @@ mod tests {
         settings_repo.save(&settings).await.unwrap();
 
         (server, desktop, server_secret, hk)
+    }
+
+    #[test]
+    fn cloudflare_preservation_requires_matching_token_metadata_and_pairs_jwt_expiry() {
+        let make_server = |transport: TransportKind| ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "Cloudflare".into(),
+            host: "origin.internal".into(),
+            port: 22,
+            username: None,
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 1,
+            updated_at_ms: 100,
+        };
+        let available: BTreeMap<String, ZeroizedSecretText> = BTreeMap::new();
+        let archived_token = SecretKeyRef::generate(SecretKind::CloudflareServiceTokenSecret);
+        let local_token = SecretKeyRef::generate(SecretKind::CloudflareServiceTokenSecret);
+        let token_transport =
+            |client_id: &str, secret_ref: SecretKeyRef| TransportKind::CloudflareAccessWs {
+                hostname: "access.example".into(),
+                auth: CloudflareAuthMode::ServiceToken {
+                    client_id: client_id.into(),
+                    secret_ref,
+                },
+            };
+
+        // Same hostname + client ID: local token is retained.
+        let mut archived = make_server(token_transport("client-a", archived_token.clone()));
+        let local = make_server(token_transport("client-a", local_token.clone()));
+        let mut warnings = Vec::new();
+        preserve_server_refs(&mut archived, Some(&local), &available, &mut warnings);
+        assert!(warnings.is_empty());
+        assert!(matches!(
+            &archived.transport,
+            TransportKind::CloudflareAccessWs {
+                auth: CloudflareAuthMode::ServiceToken { secret_ref, .. },
+                ..
+            } if *secret_ref == local_token
+        ));
+
+        // Different client ID: archive reference kept and a warning is raised.
+        let mut archived = make_server(token_transport("client-a", archived_token.clone()));
+        let local = make_server(token_transport("client-b", local_token.clone()));
+        let mut warnings = Vec::new();
+        preserve_server_refs(&mut archived, Some(&local), &available, &mut warnings);
+        assert_eq!(warnings.len(), 1);
+        assert!(matches!(
+            &archived.transport,
+            TransportKind::CloudflareAccessWs {
+                auth: CloudflareAuthMode::ServiceToken { secret_ref, .. },
+                ..
+            } if *secret_ref == archived_token
+        ));
+
+        // JWT: retained local reference carries its own expiry, not the archive's.
+        let archived_jwt = SecretKeyRef::generate(SecretKind::CloudflareJwt);
+        let local_jwt = SecretKeyRef::generate(SecretKind::CloudflareJwt);
+        let jwt_transport = |jwt_ref: Option<SecretKeyRef>, jwt_expires_at_ms: Option<i64>| {
+            TransportKind::CloudflareAccessWs {
+                hostname: "access.example".into(),
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref,
+                    jwt_expires_at_ms,
+                },
+            }
+        };
+        let mut archived = make_server(jwt_transport(Some(archived_jwt), Some(111)));
+        let local = make_server(jwt_transport(Some(local_jwt.clone()), Some(222)));
+        let mut warnings = Vec::new();
+        preserve_server_refs(&mut archived, Some(&local), &available, &mut warnings);
+        assert!(warnings.is_empty());
+        assert!(matches!(
+            &archived.transport,
+            TransportKind::CloudflareAccessWs {
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: Some(reference),
+                    jwt_expires_at_ms: Some(222),
+                },
+                ..
+            } if *reference == local_jwt
+        ));
     }
 
     async fn seed_target_with_local_server(

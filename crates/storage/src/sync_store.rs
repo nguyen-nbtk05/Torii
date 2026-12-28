@@ -397,36 +397,18 @@ pub async fn apply_remote_sync_changes_if_unchanged(
         })
         .await;
 
-    let obsolete_refs = match db_result {
+    // Deliberately do not delete references that this database no longer uses:
+    // the persistent store may be shared (for example the OS keyring) with a
+    // different database whose profiles still reference the same key, and this
+    // database cannot prove the credential is unwanted everywhere. Superseded
+    // secrets stay in the store as inert, unreferenced entries instead.
+    let _obsolete_refs = match db_result {
         Ok(refs) => refs,
         Err(err) => {
             rollback_sync_secrets(secret_store, applied_rollbacks).await;
             return Err(err);
         }
     };
-    if obsolete_refs.is_empty() {
-        return Ok(());
-    }
-    let current_refs = match handle
-        .with_connection(|conn| collect_db_active_refs(conn))
-        .await
-    {
-        Ok(refs) => refs,
-        Err(err) => {
-            tracing::warn!(error = %err, "skipped obsolete credential cleanup after committed sync");
-            return Ok(());
-        }
-    };
-    for reference in obsolete_refs
-        .into_iter()
-        .filter(|reference| !current_refs.contains(reference))
-    {
-        if let Err(err) = secret_store.delete(&reference).await
-            && err != DomainError::SecretNotFound
-        {
-            tracing::warn!(error = %err, kind = %reference.kind(), "could not clean up obsolete synced credential");
-        }
-    }
 
     Ok(())
 }
@@ -1837,10 +1819,12 @@ mod tests {
                 .any(|t| t.entity_kind == SyncEntityKind::SecretBundle
                     && t.entity_id == server.id.as_canonical_string())
         );
-        assert!(matches!(
-            secrets.get(&reference).await,
-            Err(DomainError::SecretNotFound)
-        ));
+        // The profile no longer references the credential, but sync apply must
+        // not delete it from a potentially shared secret store.
+        assert_eq!(
+            secrets.get(&reference).await.unwrap().expose_secret(),
+            "old-password"
+        );
 
         server.updated_at_ms = 30;
         repo.save(&server).await.unwrap();
@@ -1868,10 +1852,11 @@ mod tests {
         .await
         .unwrap();
         assert!(repo.get(server.id).await.unwrap().is_none());
-        assert!(matches!(
-            secrets.get(&reference).await,
-            Err(DomainError::SecretNotFound)
-        ));
+        assert_eq!(
+            secrets.get(&reference).await.unwrap().expose_secret(),
+            "new-password",
+            "sync deletion must not fence out a credential another database may share"
+        );
         assert!(
             collect_local_sync_snapshot(&handle, &secrets, "device")
                 .await

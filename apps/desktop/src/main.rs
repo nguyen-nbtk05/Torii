@@ -8,7 +8,6 @@ mod platform;
 mod theme;
 mod views;
 
-use domain::model::AppSettings;
 use domain::traits::SettingsRepository;
 use gpui_kit::{AppContext, Bounds, Size, TaskExt, WindowBounds, WindowOptions, px, size};
 use storage::{SqliteSettingsRepository, StorageHandle};
@@ -54,14 +53,14 @@ fn main() {
     let initial_settings = match runtime.block_on(settings_repo.load()) {
         Ok(settings) => settings,
         Err(err) => {
-            // Fall back to defaults only as a UI placeholder: the startup reload
-            // in ToriiApp::new re-applies real vault routing once a load succeeds,
-            // and a failed load must not be read as "vault disabled" anywhere.
+            // Never activate secret operations on assumed-default settings: the
+            // vault routing in a failed load is unknown, not "disabled". Defaults
+            // are only reached via Ok when the repository reports no settings row.
             tracing::error!(
                 error = %err,
-                "failed to load initial settings; using defaults until a reload succeeds"
+                "failed to load initial settings; refusing to start with unknown vault routing"
             );
-            AppSettings::default()
+            return;
         }
     };
     let (services, ui_rx) =

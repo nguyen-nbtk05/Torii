@@ -1242,8 +1242,11 @@ impl SettingsRepository for SqliteSettingsRepository {
                         {
                             *existing_ms
                         }
+                        // A portable edit must advance past an imported revision even
+                        // when this device's clock is behind the revision's origin.
+                        Some((_, existing_ms)) => now_ms.max(existing_ms.saturating_add(1)),
                         None if settings.portable() == AppSettings::default().portable() => 0,
-                        _ => now_ms,
+                        None => now_ms,
                     };
                     conn.execute(
                         "INSERT INTO app_settings (key, value_json, updated_at_ms)
@@ -1323,6 +1326,22 @@ mod sync_host_key_tests {
         customized.terminal.local_shell_program = Some("/bin/bash".into());
         repo.save(&customized).await.unwrap();
         assert_eq!(revision(&handle).await, Some(advanced));
+
+        // A portable edit also advances past an imported future revision even
+        // though the local wall clock is behind it.
+        let imported = advanced + 10_000_000;
+        handle
+            .with_connection(move |conn| {
+                conn.execute("UPDATE app_settings SET updated_at_ms = ?1", [imported])
+                    .map_err(|err| map_sql_err("seed imported settings revision", err))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut edited = customized.clone();
+        edited.ui_theme = UiThemeMode::Light;
+        repo.save(&edited).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(imported + 1));
     }
 
     #[tokio::test]

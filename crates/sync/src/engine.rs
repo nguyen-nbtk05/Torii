@@ -92,6 +92,7 @@ impl SyncEngine {
         &self,
         backend: &dyn SyncBackend,
         local_revoked_host_keys: &[SyncRecord],
+        local_tombstones: &[SyncTombstone],
         passphrase: &SecretString,
         now_ms: i64,
         cancel: &dyn CancellationSignal,
@@ -102,7 +103,11 @@ impl SyncEngine {
             .map_err(|_| DomainError::SyncConflict("sync cycle is already in progress".into()))?;
         self.run_loop(
             backend,
-            &SyncSnapshot::default(),
+            &SyncSnapshot {
+                records: Vec::new(),
+                tombstones: local_tombstones.to_vec(),
+                state: None,
+            },
             Some(local_revoked_host_keys),
             passphrase,
             now_ms,
@@ -164,7 +169,13 @@ impl SyncEngine {
                 total_downloaded += downloaded_now;
 
                 let merge_outcome = if let Some(revoked_keys) = rebootstrap_revoked_keys {
-                    rebootstrap_snapshot(revoked_keys, &remote_snapshot, &vault_session.metadata)?
+                    rebootstrap_snapshot(
+                        revoked_keys,
+                        &local.tombstones,
+                        &remote_snapshot,
+                        &vault_session.metadata,
+                        now_ms,
+                    )?
                 } else {
                     merge_snapshots(local, &remote_snapshot, &vault_session.metadata, now_ms)?
                 };
@@ -337,9 +348,15 @@ async fn recheck_vault_horizon(
     {
         return Ok(());
     }
-    if is_rebootstrap {
+    if fresh_metadata.vault_id == used_metadata.vault_id {
+        // Same vault, advanced horizon: retry so the fresh merge itself decides
+        // whether rebootstrap is actually required from the new horizon.
         Err(DomainError::SyncConflict(
-            "vault horizon changed during rebootstrap; retrying with fresh metadata".into(),
+            "vault tombstone horizon changed during sync; retrying with fresh metadata".into(),
+        ))
+    } else if is_rebootstrap {
+        Err(DomainError::SyncConflict(
+            "vault changed during rebootstrap; retrying with fresh metadata".into(),
         ))
     } else {
         Err(DomainError::SyncRebootstrapRequired {
@@ -693,7 +710,7 @@ mod tests {
         let cancel = SyncCancellation(CancellationToken::new());
         assert!(matches!(
             engine
-                .rebootstrap_from_remote(&backend, &[], &passphrase, 100, &cancel)
+                .rebootstrap_from_remote(&backend, &[], &[], &passphrase, 100, &cancel)
                 .await,
             Err(DomainError::NotFound(_))
         ));
@@ -1049,7 +1066,7 @@ mod tests {
         ));
 
         let rebootstrapped = engine
-            .rebootstrap_from_remote(&backend, &[], &passphrase, now_ms + 2_000, &cancel)
+            .rebootstrap_from_remote(&backend, &[], &[], &passphrase, now_ms + 2_000, &cancel)
             .await
             .unwrap();
         assert!(rebootstrapped.is_rebootstrap);

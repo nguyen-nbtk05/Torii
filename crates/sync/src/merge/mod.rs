@@ -326,11 +326,16 @@ pub fn merge_snapshots(
 
 /// Produce a clean authoritative snapshot apply plan for a stale returning device that must
 /// rebootstrap from the remote vault without uploading stale local records. Local revoked host
-/// keys remain monotonically protected if provided.
+/// keys remain monotonically protected if provided. Local tombstones that would delete a
+/// still-live remote record (and were never published) are preserved with a refreshed
+/// timestamp so the pending deletion survives recovery and is delivered by the next
+/// ordinary cycle instead of being silently dropped.
 pub fn rebootstrap_snapshot(
     local_revoked_host_keys: &[SyncRecord],
+    local_tombstones: &[SyncTombstone],
     remote: &SyncSnapshot,
     vault: &VaultMetadata,
+    now_ms: i64,
 ) -> DomainResult<MergeOutcome> {
     let local_revoked_only = SyncSnapshot {
         records: local_revoked_host_keys
@@ -373,6 +378,31 @@ pub fn rebootstrap_snapshot(
         } else if let Some(remote_rec) = rr {
             local_upserts.push(remote_rec.clone());
             merged_records.push(remote_rec.clone());
+        }
+    }
+
+    let mut preserved_keys: BTreeSet<EntityKey> = BTreeSet::new();
+    for tombstone in local_tombstones {
+        if tombstone.entity_kind == SyncEntityKind::HostKey {
+            continue;
+        }
+        let key = (tombstone.entity_kind, tombstone.entity_id.clone());
+        if remote_tombstones.contains_key(&key) || !preserved_keys.insert(key.clone()) {
+            continue;
+        }
+        if let Some(remote_rec) = remote_records.get(&key)
+            && tombstone.deleted_at_ms >= remote_rec.updated_at_ms
+        {
+            merged_records
+                .retain(|record| (record.payload.entity_kind(), record.payload.entity_id()) != key);
+            local_upserts
+                .retain(|record| (record.payload.entity_kind(), record.payload.entity_id()) != key);
+            surviving_tombstones.push(SyncTombstone {
+                entity_kind: tombstone.entity_kind,
+                entity_id: tombstone.entity_id.clone(),
+                deleted_at_ms: now_ms,
+                device_id: tombstone.device_id.clone(),
+            });
         }
     }
 
@@ -1020,7 +1050,7 @@ mod tests {
             tombstones: vec![standalone.clone(), competing],
             ..Default::default()
         };
-        let outcome = rebootstrap_snapshot(&[revoked], &remote, &vault).unwrap();
+        let outcome = rebootstrap_snapshot(&[revoked], &[], &remote, &vault, 1_000).unwrap();
         assert_eq!(outcome.surviving_tombstones.len(), 1);
         assert_eq!(outcome.surviving_tombstones[0], standalone);
         assert!(outcome.remote_deletes.contains(&(
@@ -1373,7 +1403,7 @@ mod tests {
             state: None,
         };
 
-        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        let outcome = rebootstrap_snapshot(&[], &[], &remote, &vault, 1_000).unwrap();
         assert_eq!(outcome.local_upserts.len(), 1);
         assert_eq!(
             outcome.local_upserts[0].payload.entity_id(),
@@ -1423,7 +1453,7 @@ mod tests {
             state: None,
         };
 
-        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        let outcome = rebootstrap_snapshot(&[], &[], &remote, &vault, 1_000).unwrap();
         assert_eq!(outcome.local_upserts.len(), 1);
         match &outcome.local_upserts[0].payload {
             SyncPayload::Folder(f) => {
@@ -1519,7 +1549,7 @@ mod tests {
             state: None,
         };
 
-        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        let outcome = rebootstrap_snapshot(&[], &[], &remote, &vault, 1_000).unwrap();
         assert_eq!(outcome.local_upserts.len(), 2);
         assert!(outcome.local_upserts.iter().any(|rec| matches!(
             &rec.payload,
@@ -1789,7 +1819,7 @@ mod tests {
             records: vec![profile],
             ..Default::default()
         };
-        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        let outcome = rebootstrap_snapshot(&[], &[], &remote, &vault, 1_000).unwrap();
         assert!(
             outcome
                 .local_upserts
@@ -1797,6 +1827,38 @@ mod tests {
                 .any(|rec| rec.payload.entity_id() == profile_id.as_canonical_string()),
             "rebootstrap keeps the profile until a tombstone confirms the tunnel server is gone"
         );
+    }
+
+    #[tokio::test]
+    async fn rebootstrap_preserves_unpublished_local_deletion_of_remote_record() {
+        let (vault, _) = test_vault(0).await;
+        let folder_id = FolderId::generate();
+        let remote = SyncSnapshot {
+            records: vec![folder_record(folder_id, "Live", 100, "dev-b")],
+            tombstones: vec![],
+            state: None,
+        };
+        let local_tombstones = vec![SyncTombstone {
+            entity_kind: SyncEntityKind::Folder,
+            entity_id: folder_id.as_canonical_string(),
+            deleted_at_ms: 200,
+            device_id: "dev-a".into(),
+        }];
+        let outcome = rebootstrap_snapshot(&[], &local_tombstones, &remote, &vault, 5_000).unwrap();
+        assert!(
+            !outcome
+                .local_upserts
+                .iter()
+                .any(|rec| rec.payload.entity_id() == folder_id.as_canonical_string()),
+            "the remotely live record must not be resurrected locally"
+        );
+        assert_eq!(outcome.surviving_tombstones.len(), 1);
+        assert_eq!(
+            outcome.surviving_tombstones[0].entity_kind,
+            SyncEntityKind::Folder
+        );
+        assert_eq!(outcome.surviving_tombstones[0].deleted_at_ms, 5_000);
+        assert_eq!(outcome.surviving_tombstones[0].device_id, "dev-a");
     }
 
     #[tokio::test]

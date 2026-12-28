@@ -9,10 +9,7 @@ use domain::model::{SyncConfig, SyncRecord, SyncReport, SyncSettings, TrustState
 use domain::traits::SettingsRepository;
 use domain::traits::{CancellationSignal, HostKeyRepository, SecretStore, SyncBackend};
 use domain::{DomainError, DomainResult};
-use storage::{
-    apply_remote_sync_changes_if_unchanged, collect_local_sync_baseline,
-    collect_local_sync_snapshot_with_baseline,
-};
+use storage::{apply_remote_sync_changes_if_unchanged, collect_local_sync_snapshot_with_baseline};
 use sync::{
     ApplySyncPlan, GitBackend, GitBackendConfig, S3Backend, S3BackendConfig, SyncCancellation,
     WebDavBackend,
@@ -148,7 +145,12 @@ pub async fn run_sync_cycle(
                 "sync configuration changed before rebootstrap".into(),
             ));
         }
-        let baseline = collect_local_sync_baseline(&services.storage).await?;
+        let (local_snapshot, baseline) = collect_local_sync_snapshot_with_baseline(
+            &services.storage,
+            persistent_secrets,
+            device_id,
+        )
+        .await?;
         let host_keys = services.host_keys.list().await?;
         drop(settings_guard);
         let revoked: Vec<SyncRecord> = host_keys
@@ -165,7 +167,14 @@ pub async fn run_sync_cycle(
             .collect();
         let plan: ApplySyncPlan = services
             .sync_engine
-            .rebootstrap_from_remote(backend.as_ref(), &revoked, &passphrase, now_ms, &signal)
+            .rebootstrap_from_remote(
+                backend.as_ref(),
+                &revoked,
+                &local_snapshot.tombstones,
+                &passphrase,
+                now_ms,
+                &signal,
+            )
             .await?;
         signal.check()?;
         let _settings_guard = services.settings_lock.lock().await;
