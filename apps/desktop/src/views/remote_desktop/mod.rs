@@ -93,7 +93,7 @@ enum DriverUiMessage {
     },
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct HeldModifiers {
     shift: bool,
     control: bool,
@@ -395,7 +395,7 @@ impl RemoteDesktopView {
     fn disconnect_handle_only(&mut self) {
         self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         self.session_generation = self.session_generation.wrapping_add(1);
-        self.release_held_keys();
+        self.release_held_keys(false);
         self.active_session_identity = None;
         self.active_protocol = None;
         self.session_dynamic_resize_supported = false;
@@ -815,47 +815,71 @@ impl RemoteDesktopView {
         map_native_scrolled_pointer(local_x, local_y, scroll_x, scroll_y, placement, fb_w, fb_h)
     }
 
-    fn dispatch_input(&self, event: RemoteInputEvent) {
-        if let Some(handle) = &self.handle
-            && let Err(err) = handle.send_input(event)
-        {
-            tracing::debug!(error = %err, "remote desktop input dispatch skipped");
+    fn dispatch_input(&self, event: RemoteInputEvent) -> bool {
+        match &self.handle {
+            Some(handle) => match handle.send_input(event) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::debug!(error = %err, "remote desktop input dispatch skipped");
+                    false
+                }
+            },
+            None => false,
         }
     }
 
     fn sync_modifier_transitions(&mut self, mods: &Modifiers) {
+        // Only record a transition after the remote side accepted it; a rejected
+        // transition stays pending and is retried on the next input event instead
+        // of leaving the remote host with a modifier held forever.
         let updates = [
             ("shift", self.held_modifiers.shift, mods.shift),
             ("control", self.held_modifiers.control, mods.control),
             ("alt", self.held_modifiers.alt, mods.alt),
             ("platform", self.held_modifiers.platform, mods.platform),
         ];
+        let mut next = self.held_modifiers;
         for (name, previous, current) in updates {
-            if previous != current {
-                self.dispatch_input(RemoteInputEvent::Key {
-                    logical_key: name.to_string(),
-                    physical_code: None,
-                    pressed: current,
-                });
+            if previous == current {
+                continue;
+            }
+            let accepted = self.dispatch_input(RemoteInputEvent::Key {
+                logical_key: name.to_string(),
+                physical_code: None,
+                pressed: current,
+            });
+            if accepted {
+                match name {
+                    "shift" => next.shift = current,
+                    "control" => next.control = current,
+                    "alt" => next.alt = current,
+                    _ => next.platform = current,
+                }
             }
         }
-        self.held_modifiers = HeldModifiers {
-            shift: mods.shift,
-            control: mods.control,
-            alt: mods.alt,
-            platform: mods.platform,
-        };
+        self.held_modifiers = next;
     }
 
-    fn release_held_keys(&mut self) {
-        for (_, logical_key) in std::mem::take(&mut self.pressed_keys) {
-            self.dispatch_input(RemoteInputEvent::Key {
-                logical_key,
+    fn release_held_keys(&mut self, retain_failed: bool) {
+        let mut failed = Vec::new();
+        for (physical_key, logical_key) in std::mem::take(&mut self.pressed_keys) {
+            let accepted = self.dispatch_input(RemoteInputEvent::Key {
+                logical_key: logical_key.clone(),
                 physical_code: None,
                 pressed: false,
             });
+            if !accepted && retain_failed {
+                failed.push((physical_key, logical_key));
+            }
+        }
+        for (physical_key, logical_key) in failed {
+            self.pressed_keys.insert(physical_key, logical_key);
         }
         self.sync_modifier_transitions(&Modifiers::default());
+        if !retain_failed {
+            self.held_modifiers = HeldModifiers::default();
+            self.pressed_keys.clear();
+        }
         self.marked_text = None;
     }
 
@@ -884,6 +908,7 @@ impl RemoteDesktopView {
         if is_remote_text_keystroke(key) && !self.pressed_keys.contains_key(&key.key) {
             return;
         }
+        let already_tracked = self.pressed_keys.contains_key(&key.key);
         let logical_key = self
             .pressed_keys
             .entry(key.key.clone())
@@ -901,11 +926,16 @@ impl RemoteDesktopView {
                 }
             })
             .clone();
-        self.dispatch_input(RemoteInputEvent::Key {
+        let accepted = self.dispatch_input(RemoteInputEvent::Key {
             logical_key,
             physical_code: None,
             pressed: true,
         });
+        if !accepted && !already_tracked {
+            // The press never reached the remote host; forget it so a later repeat
+            // can retry instead of believing the key is held remotely.
+            self.pressed_keys.remove(&key.key);
+        }
         cx.stop_propagation();
     }
 
@@ -914,12 +944,17 @@ impl RemoteDesktopView {
             return;
         }
         self.sync_modifier_transitions(&event.keystroke.modifiers);
-        if let Some(logical_key) = self.pressed_keys.remove(&event.keystroke.key) {
-            self.dispatch_input(RemoteInputEvent::Key {
+        if let Some(logical_key) = self.pressed_keys.get(&event.keystroke.key).cloned() {
+            let accepted = self.dispatch_input(RemoteInputEvent::Key {
                 logical_key,
                 physical_code: None,
                 pressed: false,
             });
+            if accepted {
+                self.pressed_keys.remove(&event.keystroke.key);
+            }
+            // On failure the key stays tracked so blur cleanup (or a repeated
+            // key-up) retries the release instead of stranding it remotely.
             cx.stop_propagation();
         }
     }
@@ -1292,11 +1327,11 @@ impl Render for RemoteDesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_subscriptions.is_none() {
             let blur = cx.on_blur(&self.focus_handle, window, |view, _, _| {
-                view.release_held_keys()
+                view.release_held_keys(true)
             });
             let activation = cx.observe_window_activation(window, |view, window, _| {
                 if !window.is_window_active() {
-                    view.release_held_keys();
+                    view.release_held_keys(true);
                 }
             });
             self.focus_subscriptions = Some((blur, activation));

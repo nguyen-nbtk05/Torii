@@ -242,6 +242,7 @@ mod tests {
 
         linked.name = "Renamed".into();
         linked.updated_at_ms = 30;
+        linked.transport = RemoteDesktopTransport::DirectTcp;
         profiles.save(&linked).await.unwrap();
         assert_eq!(profiles.get(linked.id).await.unwrap(), Some(linked.clone()));
         servers.delete(server_id).await.unwrap();
@@ -258,7 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_delete_normalizes_tunnel_and_proxy_jump_transports() {
+    async fn server_delete_rejects_while_tunnel_or_proxy_jump_dependents_exist() {
         let handle = StorageHandle::open_in_memory().unwrap();
         let servers = SqliteServerRepository::new(handle.clone());
         let profiles = SqliteRemoteDesktopRepository::new(handle);
@@ -301,24 +302,33 @@ mod tests {
         let tunneled = fixture(Some(bastion_id));
         profiles.save(&tunneled).await.unwrap();
 
-        servers.delete(bastion_id).await.unwrap();
+        // Deletion is refused while transports still reference the bastion; silently
+        // rewriting them to direct TCP would retarget profiles at another machine.
+        let err = servers.delete(bastion_id).await.unwrap_err();
+        assert!(matches!(err, DomainError::Conflict(_)));
+        assert!(servers.get(bastion_id).await.unwrap().is_some());
+        let preserved = profiles.get(tunneled.id).await.unwrap().unwrap();
+        assert_eq!(
+            preserved.transport,
+            RemoteDesktopTransport::SshTunnel {
+                server_id: bastion_id
+            }
+        );
+        assert_eq!(
+            servers.get(jump_id).await.unwrap().unwrap().transport,
+            TransportKind::ProxyJump {
+                jump_server_id: bastion_id
+            }
+        );
 
-        let detached = profiles.get(tunneled.id).await.unwrap().unwrap();
-        assert_eq!(detached.server_id, None);
-        assert_eq!(
-            detached.transport,
-            RemoteDesktopTransport::DirectTcp,
-            "dangling SSH tunnel must normalize to direct TCP"
-        );
-        assert!(detached.options.shared_folders.is_empty());
-        assert!(detached.updated_at_ms > tunneled.updated_at_ms);
-        let survivor = servers.get(jump_id).await.unwrap().unwrap();
-        assert_eq!(
-            survivor.transport,
-            TransportKind::DirectTcp,
-            "dangling ProxyJump must normalize to direct TCP"
-        );
-        assert!(survivor.updated_at_ms > 2);
+        // Once dependents are removed or repointed, deletion succeeds.
+        profiles.delete(tunneled.id).await.unwrap();
+        let mut survivor = servers.get(jump_id).await.unwrap().unwrap();
+        survivor.transport = TransportKind::DirectTcp;
+        survivor.updated_at_ms = 3;
+        servers.save(&survivor).await.unwrap();
+        servers.delete(bastion_id).await.unwrap();
+        assert!(servers.get(bastion_id).await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -480,41 +480,46 @@ fn sanitize_relations(
         .iter()
         .map(|record| (record.payload.entity_kind(), record.payload.entity_id()))
         .collect();
+    // Build a reverse dependency index once, seed deferral from references to
+    // parents that are neither present nor tombstoned, then propagate to
+    // dependents through a queue — linear in the graph size instead of one
+    // full scan per dependency level.
+    let mut dependents: BTreeMap<EntityKey, Vec<EntityKey>> = BTreeMap::new();
     let mut deferred: BTreeSet<EntityKey> = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for record in records.iter() {
-            let key = (record.payload.entity_kind(), record.payload.entity_id());
-            if deferred.contains(&key) {
-                continue;
-            }
-            let should_defer = match &record.payload {
-                SyncPayload::SecretBundle { id, .. } => {
-                    let owner_candidates = [
-                        SyncEntityKind::Identity,
-                        SyncEntityKind::Server,
-                        SyncEntityKind::RemoteDesktop,
-                    ]
-                    .into_iter()
-                    .map(|kind| (kind, id.hyphenated().to_string()))
-                    .collect::<Vec<_>>();
-                    match owner_candidates.iter().find(|c| present.contains(c)) {
-                        Some(owner) => deferred.contains(owner),
-                        None => !owner_candidates.iter().any(|c| deleted.contains(c)),
-                    }
-                }
-                _ => record_references(record).iter().any(|reference| {
-                    deferred.contains(reference)
-                        || (!present.contains(reference) && !deleted.contains(reference))
-                }),
-            };
-            if should_defer {
-                deferred.insert(key);
-                changed = true;
-            }
+    let mut queue: std::collections::VecDeque<EntityKey> = std::collections::VecDeque::new();
+    for record in records.iter() {
+        let key = (record.payload.entity_kind(), record.payload.entity_id());
+        let references = record_references(record);
+        for reference in &references {
+            dependents
+                .entry(reference.clone())
+                .or_default()
+                .push(key.clone());
         }
-        if !changed {
-            break;
+        let should_defer = match &record.payload {
+            SyncPayload::SecretBundle { .. } => {
+                // references holds the three possible owner keys; the bundle is
+                // only initially deferred when no owner is present or tombstoned.
+                // A present-but-deferred owner reaches it via the index below.
+                !references
+                    .iter()
+                    .any(|c| present.contains(c) || deleted.contains(c))
+            }
+            _ => references
+                .iter()
+                .any(|reference| !present.contains(reference) && !deleted.contains(reference)),
+        };
+        if should_defer && deferred.insert(key.clone()) {
+            queue.push_back(key);
+        }
+    }
+    while let Some(source) = queue.pop_front() {
+        if let Some(dependents_of_source) = dependents.get(&source) {
+            for dependent in dependents_of_source {
+                if deferred.insert(dependent.clone()) {
+                    queue.push_back(dependent.clone());
+                }
+            }
         }
     }
     let mut repairs = RelationRepairs::default();
@@ -532,7 +537,7 @@ fn sanitize_relations(
             }
             SyncPayload::Server(server) => {
                 // Missing-but-tombstoned parents reach here (deferred records returned
-                // above); detach them and fall back from a deleted jump server to direct.
+                // above); detach the nullable links.
                 let mut changed = false;
                 if let Some(folder_id) = server.folder_id
                     && !parents.contains_key(&folder_id)
@@ -546,12 +551,9 @@ fn sanitize_relations(
                     server.identity_id = None;
                     changed = true;
                 }
-                if let TransportKind::ProxyJump { jump_server_id } = server.transport
-                    && !servers.contains(&jump_server_id)
-                {
-                    server.transport = TransportKind::DirectTcp;
-                    changed = true;
-                }
+                // A ProxyJump to a deleted server is preserved as-is below: the
+                // profile stays explicitly unavailable (connection fails NotFound)
+                // instead of silently becoming a direct connection on another route.
                 changed
             }
             SyncPayload::Snippet(snippet) => {
@@ -575,15 +577,10 @@ fn sanitize_relations(
                     profile.server_id = None;
                     changed = true;
                 }
-                if let RemoteDesktopTransport::SshTunnel { server_id } = profile.transport
-                    && !servers.contains(&server_id)
-                {
-                    // The tunnel server was deleted; keep the profile directly reachable
-                    // instead of publishing a dangling tunnel transport.
-                    profile.transport = RemoteDesktopTransport::DirectTcp;
-                    profile.options.shared_folders.clear();
-                    changed = true;
-                }
+                // A tunnel to a deleted server is preserved as-is: converting it to
+                // DirectTcp would silently retarget the profile at this machine
+                // instead of through SSH. The profile stays unavailable and
+                // connection attempts fail with NotFound until repointed.
                 changed
             }
             _ => false,
@@ -1646,6 +1643,49 @@ mod tests {
             SyncPayload::SecretBundle { entries, .. } if entries.contains_key(&new_ref)
         )));
         assert!(outcome.surviving_tombstones.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleted_tunnel_server_preserves_tunneled_profile_transport() {
+        let (vault, _) = test_vault(0).await;
+        let dead_server_id = ServerId::generate();
+        let profile_id = RemoteDesktopId::generate();
+        let mut profile = rdp_record(profile_id, "localhost", vec![], 100, "dev-a");
+        if let SyncPayload::RemoteDesktop(p) = &mut profile.payload {
+            p.server_id = Some(dead_server_id);
+            p.transport = RemoteDesktopTransport::SshTunnel {
+                server_id: dead_server_id,
+            };
+        }
+        let local = SyncSnapshot {
+            records: vec![profile],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::Server,
+                entity_id: dead_server_id.as_canonical_string(),
+                deleted_at_ms: 200,
+                device_id: "dev-b".into(),
+            }],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &SyncSnapshot::default(), &vault, 1_000).unwrap();
+        let merged = outcome
+            .merged_records
+            .iter()
+            .find(|rec| rec.payload.entity_id() == profile_id.as_canonical_string())
+            .expect("tunneled profile survives its tunnel server deletion");
+        match &merged.payload {
+            SyncPayload::RemoteDesktop(p) => {
+                assert_eq!(p.server_id, None, "optional server link detaches");
+                assert_eq!(
+                    p.transport,
+                    RemoteDesktopTransport::SshTunnel {
+                        server_id: dead_server_id
+                    },
+                    "transport must not silently become direct TCP"
+                );
+            }
+            other => panic!("expected remote desktop, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -245,18 +245,13 @@ struct SchedulerSlot {
 }
 
 /// Abort a scheduler task only after its in-flight sync cycle (including the
-/// secret/SQLite apply and rollback phases) has released the cycle lock, so a
-/// shutdown timeout can never cut an apply in half and diverge the two stores.
-async fn abort_after_cycle_drain(slot: &mut SchedulerSlot, grace: Duration) {
-    match tokio::time::timeout(grace, slot.sync_cycle_lock.lock()).await {
-        Ok(_guard) => slot.handle.abort(),
-        Err(_) => {
-            tracing::warn!(
-                "sync cycle did not release the apply lock within the grace window; aborting scheduler task"
-            );
-            slot.handle.abort();
-        }
-    }
+/// secret/SQLite apply and rollback phases) has released the cycle lock. The
+/// wait is unbounded on purpose: aborting mid-apply would drop the apply future
+/// and bypass its rollback paths, diverging the secret store from SQLite. Once
+/// the lock is free the task is idle (between cycles) and aborting is safe.
+async fn abort_after_cycle_drain(slot: &mut SchedulerSlot) {
+    let _guard = slot.sync_cycle_lock.lock().await;
+    slot.handle.abort();
 }
 
 /// Manages optional background periodic E2EE sync timers and cancels cleanly on exit.
@@ -313,14 +308,14 @@ impl AutoSyncScheduler {
                             .await
                             .is_err()
                         {
-                            abort_after_cycle_drain(&mut prev, Duration::from_secs(5)).await;
+                            abort_after_cycle_drain(&mut prev).await;
                         }
                         return;
                     }
                     res = tokio::time::timeout(Duration::from_secs(5), &mut prev.handle) => {
                         if res.is_err() {
                             tracing::warn!("superseded sync scheduler task exceeded graceful drain window");
-                            abort_after_cycle_drain(&mut prev, Duration::from_secs(5)).await;
+                            abort_after_cycle_drain(&mut prev).await;
                         }
                     }
                 }
@@ -404,7 +399,7 @@ impl AutoSyncScheduler {
             tracing::warn!(
                 "sync scheduler task exceeded shutdown timeout; waiting for apply drain"
             );
-            abort_after_cycle_drain(&mut slot, timeout).await;
+            abort_after_cycle_drain(&mut slot).await;
         }
     }
 }

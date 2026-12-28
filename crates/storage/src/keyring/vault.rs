@@ -20,9 +20,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{
-    KEY_LEN, KdfMetadata, ParsedAeadEnvelope, SALT_LEN, XCHACHA20_POLY1305_CIPHER_ID, XNONCE_LEN,
-    ZeroizedSecretText, atomic_write_private_file, derive_argon2id_key, open_xchacha20_poly1305,
-    random_bytes, seal_xchacha20_poly1305,
+    AtomicWriteCommit, KEY_LEN, KdfMetadata, ParsedAeadEnvelope, SALT_LEN,
+    XCHACHA20_POLY1305_CIPHER_ID, XNONCE_LEN, ZeroizedSecretText, atomic_write_private_file,
+    derive_argon2id_key, open_xchacha20_poly1305, random_bytes, seal_xchacha20_poly1305,
 };
 
 pub const LOCAL_VAULT_FILE_NAME: &str = "vault.enc";
@@ -282,7 +282,7 @@ impl LocalVaultSecretStore {
             });
             drop(guard);
             inner.reschedule_idle_watchdog();
-            commit.durability
+            committed_durability(commit, "create local vault")
         })
         .await
         .map_err(|err| DomainError::Storage(format!("vault commit task failed: {err}")))??;
@@ -408,7 +408,7 @@ impl LocalVaultSecretStore {
             unlocked.last_activity = Instant::now();
             drop(guard);
             inner.reschedule_idle_watchdog();
-            commit.durability
+            committed_durability(commit, "rotate vault master password")
         })
         .await
         .map_err(|err| DomainError::Storage(format!("vault rotation task failed: {err}")))??;
@@ -490,7 +490,7 @@ impl SecretStore for LocalVaultSecretStore {
                 unlocked.last_activity = Instant::now();
                 drop(guard);
                 inner.reschedule_idle_watchdog();
-                commit.durability
+                committed_durability(commit, "store vault secret")
             })
             .await
             .map_err(|err| DomainError::Storage(format!("vault write task failed: {err}")))??;
@@ -534,7 +534,7 @@ impl SecretStore for LocalVaultSecretStore {
                 unlocked.last_activity = Instant::now();
                 drop(guard);
                 inner.reschedule_idle_watchdog();
-                commit.durability
+                committed_durability(commit, "delete vault secret")
             })
             .await
             .map_err(|err| DomainError::Storage(format!("vault delete task failed: {err}")))??;
@@ -545,6 +545,24 @@ impl SecretStore for LocalVaultSecretStore {
 
     fn is_persistent(&self) -> bool {
         true
+    }
+}
+
+/// A write whose rename and in-memory update already committed must not surface a
+/// parent-directory sync failure as an ordinary uncommitted error: callers would
+/// roll back (or report failure for) a secret that is in fact live on disk and in
+/// RAM. Log the durability warning and report the committed outcome instead.
+fn committed_durability(commit: AtomicWriteCommit, operation: &'static str) -> DomainResult<()> {
+    match commit.durability {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                operation,
+                "vault write committed but parent directory sync failed"
+            );
+            Ok(())
+        }
     }
 }
 

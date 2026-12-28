@@ -670,7 +670,9 @@ mod tests {
 
     #[tokio::test]
     async fn put_object_rejects_oversized_contents_before_network() {
-        let backend = WebDavBackend::new("https://dav.example.invalid/torii", None, None).unwrap();
+        let state = Arc::new(AsyncMutex::new(MockDavState::default()));
+        let endpoint = spawn_mock_webdav(state.clone()).await;
+        let backend = WebDavBackend::new(&endpoint, None, None).unwrap();
         let oversized = vec![0u8; 64 * 1024 * 1024 + 1];
         let cancel = SyncCancellation(CancellationToken::new());
         let err = backend
@@ -682,7 +684,16 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, DomainError::SyncBackend(_)));
+        assert!(
+            err.to_string()
+                .contains("exceeds 64 MiB maximum upload size"),
+            "expected the specific size-limit rejection, got: {err}"
+        );
+        assert_eq!(
+            state.lock().await.counter,
+            0,
+            "no PUT may reach the server for oversized contents"
+        );
     }
 
     #[derive(Default)]

@@ -1115,10 +1115,9 @@ fn apply_sync_deletes(
                 SyncEntityKind::Server => {
                     tx.execute("UPDATE remote_desktops SET server_id = NULL, options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE server_id = ?1", [entity_id])
                         .map_err(|err| map_sql_err("detach remote desktops before synced server delete", err))?;
-                    tx.execute("UPDATE remote_desktops SET transport_json = '{\"kind\":\"direct_tcp\"}', options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE json_extract(transport_json, '$.kind') = 'ssh_tunnel' AND json_extract(transport_json, '$.server_id') = ?1", [entity_id])
-                        .map_err(|err| map_sql_err("normalize tunneled remote desktops before synced server delete", err))?;
-                    tx.execute("UPDATE servers SET transport_kind = 'direct_tcp', transport_config_json = '{\"kind\":\"direct_tcp\"}', updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE transport_kind = 'proxy_jump' AND json_extract(transport_config_json, '$.jump_server_id') = ?1", [entity_id])
-                        .map_err(|err| map_sql_err("normalize proxy-jump servers before synced server delete", err))?;
+                    // Tunnel/ProxyJump JSON transports are deliberately preserved:
+                    // the dependent profiles stay unavailable (NotFound on connect)
+                    // rather than silently switching to a direct route.
                     tx.execute("DELETE FROM servers WHERE id = ?1", [entity_id])
                 }
                 SyncEntityKind::Identity => {
@@ -1188,13 +1187,10 @@ fn normalize_sync_relations(tx: &Transaction<'_>) -> DomainResult<()> {
         tx.execute("UPDATE remote_desktops SET server_id = NULL, options_json = ?1, updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE id = ?2", params![options, profile.id.as_canonical_string()])
             .map_err(|err| map_sql_err("repair synced remote desktop link", err))?;
     }
-    // Transports encode server references in JSON, so the nullable-column repairs
-    // above cannot see them; normalize dangling ProxyJump / SSH tunnel targets to
-    // direct TCP instead of persisting a graph that backup export must reject.
-    tx.execute("UPDATE servers SET transport_kind = 'direct_tcp', transport_config_json = '{\"kind\":\"direct_tcp\"}', updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE transport_kind = 'proxy_jump' AND NOT EXISTS(SELECT 1 FROM servers AS jump_parent WHERE jump_parent.id = json_extract(servers.transport_config_json, '$.jump_server_id'))", [])
-        .map_err(|err| map_sql_err("repair dangling proxy-jump transport", err))?;
-    tx.execute("UPDATE remote_desktops SET transport_json = '{\"kind\":\"direct_tcp\"}', options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE json_extract(transport_json, '$.kind') = 'ssh_tunnel' AND NOT EXISTS(SELECT 1 FROM servers WHERE servers.id = json_extract(remote_desktops.transport_json, '$.server_id'))", [])
-        .map_err(|err| map_sql_err("repair dangling ssh tunnel transport", err))?;
+    // ProxyJump / SSH tunnel JSON transports referencing missing servers are
+    // preserved unchanged so those profiles stay explicitly unavailable (and
+    // backup export refuses the dangling graph) instead of being silently
+    // retargeted to a direct connection.
     let orphan_forwards = query_vec(
         tx,
         "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start_on_connect, created_at_ms, updated_at_ms FROM port_forwards WHERE NOT EXISTS(SELECT 1 FROM servers WHERE id = port_forwards.server_id)",
@@ -2117,6 +2113,99 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn synced_server_delete_preserves_tunnel_transport_but_detaches_link() {
+        use crate::{SqliteRemoteDesktopRepository, SqliteServerRepository};
+        use domain::model::{KeepalivePolicy, RemoteDesktopOptions};
+        use domain::traits::{RemoteDesktopRepository, ServerRepository};
+
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let secrets = SessionSecretCache::new();
+        let servers = SqliteServerRepository::new(handle.clone());
+        let profiles = SqliteRemoteDesktopRepository::new(handle.clone());
+        let bastion_id = ServerId::generate();
+        servers
+            .save(&ServerProfile {
+                id: bastion_id,
+                folder_id: None,
+                name: "Bastion".into(),
+                host: "localhost".into(),
+                port: 22,
+                username: None,
+                identity_id: None,
+                auth_method: None,
+                secret_ref: None,
+                passphrase_ref: None,
+                transport: TransportKind::DirectTcp,
+                keepalive: KeepalivePolicy::default(),
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            })
+            .await
+            .unwrap();
+        let profile = RemoteDesktopProfile {
+            id: RemoteDesktopId::generate(),
+            server_id: Some(bastion_id),
+            name: "Tunneled".into(),
+            protocol: RemoteDesktopProtocol::Vnc,
+            host: "localhost".into(),
+            port: 5900,
+            username: None,
+            domain: None,
+            secret_ref: None,
+            transport: RemoteDesktopTransport::SshTunnel {
+                server_id: bastion_id,
+            },
+            options: RemoteDesktopOptions {
+                shared_folders: vec![SharedFolderRule {
+                    name: "Work".into(),
+                    local_path: "/tmp/work".into(),
+                    read_only: true,
+                }],
+                ..RemoteDesktopOptions::default()
+            },
+            tls_fingerprint_sha256: None,
+            created_at_ms: 1,
+            updated_at_ms: 10,
+        };
+        profiles.save(&profile).await.unwrap();
+        let state = SyncState {
+            vault_id: SyncVaultId::generate(),
+            last_sync_at_ms: Some(100),
+            tombstone_horizon_ms: 0,
+        };
+        let tombstone = SyncTombstone {
+            entity_kind: SyncEntityKind::Server,
+            entity_id: bastion_id.as_canonical_string(),
+            deleted_at_ms: 50,
+            device_id: "peer".into(),
+        };
+        apply_remote_sync_changes_if_unchanged(
+            &handle,
+            &secrets,
+            &state,
+            &[],
+            &[(SyncEntityKind::Server, bastion_id.as_canonical_string())],
+            None,
+            false,
+            None,
+            Some(std::slice::from_ref(&tombstone)),
+        )
+        .await
+        .unwrap();
+        assert!(servers.get(bastion_id).await.unwrap().is_none());
+        let preserved = profiles.get(profile.id).await.unwrap().unwrap();
+        assert_eq!(preserved.server_id, None);
+        assert_eq!(
+            preserved.transport,
+            RemoteDesktopTransport::SshTunnel {
+                server_id: bastion_id
+            },
+            "sync deletion must not silently retarget the profile to direct TCP"
+        );
+        assert!(preserved.options.shared_folders.is_empty());
     }
 
     #[tokio::test]

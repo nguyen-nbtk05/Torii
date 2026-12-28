@@ -812,7 +812,15 @@ mod tests {
 
     #[tokio::test]
     async fn put_object_rejects_oversized_contents_before_network() {
-        let backend = S3Backend::new(config("https://s3.example.invalid", true)).unwrap();
+        let state = Arc::new(AsyncMutex::new(MockS3State {
+            objects: HashMap::new(),
+            counter: 0,
+            last_auth_headers: Vec::new(),
+            fail_next_put_conflict: false,
+            repeat_list_token: false,
+        }));
+        let endpoint = spawn_mock_s3(state.clone()).await;
+        let backend = S3Backend::new(config(&endpoint, true)).unwrap();
         let oversized = vec![0u8; 64 * 1024 * 1024 + 1];
         let cancel = SyncCancellation(CancellationToken::new());
         let err = backend
@@ -824,7 +832,16 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, DomainError::SyncBackend(_)));
+        assert!(
+            err.to_string()
+                .contains("exceeds 64 MiB maximum upload size"),
+            "expected the specific size-limit rejection, got: {err}"
+        );
+        assert_eq!(
+            state.lock().await.counter,
+            0,
+            "no PUT may reach the server for oversized contents"
+        );
     }
 
     #[test]
