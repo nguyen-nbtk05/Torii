@@ -229,10 +229,9 @@ mod platform {
     use ironrdp_rdpdr::pdu::RdpdrPdu;
     use ironrdp_rdpdr::pdu::efs::{
         AnyIoCtlCode, ClientDriveSetInformationResponse, ClientDriveSetSecurityResponse,
-        CreateDisposition, CreateOptions, DecodedDeviceControlRequest, DesiredAccess,
-        DeviceCloseResponse, DeviceControlRequest, DeviceCreateResponse, DeviceIoResponse,
-        DeviceWriteResponse, Information, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse,
-        ServerDriveIoRequest,
+        DecodedDeviceControlRequest, DeviceCloseResponse, DeviceControlRequest,
+        DeviceCreateResponse, DeviceIoResponse, DeviceWriteResponse, Information, NtStatus,
+        PrinterIoRequest, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
     };
     use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
     use ironrdp_rdpdr::pdu::esp::PortIoRequest;
@@ -441,8 +440,11 @@ mod platform {
                 )]))
             }
             ServerDriveIoRequest::ServerCreateDriveRequest(r) => {
-                let wants_write =
-                    request_implies_write(r.desired_access, r.create_options, r.create_disposition);
+                let wants_write = request_implies_write(
+                    &r.desired_access,
+                    &r.create_options,
+                    r.create_disposition,
+                );
                 if wants_write {
                     Ok(Some(vec![SvcMessage::from(
                         RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
@@ -501,8 +503,8 @@ mod platform {
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn request_implies_write(
-    desired_access: DesiredAccess,
-    create_options: CreateOptions,
+    desired_access: &DesiredAccess,
+    create_options: &CreateOptions,
     create_disposition: CreateDisposition,
 ) -> bool {
     desired_access.intersects(
@@ -588,23 +590,23 @@ mod tests {
     #[test]
     fn read_only_create_filter_blocks_open_if_and_write_flags_while_allowing_plain_read() {
         assert!(request_implies_write(
-            DesiredAccess::GENERIC_READ,
-            CreateOptions::empty(),
+            &DesiredAccess::GENERIC_READ,
+            &CreateOptions::empty(),
             CreateDisposition::FILE_OPEN_IF,
         ));
         assert!(request_implies_write(
-            DesiredAccess::GENERIC_WRITE,
-            CreateOptions::empty(),
+            &DesiredAccess::GENERIC_WRITE,
+            &CreateOptions::empty(),
             CreateDisposition::FILE_OPEN,
         ));
         assert!(request_implies_write(
-            DesiredAccess::GENERIC_READ,
-            CreateOptions::FILE_DELETE_ON_CLOSE,
+            &DesiredAccess::GENERIC_READ,
+            &CreateOptions::FILE_DELETE_ON_CLOSE,
             CreateDisposition::FILE_OPEN,
         ));
         assert!(!request_implies_write(
-            DesiredAccess::GENERIC_READ,
-            CreateOptions::empty(),
+            &DesiredAccess::GENERIC_READ,
+            &CreateOptions::empty(),
             CreateDisposition::FILE_OPEN,
         ));
     }
