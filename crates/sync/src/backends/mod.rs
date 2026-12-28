@@ -42,8 +42,26 @@ pub(crate) fn validate_remote_key(key: &str) -> DomainResult<&str> {
     Ok(trimmed)
 }
 
-pub(crate) fn normalize_etag(raw: &str) -> String {
+pub(crate) fn is_loopback_http_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+pub(crate) fn normalize_strong_etag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let no_weak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
-    no_weak.trim_matches('"').to_string()
+    if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return None;
+    }
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        return Some(trimmed.to_string());
+    }
+    // Preserve strong tags in RFC 9110 quoted wire form for conditional `If-Match` requests.
+    if !trimmed.contains('"') {
+        return Some(format!("\"{trimmed}\""));
+    }
+    None
 }

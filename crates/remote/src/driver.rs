@@ -89,10 +89,16 @@ pub struct LatestFrameMailbox {
 }
 
 #[derive(Default)]
+struct MailboxState {
+    pending: Option<FrameBuffer>,
+    geometry: Option<DisplayGeometry>,
+    generation: u64,
+}
+
+#[derive(Default)]
 struct MailboxInner {
-    pending: Mutex<Option<FrameBuffer>>,
-    geometry: Mutex<Option<DisplayGeometry>>,
-    generation: AtomicU64,
+    state: Mutex<MailboxState>,
+    published_count: AtomicU64,
     notify: Notify,
 }
 
@@ -106,50 +112,53 @@ impl LatestFrameMailbox {
     /// pending frame.
     pub fn publish(&self, mut frame: FrameBuffer) -> DomainResult<u64> {
         frame.validate()?;
-        let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        frame.generation = generation;
         let geometry = frame.geometry();
 
-        {
-            let mut slot =
-                self.inner.pending.lock().map_err(|_| {
+        let generation = {
+            let mut guard =
+                self.inner.state.lock().map_err(|_| {
                     DomainError::RemoteDesktopProtocol("mailbox lock poisoned".into())
                 })?;
-            *slot = Some(frame);
-        }
-        {
-            let mut geom_guard =
-                self.inner.geometry.lock().map_err(|_| {
-                    DomainError::RemoteDesktopProtocol("geometry lock poisoned".into())
-                })?;
-            *geom_guard = Some(geometry);
-        }
+            guard.generation = guard.generation.saturating_add(1);
+            let generation = guard.generation;
+            frame.generation = generation;
+            guard.pending = Some(frame);
+            guard.geometry = Some(geometry);
+            self.inner
+                .published_count
+                .store(generation, Ordering::Release);
+            generation
+        };
         self.inner.notify.notify_one();
         Ok(generation)
     }
 
     /// Take the latest pending frame if one is waiting without blocking.
     pub fn try_take(&self) -> Option<FrameBuffer> {
-        let mut slot = self.inner.pending.lock().ok()?;
-        slot.take()
+        let mut guard = self.inner.state.lock().ok()?;
+        guard.pending.take()
     }
 
     /// Return the latest observed remote display geometry.
     pub fn geometry(&self) -> Option<DisplayGeometry> {
-        self.inner.geometry.lock().ok().and_then(|guard| *guard)
+        self.inner
+            .state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.geometry)
     }
 
     /// Return the total number of frames published into this mailbox.
     pub fn published_count(&self) -> u64 {
-        self.inner.generation.load(Ordering::Acquire)
+        self.inner.published_count.load(Ordering::Acquire)
     }
 
     /// Return `1` when a frame is currently pending in the single slot, otherwise `0`.
     pub fn pending_count(&self) -> usize {
         self.inner
-            .pending
+            .state
             .lock()
-            .map(|guard| usize::from(guard.is_some()))
+            .map(|guard| usize::from(guard.pending.is_some()))
             .unwrap_or(0)
     }
 

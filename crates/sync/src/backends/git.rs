@@ -13,8 +13,10 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use super::{run_cancellable, validate_remote_key};
+use super::{is_loopback_http_url, run_cancellable, validate_remote_key};
 use crate::crypto::VAULT_META_KEY;
+
+const MAX_GIT_SYNC_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Configuration for the Git CLI sync backend.
 pub struct GitBackendConfig {
@@ -28,6 +30,7 @@ pub struct GitBackendConfig {
 struct GitWorkingState {
     tree_synced: bool,
     dirty_batch: bool,
+    unpublished_commit: bool,
 }
 
 /// Sync backend backed by the system `git` binary operating inside `<data_dir>/sync-git/`.
@@ -42,10 +45,12 @@ pub struct GitBackend {
 impl GitBackend {
     /// Construct and validate a Git CLI sync backend instance.
     pub fn new(config: GitBackendConfig) -> DomainResult<Self> {
-        if config.remote_url.trim().is_empty() || config.remote_url.contains('\0') {
-            return Err(DomainError::Validation(
-                "Git remote URL must not be empty".into(),
-            ));
+        let trimmed_url = config.remote_url.trim();
+        if trimmed_url.is_empty()
+            || trimmed_url.starts_with('-')
+            || config.remote_url.contains('\0')
+        {
+            return Err(DomainError::Validation("Git remote URL is invalid".into()));
         }
         if config.branch.trim().is_empty()
             || config.branch.contains('\0')
@@ -59,6 +64,16 @@ impl GitBackend {
                 "Git local sync directory must not be empty".into(),
             ));
         }
+        if config.credential.is_some()
+            && let Ok(parsed_url) = url::Url::parse(trimmed_url)
+            && parsed_url.scheme() == "http"
+            && !is_loopback_http_url(&parsed_url)
+        {
+            return Err(DomainError::Validation(
+                "Git HTTP credentials require https:// (cleartext http:// is allowed only for loopback addresses)"
+                    .into(),
+            ));
+        }
 
         let auth_header = config.credential.map(|cred| {
             let encoded = STANDARD.encode(format!("x-access-token:{}", cred.expose_secret()));
@@ -66,7 +81,7 @@ impl GitBackend {
         });
 
         Ok(Self {
-            remote_url: config.remote_url.trim().to_string(),
+            remote_url: trimmed_url.to_string(),
             branch: config.branch.trim().to_string(),
             local_directory: config.local_directory,
             auth_header,
@@ -187,20 +202,6 @@ impl GitBackend {
             .await?;
             self.run_git_checked(
                 &self.local_directory,
-                &["config", "user.name", "Torii Sync"],
-                false,
-                cancel,
-            )
-            .await?;
-            self.run_git_checked(
-                &self.local_directory,
-                &["config", "user.email", "sync@torii.local"],
-                false,
-                cancel,
-            )
-            .await?;
-            self.run_git_checked(
-                &self.local_directory,
                 &["remote", "add", "origin", &self.remote_url],
                 false,
                 cancel,
@@ -224,6 +225,48 @@ impl GitBackend {
                 )
                 .await?;
             }
+        }
+        self.ensure_git_identity_configured(cancel).await?;
+        Ok(())
+    }
+
+    async fn ensure_git_identity_configured(
+        &self,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<()> {
+        let (name_code, name_out, _) = self
+            .run_git(
+                &self.local_directory,
+                &["config", "--local", "--get", "user.name"],
+                false,
+                cancel,
+            )
+            .await?;
+        if name_code != 0 || name_out.trim().is_empty() {
+            self.run_git_checked(
+                &self.local_directory,
+                &["config", "--local", "user.name", "Torii Sync"],
+                false,
+                cancel,
+            )
+            .await?;
+        }
+        let (email_code, email_out, _) = self
+            .run_git(
+                &self.local_directory,
+                &["config", "--local", "--get", "user.email"],
+                false,
+                cancel,
+            )
+            .await?;
+        if email_code != 0 || email_out.trim().is_empty() {
+            self.run_git_checked(
+                &self.local_directory,
+                &["config", "--local", "user.email", "sync@torii.local"],
+                false,
+                cancel,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -255,7 +298,7 @@ impl GitBackend {
         if has_remote_branch == 0 {
             self.run_git_checked(
                 &self.local_directory,
-                &["checkout", "-B", &self.branch, &remote_ref],
+                &["checkout", "-f", "-B", &self.branch, &remote_ref],
                 false,
                 cancel,
             )
@@ -278,14 +321,28 @@ impl GitBackend {
                 )
                 .await?;
             if has_head == 0 {
-                self.run_git_checked(&self.local_directory, &["reset", "--hard"], false, cancel)
-                    .await?;
+                // Remote branch is unborn while a local commit remains; rewind HEAD and index cleanly.
+                self.run_git_checked(
+                    &self.local_directory,
+                    &["update-ref", "-d", "HEAD"],
+                    false,
+                    cancel,
+                )
+                .await?;
             }
+            self.run_git_checked(
+                &self.local_directory,
+                &["read-tree", "--empty"],
+                false,
+                cancel,
+            )
+            .await?;
         }
         self.run_git_checked(&self.local_directory, &["clean", "-fd"], false, cancel)
             .await?;
         state.tree_synced = true;
         state.dirty_batch = false;
+        state.unpublished_commit = false;
         Ok(())
     }
 
@@ -294,7 +351,8 @@ impl GitBackend {
         state: &mut GitWorkingState,
         cancel: &dyn CancellationSignal,
     ) -> DomainResult<()> {
-        if !state.tree_synced && !state.dirty_batch {
+        cancel.check()?;
+        if !state.tree_synced && !state.dirty_batch && !state.unpublished_commit {
             self.sync_working_tree_from_remote(state, cancel).await?;
         }
         Ok(())
@@ -317,11 +375,35 @@ impl GitBackend {
                 "Git backend refuses unencrypted path '{key}'"
             )));
         }
-        let mut path = self.local_directory.clone();
-        for segment in clean.split('/') {
-            path.push(segment);
-        }
+        let path = verify_git_sync_path_safe(&self.local_directory, clean)?;
         Ok((clean.to_string(), path))
+    }
+
+    async fn head_matches_remote_branch(
+        &self,
+        cancel: &dyn CancellationSignal,
+    ) -> DomainResult<bool> {
+        let (head_code, head_sha, _) = self
+            .run_git(
+                &self.local_directory,
+                &["rev-parse", "--verify", "HEAD"],
+                false,
+                cancel,
+            )
+            .await?;
+        if head_code != 0 {
+            return Ok(true);
+        }
+        let remote_ref = format!("refs/remotes/origin/{}", self.branch);
+        let (remote_code, remote_sha, _) = self
+            .run_git(
+                &self.local_directory,
+                &["rev-parse", "--verify", &remote_ref],
+                false,
+                cancel,
+            )
+            .await?;
+        Ok(remote_code == 0 && head_sha.trim() == remote_sha.trim())
     }
 }
 
@@ -340,7 +422,7 @@ impl SyncBackend for GitBackend {
             let _refs = self
                 .run_git_checked(
                     &self.local_directory,
-                    &["ls-remote", "--heads", &self.remote_url],
+                    &["ls-remote", "--heads", "--", &self.remote_url],
                     true,
                     cancel,
                 )
@@ -378,14 +460,9 @@ impl SyncBackend for GitBackend {
             let mut state = self.state.lock().await;
             self.ensure_ready_for_read(&mut state, cancel).await?;
             let (clean_key, path) = self.resolve_safe_path(key)?;
-            let contents = match tokio::fs::read(&path).await {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => {
-                    return Err(DomainError::SyncBackend(format!(
-                        "failed to read Git sync object '{clean_key}': {err}"
-                    )));
-                }
+            let contents = match read_verified_git_object(&path, &clean_key).await? {
+                Some(bytes) => bytes,
+                None => return Ok(None),
             };
             let etag = sha256_etag(&contents);
             Ok(Some(SyncObject {
@@ -412,15 +489,7 @@ impl SyncBackend for GitBackend {
             self.ensure_ready_for_read(&mut state, cancel).await?;
             let (clean_key, path) = self.resolve_safe_path(key)?;
 
-            let existing_bytes = match tokio::fs::read(&path).await {
-                Ok(bytes) => Some(bytes),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => {
-                    return Err(DomainError::SyncBackend(format!(
-                        "failed to inspect Git sync object '{clean_key}': {err}"
-                    )));
-                }
-            };
+            let existing_bytes = read_verified_git_object(&path, &clean_key).await?;
 
             match &precondition {
                 PutPrecondition::CreateOnly if existing_bytes.is_some() => {
@@ -472,15 +541,10 @@ impl SyncBackend for GitBackend {
             let mut state = self.state.lock().await;
             self.ensure_ready_for_read(&mut state, cancel).await?;
             let (clean_key, path) = self.resolve_safe_path(key)?;
-            let existing = match tokio::fs::read(&path).await {
-                Ok(bytes) => Some(bytes),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => {
-                    return Err(DomainError::SyncBackend(format!(
-                        "failed to inspect Git sync object '{clean_key}': {err}"
-                    )));
-                }
-            };
+            let existing = read_verified_git_object(&path, &clean_key).await?;
+            if existing.is_none() {
+                return Ok(());
+            }
             if !etag.is_empty()
                 && existing
                     .as_deref()
@@ -504,70 +568,83 @@ impl SyncBackend for GitBackend {
         cancel: &'a dyn CancellationSignal,
     ) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(async move {
+            cancel.check()?;
             let mut state = self.state.lock().await;
-            if !state.dirty_batch {
+            if !state.dirty_batch && !state.unpublished_commit {
                 state.tree_synced = false;
                 return Ok(());
             }
 
-            let status_out = self
-                .run_git_checked(
+            if state.dirty_batch {
+                let status_out = self
+                    .run_git_checked(
+                        &self.local_directory,
+                        &["status", "--porcelain=v1", "-uall"],
+                        false,
+                        cancel,
+                    )
+                    .await?;
+                for line in status_out.lines() {
+                    let raw_path = line.get(3..).unwrap_or("").trim().trim_matches('"');
+                    if raw_path.is_empty() {
+                        continue;
+                    }
+                    let path_part = raw_path.split(" -> ").last().unwrap_or(raw_path);
+                    let allowed = path_part == VAULT_META_KEY
+                        || (path_part.starts_with("objects/") && path_part.ends_with(".enc"));
+                    if !allowed {
+                        self.discard_uncommitted_batch(&mut state, cancel).await?;
+                        return Err(DomainError::SyncBackend(format!(
+                            "refusing to commit unencrypted path '{path_part}' in sync Git repo"
+                        )));
+                    }
+                }
+
+                self.run_git_checked(
                     &self.local_directory,
-                    &["status", "--porcelain=v1", "-uall"],
+                    &["add", "-A", "--", "."],
                     false,
                     cancel,
                 )
                 .await?;
-            for line in status_out.lines() {
-                let raw_path = line.get(3..).unwrap_or("").trim().trim_matches('"');
-                if raw_path.is_empty() {
-                    continue;
+                let (diff_code, _, diff_err) = self
+                    .run_git(
+                        &self.local_directory,
+                        &["diff", "--cached", "--quiet"],
+                        false,
+                        cancel,
+                    )
+                    .await?;
+                match diff_code {
+                    0 => {
+                        state.dirty_batch = false;
+                        if !state.unpublished_commit
+                            && self.head_matches_remote_branch(cancel).await?
+                        {
+                            state.tree_synced = false;
+                            return Ok(());
+                        }
+                        state.unpublished_commit = true;
+                    }
+                    1 => {
+                        self.run_git_checked(
+                            &self.local_directory,
+                            &["commit", "-m", "torii: encrypted sync update"],
+                            false,
+                            cancel,
+                        )
+                        .await?;
+                        state.dirty_batch = false;
+                        state.unpublished_commit = true;
+                    }
+                    _ => {
+                        return Err(DomainError::SyncBackend(format!(
+                            "git diff --cached check failed: {}",
+                            diff_err.trim()
+                        )));
+                    }
                 }
-                let path_part = raw_path.split(" -> ").last().unwrap_or(raw_path);
-                let allowed = path_part == VAULT_META_KEY
-                    || (path_part.starts_with("objects/") && path_part.ends_with(".enc"));
-                if !allowed {
-                    self.discard_uncommitted_batch(&mut state, cancel).await?;
-                    return Err(DomainError::SyncBackend(format!(
-                        "refusing to commit unencrypted path '{path_part}' in sync Git repo"
-                    )));
-                }
             }
-
-            self.run_git_checked(
-                &self.local_directory,
-                &["add", "-A", "--", "."],
-                false,
-                cancel,
-            )
-            .await?;
-            let (diff_code, _, diff_err) = self
-                .run_git(
-                    &self.local_directory,
-                    &["diff", "--cached", "--quiet"],
-                    false,
-                    cancel,
-                )
-                .await?;
-            if diff_code == 0 {
-                state.dirty_batch = false;
-                state.tree_synced = false;
-                return Ok(());
-            }
-            if diff_code != 1 {
-                return Err(DomainError::SyncBackend(format!(
-                    "git diff --cached check failed: {}",
-                    diff_err.trim()
-                )));
-            }
-
-            self.run_git_checked(
-                &self.local_directory,
-                &["commit", "-m", "torii: encrypted sync update"],
-                false,
-                cancel,
-            )
-            .await?;
 
             let refspec = format!("HEAD:refs/heads/{}", self.branch);
             let (push_code, _, push_err) = self
@@ -584,8 +661,11 @@ impl SyncBackend for GitBackend {
                     || lower.contains("fetch first")
                     || lower.contains("rejected")
                     || lower.contains("failed to push some refs");
-                self.sync_working_tree_from_remote(&mut state, cancel)
-                    .await?;
+                if let Err(reset_err) = self.sync_working_tree_from_remote(&mut state, cancel).await
+                {
+                    tracing::warn!(error = %reset_err, "failed to reset Git sync tree after rejected push");
+                    state.tree_synced = false;
+                }
                 if is_conflict {
                     return Err(DomainError::SyncConflict(
                         "git remote advanced concurrently; fetch and re-merge required".into(),
@@ -598,10 +678,102 @@ impl SyncBackend for GitBackend {
             }
 
             state.dirty_batch = false;
+            state.unpublished_commit = false;
             state.tree_synced = false;
             Ok(())
         })
     }
+}
+
+fn verify_git_sync_path_safe(root: &Path, clean_key: &str) -> DomainResult<PathBuf> {
+    if let Ok(root_meta) = std::fs::symlink_metadata(root)
+        && (root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir())
+    {
+        return Err(DomainError::SyncBackend(
+            "Git sync directory must be a non-symlink directory".into(),
+        ));
+    }
+
+    let segments: Vec<&str> = clean_key.split('/').collect();
+    let mut probe = root.to_path_buf();
+    for (idx, segment) in segments.iter().enumerate() {
+        probe.push(segment);
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return Err(DomainError::SyncBackend(format!(
+                        "refusing symlink path '{}' in Git sync repository",
+                        clean_key
+                    )));
+                }
+                let is_leaf = idx + 1 == segments.len();
+                if is_leaf {
+                    if !ft.is_file() {
+                        return Err(DomainError::SyncBackend(format!(
+                            "Git sync object '{clean_key}' is not a regular file"
+                        )));
+                    }
+                    if meta.len() > MAX_GIT_SYNC_OBJECT_BYTES {
+                        return Err(DomainError::SyncBackend(format!(
+                            "Git sync object '{clean_key}' exceeds maximum size ({} bytes)",
+                            MAX_GIT_SYNC_OBJECT_BYTES
+                        )));
+                    }
+                } else if !ft.is_dir() {
+                    return Err(DomainError::SyncBackend(format!(
+                        "Git sync parent segment '{segment}' for '{clean_key}' is not a directory"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(DomainError::SyncBackend(format!(
+                    "failed to inspect Git sync path '{clean_key}': {err}"
+                )));
+            }
+        }
+    }
+    let mut full_path = root.to_path_buf();
+    for segment in segments {
+        full_path.push(segment);
+    }
+    Ok(full_path)
+}
+
+async fn read_verified_git_object(path: &Path, clean_key: &str) -> DomainResult<Option<Vec<u8>>> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(DomainError::SyncBackend(format!(
+                "failed to stat Git sync object '{clean_key}': {err}"
+            )));
+        }
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() {
+        return Err(DomainError::SyncBackend(format!(
+            "refusing non-regular or symlink Git sync object '{clean_key}'"
+        )));
+    }
+    if meta.len() > MAX_GIT_SYNC_OBJECT_BYTES {
+        return Err(DomainError::SyncBackend(format!(
+            "Git sync object '{clean_key}' exceeds maximum read size ({} bytes)",
+            MAX_GIT_SYNC_OBJECT_BYTES
+        )));
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|err| {
+        DomainError::SyncBackend(format!(
+            "failed to read Git sync object '{clean_key}': {err}"
+        ))
+    })?;
+    if bytes.len() as u64 > MAX_GIT_SYNC_OBJECT_BYTES {
+        return Err(DomainError::SyncBackend(format!(
+            "Git sync object '{clean_key}' grew past maximum read size"
+        )));
+    }
+    Ok(Some(bytes))
 }
 
 fn sha256_etag(bytes: &[u8]) -> String {
@@ -646,9 +818,28 @@ fn collect_files_recursive(
         if file_name == ".git" {
             continue;
         }
-        if path.is_dir() {
+        let file_type = entry.file_type().map_err(|err| {
+            DomainError::SyncBackend(format!("failed to inspect sync entry type: {err}"))
+        })?;
+        if file_type.is_symlink() {
+            return Err(DomainError::SyncBackend(format!(
+                "refusing symlink entry '{}'",
+                path.display()
+            )));
+        }
+        if file_type.is_dir() {
             collect_files_recursive(root, &path, prefix, out)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
+            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+                DomainError::SyncBackend(format!("stat sync file '{}': {err}", path.display()))
+            })?;
+            if meta.len() > MAX_GIT_SYNC_OBJECT_BYTES {
+                return Err(DomainError::SyncBackend(format!(
+                    "Git sync object '{}' exceeds maximum size ({} bytes)",
+                    path.display(),
+                    MAX_GIT_SYNC_OBJECT_BYTES
+                )));
+            }
             let rel = path
                 .strip_prefix(root)
                 .map_err(|err| DomainError::SyncBackend(format!("relative path failed: {err}")))?;
@@ -945,5 +1136,98 @@ mod tests {
         assert!(
             matches!(decrypted.payload, SyncPayload::Folder(f) if f.name == "SecretBravoFolderName")
         );
+    }
+
+    #[tokio::test]
+    async fn git_validates_urls_discards_tracked_edits_and_honors_early_cancel() {
+        assert!(
+            GitBackend::new(GitBackendConfig {
+                remote_url: "--upload-pack=evil".into(),
+                branch: "main".into(),
+                local_directory: PathBuf::from("sync-git"),
+                credential: None,
+            })
+            .is_err()
+        );
+
+        assert!(
+            GitBackend::new(GitBackendConfig {
+                remote_url: "http://git.example.com/repo.git".into(),
+                branch: "main".into(),
+                local_directory: PathBuf::from("sync-git"),
+                credential: Some(SecretString::new("token")),
+            })
+            .is_err()
+        );
+
+        let bare = tempdir().unwrap();
+        init_bare_repo(bare.path());
+        let bare_slash = bare.path().to_string_lossy().replace('\\', "/");
+        let remote_url = if bare_slash.starts_with('/') {
+            format!("file://{bare_slash}")
+        } else {
+            format!("file:///{bare_slash}")
+        };
+
+        let work = tempdir().unwrap();
+        let backend = GitBackend::new(GitBackendConfig {
+            remote_url,
+            branch: "main".into(),
+            local_directory: work.path().to_path_buf(),
+            credential: None,
+        })
+        .unwrap();
+        let active_cancel = SyncCancellation(CancellationToken::new());
+        let first = backend
+            .put_object(
+                VAULT_META_KEY,
+                b"v1",
+                PutPrecondition::CreateOnly,
+                &active_cancel,
+            )
+            .await
+            .unwrap();
+        backend.commit_batch(&active_cancel).await.unwrap();
+
+        // Overwrite tracked object, then trigger a conflict that discards uncommitted edits.
+        backend
+            .put_object(
+                VAULT_META_KEY,
+                b"dirty-uncommitted",
+                PutPrecondition::IfMatch(first.etag.clone()),
+                &active_cancel,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            backend
+                .put_object(
+                    VAULT_META_KEY,
+                    b"conflict",
+                    PutPrecondition::IfMatch("wrong-etag".into()),
+                    &active_cancel,
+                )
+                .await,
+            Err(DomainError::SyncConflict(_))
+        ));
+        let restored = backend
+            .get_object(VAULT_META_KEY, &active_cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.contents, b"v1");
+
+        // Pre-cancelled signal fails fast even on cached/empty commit_batch paths.
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let cancelled = SyncCancellation(cancelled_token);
+        assert!(matches!(
+            backend.get_object(VAULT_META_KEY, &cancelled).await,
+            Err(DomainError::Cancelled)
+        ));
+        assert!(matches!(
+            backend.commit_batch(&cancelled).await,
+            Err(DomainError::Cancelled)
+        ));
     }
 }

@@ -127,60 +127,64 @@ impl SyncEngine {
         for attempt in 0..MAX_CONFLICT_ATTEMPTS {
             cancel.check()?;
 
-            let vault_session =
-                load_or_init_vault_session(backend, passphrase, &mut cached_vault, cancel).await?;
+            let cycle_res: DomainResult<ApplySyncPlan> = async {
+                let vault_session =
+                    load_or_init_vault_session(backend, passphrase, &mut cached_vault, cancel)
+                        .await?;
 
-            let remote_listing = backend.list_objects(SYNC_OBJECTS_PREFIX, cancel).await?;
-            let (remote_snapshot, etag_by_key, downloaded_now) = fetch_remote_snapshot(
-                backend,
-                &vault_session.key,
-                vault_session.metadata.vault_id,
-                &remote_listing,
-                &mut object_cache,
-                cancel,
-            )
-            .await?;
-            total_downloaded += downloaded_now;
-
-            let merge_outcome = if let Some(revoked_keys) = rebootstrap_revoked_keys {
-                rebootstrap_snapshot(revoked_keys, &remote_snapshot, &vault_session.metadata)?
-            } else {
-                merge_snapshots(local, &remote_snapshot, &vault_session.metadata, now_ms)?
-            };
-            total_conflicts += merge_outcome.conflicts_resolved;
-
-            let write_res = self
-                .publish_merge_outcome(
+                let remote_listing = backend.list_objects(SYNC_OBJECTS_PREFIX, cancel).await?;
+                let (remote_snapshot, etag_by_key, downloaded_now) = fetch_remote_snapshot(
                     backend,
-                    &vault_session,
-                    &merge_outcome,
-                    &etag_by_key,
+                    &vault_session.key,
+                    vault_session.metadata.vault_id,
+                    &remote_listing,
+                    &mut object_cache,
                     cancel,
                 )
-                .await;
+                .await?;
+                total_downloaded += downloaded_now;
 
-            match write_res {
-                Ok(uploaded) => {
-                    return Ok(ApplySyncPlan {
-                        report: SyncReport {
-                            uploaded,
-                            downloaded: total_downloaded,
-                            deleted: merge_outcome.local_deletes.len(),
-                            conflicts_resolved: total_conflicts,
-                            pruned_tombstones: merge_outcome.pruned_tombstones.len(),
-                            completed_at_ms: now_ms,
-                        },
-                        state: SyncState {
-                            vault_id: vault_session.metadata.vault_id,
-                            last_sync_at_ms: Some(now_ms),
-                            tombstone_horizon_ms: merge_outcome.next_tombstone_horizon_ms,
-                        },
-                        local_upserts: merge_outcome.local_upserts,
-                        local_deletes: merge_outcome.local_deletes,
-                        prune_tombstones_before_ms: merge_outcome.prune_cutoff_ms,
-                        is_rebootstrap: merge_outcome.is_rebootstrap,
-                    });
-                }
+                let merge_outcome = if let Some(revoked_keys) = rebootstrap_revoked_keys {
+                    rebootstrap_snapshot(revoked_keys, &remote_snapshot, &vault_session.metadata)?
+                } else {
+                    merge_snapshots(local, &remote_snapshot, &vault_session.metadata, now_ms)?
+                };
+                total_conflicts += merge_outcome.conflicts_resolved;
+
+                let uploaded = self
+                    .publish_merge_outcome(
+                        backend,
+                        &vault_session,
+                        &merge_outcome,
+                        &etag_by_key,
+                        cancel,
+                    )
+                    .await?;
+
+                Ok(ApplySyncPlan {
+                    report: SyncReport {
+                        uploaded,
+                        downloaded: total_downloaded,
+                        deleted: merge_outcome.local_deletes.len(),
+                        conflicts_resolved: total_conflicts,
+                        pruned_tombstones: merge_outcome.pruned_tombstones.len(),
+                        completed_at_ms: now_ms,
+                    },
+                    state: SyncState {
+                        vault_id: vault_session.metadata.vault_id,
+                        last_sync_at_ms: Some(now_ms),
+                        tombstone_horizon_ms: merge_outcome.next_tombstone_horizon_ms,
+                    },
+                    local_upserts: merge_outcome.local_upserts,
+                    local_deletes: merge_outcome.local_deletes,
+                    prune_tombstones_before_ms: merge_outcome.prune_cutoff_ms,
+                    is_rebootstrap: merge_outcome.is_rebootstrap,
+                })
+            }
+            .await;
+
+            match cycle_res {
+                Ok(plan) => return Ok(plan),
                 Err(DomainError::SyncConflict(msg)) => {
                     total_conflicts += 1;
                     cached_vault = None;
@@ -794,5 +798,96 @@ mod tests {
         assert!(rebootstrapped.is_rebootstrap);
         assert_eq!(rebootstrapped.state.tombstone_horizon_ms, expected_horizon);
         assert!(rebootstrapped.local_upserts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_vault_init_conflict_retries_and_converges() {
+        let shared = Arc::new(MemoryConflictBackend::new());
+        let engine_peer = SyncEngine::new();
+        let passphrase = SecretString::new("concurrent-init-pass");
+        let cancel = SyncCancellation(CancellationToken::new());
+
+        // Seed remote vault metadata before the racing client sees `CreateOnly` fail.
+        let seeded = engine_peer
+            .sync_once(
+                shared.as_ref(),
+                &SyncSnapshot::default(),
+                &passphrase,
+                100,
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        struct InitConflictOnceBackend {
+            inner: Arc<MemoryConflictBackend>,
+            hide_meta_once: std::sync::atomic::AtomicBool,
+        }
+        impl SyncBackend for InitConflictOnceBackend {
+            fn test_connection<'a>(
+                &'a self,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.inner.test_connection(c)
+            }
+            fn list_objects<'a>(
+                &'a self,
+                p: &'a str,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<Vec<SyncObjectMeta>>> {
+                self.inner.list_objects(p, c)
+            }
+            fn get_object<'a>(
+                &'a self,
+                k: &'a str,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<Option<SyncObject>>> {
+                if k == VAULT_META_KEY && self.hide_meta_once.swap(false, Ordering::SeqCst) {
+                    return Box::pin(async { Ok(None) });
+                }
+                self.inner.get_object(k, c)
+            }
+            fn put_object<'a>(
+                &'a self,
+                k: &'a str,
+                bytes: &'a [u8],
+                pre: PutPrecondition,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<SyncObjectMeta>> {
+                self.inner.put_object(k, bytes, pre, c)
+            }
+            fn delete_object<'a>(
+                &'a self,
+                k: &'a str,
+                etag: &'a str,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.inner.delete_object(k, etag, c)
+            }
+            fn commit_batch<'a>(
+                &'a self,
+                c: &'a dyn CancellationSignal,
+            ) -> BoxFuture<'a, DomainResult<()>> {
+                self.inner.commit_batch(c)
+            }
+        }
+
+        let racing_backend = InitConflictOnceBackend {
+            inner: shared,
+            hide_meta_once: std::sync::atomic::AtomicBool::new(true),
+        };
+        let client_engine = SyncEngine::new();
+        let retried = client_engine
+            .sync_once(
+                &racing_backend,
+                &SyncSnapshot::default(),
+                &passphrase,
+                200,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.state.vault_id, seeded.state.vault_id);
+        assert!(retried.report.conflicts_resolved >= 1);
     }
 }

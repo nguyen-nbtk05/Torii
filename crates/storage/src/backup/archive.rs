@@ -17,7 +17,7 @@ use domain::{DomainError, DomainResult, SecretString};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -272,6 +272,11 @@ async fn seal_backup_archive(
         serde_json::to_vec(payload)
             .map_err(|err| DomainError::Storage(format!("serialize backup payload: {err}")))?,
     );
+    if json_bytes.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(DomainError::BackupFormatInvalid(format!(
+            "backup payload exceeds maximum uncompressed size ({MAX_DECOMPRESSED_BYTES} bytes)"
+        )));
+    }
     let compressed = tokio::task::spawn_blocking(move || compress_gzip(&json_bytes))
         .await
         .map_err(|err| {
@@ -284,8 +289,14 @@ async fn seal_backup_archive(
         header,
         ciphertext_base64: STANDARD.encode(ciphertext),
     };
-    serde_json::to_vec(&archive)
-        .map_err(|err| DomainError::Storage(format!("serialize backup archive: {err}")))
+    let encoded_archive = serde_json::to_vec(&archive)
+        .map_err(|err| DomainError::Storage(format!("serialize backup archive: {err}")))?;
+    if encoded_archive.len() as u64 > MAX_ARCHIVE_FILE_BYTES {
+        return Err(DomainError::BackupFormatInvalid(format!(
+            "backup archive exceeds maximum size ({MAX_ARCHIVE_FILE_BYTES} bytes)"
+        )));
+    }
+    Ok(encoded_archive)
 }
 
 fn compress_gzip(input: &[u8]) -> DomainResult<Zeroizing<Vec<u8>>> {
@@ -1161,28 +1172,7 @@ async fn apply_merge_restore(
     secret_store: &dyn SecretStore,
     mut payload: BackupPayload,
 ) -> DomainResult<BackupSummary> {
-    let candidate_refs = handle
-        .with_connection({
-            let identities = payload.identities.clone();
-            let servers = payload.servers.clone();
-            let remote_desktops = payload.remote_desktops.clone();
-            let settings = payload.settings.clone();
-            move |conn| {
-                collect_winning_merge_secret_refs(
-                    conn,
-                    &identities,
-                    &servers,
-                    &remote_desktops,
-                    settings.as_ref(),
-                )
-            }
-        })
-        .await?;
-
-    let refs_to_stage: BTreeSet<SecretKeyRef> = candidate_refs
-        .into_iter()
-        .filter(|reference| payload.secrets.contains_key(&reference.as_key_string()))
-        .collect();
+    let refs_to_stage = collect_all_payload_secret_refs(&payload);
 
     let staged_map = if refs_to_stage.is_empty() {
         HashMap::new()
@@ -1214,75 +1204,76 @@ async fn apply_merge_restore(
     Ok(outcome.summary)
 }
 
-fn collect_winning_merge_secret_refs(
-    conn: &Connection,
-    identities: &[Identity],
-    servers: &[ServerProfile],
-    remote_desktops: &[RemoteDesktopProfile],
-    settings: Option<&BackupSettingsEntry>,
-) -> DomainResult<BTreeSet<SecretKeyRef>> {
-    let mut winning = BTreeSet::new();
-    for identity in identities {
-        if row_is_absent_or_older(
-            conn,
-            "identities",
-            &identity.id.as_canonical_string(),
-            identity.updated_at_ms,
-        )? {
-            if let Some(reference) = &identity.secret_ref {
-                winning.insert(reference.clone());
-            }
-            if let Some(reference) = &identity.passphrase_ref {
-                winning.insert(reference.clone());
-            }
+fn collect_all_payload_secret_refs(payload: &BackupPayload) -> BTreeSet<SecretKeyRef> {
+    let mut refs = BTreeSet::new();
+    let mut maybe_insert = |reference: &SecretKeyRef| {
+        if payload.secrets.contains_key(&reference.as_key_string()) {
+            refs.insert(reference.clone());
+        }
+    };
+    for identity in &payload.identities {
+        if let Some(reference) = &identity.secret_ref {
+            maybe_insert(reference);
+        }
+        if let Some(reference) = &identity.passphrase_ref {
+            maybe_insert(reference);
         }
     }
-    for server in servers {
-        if row_is_absent_or_older(
-            conn,
-            "servers",
-            &server.id.as_canonical_string(),
-            server.updated_at_ms,
-        )? {
-            collect_server_refs(server, |reference| {
-                winning.insert(reference.clone());
-            });
+    for server in &payload.servers {
+        collect_server_refs(server, |reference| maybe_insert(reference));
+    }
+    for profile in &payload.remote_desktops {
+        if let Some(reference) = &profile.secret_ref {
+            maybe_insert(reference);
         }
     }
-    for profile in remote_desktops {
-        if row_is_absent_or_older(
-            conn,
-            "remote_desktops",
-            &profile.id.as_canonical_string(),
-            profile.updated_at_ms,
-        )? && let Some(reference) = &profile.secret_ref
-        {
-            winning.insert(reference.clone());
-        }
+    if let Some(entry) = &payload.settings {
+        collect_settings_refs(&entry.settings, |reference| maybe_insert(reference));
     }
-    if let Some(entry) = settings {
-        let existing_updated = read_app_settings_entry(conn)?.map(|(_, ts)| ts);
-        if existing_updated.is_none_or(|ts| entry.updated_at_ms > ts) {
-            collect_settings_refs(&entry.settings, |reference| {
-                winning.insert(reference.clone());
-            });
-        }
-    }
-    Ok(winning)
+    refs
 }
 
-fn row_is_absent_or_older(
-    conn: &Connection,
-    table: &str,
-    id: &str,
-    incoming_updated_at_ms: i64,
-) -> DomainResult<bool> {
-    let query = format!("SELECT updated_at_ms FROM {table} WHERE id = ?1");
-    let existing: Option<i64> = conn
-        .query_row(&query, [id], |row| row.get(0))
-        .optional()
-        .map_err(|err| map_sql_err("check existing record timestamp", err))?;
-    Ok(existing.is_none_or(|ts| incoming_updated_at_ms > ts))
+fn validate_merged_folder_hierarchy(tx: &Transaction<'_>) -> DomainResult<()> {
+    let mut stmt = tx
+        .prepare("SELECT id, parent_id FROM folders")
+        .map_err(|err| map_sql_err("prepare merged folder cycle check", err))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|err| map_sql_err("query merged folders for cycle check", err))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|err| map_sql_err("read merged folders for cycle check", err))?;
+
+    let parents: HashMap<String, Option<String>> = rows.into_iter().collect();
+    let mut state: HashMap<String, u8> = HashMap::with_capacity(parents.len());
+
+    for start_id in parents.keys() {
+        if state.get(start_id).copied() == Some(2) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cursor = Some(start_id.as_str());
+        while let Some(node_id) = cursor {
+            match state.get(node_id).copied() {
+                Some(2) => break,
+                Some(1) => {
+                    return Err(DomainError::BackupFormatInvalid(
+                        "merged folder hierarchy contains a parent cycle".into(),
+                    ));
+                }
+                _ => {
+                    state.insert(node_id.to_string(), 1);
+                    chain.push(node_id.to_string());
+                    cursor = parents.get(node_id).and_then(|parent| parent.as_deref());
+                }
+            }
+        }
+        for visited in chain {
+            state.insert(visited, 2);
+        }
+    }
+    Ok(())
 }
 
 struct MergeDbOutcome {
@@ -1369,7 +1360,13 @@ fn merge_database_contents(
     }
 
     summary.secrets = applied_secrets.len();
+    validate_merged_folder_hierarchy(&tx)?;
     let refs_after = collect_db_active_refs(&tx)?;
+    for staged_ref in staged_map.values() {
+        if !refs_after.contains(staged_ref) {
+            unused_staged.push(staged_ref.clone());
+        }
+    }
     tx.commit()
         .map_err(|err| map_sql_err("commit merge restore transaction", err))?;
 
@@ -1378,6 +1375,8 @@ fn merge_database_contents(
         .filter(|reference| !refs_after.contains(reference))
         .collect();
     unused_staged.retain(|reference| !refs_after.contains(reference));
+    unused_staged.sort_by_key(SecretKeyRef::as_key_string);
+    unused_staged.dedup();
 
     Ok(MergeDbOutcome {
         summary,
@@ -2521,5 +2520,94 @@ mod tests {
             "existing-secret"
         );
         assert_eq!(target_servers.list().await.unwrap(), vec![existing_server]);
+    }
+
+    #[tokio::test]
+    async fn merge_restore_rolls_back_folder_hierarchy_cycle_across_trees() {
+        let target_db = StorageHandle::open_in_memory().unwrap();
+        let src_db = StorageHandle::open_in_memory().unwrap();
+        let target_secrets = SessionSecretCache::new();
+        let src_secrets = SessionSecretCache::new();
+        let passphrase = SecretString::new("cycle-pass");
+
+        let folder_a = FolderId::generate();
+        let folder_b = FolderId::generate();
+        let target_folders = crate::repositories::SqliteFolderRepository::new(target_db.clone());
+        let src_folders = crate::repositories::SqliteFolderRepository::new(src_db.clone());
+
+        // Local DB: A is root@100, B has parent A@300.
+        target_folders
+            .save(&Folder {
+                id: folder_a,
+                name: "FolderA".into(),
+                parent_id: None,
+                sort_order: 1,
+                created_at_ms: 10,
+                updated_at_ms: 100,
+            })
+            .await
+            .unwrap();
+        target_folders
+            .save(&Folder {
+                id: folder_b,
+                name: "FolderB".into(),
+                parent_id: Some(folder_a),
+                sort_order: 2,
+                created_at_ms: 10,
+                updated_at_ms: 300,
+            })
+            .await
+            .unwrap();
+
+        // Source DB: B is root@100, A has parent B@200 (acyclic on its own).
+        src_folders
+            .save(&Folder {
+                id: folder_b,
+                name: "FolderB".into(),
+                parent_id: None,
+                sort_order: 2,
+                created_at_ms: 10,
+                updated_at_ms: 100,
+            })
+            .await
+            .unwrap();
+        src_folders
+            .save(&Folder {
+                id: folder_a,
+                name: "FolderA".into(),
+                parent_id: Some(folder_b),
+                sort_order: 1,
+                created_at_ms: 10,
+                updated_at_ms: 200,
+            })
+            .await
+            .unwrap();
+
+        let (archive, _) = export_backup(
+            &src_db,
+            &src_secrets,
+            &passphrase,
+            BackupExportOptions {
+                include_secrets: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            restore_backup(
+                &target_db,
+                &target_secrets,
+                &passphrase,
+                BackupRestoreMode::Merge,
+                &archive,
+            )
+            .await,
+            Err(DomainError::BackupFormatInvalid(_))
+        ));
+
+        let restored = target_folders.list().await.unwrap();
+        let a_after = restored.iter().find(|f| f.id == folder_a).unwrap();
+        assert_eq!(a_after.parent_id, None);
     }
 }

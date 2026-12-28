@@ -12,7 +12,7 @@ use reqwest::{Client, Method, StatusCode};
 use tokio::sync::Mutex;
 use url::Url;
 
-use super::{normalize_etag, run_cancellable, validate_remote_key};
+use super::{is_loopback_http_url, normalize_strong_etag, run_cancellable, validate_remote_key};
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:">
@@ -49,6 +49,13 @@ impl WebDavBackend {
         }
 
         let auth_header = build_auth_header(username, secret.as_ref())?;
+        if base_url.scheme() == "http" && auth_header.is_some() && !is_loopback_http_url(&base_url)
+        {
+            return Err(DomainError::Validation(
+                "WebDAV credentials require https:// (cleartext http:// is allowed only for loopback addresses)"
+                    .into(),
+            ));
+        }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -68,6 +75,7 @@ impl WebDavBackend {
             let mut segments = url.path_segments_mut().map_err(|()| {
                 DomainError::SyncBackend("WebDAV base URL cannot accept path segments".into())
             })?;
+            segments.pop_if_empty();
             for segment in relative.split('/').filter(|seg| !seg.is_empty()) {
                 segments.push(segment);
             }
@@ -486,8 +494,7 @@ fn build_auth_header(
 
 fn extract_etag(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(ETAG).and_then(|val| val.to_str().ok())?;
-    let normalized = normalize_etag(raw);
-    (!normalized.is_empty()).then_some(normalized)
+    normalize_strong_etag(raw)
 }
 
 fn parse_propfind_xml(
@@ -545,7 +552,7 @@ fn parse_propfind_xml(
             .descendants()
             .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("getetag"))
             .and_then(|n| n.text())
-            .map(normalize_etag)
+            .and_then(normalize_strong_etag)
             .unwrap_or_default();
         let size_bytes = node
             .descendants()
@@ -690,7 +697,7 @@ mod tests {
                                         child_dirs.insert(format!("{prefix}{sub}"));
                                     } else {
                                         xml.push_str(&format!(
-                                            "<D:response><D:href>/dav/{k}</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>\"{etag}\"</D:getetag><D:getcontentlength>{}</D:getcontentlength></D:prop></D:propstat></D:response>",
+                                            "<D:response><D:href>/dav/{k}</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>{etag}</D:getetag><D:getcontentlength>{}</D:getcontentlength></D:prop></D:propstat></D:response>",
                                             bytes.len()
                                         ));
                                     }
@@ -727,17 +734,17 @@ mod tests {
                                 return;
                             }
                             st.counter += 1;
-                            let new_etag = format!("etag-{}", st.counter);
+                            let new_etag = format!("\"etag-{}\"", st.counter);
                             st.files.insert(rel, (new_etag.clone(), body));
                             let resp = format!(
-                                "HTTP/1.1 201 Created\r\nETag: \"{new_etag}\"\r\nContent-Length: 0\r\n\r\n"
+                                "HTTP/1.1 201 Created\r\nETag: {new_etag}\r\nContent-Length: 0\r\n\r\n"
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
                         }
                         "GET" => {
                             if let Some((etag, bytes)) = st.files.get(&rel) {
                                 let head = format!(
-                                    "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: {}\r\n\r\n",
+                                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
                                     bytes.len()
                                 );
                                 let _ = stream.write_all(head.as_bytes()).await;
@@ -801,6 +808,22 @@ mod tests {
             Some(SecretString::new("dav-secret")),
         )
         .unwrap();
+        assert_eq!(
+            backend
+                .url_for_relative("vault.meta.json")
+                .unwrap()
+                .as_str(),
+            format!("{endpoint}/vault.meta.json")
+        );
+        assert!(
+            WebDavBackend::new(
+                "http://dav.example.com/dav",
+                Some("alice"),
+                Some(SecretString::new("dav-secret")),
+            )
+            .is_err()
+        );
+        assert_eq!(normalize_strong_etag("W/\"weak-etag\""), None);
         backend.test_connection(&cancel).await.unwrap();
         assert!(
             backend
@@ -819,7 +842,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(meta_put.etag, "etag-1");
+        assert_eq!(meta_put.etag, "\"etag-1\"");
         assert!(matches!(
             backend
                 .put_object(
@@ -859,7 +882,7 @@ mod tests {
                 .put_object(
                     "objects/folder/alpha.enc",
                     b"next",
-                    PutPrecondition::IfMatch("stale".into()),
+                    PutPrecondition::IfMatch("\"stale\"".into()),
                     &cancel
                 )
                 .await,
@@ -867,7 +890,7 @@ mod tests {
         ));
         assert!(matches!(
             backend
-                .delete_object("objects/folder/alpha.enc", "stale", &cancel)
+                .delete_object("objects/folder/alpha.enc", "\"stale\"", &cancel)
                 .await,
             Err(DomainError::SyncConflict(_))
         ));

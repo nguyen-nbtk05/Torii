@@ -48,6 +48,12 @@ pub fn translate_key(logical_key: &str, physical_code: Option<&str>) -> Option<T
 
 /// Map a logical key name / physical code to its X11 KeySym (`u32`).
 pub fn keysym_for_key(logical_key: &str, physical_code: Option<&str>) -> Option<u32> {
+    if is_generic_modifier(logical_key)
+        && let Some(sided) = physical_code.and_then(named_keysym)
+    {
+        return Some(sided);
+    }
+
     if let Some(named) = named_keysym(logical_key) {
         return Some(named);
     }
@@ -60,6 +66,13 @@ pub fn keysym_for_key(logical_key: &str, physical_code: Option<&str>) -> Option<
     }
 
     physical_code.and_then(named_keysym)
+}
+
+fn is_generic_modifier(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "shift" | "control" | "ctrl" | "alt" | "super" | "meta" | "platform" | "os"
+    )
 }
 
 /// Map a logical key name / physical code to an AT Set 1 / RDP scancode with extended flag.
@@ -363,6 +376,16 @@ mod tests {
             alt_right.rdp,
             RdpKeyAction::Scancode(RdpScancode::new(0x38, true))
         );
+
+        for (logical, physical, expected_keysym) in [
+            ("Alt", "AltRight", 0xFFEA),
+            ("Control", "ControlRight", 0xFFE4),
+            ("Shift", "ShiftRight", 0xFFE2),
+            ("Meta", "MetaRight", 0xFFEC),
+        ] {
+            let sided = translate_key(logical, Some(physical)).unwrap();
+            assert_eq!(sided.keysym, expected_keysym);
+        }
 
         let ctrl_left = translate_key("control", None).unwrap();
         assert_eq!(ctrl_left.keysym, 0xFFE3);

@@ -441,7 +441,12 @@ async fn run_vnc_session_loop(
             {
                 emit_event(&event_tx, RemoteDesktopEvent::FrameAvailable);
             }
-            if let Err(err) = client.input(X11Event::Refresh).await
+            let refresh_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break 'session None,
+                outcome = client.input(X11Event::Refresh) => outcome,
+            };
+            if let Err(err) = refresh_outcome
                 && !matches!(err, VncError::ClientNotRunning)
             {
                 emit_event(
@@ -466,17 +471,20 @@ async fn run_vnc_session_loop(
                 let Some(cmd) = cmd else {
                     break 'session None;
                 };
-                match handle_command(
-                    cmd,
-                    &client,
-                    &surface,
-                    &mut button_mask,
-                    clipboard_enabled,
-                    &event_tx,
-                    &resize_warn_tx,
-                )
-                .await
-                {
+                let cmd_outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break 'session None,
+                    outcome = handle_command(
+                        cmd,
+                        &client,
+                        &surface,
+                        &mut button_mask,
+                        clipboard_enabled,
+                        &event_tx,
+                        &resize_warn_tx,
+                    ) => outcome,
+                };
+                match cmd_outcome {
                     Ok(true) => break 'session None,
                     Ok(false) => {}
                     Err(err) => break 'session Some(err.to_string()),

@@ -75,7 +75,7 @@ impl Drop for UnlockedVault {
 struct LocalVaultInner {
     vault_path: PathBuf,
     auto_lock_timeout: StdMutex<Option<Duration>>,
-    state: AsyncMutex<Option<UnlockedVault>>,
+    state: Arc<AsyncMutex<Option<UnlockedVault>>>,
 }
 
 /// Persistent, explicitly opt-in local secret vault sealed under an interactive Master Password.
@@ -100,7 +100,7 @@ impl LocalVaultSecretStore {
             inner: Arc::new(LocalVaultInner {
                 vault_path: vault_path.as_ref().to_path_buf(),
                 auto_lock_timeout: StdMutex::new(None),
-                state: AsyncMutex::new(None),
+                state: Arc::new(AsyncMutex::new(None)),
             }),
         }
     }
@@ -135,7 +135,7 @@ impl LocalVaultSecretStore {
     /// Initialize a new encrypted `vault.enc` protected by `master_password` and leave it unlocked.
     pub async fn create(&self, master_password: SecretString) -> DomainResult<()> {
         validate_non_empty_password(&master_password, "local vault master password")?;
-        let mut guard = self.inner.state.lock().await;
+        let mut guard = self.inner.state.clone().lock_owned().await;
         let path = self.inner.vault_path.clone();
         let exists = tokio::task::spawn_blocking({
             let path = path.clone();
@@ -161,18 +161,24 @@ impl LocalVaultSecretStore {
         .await?;
         let entries = BTreeMap::new();
         let encoded = seal_vault_bytes(&key, &kdf, &entries)?;
-        tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-            .await
-            .map_err(|err| DomainError::Storage(format!("vault write worker failed: {err}")))??;
-
-        *guard = Some(UnlockedVault {
-            key,
-            salt,
-            kdf,
-            entries,
-            last_activity: Instant::now(),
-        });
-        Ok(())
+        // Keep `OwnedMutexGuard` inside the spawned task so cancellation cannot leave disk and RAM out of sync.
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                .await
+                .map_err(|err| {
+                    DomainError::Storage(format!("vault write worker failed: {err}"))
+                })??;
+            *guard = Some(UnlockedVault {
+                key,
+                salt,
+                kdf,
+                entries,
+                last_activity: Instant::now(),
+            });
+            Ok(())
+        })
+        .await
+        .map_err(|err| DomainError::Storage(format!("vault commit task failed: {err}")))?
     }
 
     /// Decrypt and unlock an existing `vault.enc` into memory using `master_password`.
@@ -235,7 +241,7 @@ impl LocalVaultSecretStore {
         validate_non_empty_password(&current_password, "current local vault master password")?;
         validate_non_empty_password(&new_password, "new local vault master password")?;
 
-        let mut guard = self.inner.state.lock().await;
+        let mut guard = self.inner.state.clone().lock_owned().await;
         let (current_salt, m_cost_kib, t_cost, p_cost, expected_key, entries_snapshot) = {
             let unlocked = self.check_idle_and_get(&mut guard)?;
             (
@@ -268,16 +274,22 @@ impl LocalVaultSecretStore {
         .await?;
         let encoded = seal_vault_bytes(&new_key, &new_kdf, &entries_snapshot)?;
         let path = self.inner.vault_path.clone();
-        tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-            .await
-            .map_err(|err| DomainError::Storage(format!("vault write worker failed: {err}")))??;
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                .await
+                .map_err(|err| {
+                    DomainError::Storage(format!("vault write worker failed: {err}"))
+                })??;
 
-        let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
-        unlocked.key = new_key;
-        unlocked.salt = new_salt;
-        unlocked.kdf = new_kdf;
-        unlocked.last_activity = Instant::now();
-        Ok(())
+            let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
+            unlocked.key = new_key;
+            unlocked.salt = new_salt;
+            unlocked.kdf = new_kdf;
+            unlocked.last_activity = Instant::now();
+            Ok(())
+        })
+        .await
+        .map_err(|err| DomainError::Storage(format!("vault rotation task failed: {err}")))?
     }
 
     fn current_timeout(&self) -> Option<Duration> {
@@ -325,7 +337,7 @@ impl SecretStore for LocalVaultSecretStore {
     ) -> BoxFuture<'a, DomainResult<()>> {
         let key = reference.as_key_string();
         Box::pin(async move {
-            let mut guard = self.inner.state.lock().await;
+            let mut guard = self.inner.state.clone().lock_owned().await;
             let (vault_key, kdf, mut updated_entries) = {
                 let unlocked = self.check_idle_and_get(&mut guard)?;
                 (
@@ -337,23 +349,27 @@ impl SecretStore for LocalVaultSecretStore {
             updated_entries.insert(key, ZeroizedSecretText::from_secret(&value));
             let encoded = seal_vault_bytes(&vault_key, &kdf, &updated_entries)?;
             let path = self.inner.vault_path.clone();
-            tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-                .await
-                .map_err(|err| {
-                    DomainError::Storage(format!("vault write worker failed: {err}"))
-                })??;
+            tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                    .await
+                    .map_err(|err| {
+                        DomainError::Storage(format!("vault write worker failed: {err}"))
+                    })??;
 
-            let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
-            unlocked.entries = updated_entries;
-            unlocked.last_activity = Instant::now();
-            Ok(())
+                let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
+                unlocked.entries = updated_entries;
+                unlocked.last_activity = Instant::now();
+                Ok(())
+            })
+            .await
+            .map_err(|err| DomainError::Storage(format!("vault write task failed: {err}")))?
         })
     }
 
     fn delete<'a>(&'a self, reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<()>> {
         let key = reference.as_key_string();
         Box::pin(async move {
-            let mut guard = self.inner.state.lock().await;
+            let mut guard = self.inner.state.clone().lock_owned().await;
             let (vault_key, kdf, mut updated_entries) = {
                 let unlocked = self.check_idle_and_get(&mut guard)?;
                 if !unlocked.entries.contains_key(&key) {
@@ -369,16 +385,20 @@ impl SecretStore for LocalVaultSecretStore {
             updated_entries.remove(&key);
             let encoded = seal_vault_bytes(&vault_key, &kdf, &updated_entries)?;
             let path = self.inner.vault_path.clone();
-            tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-                .await
-                .map_err(|err| {
-                    DomainError::Storage(format!("vault write worker failed: {err}"))
-                })??;
+            tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                    .await
+                    .map_err(|err| {
+                        DomainError::Storage(format!("vault write worker failed: {err}"))
+                    })??;
 
-            let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
-            unlocked.entries = updated_entries;
-            unlocked.last_activity = Instant::now();
-            Ok(())
+                let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
+                unlocked.entries = updated_entries;
+                unlocked.last_activity = Instant::now();
+                Ok(())
+            })
+            .await
+            .map_err(|err| DomainError::Storage(format!("vault delete task failed: {err}")))?
         })
     }
 
@@ -505,8 +525,14 @@ fn seal_vault_bytes(
         header,
         ciphertext_base64: STANDARD.encode(ciphertext),
     };
-    serde_json::to_vec(&envelope)
-        .map_err(|err| DomainError::Storage(format!("serialize vault envelope: {err}")))
+    let encoded = serde_json::to_vec(&envelope)
+        .map_err(|err| DomainError::Storage(format!("serialize vault envelope: {err}")))?;
+    if encoded.len() as u64 > MAX_VAULT_FILE_BYTES {
+        return Err(DomainError::Storage(format!(
+            "encrypted vault exceeds maximum file size ({MAX_VAULT_FILE_BYTES} bytes)"
+        )));
+    }
+    Ok(encoded)
 }
 
 #[cfg(test)]

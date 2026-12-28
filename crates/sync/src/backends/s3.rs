@@ -13,7 +13,7 @@ use reqwest::{Client, Method, StatusCode};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::{normalize_etag, run_cancellable, validate_remote_key};
+use super::{is_loopback_http_url, normalize_strong_etag, run_cancellable, validate_remote_key};
 
 const HEADER_AMZ_DATE: &str = "x-amz-date";
 const HEADER_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
@@ -49,6 +49,12 @@ impl S3Backend {
         if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
             return Err(DomainError::Validation(
                 "S3 endpoint must be an http or https URL with a host".into(),
+            ));
+        }
+        if endpoint.scheme() == "http" && !is_loopback_http_url(&endpoint) {
+            return Err(DomainError::Validation(
+                "S3 credentials require https:// (cleartext http:// is allowed only for loopback addresses)"
+                    .into(),
             ));
         }
         if config.region.trim().is_empty()
@@ -533,7 +539,7 @@ fn parse_s3_list_xml(xml_body: &str) -> DomainResult<ParsedS3ListPage> {
             .descendants()
             .find(|n| n.is_element() && n.tag_name().name() == "ETag")
             .and_then(|n| n.text())
-            .map(normalize_etag)
+            .and_then(normalize_strong_etag)
             .unwrap_or_default();
         let size_bytes = node
             .descendants()
@@ -556,8 +562,7 @@ fn parse_s3_list_xml(xml_body: &str) -> DomainResult<ParsedS3ListPage> {
 
 fn extract_etag(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(ETAG).and_then(|val| val.to_str().ok())?;
-    let normalized = normalize_etag(raw);
-    (!normalized.is_empty()).then_some(normalized)
+    normalize_strong_etag(raw)
 }
 
 fn format_host_header(endpoint: &Url, override_host: Option<&str>) -> String {
@@ -737,10 +742,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(auth.starts_with(
-            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261227/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
-        ));
-        assert_eq!(auth.rsplit("Signature=").next().unwrap().len(), 64);
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261227/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=d9f58de6c62683189f562b90174765ac73e1de48033f0f65a7755673afa23504"
+        );
 
         // Changing query or payload SHA alters signature deterministically.
         let altered = sign_sigv4_request(
@@ -763,6 +768,7 @@ mod tests {
         objects: HashMap<String, (String, Vec<u8>)>,
         counter: usize,
         last_auth_headers: Vec<(String, String)>,
+        fail_next_put_conflict: bool,
     }
 
     async fn spawn_mock_s3(state: Arc<AsyncMutex<MockS3State>>) -> String {
@@ -872,7 +878,7 @@ mod tests {
                         }
                         for (k, etag, sz) in page_slice {
                             xml.push_str(&format!(
-                                "<Contents><Key>{k}</Key><ETag>\"{etag}\"</ETag><Size>{sz}</Size></Contents>"
+                                "<Contents><Key>{k}</Key><ETag>{etag}</ETag><Size>{sz}</Size></Contents>"
                             ));
                         }
                         xml.push_str("</ListBucketResult>");
@@ -882,6 +888,13 @@ mod tests {
                         );
                         let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "PUT" {
+                        if st.fail_next_put_conflict {
+                            st.fail_next_put_conflict = false;
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            return;
+                        }
                         let existing = st.objects.get(&object_key).map(|(e, _)| e.clone());
                         if headers.get("if-none-match").map(String::as_str) == Some("*")
                             && existing.is_some()
@@ -900,16 +913,15 @@ mod tests {
                             return;
                         }
                         st.counter += 1;
-                        let etag = format!("s3-etag-{}", st.counter);
+                        let etag = format!("\"s3-etag-{}\"", st.counter);
                         st.objects.insert(object_key, (etag.clone(), body));
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\n\r\n"
-                        );
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n");
                         let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "GET" {
                         if let Some((etag, bytes)) = st.objects.get(&object_key) {
                             let head = format!(
-                                "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: {}\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
                                 bytes.len()
                             );
                             let _ = stream.write_all(head.as_bytes()).await;
@@ -946,9 +958,23 @@ mod tests {
             objects: HashMap::new(),
             counter: 0,
             last_auth_headers: Vec::new(),
+            fail_next_put_conflict: false,
         }));
         let endpoint = spawn_mock_s3(state.clone()).await;
         let cancel = SyncCancellation(CancellationToken::new());
+
+        assert!(
+            S3Backend::new(S3BackendConfig {
+                endpoint: "http://s3.example.com".into(),
+                region: "us-west-2".into(),
+                bucket: "my-bucket".into(),
+                prefix: None,
+                path_style: true,
+                access_key_id: "AKIA_TEST".into(),
+                secret_access_key: SecretString::new("s3-secret-key"),
+            })
+            .is_err()
+        );
 
         let backend = S3Backend::new(S3BackendConfig {
             endpoint,
@@ -971,6 +997,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(first_put.etag, "\"s3-etag-1\"");
         let second_put = backend
             .put_object(
                 "objects/server/bravo.enc",
@@ -992,7 +1019,7 @@ mod tests {
                 .put_object(
                     "objects/folder/alpha.enc",
                     b"conflict",
-                    PutPrecondition::IfMatch("wrong-etag".into()),
+                    PutPrecondition::IfMatch("\"wrong-etag\"".into()),
                     &cancel
                 )
                 .await,
@@ -1028,5 +1055,64 @@ mod tests {
                 .is_none()
         );
         assert!(!state.lock().await.last_auth_headers.is_empty());
+
+        // Verify SyncEngine 412 conflict retry against HTTP S3 mock end-to-end.
+        let s3_engine_state = Arc::new(AsyncMutex::new(MockS3State {
+            objects: HashMap::new(),
+            counter: 0,
+            last_auth_headers: Vec::new(),
+            fail_next_put_conflict: false,
+        }));
+        let s3_engine_endpoint = spawn_mock_s3(s3_engine_state.clone()).await;
+        let s3_backend = S3Backend::new(S3BackendConfig {
+            endpoint: s3_engine_endpoint,
+            region: "us-west-2".into(),
+            bucket: "my-bucket".into(),
+            prefix: Some("engine-prefix".into()),
+            path_style: true,
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: SecretString::new("s3-secret-key"),
+        })
+        .unwrap();
+        let passphrase = SecretString::new("s3-engine-pass");
+        let engine = crate::engine::SyncEngine::new();
+        let init_plan = engine
+            .sync_once(
+                &s3_backend,
+                &domain::model::SyncSnapshot::default(),
+                &passphrase,
+                100,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        s3_engine_state.lock().await.fail_next_put_conflict = true;
+        let folder_id = domain::model::FolderId::generate();
+        let next_plan = engine
+            .sync_once(
+                &s3_backend,
+                &domain::model::SyncSnapshot {
+                    records: vec![domain::model::SyncRecord {
+                        payload: domain::model::SyncPayload::Folder(domain::model::Folder {
+                            id: folder_id,
+                            name: "RetriedOverS3".into(),
+                            parent_id: None,
+                            sort_order: 1,
+                            created_at_ms: 10,
+                            updated_at_ms: 200,
+                        }),
+                        updated_at_ms: 200,
+                        device_id: "s3-dev".into(),
+                    }],
+                    tombstones: vec![],
+                    state: Some(init_plan.state),
+                },
+                &passphrase,
+                200,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(next_plan.report.conflicts_resolved >= 1);
     }
 }

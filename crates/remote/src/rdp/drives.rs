@@ -237,6 +237,9 @@ mod platform {
     use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
     use ironrdp_svc::SvcMessage;
 
+    // `[MS-ERREF]` `STATUS_NO_SUCH_DEVICE`; `ironrdp-rdpdr` 0.10 omits the named constant on `NtStatus`.
+    const STATUS_NO_SUCH_DEVICE_CODE: u32 = 0xC000_000E;
+
     #[derive(Debug)]
     struct NixShareEntry {
         read_only: bool,
@@ -300,7 +303,7 @@ mod platform {
                     DeviceCloseResponse {
                         device_io_response: DeviceIoResponse::new(
                             req.request.header,
-                            NtStatus::NO_SUCH_DEVICE,
+                            NtStatus::from(STATUS_NO_SUCH_DEVICE_CODE),
                         ),
                     },
                 ))]),
@@ -398,7 +401,10 @@ mod platform {
         };
         vec![SvcMessage::from(RdpdrPdu::DeviceCloseResponse(
             DeviceCloseResponse {
-                device_io_response: DeviceIoResponse::new(header, NtStatus::NO_SUCH_DEVICE),
+                device_io_response: DeviceIoResponse::new(
+                    header,
+                    NtStatus::from(STATUS_NO_SUCH_DEVICE_CODE),
+                ),
             },
         ))]
     }

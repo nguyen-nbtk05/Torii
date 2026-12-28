@@ -259,6 +259,7 @@ pub fn rebootstrap_snapshot(
         state: None,
     };
     let remote_records = index_records(&remote.records)?;
+    let remote_tombstones = index_tombstones(&remote.tombstones)?;
     let local_revoked_map = index_records(&local_revoked_only.records)?;
     let mut keys: BTreeSet<EntityKey> = remote_records.keys().cloned().collect();
     keys.extend(local_revoked_map.keys().cloned());
@@ -266,15 +267,21 @@ pub fn rebootstrap_snapshot(
     let mut local_upserts = Vec::new();
     let mut remote_puts = Vec::new();
     let mut merged_records = Vec::new();
+    let mut surviving_tombstones = Vec::new();
     for key in keys {
         let lr = local_revoked_map.get(&key);
         let rr = remote_records.get(&key);
+        let rt = remote_tombstones.get(&key);
         if let Some(revoked) = try_merge_revoked_host_key(lr, rr) {
             if rr.is_none_or(|remote_key| host_key_differs_from_merged(remote_key, &revoked)) {
                 remote_puts.push(RemotePutAction::Record(Box::new(revoked.clone())));
             }
             local_upserts.push(revoked.clone());
             merged_records.push(revoked);
+        } else if let Some(tombstone) = rt
+            && rr.is_none_or(|remote_rec| tombstone.deleted_at_ms >= remote_rec.updated_at_ms)
+        {
+            surviving_tombstones.push(tombstone.clone());
         } else if let Some(remote_rec) = rr {
             local_upserts.push(remote_rec.clone());
             merged_records.push(remote_rec.clone());
@@ -283,7 +290,7 @@ pub fn rebootstrap_snapshot(
 
     Ok(MergeOutcome {
         merged_records,
-        surviving_tombstones: Vec::new(),
+        surviving_tombstones,
         remote_puts,
         remote_deletes: Vec::new(),
         local_upserts,
@@ -856,5 +863,55 @@ mod tests {
             device_id: "dev-a".into(),
         };
         assert!(validate_sync_record(&portable_rec).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rebootstrap_excludes_remote_records_shadowed_by_remote_tombstones() {
+        let (vault, _) = test_vault(0).await;
+        let deleted_id = FolderId::generate();
+        let surviving_id = FolderId::generate();
+        let remote = SyncSnapshot {
+            records: vec![
+                SyncRecord {
+                    payload: SyncPayload::Folder(Folder {
+                        id: deleted_id,
+                        name: "DeletedAt200".into(),
+                        parent_id: None,
+                        sort_order: 1,
+                        created_at_ms: 10,
+                        updated_at_ms: 100,
+                    }),
+                    updated_at_ms: 100,
+                    device_id: "dev-a".into(),
+                },
+                SyncRecord {
+                    payload: SyncPayload::Folder(Folder {
+                        id: surviving_id,
+                        name: "LiveAt300".into(),
+                        parent_id: None,
+                        sort_order: 2,
+                        created_at_ms: 10,
+                        updated_at_ms: 300,
+                    }),
+                    updated_at_ms: 300,
+                    device_id: "dev-a".into(),
+                },
+            ],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::Folder,
+                entity_id: deleted_id.as_canonical_string(),
+                deleted_at_ms: 200,
+                device_id: "dev-b".into(),
+            }],
+            state: None,
+        };
+
+        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        assert_eq!(outcome.local_upserts.len(), 1);
+        assert_eq!(
+            outcome.local_upserts[0].payload.entity_id(),
+            surviving_id.as_canonical_string()
+        );
+        assert_eq!(outcome.surviving_tombstones.len(), 1);
     }
 }
