@@ -191,14 +191,14 @@ impl ToriiApp {
                     let locked_profile_id = target.remote_desktop_profile_id();
                     let weak = cx.entity().downgrade();
                     let on_confirm_roots: RootShareConfirmCallback =
-                        Rc::new(move |profile_id, paths, app_cx| {
+                        Rc::new(move |approved_profile, paths, app_cx| {
                             if weak
                                 .update(app_cx, |app, inner_cx| {
                                     app.state.pending_root_shares.push_back(
                                         super::state::PendingRootShareDialog {
                                             workspace_id,
                                             pane_id,
-                                            profile_id,
+                                            approved_profile,
                                             paths,
                                         },
                                     );

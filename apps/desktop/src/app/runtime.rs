@@ -37,7 +37,13 @@ impl AsyncRuntime {
         self.runtime.spawn(future)
     }
 
-    /// Execute a startup future synchronously before opening the main window.
+    /// Borrow the underlying Tokio runtime handle for explicit context entry from foreground
+    /// callbacks when timers/watchdogs need spawning onto the background pool.
+    pub fn handle(&self) -> &tokio::runtime::Handle {
+        self.runtime.handle()
+    }
+
+    /// Execute a background task synchronously before opening the main window.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
     }

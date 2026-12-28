@@ -124,16 +124,18 @@ pub struct PendingHostKeyDialog {
 
 /// Pending RDP TLS certificate TOFU prompt waiting for user verification.
 pub struct PendingTlsVerifyDialog {
+    pub id: u64,
     pub prompt: TlsCertificateInfo,
     pub responder: Option<oneshot::Sender<TlsTrustDecision>>,
 }
 
-/// Pending RDPDR root-directory sharing confirmation modal before opening an RDP session.
+/// Pending RDPDR root-directory sharing confirmation modal before opening an RDP session,
+/// pinned to the approved canonicalized profile revision.
 #[derive(Debug, Clone)]
 pub struct PendingRootShareDialog {
     pub workspace_id: u64,
     pub pane_id: PaneId,
-    pub profile_id: RemoteDesktopId,
+    pub approved_profile: RemoteDesktopProfile,
     pub paths: Vec<String>,
 }
 
@@ -231,6 +233,7 @@ pub struct AppState {
     pub pending_replace_backup: Option<PendingReplaceBackupDialog>,
     pub pending_rebootstrap_sync: Option<PendingRebootstrapSyncDialog>,
     pub pending_pastes: VecDeque<PendingPasteDialog>,
+    pub next_dialog_id: u64,
     pub folder_filter: FolderFilter,
     pub editing_server_id: Option<ServerId>,
     pub editing_remote_desktop_id: Option<RemoteDesktopId>,
@@ -446,18 +449,23 @@ impl AppState {
         });
     }
 
-    /// Reply to the front active pending RDP TLS TOFU prompt without dropping queued prompts.
-    pub fn resolve_tls_verify(&mut self, decision: TlsTrustDecision) {
-        while let Some(mut dialog) = self.pending_tls_verify.pop_front() {
-            if let Some(responder) = dialog.responder.take() {
-                if responder.is_closed() {
-                    continue;
-                }
-                if responder.send(decision).is_err() {
-                    tracing::debug!("RDP TLS prompt waiter dropped before decision arrived");
-                }
-                break;
-            }
+    /// Allocate a unique dialog identifier so responses bind strictly to the shown prompt.
+    pub fn allocate_tls_prompt_id(&mut self) -> u64 {
+        let id = self.next_dialog_id.wrapping_add(1).max(1);
+        self.next_dialog_id = id;
+        id
+    }
+
+    /// Reply to the specific TLS TOFU prompt identified by `id`; never forwards a stale click to
+    /// another queued certificate prompt.
+    pub fn resolve_tls_verify(&mut self, id: u64, decision: TlsTrustDecision) {
+        if let Some(pos) = self.pending_tls_verify.iter().position(|d| d.id == id)
+            && let Some(mut dialog) = self.pending_tls_verify.remove(pos)
+            && let Some(responder) = dialog.responder.take()
+            && !responder.is_closed()
+            && responder.send(decision).is_err()
+        {
+            tracing::debug!("RDP TLS prompt waiter dropped before decision arrived");
         }
     }
 
@@ -694,8 +702,10 @@ mod tests {
         state.set_remote_desktop_tab_status(profile_id, TabStatus::Connected);
         assert_eq!(state.workspace_tabs[0].status, TabStatus::Connected);
 
+        let id_first = state.allocate_tls_prompt_id();
         let (tx, mut rx) = oneshot::channel();
         state.pending_tls_verify.push_back(PendingTlsVerifyDialog {
+            id: id_first,
             prompt: TlsCertificateInfo {
                 host: "127.0.0.1".into(),
                 port: 3389,
@@ -703,15 +713,18 @@ mod tests {
             },
             responder: Some(tx),
         });
-        state.resolve_tls_verify(TlsTrustDecision::TrustAndSave);
+        state.resolve_tls_verify(id_first, TlsTrustDecision::TrustAndSave);
         assert!(state.pending_tls_verify.is_empty());
         assert_eq!(rx.try_recv(), Ok(TlsTrustDecision::TrustAndSave));
 
-        // Closed TLS prompts (cancelled session waiters) are pruned before presenting next live one.
+        // Stale click for timed-out prompt A must NOT deliver a decision to queued prompt B!
+        let stale_id = state.allocate_tls_prompt_id();
+        let live_id = state.allocate_tls_prompt_id();
         let (closed_tx, closed_rx) = oneshot::channel();
         drop(closed_rx);
         let (live_tx, mut live_rx) = oneshot::channel();
         state.pending_tls_verify.push_back(PendingTlsVerifyDialog {
+            id: stale_id,
             prompt: TlsCertificateInfo {
                 host: "stale.example".into(),
                 port: 3389,
@@ -720,6 +733,7 @@ mod tests {
             responder: Some(closed_tx),
         });
         state.pending_tls_verify.push_back(PendingTlsVerifyDialog {
+            id: live_id,
             prompt: TlsCertificateInfo {
                 host: "live.example".into(),
                 port: 3389,
@@ -727,10 +741,18 @@ mod tests {
             },
             responder: Some(live_tx),
         });
+        state.resolve_tls_verify(stale_id, TlsTrustDecision::TrustAndSave);
+        assert_eq!(state.pending_tls_verify.len(), 1);
+        assert_eq!(state.pending_tls_verify[0].id, live_id);
+        assert!(matches!(
+            live_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
         state.prune_closed_tls_verifies();
         assert_eq!(state.pending_tls_verify.len(), 1);
         assert_eq!(state.pending_tls_verify[0].prompt.host, "live.example");
-        state.resolve_tls_verify(TlsTrustDecision::TrustOnce);
+        state.resolve_tls_verify(live_id, TlsTrustDecision::TrustOnce);
         assert_eq!(live_rx.try_recv(), Ok(TlsTrustDecision::TrustOnce));
     }
 }

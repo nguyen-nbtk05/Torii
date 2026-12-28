@@ -230,13 +230,11 @@ impl AutoSyncScheduler {
         persistent_store: Arc<SwitchablePersistentStore>,
         settings: SyncSettings,
     ) {
-        let previous = {
-            let mut guard = match self.slot.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.take()
+        let mut guard = match self.slot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         };
+        let previous = guard.take();
 
         let next_interval = if self.shutting_down.load(Ordering::Acquire) || !settings.enabled {
             None
@@ -244,7 +242,9 @@ impl AutoSyncScheduler {
             settings.auto_sync_interval_mins.filter(|mins| *mins > 0)
         };
 
-        if next_interval.is_none() && previous.is_none() {
+        if (next_interval.is_none() || self.shutting_down.load(Ordering::Acquire))
+            && previous.is_none()
+        {
             return;
         }
 
@@ -275,6 +275,9 @@ impl AutoSyncScheduler {
                 }
             }
 
+            if shutting_down.load(Ordering::Acquire) {
+                return;
+            }
             let Some(interval_mins) = next_interval else {
                 return;
             };
@@ -322,16 +325,7 @@ impl AutoSyncScheduler {
             }
         });
 
-        let mut guard = match self.slot.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if self.shutting_down.load(Ordering::Acquire) {
-            cancel.cancel();
-            std::mem::drop(handle);
-        } else {
-            *guard = Some(SchedulerSlot { cancel, handle });
-        }
+        *guard = Some(SchedulerSlot { cancel, handle });
     }
 
     /// Cancel any running background sync loop and wait up to `timeout` for cleanup.

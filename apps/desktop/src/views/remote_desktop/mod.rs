@@ -55,7 +55,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MIN_DYNAMIC_RESIZE_PX: u32 = 200;
 
 /// Callback invoked when connecting an RDP profile whose shared folders include a filesystem root.
-pub type RootShareConfirmCallback = Rc<dyn Fn(RemoteDesktopId, Vec<String>, &mut App) + 'static>;
+pub type RootShareConfirmCallback =
+    Rc<dyn Fn(RemoteDesktopProfile, Vec<String>, &mut App) + 'static>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ResolvedSharedFolders {
@@ -78,7 +79,6 @@ enum DriverUiMessage {
         connect_generation: u64,
         profile: Box<RemoteDesktopProfile>,
         resolved: ResolvedSharedFolders,
-        force_connect: bool,
     },
     ShareCheckFailed {
         connect_generation: u64,
@@ -111,6 +111,7 @@ pub struct RemoteDesktopView {
     scale_mode: CanvasScaleMode,
     audio_muted: bool,
     dynamic_resize: bool,
+    session_dynamic_resize_supported: bool,
     focus_handle: FocusHandle,
     held_modifiers: HeldModifiers,
     handle: Option<RemoteDesktopSessionHandle>,
@@ -127,8 +128,7 @@ pub struct RemoteDesktopView {
     last_resize_sent: Option<(u32, u32)>,
     last_pointer_remote: Option<(u32, u32)>,
     pending_connect_gen: u64,
-    pending_approved_shares: Option<(RemoteDesktopId, Vec<SharedFolderRule>)>,
-    active_session_endpoint: Option<(RemoteDesktopId, String, u16)>,
+    active_session_identity: Option<(RemoteDesktopId, String, u16, RemoteDesktopTransport)>,
     driver_tx: mpsc::UnboundedSender<DriverUiMessage>,
     on_request_root_confirm: RootShareConfirmCallback,
 }
@@ -193,6 +193,7 @@ impl RemoteDesktopView {
             scale_mode: CanvasScaleMode::Fit,
             audio_muted: false,
             dynamic_resize,
+            session_dynamic_resize_supported: false,
             focus_handle,
             held_modifiers: HeldModifiers::default(),
             handle: None,
@@ -209,8 +210,7 @@ impl RemoteDesktopView {
             last_resize_sent: None,
             last_pointer_remote: None,
             pending_connect_gen: 0,
-            pending_approved_shares: None,
-            active_session_endpoint: None,
+            active_session_identity: None,
             driver_tx,
             on_request_root_confirm,
         }
@@ -243,25 +243,20 @@ impl RemoteDesktopView {
         }
     }
 
-    /// Trigger connection for `profile_id` (selecting it), or current profile when `None`.
-    pub fn connect_profile(
-        &mut self,
-        profile_id: RemoteDesktopId,
-        skip_root_confirm: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// Trigger connection for `profile_id` (selecting it).
+    pub fn connect_profile(&mut self, profile_id: RemoteDesktopId, cx: &mut Context<Self>) {
         self.select_profile(profile_id, cx);
-        self.connect_selected(skip_root_confirm, cx);
+        self.connect_selected(cx);
     }
 
     /// Trigger connection for the currently selected profile, validating & canonicalizing any RDP
     /// shared folders off the UI thread first and prompting when any canonical path resolves to a
     /// filesystem root.
-    pub fn connect_selected(&mut self, skip_root_confirm: bool, cx: &mut Context<Self>) {
+    pub fn connect_selected(&mut self, cx: &mut Context<Self>) {
         let Some(profile_id) = self.selected_profile_id else {
             return;
         };
-        let Some(mut profile) = self
+        let Some(profile) = self
             .profiles
             .iter()
             .find(|item| item.id == profile_id)
@@ -270,27 +265,9 @@ impl RemoteDesktopView {
             return;
         };
 
-        if self
-            .pending_approved_shares
-            .as_ref()
-            .is_some_and(|(id, _)| *id != profile.id)
-        {
-            self.pending_approved_shares = None;
-        }
-
         if profile.protocol != RemoteDesktopProtocol::Rdp
             || profile.options.shared_folders.is_empty()
         {
-            self.pending_approved_shares = None;
-            self.start_session(profile, cx);
-            return;
-        }
-
-        if skip_root_confirm
-            && let Some((id, approved)) = self.pending_approved_shares.take()
-            && id == profile.id
-        {
-            profile.options.shared_folders = approved;
             self.start_session(profile, cx);
             return;
         }
@@ -299,7 +276,6 @@ impl RemoteDesktopView {
         let connect_generation = self.pending_connect_gen;
         let shares = profile.options.shared_folders.clone();
         let driver_tx = self.driver_tx.clone();
-        let force_connect = skip_root_confirm;
 
         self.services.runtime.spawn(async move {
             match tokio::task::spawn_blocking(move || resolve_and_check_shared_folders(&shares))
@@ -310,7 +286,6 @@ impl RemoteDesktopView {
                         connect_generation,
                         profile: Box::new(profile),
                         resolved,
-                        force_connect,
                     }));
                 }
                 Err(err) => {
@@ -323,9 +298,39 @@ impl RemoteDesktopView {
         });
     }
 
+    /// Complete an RDP connection after root-share confirmation only when the live profile still
+    /// matches the exact peer identity and revision checked during confirmation.
+    pub fn confirm_approved_share_connect(
+        &mut self,
+        approved_profile: RemoteDesktopProfile,
+        cx: &mut Context<Self>,
+    ) {
+        let still_matches = self.profiles.iter().any(|current| {
+            current.id == approved_profile.id
+                && current.updated_at_ms == approved_profile.updated_at_ms
+                && current.protocol == approved_profile.protocol
+                && current.server_id == approved_profile.server_id
+                && current.host == approved_profile.host
+                && current.port == approved_profile.port
+                && current.transport == approved_profile.transport
+                && current.username == approved_profile.username
+                && current.domain == approved_profile.domain
+        });
+        if !still_matches {
+            self.last_warning = Some(
+                self.i18n
+                    .text("remote_desktop", "share_profile_changed")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.select_profile(approved_profile.id, cx);
+        self.start_session(approved_profile, cx);
+    }
+
     /// Disconnect any active session and release GPU textures without blocking the UI thread.
     pub fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_approved_shares = None;
         self.disconnect_handle_only();
         self.release_image_with_window(window);
         self.fb_dims = None;
@@ -334,13 +339,13 @@ impl RemoteDesktopView {
         self.last_resize_sent = None;
         self.scroll_remainder_x = 0.0;
         self.scroll_remainder_y = 0.0;
+        self.held_modifiers = HeldModifiers::default();
         self.notify_tab_status(TabStatus::Disconnected);
         cx.notify();
     }
 
     /// Release active driver session and free cached GPU atlas memory when closing pane/tab.
     pub fn teardown(&mut self, cx: &mut App) {
-        self.pending_approved_shares = None;
         self.disconnect_handle_only();
         if let Some(previous) = self.current_image.take() {
             cx.drop_image(previous, None);
@@ -352,7 +357,9 @@ impl RemoteDesktopView {
     fn disconnect_handle_only(&mut self) {
         self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         self.session_generation = self.session_generation.wrapping_add(1);
-        self.active_session_endpoint = None;
+        self.active_session_identity = None;
+        self.session_dynamic_resize_supported = false;
+        self.held_modifiers = HeldModifiers::default();
         if let Some(handle) = self.handle.take() {
             handle.disconnect();
         }
@@ -381,9 +388,13 @@ impl RemoteDesktopView {
 
     fn start_session(&mut self, profile: RemoteDesktopProfile, cx: &mut Context<Self>) {
         self.disconnect_handle_only();
-        self.pending_approved_shares = None;
         self.session_generation = self.session_generation.wrapping_add(1);
-        self.active_session_endpoint = Some((profile.id, profile.host.clone(), profile.port));
+        self.active_session_identity = Some((
+            profile.id,
+            profile.host.clone(),
+            profile.port,
+            profile.transport,
+        ));
         let generation = self.session_generation;
         let cancel = CancellationToken::new();
         self.session_cancel = Some(cancel.clone());
@@ -392,9 +403,12 @@ impl RemoteDesktopView {
         self.last_warning = None;
         self.audio_status = None;
         self.dynamic_resize = profile.options.enable_dynamic_resize;
+        self.session_dynamic_resize_supported =
+            profile.protocol == RemoteDesktopProtocol::Rdp && profile.options.enable_dynamic_resize;
         self.last_resize_sent = None;
         self.scroll_remainder_x = 0.0;
         self.scroll_remainder_y = 0.0;
+        self.held_modifiers = HeldModifiers::default();
         self.notify_tab_status(TabStatus::Connecting);
         cx.notify();
 
@@ -607,7 +621,9 @@ impl RemoteDesktopView {
                         }
                         self.handle = None;
                         self.mailbox = None;
-                        self.active_session_endpoint = None;
+                        self.active_session_identity = None;
+                        self.session_dynamic_resize_supported = false;
+                        self.held_modifiers = HeldModifiers::default();
                     }
                     RemoteDesktopEvent::ClipboardReceived(text) => {
                         if self
@@ -620,7 +636,8 @@ impl RemoteDesktopView {
                         }
                     }
                     RemoteDesktopEvent::TlsFingerprintLearned(fingerprint_sha256) => {
-                        if let Some((profile_id, host, port)) = self.active_session_endpoint.clone()
+                        if let Some((profile_id, host, port, transport)) =
+                            self.active_session_identity.clone()
                             && self
                                 .services
                                 .ui_tx
@@ -628,6 +645,7 @@ impl RemoteDesktopView {
                                     profile_id,
                                     host,
                                     port,
+                                    transport,
                                     fingerprint_sha256,
                                 })
                                 .is_err()
@@ -642,17 +660,15 @@ impl RemoteDesktopView {
                 connect_generation,
                 profile,
                 resolved,
-                force_connect,
             } => {
                 if connect_generation != self.pending_connect_gen {
                     return;
                 }
                 let mut profile = *profile;
-                if !force_connect && !resolved.root_paths.is_empty() {
-                    self.pending_approved_shares = Some((profile.id, resolved.approved_rules));
-                    (self.on_request_root_confirm)(profile.id, resolved.root_paths, cx);
+                profile.options.shared_folders = resolved.approved_rules;
+                if !resolved.root_paths.is_empty() {
+                    (self.on_request_root_confirm)(profile, resolved.root_paths, cx);
                 } else {
-                    profile.options.shared_folders = resolved.approved_rules;
                     self.start_session(profile, cx);
                     if !resolved.warnings.is_empty() {
                         self.last_warning = Some(resolved.warnings.join("; "));
@@ -1112,7 +1128,7 @@ impl Render for RemoteDesktopView {
                         if is_active {
                             view.disconnect(window, cx);
                         } else {
-                            view.connect_selected(false, cx);
+                            view.connect_selected(cx);
                         }
                     })),
             )
@@ -1225,9 +1241,13 @@ impl Render for RemoteDesktopView {
                 .child(
                     Button::new(ElementId::Name(format!("{id_base}-dynresize").into()))
                         .label(i18n.text("remote_desktop", "dynamic_resize"))
+                        .disabled(is_active && !self.session_dynamic_resize_supported)
                         .when(self.dynamic_resize, ButtonVariants::primary)
                         .when(!self.dynamic_resize, ButtonVariants::ghost)
-                        .on_click(cx.listener(|view, _e, _w, cx| {
+                        .on_click(cx.listener(move |view, _e, _w, cx| {
+                            if is_active && !view.session_dynamic_resize_supported {
+                                return;
+                            }
                             view.dynamic_resize = !view.dynamic_resize;
                             view.last_resize_sent = None;
                             cx.notify();

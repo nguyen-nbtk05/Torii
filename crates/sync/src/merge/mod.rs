@@ -382,6 +382,31 @@ fn sanitize_rebootstrap_relations(
 
     sanitize_vec(local_upserts);
     sanitize_vec(merged_records);
+
+    let collect_owners = |records: &[SyncRecord]| -> BTreeSet<String> {
+        records
+            .iter()
+            .filter_map(|rec| match &rec.payload {
+                SyncPayload::Identity(_)
+                | SyncPayload::Server(_)
+                | SyncPayload::RemoteDesktop(_) => Some(rec.payload.entity_id()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut surviving_owners = collect_owners(local_upserts);
+    surviving_owners.extend(collect_owners(merged_records));
+
+    let prune_orphan_bundles = |records: &mut Vec<SyncRecord>| {
+        records.retain(|rec| match &rec.payload {
+            SyncPayload::SecretBundle { id, .. } => {
+                surviving_owners.contains(&id.hyphenated().to_string())
+            }
+            _ => true,
+        });
+    };
+    prune_orphan_bundles(local_upserts);
+    prune_orphan_bundles(merged_records);
 }
 
 fn sanitize_record(record: &SyncRecord) -> SyncRecord {
@@ -557,7 +582,8 @@ mod tests {
     use domain::model::{
         Folder, FolderId, HostKeyId, HostPatternKind, MonitorSettings, PortableAppSettings,
         PortableTerminalSettings, RemoteDesktopId, RemoteDesktopOptions, RemoteDesktopProtocol,
-        RemoteDesktopTransport, SharedFolderRule, SyncState, SyncVaultId, UiLocale, UiThemeMode,
+        RemoteDesktopTransport, SecretKeyRef, SecretKind, ServerId, SharedFolderRule, SyncState,
+        SyncVaultId, UiLocale, UiThemeMode,
     };
 
     use super::*;
@@ -1046,5 +1072,106 @@ mod tests {
             }
             other => panic!("expected folder upsert, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn rebootstrap_drops_orphaned_secret_bundles_of_dropped_tunneled_rdp_profiles() {
+        let (vault, _) = test_vault(0).await;
+        let dead_bastion_id = ServerId::generate();
+        let tunneled_rdp_id = RemoteDesktopId::generate();
+        let live_rdp_id = RemoteDesktopId::generate();
+        let tunneled_pw_ref = SecretKeyRef::generate(SecretKind::RemoteDesktopPassword);
+        let live_pw_ref = SecretKeyRef::generate(SecretKind::RemoteDesktopPassword);
+
+        let remote = SyncSnapshot {
+            records: vec![
+                SyncRecord {
+                    payload: SyncPayload::RemoteDesktop(RemoteDesktopProfile {
+                        id: tunneled_rdp_id,
+                        server_id: Some(dead_bastion_id),
+                        name: "Orphaned Tunneled".into(),
+                        protocol: RemoteDesktopProtocol::Rdp,
+                        host: "10.0.0.10".into(),
+                        port: 3389,
+                        username: Some("alice".into()),
+                        domain: None,
+                        secret_ref: Some(tunneled_pw_ref.clone()),
+                        transport: RemoteDesktopTransport::SshTunnel {
+                            server_id: dead_bastion_id,
+                        },
+                        options: RemoteDesktopOptions::default(),
+                        tls_fingerprint_sha256: None,
+                        created_at_ms: 10,
+                        updated_at_ms: 200,
+                    }),
+                    updated_at_ms: 200,
+                    device_id: "dev-a".into(),
+                },
+                SyncRecord {
+                    payload: SyncPayload::SecretBundle {
+                        id: tunneled_rdp_id.as_uuid(),
+                        entries: BTreeMap::from([(
+                            tunneled_pw_ref,
+                            domain::SecretString::new("orphaned-secret"),
+                        )]),
+                    },
+                    updated_at_ms: 200,
+                    device_id: "dev-a".into(),
+                },
+                SyncRecord {
+                    payload: SyncPayload::RemoteDesktop(RemoteDesktopProfile {
+                        id: live_rdp_id,
+                        server_id: None,
+                        name: "Live Direct".into(),
+                        protocol: RemoteDesktopProtocol::Vnc,
+                        host: "10.0.0.20".into(),
+                        port: 5900,
+                        username: None,
+                        domain: None,
+                        secret_ref: Some(live_pw_ref.clone()),
+                        transport: RemoteDesktopTransport::DirectTcp,
+                        options: RemoteDesktopOptions::default(),
+                        tls_fingerprint_sha256: None,
+                        created_at_ms: 10,
+                        updated_at_ms: 200,
+                    }),
+                    updated_at_ms: 200,
+                    device_id: "dev-a".into(),
+                },
+                SyncRecord {
+                    payload: SyncPayload::SecretBundle {
+                        id: live_rdp_id.as_uuid(),
+                        entries: BTreeMap::from([(
+                            live_pw_ref,
+                            domain::SecretString::new("kept-secret"),
+                        )]),
+                    },
+                    updated_at_ms: 200,
+                    device_id: "dev-a".into(),
+                },
+            ],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::Server,
+                entity_id: dead_bastion_id.as_canonical_string(),
+                deleted_at_ms: 300,
+                device_id: "dev-b".into(),
+            }],
+            state: None,
+        };
+
+        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        assert_eq!(outcome.local_upserts.len(), 2);
+        assert!(outcome.local_upserts.iter().any(|rec| matches!(
+            &rec.payload,
+            SyncPayload::RemoteDesktop(p) if p.id == live_rdp_id
+        )));
+        assert!(outcome.local_upserts.iter().any(|rec| matches!(
+            &rec.payload,
+            SyncPayload::SecretBundle { id, .. } if *id == live_rdp_id.as_uuid()
+        )));
+        assert!(!outcome.local_upserts.iter().any(|rec| matches!(
+            &rec.payload,
+            SyncPayload::SecretBundle { id, .. } if *id == tunneled_rdp_id.as_uuid()
+        )));
     }
 }

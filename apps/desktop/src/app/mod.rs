@@ -23,9 +23,9 @@ use domain::model::{
     AppSettings, AuthMethod, BackupRestoreMode, BackupSummary, CloudflareAuthMode, Folder,
     FolderId, HostKeyDecision, HostKeyPrompt, Identity, IdentityId, KeepalivePolicy,
     KnownHostsImportSummary, LocalShellKind, LocalShellProfile, Osc52Policy, RemoteDesktopId,
-    RemoteDesktopProfile, RemotePath, SecretKeyRef, SecretKind, ServerId, ServerProfile,
-    SyncBackendKind, SyncReport, SyncSettings, TlsCertificateInfo, TlsTrustDecision, TransportKind,
-    UiLocale, UiThemeMode,
+    RemoteDesktopProfile, RemoteDesktopTransport, RemotePath, SecretKeyRef, SecretKind, ServerId,
+    ServerProfile, SyncBackendKind, SyncReport, SyncSettings, TlsCertificateInfo, TlsTrustDecision,
+    TransportKind, UiLocale, UiThemeMode,
 };
 use domain::traits::{
     BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, RemoteDesktopRepository,
@@ -194,6 +194,7 @@ pub enum UiEvent {
         profile_id: RemoteDesktopId,
         host: String,
         port: u16,
+        transport: RemoteDesktopTransport,
         fingerprint_sha256: String,
     },
     RemoteDesktopTabStatusChanged {
@@ -221,9 +222,13 @@ pub enum UiEvent {
     SyncTestFinished(DomainResult<()>),
     SyncConfigSaved {
         sync: SyncSettings,
+        refresh_form: bool,
         toast: String,
     },
-    SettingsSaved(AppSettings),
+    SettingsSaved {
+        kind: SettingsAckKind,
+        settings: AppSettings,
+    },
     SyncCompleted {
         report: SyncReport,
         silent: bool,
@@ -372,12 +377,15 @@ impl AppServices {
         let host_keys = SqliteHostKeyRepository::new(storage.clone());
         let settings = SqliteSettingsRepository::new(storage.clone());
         let local_vault = LocalVaultSecretStore::in_data_dir(data_dir);
-        let persistent_store = Arc::new(SwitchablePersistentStore::new(
-            OsKeyringSecretStore::new(),
-            local_vault,
-            initial_settings.use_local_vault,
-            initial_settings.local_vault_auto_lock_mins,
-        ));
+        let persistent_store = {
+            let _rt_guard = runtime.handle().enter();
+            Arc::new(SwitchablePersistentStore::new(
+                OsKeyringSecretStore::new(),
+                local_vault,
+                initial_settings.use_local_vault,
+                initial_settings.local_vault_auto_lock_mins,
+            ))
+        };
         let secrets =
             CompositeSecretStore::new(persistent_store.clone(), SessionSecretCache::new());
         let verifier = Arc::new(UiHostKeyVerifier {
@@ -473,6 +481,8 @@ pub struct ToriiApp {
     pending_editor_open: Vec<(u64, PaneId, RemotePath)>,
     port_forward_view: Entity<PortForwardView>,
     snippets_view: Entity<SnippetsView>,
+    appearance_save_seq: u64,
+    vault_autolock_save_seq: u64,
 }
 
 impl Drop for ToriiApp {
@@ -736,6 +746,8 @@ impl ToriiApp {
             pending_editor_open: Vec::new(),
             port_forward_view,
             snippets_view,
+            appearance_save_seq: 0,
+            vault_autolock_save_seq: 0,
         };
         app.services.sync_scheduler.reconfigure(
             &app.services.runtime,
@@ -835,13 +847,18 @@ impl ToriiApp {
                 let shell_changed = self.state.settings.terminal.local_shell_program
                     != settings.terminal.local_shell_program;
                 let local_shell = settings.terminal.local_shell_program.clone();
-                let sync_changed = self.state.settings.sync != settings.sync;
-                self.services
-                    .persistent_store
-                    .set_use_local_vault(settings.use_local_vault);
-                self.services
-                    .persistent_store
-                    .set_auto_lock_mins(settings.local_vault_auto_lock_mins);
+                let sync_changed = self.state.settings.sync.backend != settings.sync.backend
+                    || self.state.settings.sync.auto_sync_interval_mins
+                        != settings.sync.auto_sync_interval_mins;
+                {
+                    let _rt_guard = self.services.runtime.handle().enter();
+                    self.services
+                        .persistent_store
+                        .set_use_local_vault(settings.use_local_vault);
+                    self.services
+                        .persistent_store
+                        .set_auto_lock_mins(settings.local_vault_auto_lock_mins);
+                }
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
@@ -1102,9 +1119,11 @@ impl ToriiApp {
                 self.refresh_workflow_context(cx);
             }
             UiEvent::RemoteDesktopTlsVerifyRequested { prompt, responder } => {
+                let id = self.state.allocate_tls_prompt_id();
                 self.state
                     .pending_tls_verify
                     .push_back(PendingTlsVerifyDialog {
+                        id,
                         prompt,
                         responder: Some(responder),
                     });
@@ -1113,9 +1132,10 @@ impl ToriiApp {
                 profile_id,
                 host,
                 port,
+                transport,
                 fingerprint_sha256,
             } => {
-                self.handle_tls_learned(profile_id, host, port, fingerprint_sha256, cx);
+                self.handle_tls_learned(profile_id, host, port, transport, fingerprint_sha256, cx);
             }
             UiEvent::RemoteDesktopTabStatusChanged { profile_id, status } => {
                 self.handle_remote_desktop_tab_status(profile_id, status);
@@ -1199,18 +1219,27 @@ impl ToriiApp {
                     }
                 }
             }
-            UiEvent::SyncConfigSaved { sync, toast } => {
+            UiEvent::SyncConfigSaved {
+                sync,
+                refresh_form,
+                toast,
+            } => {
                 self.state.settings.sync = sync;
-                self.state.sync_refresh_form = true;
+                if refresh_form {
+                    self.state.sync_refresh_form = true;
+                }
                 self.state.toast_message = Some(toast);
                 self.refresh_workflow_context(cx);
             }
-            UiEvent::SettingsSaved(saved) => {
-                let sync_changed = self.state.settings.sync != saved.sync;
-                self.state.settings = saved;
-                if sync_changed {
-                    self.state.sync_refresh_form = true;
-                }
+            UiEvent::SettingsSaved { kind, settings } => {
+                apply_settings_save_ack(
+                    &mut self.state.settings,
+                    self.appearance_save_seq,
+                    self.vault_autolock_save_seq,
+                    kind,
+                    &settings,
+                );
+                self.i18n.set_locale(self.state.settings.ui_locale);
                 self.refresh_workflow_context(cx);
             }
             UiEvent::SyncCompleted { report, silent } => {
@@ -1454,6 +1483,8 @@ impl ToriiApp {
         let settings = self.state.settings.clone();
         let services = self.services.clone();
         let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
+        self.appearance_save_seq = self.appearance_save_seq.wrapping_add(1);
+        let appearance_seq = self.appearance_save_seq;
         self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
         let discovery_generation = self.local_shell_discovery_gen;
         self.services.runtime.spawn(async move {
@@ -1475,8 +1506,12 @@ impl ToriiApp {
             }
             match services.settings.save(&merged).await {
                 Ok(()) => {
+                    drop(_settings_guard);
                     let shell_program = merged.terminal.local_shell_program.clone();
-                    drop(services.ui_tx.send(UiEvent::SettingsSaved(merged)));
+                    drop(services.ui_tx.send(UiEvent::SettingsSaved {
+                        kind: SettingsAckKind::Appearance(appearance_seq),
+                        settings: merged,
+                    }));
                     let discovery = discover_local_shells_async(shell_program).await;
                     let has_fallback = discovery.fallback_override.is_some();
                     if services
@@ -2724,6 +2759,7 @@ impl ToriiApp {
             .text("app", "keyring_unavailable_notice")
             .to_string();
         self.services.runtime.spawn(async move {
+            let _settings_guard = services.settings_lock.lock().await;
             let secrets_to_save = [
                 (new_secret_ref, raw_secret),
                 (new_passphrase_ref, raw_passphrase),
@@ -2765,6 +2801,7 @@ impl ToriiApp {
                             tracing::debug!(error = %err, "failed to delete superseded server secret");
                         }
                     }
+                    drop(_settings_guard);
                     let (folders, servers, identities, settings) =
                         Self::load_snapshot(&services).await;
                     drop(services.ui_tx.send(UiEvent::ServerSaved {
@@ -2836,6 +2873,7 @@ impl ToriiApp {
             .text("app", "keyring_unavailable_notice")
             .to_string();
         self.services.runtime.spawn(async move {
+            let _settings_guard = services.settings_lock.lock().await;
             let mut saved_refs = Vec::new();
             for (reference_opt, raw_value) in [
                 (secret_ref, raw_secret),
@@ -2870,6 +2908,7 @@ impl ToriiApp {
             }
             match services.identities.save(&identity).await {
                 Ok(()) => {
+                    drop(_settings_guard);
                     let (folders, servers, identities, settings) =
                         Self::load_snapshot(&services).await;
                     drop(services.ui_tx.send(UiEvent::IdentitySaved {
@@ -4158,12 +4197,13 @@ impl Render for ToriiApp {
 
         self.state.prune_closed_tls_verifies();
         if let Some(dialog) = self.state.pending_tls_verify.front() {
+            let prompt_id = dialog.id;
             let on_decision = {
                 let weak = app_weak.clone();
                 Rc::new(
                     move |decision: TlsTrustDecision, _window: &mut Window, cx: &mut App| {
                         drop(weak.update(cx, |app, app_cx| {
-                            app.state.resolve_tls_verify(decision);
+                            app.state.resolve_tls_verify(prompt_id, decision);
                             app_cx.notify();
                         }));
                     },
@@ -4307,5 +4347,116 @@ impl Render for ToriiApp {
         }
 
         shell
+    }
+}
+
+/// Identifies which independent save family produced an asynchronous `SettingsSaved` acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAckKind {
+    Appearance(u64),
+    VaultAutoLock(u64),
+}
+
+fn apply_settings_save_ack(
+    current: &mut AppSettings,
+    latest_appearance_seq: u64,
+    latest_autolock_seq: u64,
+    kind: SettingsAckKind,
+    saved: &AppSettings,
+) {
+    match kind {
+        SettingsAckKind::Appearance(seq) => {
+            if seq != latest_appearance_seq {
+                return;
+            }
+            current.ui_locale = saved.ui_locale;
+            current.ui_theme = saved.ui_theme;
+            current.terminal = saved.terminal.clone();
+            current.monitor = saved.monitor.clone();
+        }
+        SettingsAckKind::VaultAutoLock(seq) => {
+            if seq != latest_autolock_seq {
+                return;
+            }
+            current.local_vault_auto_lock_mins = saved.local_vault_auto_lock_mins;
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_ack_tests {
+    use super::*;
+
+    #[test]
+    fn stale_settings_ack_never_reverts_newer_edits_or_unrelated_fields() {
+        let mut current = AppSettings {
+            ui_locale: UiLocale::Vi,
+            local_vault_auto_lock_mins: 45,
+            ..AppSettings::default()
+        };
+        current.sync.enabled = true;
+
+        // Stale appearance ack (seq=1 when seq=2 is latest) must be ignored.
+        let stale_en = AppSettings {
+            ui_locale: UiLocale::En,
+            local_vault_auto_lock_mins: 5,
+            ..AppSettings::default()
+        };
+        apply_settings_save_ack(
+            &mut current,
+            2,
+            1,
+            SettingsAckKind::Appearance(1),
+            &stale_en,
+        );
+        assert_eq!(current.ui_locale, UiLocale::Vi);
+        assert_eq!(current.local_vault_auto_lock_mins, 45);
+        assert!(current.sync.enabled);
+
+        // Fresh appearance ack (seq=2) must only update appearance/terminal/monitor fields.
+        let fresh_en = AppSettings {
+            ui_locale: UiLocale::En,
+            local_vault_auto_lock_mins: 0,
+            ..AppSettings::default()
+        };
+        apply_settings_save_ack(
+            &mut current,
+            2,
+            1,
+            SettingsAckKind::Appearance(2),
+            &fresh_en,
+        );
+        assert_eq!(current.ui_locale, UiLocale::En);
+        assert_eq!(current.local_vault_auto_lock_mins, 45);
+        assert!(current.sync.enabled);
+
+        // Stale VaultAutoLock ack must be ignored; fresh ack only updates local_vault_auto_lock_mins.
+        let stale_vault = AppSettings {
+            local_vault_auto_lock_mins: 10,
+            ..AppSettings::default()
+        };
+        apply_settings_save_ack(
+            &mut current,
+            2,
+            3,
+            SettingsAckKind::VaultAutoLock(2),
+            &stale_vault,
+        );
+        assert_eq!(current.local_vault_auto_lock_mins, 45);
+
+        let fresh_vault = AppSettings {
+            ui_locale: UiLocale::Vi,
+            local_vault_auto_lock_mins: 15,
+            ..AppSettings::default()
+        };
+        apply_settings_save_ack(
+            &mut current,
+            2,
+            3,
+            SettingsAckKind::VaultAutoLock(3),
+            &fresh_vault,
+        );
+        assert_eq!(current.local_vault_auto_lock_mins, 15);
+        assert_eq!(current.ui_locale, UiLocale::En);
     }
 }
