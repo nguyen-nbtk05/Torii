@@ -2,31 +2,39 @@
 //! localization, host-key dialogs, paste confirmation, and async UI event marshaling.
 
 pub mod i18n;
+pub mod remote_desktop_registry;
 pub mod runtime;
+mod security_actions;
 pub mod state;
+pub mod sync_coordinator;
 mod transfers;
+pub mod vault_store;
 mod workflow;
 pub mod workspace;
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use domain::model::{
-    AppSettings, AuthMethod, CloudflareAuthMode, Folder, FolderId, HostKeyDecision, HostKeyPrompt,
-    Identity, IdentityId, KeepalivePolicy, KnownHostsImportSummary, LocalShellKind,
-    LocalShellProfile, Osc52Policy, RemotePath, SecretKeyRef, SecretKind, ServerId, ServerProfile,
-    TransportKind, UiLocale, UiThemeMode,
+    AppSettings, AuthMethod, BackupRestoreMode, BackupSummary, CloudflareAuthMode, Folder,
+    FolderId, HostKeyDecision, HostKeyPrompt, Identity, IdentityId, KeepalivePolicy,
+    KnownHostsImportSummary, LocalShellKind, LocalShellProfile, Osc52Policy, RemoteDesktopId,
+    RemoteDesktopProfile, RemotePath, SecretKeyRef, SecretKind, ServerId, ServerProfile,
+    SyncBackendKind, SyncReport, TlsCertificateInfo, TlsTrustDecision, TransportKind, UiLocale,
+    UiThemeMode,
 };
 use domain::traits::{
-    BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, SecretStore,
-    ServerRepository, SettingsRepository,
+    BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, RemoteDesktopRepository,
+    SecretStore, ServerRepository, SettingsRepository,
 };
 use domain::{DomainError, DomainResult, SecretString};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
@@ -38,11 +46,12 @@ use ssh::sftp::{SftpFileStore, TransferEvent, TransferQueue};
 use ssh::snippet::BatchSnippetRunner;
 use ssh::{PoolDependencies, ResolvedAuth, ResolvedCredentials, SessionPool, ShellEvent};
 use storage::{
-    CompositeSecretStore, DatabaseRecoveryNotice, OsKeyringSecretStore, SessionSecretCache,
-    SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
-    SqlitePortForwardRepository, SqliteServerRepository, SqliteSettingsRepository,
-    SqliteSnippetRepository, StorageHandle, import_known_hosts_file,
+    CompositeSecretStore, DatabaseRecoveryNotice, LocalVaultSecretStore, OsKeyringSecretStore,
+    SessionSecretCache, SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
+    SqlitePortForwardRepository, SqliteRemoteDesktopRepository, SqliteServerRepository,
+    SqliteSettingsRepository, SqliteSnippetRepository, StorageHandle, import_known_hosts_file,
 };
+use sync::SyncEngine;
 use terminal::{
     DEFAULT_OUTPUT_BYTE_CEILING, DEFAULT_OUTPUT_QUEUE_CAPACITY, LocalPtyRegistry, OutputReceiver,
     PasteDecision, ShellDiscovery, TerminalEngine, bounded_output_channel,
@@ -52,18 +61,23 @@ use terminal::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use self::remote_desktop_registry::RemoteDesktopRegistry;
+use self::sync_coordinator::AutoSyncScheduler;
 use self::transfers::TransferDrawer;
+use self::vault_store::{SwitchablePersistentStore, VaultUiStatus};
 use self::workspace::PaneId;
 use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
-    AppState, FolderFilter, NavSection, PendingHostKeyDialog, PendingPasteDialog, TabStatus,
-    TerminalInputCommand, TerminalTab, WorkspaceTabTarget,
+    AppState, FolderFilter, NavSection, PendingHostKeyDialog, PendingPasteDialog,
+    PendingRebootstrapSyncDialog, PendingTlsVerifyDialog, TabStatus, TerminalInputCommand,
+    TerminalTab, WorkspaceTabTarget,
 };
 use crate::components::{
-    SidebarProps, render_host_key_dialog, render_paste_confirm_dialog, render_sidebar,
+    ConfirmDialogProps, SidebarProps, render_confirm_dialog, render_host_key_dialog,
+    render_paste_confirm_dialog, render_sidebar, render_tls_verify_dialog,
 };
-use crate::platform::{OsUrlLauncher, default_known_hosts_path};
+use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
 use crate::theme::apply_ui_theme;
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
@@ -71,10 +85,17 @@ use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view}
 use crate::views::identities::{IdentityEditorForm, render_identities_view};
 use crate::views::monitor::MonitorView;
 use crate::views::port_forward::PortForwardView;
+use crate::views::remote_desktop::{
+    RemoteDesktopEditorCallbacks, RemoteDesktopForm, RemoteDesktopView,
+    render_remote_desktop_manager,
+};
 use crate::views::servers::{
     ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
 };
-use crate::views::settings::{SettingsCallbacks, SettingsForm, render_settings_view};
+use crate::views::settings::{
+    BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsForm, SyncForm, VaultForm,
+    render_settings_view,
+};
 use crate::views::snippets::SnippetsView;
 use crate::views::terminal::TerminalView;
 use crate::views::workspace::{WorkspaceCallbacks, render_workspace_view};
@@ -85,7 +106,9 @@ pub enum UiEvent {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
+        remote_desktops: Vec<RemoteDesktopProfile>,
         settings: AppSettings,
+        vault_status: VaultUiStatus,
     },
     ServerSaved {
         folders: Vec<Folder>,
@@ -154,6 +177,37 @@ pub enum UiEvent {
         generation: u64,
         discovery: ShellDiscovery,
         show_fallback_toast: bool,
+    },
+    RemoteDesktopProfilesUpdated(Vec<RemoteDesktopProfile>),
+    RemoteDesktopTlsVerifyRequested {
+        prompt: TlsCertificateInfo,
+        responder: oneshot::Sender<TlsTrustDecision>,
+    },
+    RemoteDesktopTlsLearned {
+        profile_id: RemoteDesktopId,
+        fingerprint_sha256: String,
+    },
+    RemoteDesktopTabStatusChanged {
+        profile_id: RemoteDesktopId,
+        status: TabStatus,
+    },
+    BackupCompleted {
+        summary: BackupSummary,
+        is_restore: bool,
+    },
+    BackupFailed(String),
+    VaultStatusChanged {
+        status: VaultUiStatus,
+        toast: Option<String>,
+    },
+    SyncTestFinished(DomainResult<()>),
+    SyncCompleted {
+        report: SyncReport,
+        silent: bool,
+    },
+    SyncFailed {
+        error: DomainError,
+        silent: bool,
     },
 }
 
@@ -242,36 +296,65 @@ pub struct AppServices {
     pub folders: SqliteFolderRepository,
     pub identities: SqliteIdentityRepository,
     pub servers: SqliteServerRepository,
+    pub host_keys: SqliteHostKeyRepository,
     pub settings: SqliteSettingsRepository,
+    pub persistent_store: Arc<SwitchablePersistentStore>,
     pub secrets: CompositeSecretStore,
     pub pool: SessionPool,
     pub forwards: SqlitePortForwardRepository,
     pub snippets: SqliteSnippetRepository,
+    pub remote_desktops: SqliteRemoteDesktopRepository,
+    pub sync_engine: Arc<SyncEngine>,
+    pub sync_scheduler: AutoSyncScheduler,
     pub forward_manager: ForwardManager,
     pub snippet_runner: BatchSnippetRunner,
     pub transfer_queue: TransferQueue,
     pub local_ptys: LocalPtyRegistry,
+    pub remote_desktops_registry: RemoteDesktopRegistry,
     pub ui_tx: mpsc::UnboundedSender<UiEvent>,
     pub recovery_notice: Option<DatabaseRecoveryNotice>,
 }
 
 impl AppServices {
-    /// Construct wired backend services without running any network or blocking UI calls.
+    /// Construct wired backend services using Torii's platform local data directory.
     pub fn build(
         runtime: AsyncRuntime,
         storage: StorageHandle,
+        initial_settings: &AppSettings,
+        recovery_notice: Option<DatabaseRecoveryNotice>,
+    ) -> (Self, mpsc::UnboundedReceiver<UiEvent>) {
+        Self::build_with_data_dir(
+            runtime,
+            storage,
+            &app_data_dir(),
+            initial_settings,
+            recovery_notice,
+        )
+    }
+
+    /// Construct wired backend services against an explicit local vault directory.
+    pub fn build_with_data_dir(
+        runtime: AsyncRuntime,
+        storage: StorageHandle,
+        data_dir: &Path,
+        initial_settings: &AppSettings,
         recovery_notice: Option<DatabaseRecoveryNotice>,
     ) -> (Self, mpsc::UnboundedReceiver<UiEvent>) {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let folders = SqliteFolderRepository::new(storage.clone());
         let identities = SqliteIdentityRepository::new(storage.clone());
         let servers = SqliteServerRepository::new(storage.clone());
-        let host_keys = Arc::new(SqliteHostKeyRepository::new(storage.clone()));
+        let host_keys = SqliteHostKeyRepository::new(storage.clone());
         let settings = SqliteSettingsRepository::new(storage.clone());
-        let secrets = CompositeSecretStore::new(
-            Arc::new(OsKeyringSecretStore::new()),
-            SessionSecretCache::new(),
-        );
+        let local_vault = LocalVaultSecretStore::in_data_dir(data_dir);
+        let persistent_store = Arc::new(SwitchablePersistentStore::new(
+            OsKeyringSecretStore::new(),
+            local_vault,
+            initial_settings.use_local_vault,
+            initial_settings.local_vault_auto_lock_mins,
+        ));
+        let secrets =
+            CompositeSecretStore::new(persistent_store.clone(), SessionSecretCache::new());
         let verifier = Arc::new(UiHostKeyVerifier {
             ui_tx: ui_tx.clone(),
         });
@@ -279,16 +362,20 @@ impl AppServices {
             Arc::new(servers.clone()),
             Arc::new(identities.clone()),
             Arc::new(secrets.clone()),
-            host_keys,
+            Arc::new(host_keys.clone()),
             verifier,
         )
         .with_url_launcher(Arc::new(OsUrlLauncher));
         let pool = SessionPool::new(pool_deps);
         let forwards = SqlitePortForwardRepository::new(storage.clone());
         let snippets = SqliteSnippetRepository::new(storage.clone());
+        let remote_desktops = SqliteRemoteDesktopRepository::new(storage.clone());
+        let sync_engine = Arc::new(SyncEngine::new());
+        let sync_scheduler = AutoSyncScheduler::new();
         let forward_manager = ForwardManager::new(pool.clone(), Arc::new(forwards.clone()));
         let snippet_runner = BatchSnippetRunner::new(pool.clone());
         let local_ptys = LocalPtyRegistry::new();
+        let remote_desktops_registry = RemoteDesktopRegistry::new();
 
         (
             Self {
@@ -297,15 +384,21 @@ impl AppServices {
                 folders,
                 identities,
                 servers,
+                host_keys,
                 settings,
+                persistent_store,
                 secrets,
                 pool,
                 forwards,
                 snippets,
+                remote_desktops,
+                sync_engine,
+                sync_scheduler,
                 forward_manager,
                 snippet_runner,
                 transfer_queue: TransferQueue::new(),
                 local_ptys,
+                remote_desktops_registry,
                 ui_tx,
                 recovery_notice,
             },
@@ -331,12 +424,14 @@ pub struct ToriiApp {
     quick_connect: QuickConnectForm,
     server_form: ServerEditorForm,
     identity_form: IdentityEditorForm,
+    remote_desktop_form: RemoteDesktopForm,
     settings_form: SettingsForm,
     search_input: Entity<InputState>,
     terminal_views: HashMap<u64, Entity<TerminalView>>,
     file_views: HashMap<(u64, PaneId), Entity<FileTransferView>>,
     editor_views: HashMap<(u64, PaneId), Entity<RemoteEditorView>>,
     monitor_views: HashMap<(u64, PaneId), Entity<MonitorView>>,
+    remote_desktop_views: HashMap<(u64, PaneId), Entity<RemoteDesktopView>>,
     monitor_handles: HashMap<(u64, PaneId), MonitorControllerHandle>,
     monitor_pending: HashSet<(u64, PaneId)>,
     monitor_acquire_cancels: HashMap<(u64, PaneId), CancellationToken>,
@@ -494,6 +589,7 @@ impl ToriiApp {
             auth_method: AuthMethod::Password,
         };
 
+        let remote_desktop_form = RemoteDesktopForm::new(&i18n, window, cx);
         let settings_form = SettingsForm {
             font_family: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -518,6 +614,14 @@ impl ToriiApp {
                     )
                     .placeholder(i18n.text("settings", "local_shell_placeholder").to_string())
             }),
+            backup: BackupForm::new(&i18n, window, cx),
+            vault: VaultForm::new(
+                &i18n,
+                initial_settings.local_vault_auto_lock_mins,
+                window,
+                cx,
+            ),
+            sync: SyncForm::new(&i18n, &initial_settings.sync, window, cx),
         };
 
         let search_input = cx.new(|cx| {
@@ -527,6 +631,7 @@ impl ToriiApp {
 
         let initial_local_shell = initial_settings.terminal.local_shell_program.clone();
         let discovered_local_shells = vec![fallback_local_profile()];
+        let initial_sync_settings = initial_settings.sync.clone();
         let state = AppState {
             settings: initial_settings,
             db_recovery_path: services
@@ -534,6 +639,11 @@ impl ToriiApp {
                 .as_ref()
                 .map(|notice| notice.quarantine_path.display().to_string()),
             keyring_unavailable_notice: false,
+            vault_status: if services.persistent_store.uses_local_vault() {
+                VaultUiStatus::Locked
+            } else {
+                VaultUiStatus::Disabled
+            },
             ..AppState::default()
         };
 
@@ -577,12 +687,14 @@ impl ToriiApp {
             quick_connect,
             server_form,
             identity_form,
+            remote_desktop_form,
             settings_form,
             search_input,
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
             editor_views: HashMap::new(),
             monitor_views: HashMap::new(),
+            remote_desktop_views: HashMap::new(),
             monitor_handles: HashMap::new(),
             monitor_pending: HashSet::new(),
             monitor_acquire_cancels: HashMap::new(),
@@ -596,7 +708,14 @@ impl ToriiApp {
             port_forward_view,
             snippets_view,
         };
+        app.services.sync_scheduler.reconfigure(
+            &app.services.runtime,
+            app.services.clone(),
+            app.services.persistent_store.clone(),
+            initial_sync_settings,
+        );
         app.reload_data();
+        app.refresh_vault_status_async();
         app
     }
 
@@ -642,11 +761,25 @@ impl ToriiApp {
         let runtime = services.runtime.clone();
         runtime.spawn(async move {
             let (folders, servers, identities, settings) = Self::load_snapshot(&services).await;
+            let remote_desktops = match services.remote_desktops.list().await {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load remote desktop profiles");
+                    Vec::new()
+                }
+            };
+            let vault_status = services
+                .persistent_store
+                .status()
+                .await
+                .unwrap_or(VaultUiStatus::Disabled);
             drop(services.ui_tx.send(UiEvent::DataLoaded {
                 folders,
                 servers,
                 identities,
+                remote_desktops,
                 settings,
+                vault_status,
             }));
         });
     }
@@ -657,17 +790,36 @@ impl ToriiApp {
                 folders,
                 servers,
                 identities,
+                remote_desktops,
                 settings,
+                vault_status,
             } => {
                 let shell_changed = self.state.settings.terminal.local_shell_program
                     != settings.terminal.local_shell_program;
                 let local_shell = settings.terminal.local_shell_program.clone();
+                let sync_changed = self.state.settings.sync != settings.sync;
+                self.services
+                    .persistent_store
+                    .set_use_local_vault(settings.use_local_vault);
+                self.services
+                    .persistent_store
+                    .set_auto_lock_mins(settings.local_vault_auto_lock_mins);
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
+                self.state.remote_desktops = remote_desktops;
+                self.state.vault_status = vault_status;
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
                 self.refresh_workflow_context(cx);
+                if sync_changed {
+                    self.services.sync_scheduler.reconfigure(
+                        &self.services.runtime,
+                        self.services.clone(),
+                        self.services.persistent_store.clone(),
+                        self.state.settings.sync.clone(),
+                    );
+                }
                 if shell_changed {
                     self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
                     spawn_local_shell_discovery(
@@ -889,6 +1041,128 @@ impl ToriiApp {
                         Some(self.i18n.text("snippets", "no_active_terminal").to_string());
                 }
             }
+            UiEvent::RemoteDesktopProfilesUpdated(profiles) => {
+                self.state.remote_desktops = profiles;
+                self.refresh_workflow_context(cx);
+            }
+            UiEvent::RemoteDesktopTlsVerifyRequested { prompt, responder } => {
+                self.state
+                    .pending_tls_verify
+                    .push_back(PendingTlsVerifyDialog {
+                        prompt,
+                        responder: Some(responder),
+                    });
+            }
+            UiEvent::RemoteDesktopTlsLearned {
+                profile_id,
+                fingerprint_sha256,
+            } => {
+                self.handle_tls_learned(profile_id, fingerprint_sha256, cx);
+            }
+            UiEvent::RemoteDesktopTabStatusChanged { profile_id, status } => {
+                self.handle_remote_desktop_tab_status(profile_id, status);
+            }
+            UiEvent::BackupCompleted {
+                summary,
+                is_restore,
+            } => {
+                self.state.backup_ui.in_progress = false;
+                self.state.backup_ui.last_error = None;
+                let s = summary.servers.to_string();
+                let i = summary.identities.to_string();
+                let rd = summary.remote_desktops.to_string();
+                let sec = summary.secrets.to_string();
+                let key = if is_restore {
+                    "restore_success"
+                } else {
+                    "export_success"
+                };
+                self.state.toast_message = Some(self.i18n.format(
+                    "backup",
+                    key,
+                    &[
+                        ("servers", &s),
+                        ("identities", &i),
+                        ("remote_desktops", &rd),
+                        ("secrets", &sec),
+                    ],
+                ));
+                self.state.backup_ui.last_summary = Some(summary);
+            }
+            UiEvent::BackupFailed(message) => {
+                self.state.backup_ui.in_progress = false;
+                self.state.backup_ui.last_error = Some(message.clone());
+                self.state.toast_message = Some(message);
+            }
+            UiEvent::VaultStatusChanged { status, toast } => {
+                self.state.vault_status = status;
+                if let Some(msg) = toast {
+                    self.state.toast_message = Some(msg);
+                }
+            }
+            UiEvent::SyncTestFinished(result) => {
+                self.state.sync_ui.in_progress = false;
+                match result {
+                    Ok(()) => {
+                        self.state.sync_ui.last_error = None;
+                        self.state.toast_message =
+                            Some(self.i18n.text("sync", "test_success").to_string());
+                    }
+                    Err(err) => {
+                        if matches!(err, DomainError::VaultLocked) {
+                            self.state.vault_status = VaultUiStatus::Locked;
+                        }
+                        let msg = err.to_string();
+                        self.state.sync_ui.last_error = Some(msg.clone());
+                        self.state.toast_message = Some(msg);
+                    }
+                }
+            }
+            UiEvent::SyncCompleted { report, silent } => {
+                self.state.sync_ui.in_progress = false;
+                self.state.sync_ui.last_error = None;
+                let up = report.uploaded.to_string();
+                let down = report.downloaded.to_string();
+                let del = report.deleted.to_string();
+                let conf = report.conflicts_resolved.to_string();
+                let pr = report.pruned_tombstones.to_string();
+                self.state.sync_ui.last_report = Some(report);
+                if !silent {
+                    self.state.toast_message = Some(self.i18n.format(
+                        "sync",
+                        "last_report",
+                        &[
+                            ("uploaded", &up),
+                            ("downloaded", &down),
+                            ("deleted", &del),
+                            ("conflicts", &conf),
+                            ("pruned", &pr),
+                        ],
+                    ));
+                }
+            }
+            UiEvent::SyncFailed { error, silent } => {
+                self.state.sync_ui.in_progress = false;
+                if matches!(error, DomainError::VaultLocked) {
+                    self.state.vault_status = VaultUiStatus::Locked;
+                }
+                if !silent
+                    && let DomainError::SyncRebootstrapRequired {
+                        last_sync_at_ms,
+                        tombstone_horizon_ms,
+                    } = error
+                {
+                    self.state.pending_rebootstrap_sync = Some(PendingRebootstrapSyncDialog {
+                        last_sync_at_ms,
+                        tombstone_horizon_ms,
+                    });
+                }
+                let msg = error.to_string();
+                self.state.sync_ui.last_error = Some(msg.clone());
+                if !silent {
+                    self.state.toast_message = Some(msg);
+                }
+            }
         }
         cx.notify();
     }
@@ -1056,6 +1330,17 @@ impl ToriiApp {
                     input_cx,
                 );
             });
+        self.remote_desktop_form
+            .refresh_placeholders(i18n, window, cx);
+        self.settings_form
+            .backup
+            .refresh_placeholders(i18n, window, cx);
+        self.settings_form
+            .vault
+            .refresh_placeholders(i18n, window, cx);
+        self.settings_form
+            .sync
+            .refresh_placeholders(i18n, window, cx);
         let scrolled_up = i18n.text("terminal", "scrolled_up_indicator").to_string();
         for view in self.terminal_views.values() {
             view.update(cx, |term_view, term_cx| {
@@ -2541,6 +2826,15 @@ impl Render for ToriiApp {
                 }));
             });
         }
+        if self.state.clear_remote_desktop_form {
+            self.state.clear_remote_desktop_form = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.cancel_edit_remote_desktop(window, app_cx);
+                }));
+            });
+        }
         if !self.pending_editor_open.is_empty() {
             let pending = std::mem::take(&mut self.pending_editor_open);
             let weak = cx.entity().downgrade();
@@ -2585,6 +2879,7 @@ impl Render for ToriiApp {
                 i18n: &self.i18n,
                 is_dark,
                 has_local_tab: self.state.has_local_tab(),
+                vault_status: self.state.vault_status,
                 on_select: on_select_section,
                 on_toggle_collapse,
                 on_open_local_shell: {
@@ -2592,6 +2887,14 @@ impl Render for ToriiApp {
                     Rc::new(move |window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
                             app.open_local_shell(None, window, app_cx);
+                        }));
+                    })
+                },
+                on_vault_action: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.handle_sidebar_vault_action(window, app_cx);
                         }));
                     })
                 },
@@ -3031,7 +3334,7 @@ impl Render for ToriiApp {
                                         pool.disconnect(server_id).await;
                                     });
                                 }
-                                app.remove_workspace_views(tab_id);
+                                app.remove_workspace_views(tab_id, app_cx);
                                 app.sync_monitor_visibility(app_cx);
                                 app_cx.notify();
                             }));
@@ -3062,15 +3365,23 @@ impl Render for ToriiApp {
                                             return;
                                         }
                                         app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id);
+                                        app.remove_workspace_views(tab_id, app_cx);
                                         app.sync_monitor_visibility(app_cx);
                                         app.open_saved_server(server_id, window, app_cx);
                                     }
                                     Some(WorkspaceTabTarget::Local { profile }) => {
                                         app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id);
+                                        app.remove_workspace_views(tab_id, app_cx);
                                         app.sync_monitor_visibility(app_cx);
                                         app.spawn_local_terminal_tab(profile, None, window, app_cx);
+                                    }
+                                    Some(WorkspaceTabTarget::RemoteDesktop { profile_id }) => {
+                                        app.state.close_tab(tab_id);
+                                        app.remove_workspace_views(tab_id, app_cx);
+                                        app.sync_monitor_visibility(app_cx);
+                                        app.open_remote_desktop_tab(
+                                            profile_id, true, window, app_cx,
+                                        );
                                     }
                                     _ => {}
                                 }
@@ -3188,6 +3499,158 @@ impl Render for ToriiApp {
             }
             NavSection::PortForwards => self.port_forward_view.clone().into_any_element(),
             NavSection::Snippets => self.snippets_view.clone().into_any_element(),
+            NavSection::RemoteDesktop => {
+                let callbacks = RemoteDesktopEditorCallbacks {
+                    on_set_protocol: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |protocol, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.set_remote_desktop_protocol(protocol, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_set_ssh_tunnel: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |tunnel, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.use_ssh_tunnel = tunnel;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_select_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |server_id, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.selected_server_id = server_id;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_clipboard: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.enable_clipboard =
+                                    !app.remote_desktop_form.enable_clipboard;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_audio: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.enable_audio =
+                                    !app.remote_desktop_form.enable_audio;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_dynamic_resize: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.enable_dynamic_resize =
+                                    !app.remote_desktop_form.enable_dynamic_resize;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_share_read_only: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.share_read_only =
+                                    !app.remote_desktop_form.share_read_only;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_add_share: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.add_remote_desktop_share(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_remove_share: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |index, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                if index < app.remote_desktop_form.shared_folders.len() {
+                                    app.remote_desktop_form.shared_folders.remove(index);
+                                    app_cx.notify();
+                                }
+                            }));
+                        })
+                    },
+                    on_toggle_session_only: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.session_only_password =
+                                    !app.remote_desktop_form.session_only_password;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_save_profile: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_save_remote_desktop(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_cancel_edit: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.cancel_edit_remote_desktop(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_edit_profile: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |profile_id, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.begin_edit_remote_desktop(profile_id, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_connect_profile: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |profile_id, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_remote_desktop_tab(profile_id, true, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_delete_profile: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |profile_id, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_delete_remote_desktop(profile_id, app_cx);
+                            }));
+                        })
+                    },
+                };
+                v_flex()
+                    .size_full()
+                    .child(render_remote_desktop_manager(
+                        &self.state.remote_desktops,
+                        &self.state.servers,
+                        &self.remote_desktop_form,
+                        self.state.keyring_unavailable_notice,
+                        &self.i18n,
+                        &callbacks,
+                        cx,
+                    ))
+                    .overflow_y_scrollbar()
+                    .into_any_element()
+            }
             NavSection::Settings => {
                 let callbacks = SettingsCallbacks {
                     on_set_locale: {
@@ -3318,11 +3781,159 @@ impl Render for ToriiApp {
                         })
                     },
                 };
+                let security_callbacks = SecuritySyncCallbacks {
+                    on_toggle_backup_include_secrets: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.backup_ui.include_secrets =
+                                    !app.state.backup_ui.include_secrets;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_set_backup_mode: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |mode: BackupRestoreMode, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.backup_ui.mode = mode;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_export_backup: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_export_backup(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_import_backup: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_import_backup(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_toggle_use_local_vault: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_toggle_local_vault(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_save_vault_auto_lock: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_save_vault_auto_lock(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_vault_create: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_vault_create(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_vault_unlock: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_vault_unlock(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_vault_lock: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_vault_lock(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_vault_rotate_password: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_vault_rotate(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_toggle_sync_enabled: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_toggle_sync_enabled(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_set_sync_backend_kind: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |kind: SyncBackendKind, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.settings_form.sync.backend_kind = kind;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_sync_path_style: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.settings_form.sync.path_style =
+                                    !app.settings_form.sync.path_style;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_save_sync_config: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_save_sync_config(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_test_sync_connection: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_test_sync_connection(app_cx);
+                            }));
+                        })
+                    },
+                    on_sync_now: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_sync_now(false, app_cx);
+                            }));
+                        })
+                    },
+                    on_rebootstrap_sync: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_prompt_rebootstrap(app_cx);
+                            }));
+                        })
+                    },
+                };
                 render_settings_view(
                     &self.state.settings,
                     &self.settings_form,
+                    &self.state.backup_ui,
+                    self.state.vault_status,
+                    &self.state.sync_ui,
                     &self.i18n,
                     &callbacks,
+                    &security_callbacks,
                     cx,
                 )
                 .into_any_element()
@@ -3412,6 +4023,131 @@ impl Render for ToriiApp {
                 &dialog.prompt,
                 &self.i18n,
                 on_decision,
+                cx,
+            ));
+        }
+
+        if let Some(dialog) = self.state.pending_tls_verify.front() {
+            let on_decision = {
+                let weak = app_weak.clone();
+                Rc::new(
+                    move |decision: TlsTrustDecision, _window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.resolve_tls_verify(decision);
+                            app_cx.notify();
+                        }));
+                    },
+                )
+            };
+            shell = shell.child(render_tls_verify_dialog(
+                dialog,
+                &self.i18n,
+                on_decision,
+                cx,
+            ));
+        }
+
+        if let Some(root_dialog) = self.state.pending_root_shares.front() {
+            let paths = root_dialog.paths.join(", ");
+            let message = self.i18n.format(
+                "remote_desktop",
+                "root_share_warning_message",
+                &[("paths", &paths)],
+            );
+            let confirm_weak = app_weak.clone();
+            let cancel_weak = app_weak.clone();
+            shell = shell.child(render_confirm_dialog(
+                ConfirmDialogProps {
+                    id_prefix: "rdp-root-share",
+                    title: self
+                        .i18n
+                        .text("remote_desktop", "root_share_warning_title")
+                        .to_string(),
+                    message,
+                    confirm_label: self
+                        .i18n
+                        .text("remote_desktop", "root_share_confirm")
+                        .to_string(),
+                    cancel_label: self.i18n.text("common", "cancel").to_string(),
+                    danger: true,
+                },
+                Rc::new(move |_w, cx| {
+                    drop(confirm_weak.update(cx, |app, app_cx| {
+                        app.confirm_root_share_connect(true, app_cx);
+                    }));
+                }),
+                Rc::new(move |_w, cx| {
+                    drop(cancel_weak.update(cx, |app, app_cx| {
+                        app.confirm_root_share_connect(false, app_cx);
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if self.state.pending_replace_backup.is_some() {
+            let confirm_weak = app_weak.clone();
+            let cancel_weak = app_weak.clone();
+            shell = shell.child(render_confirm_dialog(
+                ConfirmDialogProps {
+                    id_prefix: "backup-replace",
+                    title: self
+                        .i18n
+                        .text("backup", "replace_warning_title")
+                        .to_string(),
+                    message: self
+                        .i18n
+                        .text("backup", "replace_warning_message")
+                        .to_string(),
+                    confirm_label: self
+                        .i18n
+                        .text("backup", "replace_confirm_button")
+                        .to_string(),
+                    cancel_label: self.i18n.text("common", "cancel").to_string(),
+                    danger: true,
+                },
+                Rc::new(move |_w, cx| {
+                    drop(confirm_weak.update(cx, |app, app_cx| {
+                        app.confirm_replace_backup(true, app_cx);
+                    }));
+                }),
+                Rc::new(move |_w, cx| {
+                    drop(cancel_weak.update(cx, |app, app_cx| {
+                        app.confirm_replace_backup(false, app_cx);
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if let Some(rebootstrap_dialog) = self.state.pending_rebootstrap_sync {
+            let horizon = rebootstrap_dialog.tombstone_horizon_ms.to_string();
+            let local = rebootstrap_dialog.last_sync_at_ms.to_string();
+            let confirm_weak = app_weak.clone();
+            let cancel_weak = app_weak.clone();
+            shell = shell.child(render_confirm_dialog(
+                ConfirmDialogProps {
+                    id_prefix: "sync-rebootstrap",
+                    title: self.i18n.text("sync", "rebootstrap_title").to_string(),
+                    message: self.i18n.format(
+                        "sync",
+                        "rebootstrap_message",
+                        &[("horizon", &horizon), ("local", &local)],
+                    ),
+                    confirm_label: self.i18n.text("sync", "rebootstrap_confirm").to_string(),
+                    cancel_label: self.i18n.text("common", "cancel").to_string(),
+                    danger: true,
+                },
+                Rc::new(move |_w, cx| {
+                    drop(confirm_weak.update(cx, |app, app_cx| {
+                        app.confirm_rebootstrap_sync(true, app_cx);
+                    }));
+                }),
+                Rc::new(move |_w, cx| {
+                    drop(cancel_weak.update(cx, |app, app_cx| {
+                        app.confirm_rebootstrap_sync(false, app_cx);
+                    }));
+                }),
                 cx,
             ));
         }

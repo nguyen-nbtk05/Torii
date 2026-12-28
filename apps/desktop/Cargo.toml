@@ -13,16 +13,22 @@ path = "src/main.rs"
 name = "monitor_docker_lab"
 path = "../../tests/integration/monitor_docker_lab.rs"
 
+[[test]]
+name = "remote_docker_lab"
+path = "../../tests/integration/remote_docker_lab.rs"
+
 [dependencies]
 bytes.workspace = true
 directories.workspace = true
 domain.workspace = true
 editor.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
 monitor.workspace = true
 open.workspace = true
 remote.workspace = true
 serde.workspace = true
+smallvec.workspace = true
 ssh.workspace = true
 storage.workspace = true
 sync.workspace = true
@@ -32,3 +38,6 @@ tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

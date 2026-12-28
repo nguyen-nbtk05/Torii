@@ -24,6 +24,7 @@ use crate::components::ActionCallback;
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::monitor::MonitorView;
+use crate::views::remote_desktop::{RemoteDesktopView, RootShareConfirmCallback};
 use crate::views::workspace::{PaneAction, render_pane_tree};
 
 #[derive(Clone, Copy)]
@@ -52,9 +53,16 @@ impl ToriiApp {
         for view in self.monitor_views.values() {
             view.update(cx, |view, cx| view.set_locale(self.i18n.clone(), cx));
         }
+        let remote_desktops = &self.state.remote_desktops;
+        for view in self.remote_desktop_views.values() {
+            view.update(cx, |view, cx| {
+                view.set_locale(self.i18n.clone(), cx);
+                view.set_profiles(remote_desktops.clone(), cx);
+            });
+        }
     }
 
-    fn ensure_pane(
+    pub(super) fn ensure_pane(
         &mut self,
         workspace_id: u64,
         pane_id: PaneId,
@@ -171,8 +179,56 @@ impl ToriiApp {
             }
             (
                 PaneTool::Sftp | PaneTool::Editor | PaneTool::Monitor,
-                WorkspaceTabTarget::Local { .. },
+                WorkspaceTabTarget::Local { .. } | WorkspaceTabTarget::RemoteDesktop { .. },
             ) => {}
+            (PaneTool::Terminal, WorkspaceTabTarget::RemoteDesktop { .. }) => {}
+            (PaneTool::RemoteDesktop, target) => {
+                if !self.remote_desktop_views.contains_key(&key) {
+                    let services = self.services.clone();
+                    let i18n = self.i18n.clone();
+                    let profiles = self.state.remote_desktops.clone();
+                    let server_id = target.remote_server_id();
+                    let locked_profile_id = target.remote_desktop_profile_id();
+                    let weak = cx.entity().downgrade();
+                    let on_confirm_roots: RootShareConfirmCallback =
+                        Rc::new(move |profile_id, paths, app_cx| {
+                            if weak
+                                .update(app_cx, |app, inner_cx| {
+                                    app.state.pending_root_shares.push_back(
+                                        super::state::PendingRootShareDialog {
+                                            workspace_id,
+                                            pane_id,
+                                            profile_id,
+                                            paths,
+                                        },
+                                    );
+                                    inner_cx.notify();
+                                })
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    "workspace released before root share confirmation modal"
+                                );
+                            }
+                        });
+                    self.remote_desktop_views.insert(
+                        key,
+                        cx.new(|cx| {
+                            RemoteDesktopView::new(
+                                services,
+                                workspace_id,
+                                pane_id,
+                                server_id,
+                                locked_profile_id,
+                                profiles,
+                                i18n,
+                                on_confirm_roots,
+                                cx,
+                            )
+                        }),
+                    );
+                }
+            }
         }
     }
 
@@ -412,7 +468,17 @@ impl ToriiApp {
                     .get(&workspace_id)
                     .and_then(|layout| layout.root.pane(id))
                     .is_some_and(|pane| pane.is_local);
-                let split_tool = if is_local {
+                let is_remote_desktop_tab = self
+                    .state
+                    .workspace_tabs
+                    .iter()
+                    .find(|tab| tab.id == workspace_id)
+                    .is_some_and(|tab| {
+                        matches!(tab.target, WorkspaceTabTarget::RemoteDesktop { .. })
+                    });
+                let split_tool = if is_remote_desktop_tab {
+                    PaneTool::RemoteDesktop
+                } else if is_local {
                     PaneTool::Terminal
                 } else {
                     PaneTool::Sftp
@@ -447,6 +513,9 @@ impl ToriiApp {
                     self.file_views.remove(&key);
                     self.editor_views.remove(&key);
                     self.monitor_views.remove(&key);
+                    if let Some(rd_view) = self.remote_desktop_views.remove(&key) {
+                        rd_view.update(cx, |view, view_cx| view.teardown(view_cx));
+                    }
                     self.monitor_pending.remove(&key);
                     self.monitor_generations.remove(&key);
                     self.monitor_auto_paused.remove(&key);
@@ -505,10 +574,21 @@ impl ToriiApp {
             .any(|((id, _), view)| *id == workspace_id && view.read(cx).has_dirty(cx))
     }
 
-    pub(super) fn remove_workspace_views(&mut self, workspace_id: u64) {
+    pub(super) fn remove_workspace_views(&mut self, workspace_id: u64, cx: &mut Context<Self>) {
         self.file_views.retain(|(id, _), _| *id != workspace_id);
         self.editor_views.retain(|(id, _), _| *id != workspace_id);
         self.monitor_views.retain(|(id, _), _| *id != workspace_id);
+        let stale_rd_keys: Vec<_> = self
+            .remote_desktop_views
+            .keys()
+            .filter(|(id, _)| *id == workspace_id)
+            .copied()
+            .collect();
+        for key in stale_rd_keys {
+            if let Some(rd_view) = self.remote_desktop_views.remove(&key) {
+                rd_view.update(cx, |view, view_cx| view.teardown(view_cx));
+            }
+        }
         self.monitor_pending.retain(|(id, _)| *id != workspace_id);
         self.monitor_generations
             .retain(|(id, _), _| *id != workspace_id);
@@ -571,6 +651,10 @@ impl ToriiApp {
                     .map(|view| view.clone().into_any_element()),
                 PaneTool::Monitor => self
                     .monitor_views
+                    .get(&(workspace_id, pane.id))
+                    .map(|view| view.clone().into_any_element()),
+                PaneTool::RemoteDesktop => self
+                    .remote_desktop_views
                     .get(&(workspace_id, pane.id))
                     .map(|view| view.clone().into_any_element()),
             }

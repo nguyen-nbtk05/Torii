@@ -10,7 +10,7 @@ mod views;
 
 use domain::traits::SettingsRepository;
 use gpui_kit::{AppContext, Bounds, Size, TaskExt, WindowBounds, WindowOptions, px, size};
-use storage::StorageHandle;
+use storage::{SqliteSettingsRepository, StorageHandle};
 
 use crate::app::runtime::AsyncRuntime;
 use crate::app::{AppServices, ToriiApp};
@@ -49,15 +49,17 @@ fn main() {
         );
     }
 
-    let (services, ui_rx) = AppServices::build(runtime.clone(), storage, recovery_notice);
-    let initial_settings = runtime
-        .block_on(services.settings.load())
-        .unwrap_or_default();
+    let settings_repo = SqliteSettingsRepository::new(storage.clone());
+    let initial_settings = runtime.block_on(settings_repo.load()).unwrap_or_default();
+    let (services, ui_rx) =
+        AppServices::build(runtime.clone(), storage, &initial_settings, recovery_notice);
 
     let shutdown_runtime = runtime.clone();
     let shutdown_pool = services.pool.clone();
     let shutdown_forwards = services.forward_manager.clone();
     let shutdown_ptys = services.local_ptys.clone();
+    let shutdown_remote_desktops = services.remote_desktops_registry.clone();
+    let shutdown_sync = services.sync_scheduler.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -89,6 +91,12 @@ fn main() {
         });
 
     shutdown_runtime.block_on(async {
+        shutdown_sync
+            .shutdown(std::time::Duration::from_secs(3))
+            .await;
+        shutdown_remote_desktops
+            .shutdown(std::time::Duration::from_secs(3))
+            .await;
         shutdown_pool.begin_shutdown();
         shutdown_ptys
             .shutdown(std::time::Duration::from_secs(3))

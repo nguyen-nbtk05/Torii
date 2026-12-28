@@ -124,14 +124,14 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 7 — `apps/desktop`: Remote Desktop canvas, Backup/Vault/Sync UI & Docker labs
 
-- [ ] **7.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Remote Desktop, Backup, Local Vault, and E2EE Sync**
+- [x] **7.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Remote Desktop, Backup, Local Vault, and E2EE Sync**
   - **Scope:** `assets/locales/en.toml`, `assets/locales/vi.toml`, `apps/desktop/src/app/i18n.rs`.
   - **Invariants:**
     - Complete, natural EN and VI strings for Remote Desktop toolbar, profile editor, RDP TLS TOFU/mismatch prompt, RDPDR root-folder confirmation warning, Backup Export/Import dialogs (`Merge`/`Replace`), Headless Local Vault create/unlock/lock dialogs, and E2EE Sync Settings/status/conflict summary.
     - Follow the repository bilingual glossary (`trình quản lý khóa hệ thống (OS Keyring)`, `đồng bộ mã hóa đầu cuối (E2EE)`, `bộ đệm khung hình (framebuffer)`, `bể kết nối dùng chung`).
   - **Acceptance tests:** `en_and_vi_catalogs_have_full_key_and_placeholder_parity` passes with zero missing keys or mismatched placeholders.
 
-- [ ] **7.2 Unlock `PaneTool::RemoteDesktop` and build GPUI `RenderImage` canvas view**
+- [x] **7.2 Unlock `PaneTool::RemoteDesktop` and build GPUI `RenderImage` canvas view**
   - **Scope:** `apps/desktop/Cargo.toml`, `apps/desktop/src/views/remote_desktop/mod.rs`, `apps/desktop/src/app/{state.rs,workspace.rs,workflow.rs,mod.rs}`, `apps/desktop/src/views/{workspace,servers}/mod.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
     - Unlock `PaneTool::RemoteDesktop` on workspace panes (all 5 workspace tools active) and support both standalone Remote Desktop profiles and profiles linked to a `ServerProfile` (auto-borrowing `SessionPool` + opening an ephemeral tunnel for `RemoteDesktopTransport::SshTunnel { server_id }` and tearing down only the tunnel on close).
@@ -140,7 +140,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Cleanly disconnect all active Remote Desktop sessions during graceful app shutdown in `apps/desktop/src/main.rs`.
   - **Acceptance tests:** Desktop unit tests for `PaneTool::RemoteDesktop` workspace transitions, `Fit`/`1:1` inverse pointer coordinate mapping, RDPDR root-path warning detection, and SSH-tunnel lifecycle teardown.
 
-- [ ] **7.3 Build Backup/Restore, Headless Local Vault, and E2EE Sync Settings views and background scheduler**
+- [x] **7.3 Build Backup/Restore, Headless Local Vault, and E2EE Sync Settings views and background scheduler**
   - **Scope:** `apps/desktop/src/views/settings/mod.rs`, `apps/desktop/src/app/{state.rs,mod.rs}`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
     - **Backup & Restore:** Export `.torii-backup` (masked passphrase + confirmation + `include_secrets` toggle) and Import `.torii-backup` (file selector, masked passphrase, explicit `Merge` vs `Replace` choice with destructive warning on `Replace`), running all KDF/crypto/DB I/O off the UI thread.
@@ -148,7 +148,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - **E2EE Sync:** Configure WebDAV / S3-compatible / Git backend, store backend credentials (`SyncBackendSecret`) and sync passphrase (`SyncPassphrase`) strictly in `SecretStore` (masked inputs cleared after save), provide **Test Connection**, **Sync Now**, optional auto-sync interval toggle, and live last-sync report/error display. Cancel background sync timers cleanly on app exit.
   - **Acceptance tests:** Desktop unit tests for Backup/Vault/Sync UI state reducers, masked input clearing, and non-blocking async workflow orchestration.
 
-- [ ] **7.4 Add opt-in local Docker VNC and RDP integration labs**
+- [x] **7.4 Add opt-in local Docker VNC and RDP integration labs**
   - **Scope:** `tests/docker/vnc/`, `tests/docker/rdp/`, `tests/integration/remote_docker_lab.rs`, `apps/desktop/Cargo.toml` (`[[test]] name = "remote_docker_lab"`).
   - **Invariants:**
     - Bind Docker VNC (`tigervnc`/`xvfb`) and RDP (`xrdp`) lab containers strictly to `127.0.0.1`; wire `remote_docker_lab` through `apps/desktop/Cargo.toml` (the composition root) so sibling crates stay isolated.

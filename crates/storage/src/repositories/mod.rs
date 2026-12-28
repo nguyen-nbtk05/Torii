@@ -4,8 +4,8 @@ pub mod known_hosts;
 pub(crate) mod port_forward;
 pub(crate) mod remote_desktop;
 pub(crate) mod snippet;
-mod sync_state;
-mod sync_tombstone;
+pub(crate) mod sync_state;
+pub(crate) mod sync_tombstone;
 
 pub use port_forward::SqlitePortForwardRepository;
 pub use remote_desktop::SqliteRemoteDesktopRepository;

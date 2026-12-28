@@ -6,6 +6,7 @@ pub(crate) mod crypto;
 pub mod db;
 pub mod keyring;
 pub mod repositories;
+pub mod sync_store;
 
 pub use backup::{export_backup, export_backup_to_file, restore_backup, restore_backup_from_file};
 pub use db::{DatabaseRecoveryNotice, StorageHandle};
@@ -23,6 +24,7 @@ pub use repositories::{
     SqliteSettingsRepository, SqliteSnippetRepository, SqliteSyncStateRepository,
     SqliteSyncTombstoneRepository,
 };
+pub use sync_store::{apply_remote_sync_changes, collect_local_sync_snapshot};
 
 #[cfg(test)]
 mod tests {

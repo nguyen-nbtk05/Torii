@@ -3,15 +3,18 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use domain::SecretString;
 use domain::model::{
-    AppSettings, Folder, HostKeyDecision, HostKeyPrompt, Identity, KnownHostsImportSummary,
-    LocalShellProfile, ServerId, ServerProfile,
+    AppSettings, BackupRestoreMode, BackupSummary, Folder, HostKeyDecision, HostKeyPrompt,
+    Identity, KnownHostsImportSummary, LocalShellProfile, RemoteDesktopId, RemoteDesktopProfile,
+    ServerId, ServerProfile, SyncReport, TlsCertificateInfo, TlsTrustDecision,
 };
 use terminal::{SearchMatch, TerminalEngine};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::workspace::{PaneId, WorkspaceLayout};
+use super::vault_store::VaultUiStatus;
+use super::workspace::{PaneId, PaneTool, WorkspaceLayout};
 
 /// Active top-level navigation page in the left sidebar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,6 +26,7 @@ pub enum NavSection {
     Workspace,
     PortForwards,
     Snippets,
+    RemoteDesktop,
     Settings,
 }
 
@@ -52,7 +56,7 @@ pub struct WorkspaceTabEntry {
     pub status: TabStatus,
 }
 
-/// Target of a workspace tab: a remote SSH server or a local shell.
+/// Target of a workspace tab: a remote SSH server, a standalone remote desktop, or a local shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceTabTarget {
     Remote {
@@ -61,6 +65,9 @@ pub enum WorkspaceTabTarget {
     },
     Local {
         profile: LocalShellProfile,
+    },
+    RemoteDesktop {
+        profile_id: RemoteDesktopId,
     },
 }
 
@@ -82,7 +89,14 @@ impl WorkspaceTabTarget {
     pub fn remote_server_id(&self) -> Option<ServerId> {
         match self {
             Self::Remote { server_id, .. } => Some(*server_id),
-            Self::Local { .. } => None,
+            Self::Local { .. } | Self::RemoteDesktop { .. } => None,
+        }
+    }
+
+    pub fn remote_desktop_profile_id(&self) -> Option<RemoteDesktopId> {
+        match self {
+            Self::RemoteDesktop { profile_id } => Some(*profile_id),
+            Self::Remote { .. } | Self::Local { .. } => None,
         }
     }
 }
@@ -106,6 +120,64 @@ pub struct TerminalTab {
 pub struct PendingHostKeyDialog {
     pub prompt: HostKeyPrompt,
     pub responder: Option<oneshot::Sender<HostKeyDecision>>,
+}
+
+/// Pending RDP TLS certificate TOFU prompt waiting for user verification.
+pub struct PendingTlsVerifyDialog {
+    pub prompt: TlsCertificateInfo,
+    pub responder: Option<oneshot::Sender<TlsTrustDecision>>,
+}
+
+/// Pending RDPDR root-directory sharing confirmation modal before opening an RDP session.
+#[derive(Debug, Clone)]
+pub struct PendingRootShareDialog {
+    pub workspace_id: u64,
+    pub pane_id: PaneId,
+    pub profile_id: RemoteDesktopId,
+    pub paths: Vec<String>,
+}
+
+/// Pending destructive confirmation modal before Replace backup restore overwrites SQLite.
+pub struct PendingReplaceBackupDialog {
+    pub path: String,
+    pub passphrase: SecretString,
+}
+
+/// Pending confirmation modal before stale-device E2EE sync rebootstrap runs.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingRebootstrapSyncDialog {
+    pub last_sync_at_ms: i64,
+    pub tombstone_horizon_ms: i64,
+}
+
+/// UI state for encrypted `.torii-backup` export/restore workflows.
+#[derive(Debug, Clone)]
+pub struct BackupUiState {
+    pub in_progress: bool,
+    pub mode: BackupRestoreMode,
+    pub include_secrets: bool,
+    pub last_summary: Option<BackupSummary>,
+    pub last_error: Option<String>,
+}
+
+impl Default for BackupUiState {
+    fn default() -> Self {
+        Self {
+            in_progress: false,
+            mode: BackupRestoreMode::Merge,
+            include_secrets: true,
+            last_summary: None,
+            last_error: None,
+        }
+    }
+}
+
+/// UI state for E2EE sync configuration and latest sync execution results.
+#[derive(Debug, Clone, Default)]
+pub struct SyncUiState {
+    pub in_progress: bool,
+    pub last_report: Option<SyncReport>,
+    pub last_error: Option<String>,
 }
 
 /// Pending multi-line paste confirmation modal.
@@ -136,6 +208,7 @@ pub struct AppState {
     pub folders: Vec<Folder>,
     pub servers: Vec<ServerProfile>,
     pub identities: Vec<Identity>,
+    pub remote_desktops: Vec<RemoteDesktopProfile>,
     pub workspace_tabs: Vec<WorkspaceTabEntry>,
     pub tabs: Vec<TerminalTab>,
     pub active_tab_id: Option<u64>,
@@ -143,16 +216,25 @@ pub struct AppState {
     pub next_tab_id: u64,
     pub db_recovery_path: Option<String>,
     pub keyring_unavailable_notice: bool,
+    pub vault_status: VaultUiStatus,
+    pub backup_ui: BackupUiState,
+    pub sync_ui: SyncUiState,
     pub toast_message: Option<String>,
     pub last_import_summary: Option<KnownHostsImportSummary>,
     pub pending_host_keys: VecDeque<PendingHostKeyDialog>,
+    pub pending_tls_verify: VecDeque<PendingTlsVerifyDialog>,
+    pub pending_root_shares: VecDeque<PendingRootShareDialog>,
+    pub pending_replace_backup: Option<PendingReplaceBackupDialog>,
+    pub pending_rebootstrap_sync: Option<PendingRebootstrapSyncDialog>,
     pub pending_pastes: VecDeque<PendingPasteDialog>,
     pub folder_filter: FolderFilter,
     pub editing_server_id: Option<ServerId>,
+    pub editing_remote_desktop_id: Option<RemoteDesktopId>,
     pub renaming_folder_id: Option<domain::model::FolderId>,
     pub clear_server_form: bool,
     pub clear_identity_form: bool,
     pub clear_folder_form: bool,
+    pub clear_remote_desktop_form: bool,
 }
 
 impl AppState {
@@ -316,6 +398,47 @@ impl AppState {
     pub fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
         let active_id = self.active_terminal_id()?;
         self.tabs.iter_mut().find(|tab| tab.id == active_id)
+    }
+
+    /// Open (or reuse focus on) a standalone Remote Desktop workspace tab.
+    pub fn open_remote_desktop_tab(&mut self, profile_id: RemoteDesktopId, title: String) -> u64 {
+        let workspace_id = self.allocate_tab_id();
+        self.workspace_layouts.insert(
+            workspace_id,
+            WorkspaceLayout::new_with_tool(PaneTool::RemoteDesktop, false),
+        );
+        self.workspace_tabs.push(WorkspaceTabEntry {
+            id: workspace_id,
+            target: WorkspaceTabTarget::RemoteDesktop { profile_id },
+            title,
+            status: TabStatus::Connecting,
+        });
+        self.active_tab_id = Some(workspace_id);
+        self.active_section = NavSection::Workspace;
+        workspace_id
+    }
+
+    /// Update status indicator for standalone Remote Desktop tabs bound to `profile_id`.
+    pub fn set_remote_desktop_tab_status(
+        &mut self,
+        profile_id: RemoteDesktopId,
+        status: TabStatus,
+    ) {
+        for entry in &mut self.workspace_tabs {
+            if entry.target.remote_desktop_profile_id() == Some(profile_id) {
+                entry.status = status.clone();
+            }
+        }
+    }
+
+    /// Reply to the front pending RDP TLS TOFU prompt without dropping queued prompts.
+    pub fn resolve_tls_verify(&mut self, decision: TlsTrustDecision) {
+        if let Some(mut dialog) = self.pending_tls_verify.pop_front()
+            && let Some(responder) = dialog.responder.take()
+            && responder.send(decision).is_err()
+        {
+            tracing::debug!("RDP TLS prompt waiter dropped before decision arrived");
+        }
     }
 
     /// Reply to the front pending host-key dialog without dropping queued prompts.
@@ -531,5 +654,37 @@ mod tests {
             .select(pane_two);
         state.sync_workspace_status(10);
         assert_eq!(state.workspace_tabs[0].status, TabStatus::Disconnected);
+    }
+
+    #[test]
+    fn remote_desktop_tab_and_tls_verify_dialog_track_status_and_decisions() {
+        let mut state = AppState::default();
+        let profile_id = RemoteDesktopId::generate();
+        let workspace_id = state.open_remote_desktop_tab(profile_id, "Lab RDP".into());
+        assert_eq!(state.active_tab_id, Some(workspace_id));
+        assert_eq!(state.active_section, NavSection::Workspace);
+        assert_eq!(
+            state.workspace_layouts[&workspace_id]
+                .root
+                .pane(1)
+                .unwrap()
+                .tool,
+            PaneTool::RemoteDesktop
+        );
+        state.set_remote_desktop_tab_status(profile_id, TabStatus::Connected);
+        assert_eq!(state.workspace_tabs[0].status, TabStatus::Connected);
+
+        let (tx, mut rx) = oneshot::channel();
+        state.pending_tls_verify.push_back(PendingTlsVerifyDialog {
+            prompt: TlsCertificateInfo {
+                host: "127.0.0.1".into(),
+                port: 3389,
+                fingerprint_sha256: "aa:bb:cc".into(),
+            },
+            responder: Some(tx),
+        });
+        state.resolve_tls_verify(TlsTrustDecision::TrustAndSave);
+        assert!(state.pending_tls_verify.is_empty());
+        assert_eq!(rx.try_recv(), Ok(TlsTrustDecision::TrustAndSave));
     }
 }

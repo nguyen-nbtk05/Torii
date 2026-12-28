@@ -20,7 +20,7 @@ pub(super) fn now_ms() -> DomainResult<i64> {
         .map_err(|err| DomainError::Storage(format!("system timestamp out of range: {err}")))
 }
 
-pub(super) fn read_state(conn: &Connection) -> DomainResult<Option<SyncState>> {
+pub(crate) fn read_state(conn: &Connection) -> DomainResult<Option<SyncState>> {
     let json: Option<String> = conn
         .query_row(
             "SELECT value_json FROM sync_state WHERE key = ?1",

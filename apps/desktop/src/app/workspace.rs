@@ -8,10 +8,11 @@ pub enum PaneTool {
     Sftp,
     Editor,
     Monitor,
+    RemoteDesktop,
 }
 
 impl PaneTool {
-    /// SSH-only tools are hidden on local-shell panes.
+    /// SSH-only tools are hidden on local-shell panes; Remote Desktop works in any pane.
     pub fn is_remote_only(self) -> bool {
         matches!(self, Self::Sftp | Self::Editor | Self::Monitor)
     }
@@ -167,6 +168,20 @@ impl WorkspaceLayout {
         }
     }
 
+    pub fn new_with_tool(tool: PaneTool, is_local: bool) -> Self {
+        Self {
+            root: PaneNode::Leaf(WorkspacePane {
+                id: 1,
+                tool,
+                terminal_id: None,
+                is_local,
+            }),
+            active: 1,
+            next_id: 2,
+            last_terminal: 0,
+        }
+    }
+
     pub fn select(&mut self, id: PaneId) -> bool {
         let Some(pane) = self.root.pane(id) else {
             return false;
@@ -276,10 +291,24 @@ mod tests {
     }
 
     #[test]
-    fn monitor_tool_is_available_on_remote_panes() {
+    fn monitor_and_remote_desktop_tools_are_available_on_workspace_panes() {
         let mut layout = WorkspaceLayout::new_with_kind(11, false);
         assert!(layout.switch(1, PaneTool::Monitor));
         assert_eq!(layout.root.pane(1).unwrap().tool, PaneTool::Monitor);
+        assert!(layout.switch(1, PaneTool::RemoteDesktop));
+        assert_eq!(layout.root.pane(1).unwrap().tool, PaneTool::RemoteDesktop);
+
+        let mut standalone = WorkspaceLayout::new_with_tool(PaneTool::RemoteDesktop, false);
+        assert_eq!(
+            standalone.root.pane(1).unwrap().tool,
+            PaneTool::RemoteDesktop
+        );
+        assert!(!standalone.root.pane(1).unwrap().is_local);
+        assert!(
+            standalone
+                .split(1, SplitAxis::Horizontal, PaneTool::RemoteDesktop)
+                .is_some()
+        );
     }
 
     #[test]
@@ -289,6 +318,8 @@ mod tests {
         assert!(!layout.switch(1, PaneTool::Sftp));
         assert!(!layout.switch(1, PaneTool::Editor));
         assert!(!layout.switch(1, PaneTool::Monitor));
+        assert!(layout.switch(1, PaneTool::RemoteDesktop));
+        assert!(layout.switch(1, PaneTool::Terminal));
         assert_eq!(layout.root.pane(1).unwrap().tool, PaneTool::Terminal);
 
         let sibling = layout

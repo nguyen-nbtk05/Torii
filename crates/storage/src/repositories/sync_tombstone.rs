@@ -22,7 +22,7 @@ impl SqliteSyncTombstoneRepository {
     }
 }
 
-fn read_tombstone(row: &Row<'_>) -> rusqlite::Result<SyncTombstone> {
+pub(crate) fn read_tombstone(row: &Row<'_>) -> rusqlite::Result<SyncTombstone> {
     let tombstone = SyncTombstone {
         entity_kind: row
             .get::<_, String>(0)?
