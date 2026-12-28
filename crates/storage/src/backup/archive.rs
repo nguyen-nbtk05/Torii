@@ -160,6 +160,11 @@ pub async fn export_backup_to_file(
     Ok(summary)
 }
 
+fn restore_execution_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Decrypt, validate, and restore a `.torii-backup` byte archive into SQLite and `SecretStore`.
 pub async fn restore_backup(
     handle: &StorageHandle,
@@ -170,6 +175,7 @@ pub async fn restore_backup(
 ) -> DomainResult<BackupSummary> {
     validate_passphrase(passphrase)?;
     let payload = open_and_validate_backup(passphrase.clone(), mode, archive_bytes).await?;
+    let _restore_guard = restore_execution_lock().lock().await;
     match mode {
         BackupRestoreMode::Merge => apply_merge_restore(handle, secret_store, payload).await,
         BackupRestoreMode::Replace => apply_replace_restore(handle, secret_store, payload).await,

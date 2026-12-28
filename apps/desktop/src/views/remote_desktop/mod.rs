@@ -4,27 +4,32 @@ pub mod canvas;
 pub mod profile_panel;
 
 use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use domain::model::{
     AudioStatus, RemoteDesktopId, RemoteDesktopPhase, RemoteDesktopProfile, RemoteDesktopProtocol,
-    RemoteDesktopTransport, RemoteInputEvent, ServerId, TlsCertificateInfo, TlsTrustDecision,
+    RemoteDesktopTransport, RemoteInputEvent, ServerId, SharedFolderRule, TlsCertificateInfo,
+    TlsTrustDecision,
 };
 use domain::traits::{BoxFuture, SecretStore};
 use domain::{DomainError, DomainResult};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, ElementId, FocusHandle, Focusable, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Window, div, img, px, relative, rgb,
+    Render, RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement,
+    Styled, Window, div, img, px, relative, rgb,
 };
+use remote::rdp::drives::{is_root_shared_path, is_root_shared_path_str};
 use remote::{
     LatestFrameMailbox, RdpDriver, RemoteByteStream, RemoteDesktopConnectionConfig,
     RemoteDesktopDriver, RemoteDesktopEvent, RemoteDesktopSessionHandle, TlsTrustVerifier,
@@ -34,10 +39,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use self::canvas::{
-    CanvasScaleMode, compute_viewport_placement, frame_to_render_image, map_gpui_mouse_button,
-    map_pointer_to_remote,
+    CanvasScaleMode, accumulate_scroll_delta, compute_viewport_placement, frame_to_render_image,
+    map_gpui_mouse_button, map_native_scrolled_pointer,
 };
-use self::profile_panel::collect_root_share_paths;
 use crate::app::i18n::I18n;
 use crate::app::state::TabStatus;
 use crate::app::workspace::PaneId;
@@ -53,6 +57,13 @@ const MIN_DYNAMIC_RESIZE_PX: u32 = 200;
 /// Callback invoked when connecting an RDP profile whose shared folders include a filesystem root.
 pub type RootShareConfirmCallback = Rc<dyn Fn(RemoteDesktopId, Vec<String>, &mut App) + 'static>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ResolvedSharedFolders {
+    approved_rules: Vec<SharedFolderRule>,
+    root_paths: Vec<String>,
+    warnings: Vec<String>,
+}
+
 enum DriverUiMessage {
     Connected {
         generation: u64,
@@ -62,6 +73,16 @@ enum DriverUiMessage {
     Event {
         generation: u64,
         event: RemoteDesktopEvent,
+    },
+    SharesResolved {
+        connect_generation: u64,
+        profile: Box<RemoteDesktopProfile>,
+        resolved: ResolvedSharedFolders,
+        force_connect: bool,
+    },
+    ShareCheckFailed {
+        connect_generation: u64,
+        error: String,
     },
 }
 
@@ -100,8 +121,14 @@ pub struct RemoteDesktopView {
     current_image: Option<Arc<RenderImage>>,
     fb_dims: Option<(u32, u32)>,
     viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    native_scroll_handle: ScrollHandle,
+    scroll_remainder_x: f32,
+    scroll_remainder_y: f32,
     last_resize_sent: Option<(u32, u32)>,
     last_pointer_remote: Option<(u32, u32)>,
+    pending_connect_gen: u64,
+    pending_approved_shares: Option<(RemoteDesktopId, Vec<SharedFolderRule>)>,
+    active_session_endpoint: Option<(RemoteDesktopId, String, u16)>,
     driver_tx: mpsc::UnboundedSender<DriverUiMessage>,
     on_request_root_confirm: RootShareConfirmCallback,
 }
@@ -176,8 +203,14 @@ impl RemoteDesktopView {
             current_image: None,
             fb_dims: None,
             viewport_bounds: Rc::new(Cell::new(None)),
+            native_scroll_handle: ScrollHandle::default(),
+            scroll_remainder_x: 0.0,
+            scroll_remainder_y: 0.0,
             last_resize_sent: None,
             last_pointer_remote: None,
+            pending_connect_gen: 0,
+            pending_approved_shares: None,
+            active_session_endpoint: None,
             driver_tx,
             on_request_root_confirm,
         }
@@ -221,13 +254,14 @@ impl RemoteDesktopView {
         self.connect_selected(skip_root_confirm, cx);
     }
 
-    /// Trigger connection for the currently selected profile, prompting first if an RDP
-    /// profile shares any filesystem root directory.
+    /// Trigger connection for the currently selected profile, validating & canonicalizing any RDP
+    /// shared folders off the UI thread first and prompting when any canonical path resolves to a
+    /// filesystem root.
     pub fn connect_selected(&mut self, skip_root_confirm: bool, cx: &mut Context<Self>) {
         let Some(profile_id) = self.selected_profile_id else {
             return;
         };
-        let Some(profile) = self
+        let Some(mut profile) = self
             .profiles
             .iter()
             .find(|item| item.id == profile_id)
@@ -236,31 +270,77 @@ impl RemoteDesktopView {
             return;
         };
 
-        if !skip_root_confirm && profile.protocol == RemoteDesktopProtocol::Rdp {
-            let root_paths = collect_root_share_paths(&profile.options.shared_folders);
-            if !root_paths.is_empty() {
-                (self.on_request_root_confirm)(profile.id, root_paths, cx);
-                return;
-            }
+        if self
+            .pending_approved_shares
+            .as_ref()
+            .is_some_and(|(id, _)| *id != profile.id)
+        {
+            self.pending_approved_shares = None;
         }
 
-        self.start_session(profile, cx);
+        if profile.protocol != RemoteDesktopProtocol::Rdp
+            || profile.options.shared_folders.is_empty()
+        {
+            self.pending_approved_shares = None;
+            self.start_session(profile, cx);
+            return;
+        }
+
+        if skip_root_confirm
+            && let Some((id, approved)) = self.pending_approved_shares.take()
+            && id == profile.id
+        {
+            profile.options.shared_folders = approved;
+            self.start_session(profile, cx);
+            return;
+        }
+
+        self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
+        let connect_generation = self.pending_connect_gen;
+        let shares = profile.options.shared_folders.clone();
+        let driver_tx = self.driver_tx.clone();
+        let force_connect = skip_root_confirm;
+
+        self.services.runtime.spawn(async move {
+            match tokio::task::spawn_blocking(move || resolve_and_check_shared_folders(&shares))
+                .await
+            {
+                Ok(resolved) => {
+                    drop(driver_tx.send(DriverUiMessage::SharesResolved {
+                        connect_generation,
+                        profile: Box::new(profile),
+                        resolved,
+                        force_connect,
+                    }));
+                }
+                Err(err) => {
+                    drop(driver_tx.send(DriverUiMessage::ShareCheckFailed {
+                        connect_generation,
+                        error: format!("failed validating shared folders: {err}"),
+                    }));
+                }
+            }
+        });
     }
 
     /// Disconnect any active session and release GPU textures without blocking the UI thread.
     pub fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_approved_shares = None;
         self.disconnect_handle_only();
         self.release_image_with_window(window);
         self.fb_dims = None;
         self.phase = RemoteDesktopPhase::Closed;
         self.audio_status = None;
         self.last_resize_sent = None;
+        self.scroll_remainder_x = 0.0;
+        self.scroll_remainder_y = 0.0;
         self.notify_tab_status(TabStatus::Disconnected);
         cx.notify();
     }
 
     /// Release active driver session and free cached GPU atlas memory when closing pane/tab.
     pub fn teardown(&mut self, cx: &mut App) {
+        self.pending_approved_shares = None;
         self.disconnect_handle_only();
         if let Some(previous) = self.current_image.take() {
             cx.drop_image(previous, None);
@@ -270,7 +350,9 @@ impl RemoteDesktopView {
     }
 
     fn disconnect_handle_only(&mut self) {
+        self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         self.session_generation = self.session_generation.wrapping_add(1);
+        self.active_session_endpoint = None;
         if let Some(handle) = self.handle.take() {
             handle.disconnect();
         }
@@ -299,7 +381,9 @@ impl RemoteDesktopView {
 
     fn start_session(&mut self, profile: RemoteDesktopProfile, cx: &mut Context<Self>) {
         self.disconnect_handle_only();
+        self.pending_approved_shares = None;
         self.session_generation = self.session_generation.wrapping_add(1);
+        self.active_session_endpoint = Some((profile.id, profile.host.clone(), profile.port));
         let generation = self.session_generation;
         let cancel = CancellationToken::new();
         self.session_cancel = Some(cancel.clone());
@@ -309,12 +393,13 @@ impl RemoteDesktopView {
         self.audio_status = None;
         self.dynamic_resize = profile.options.enable_dynamic_resize;
         self.last_resize_sent = None;
+        self.scroll_remainder_x = 0.0;
+        self.scroll_remainder_y = 0.0;
         self.notify_tab_status(TabStatus::Connecting);
         cx.notify();
 
         let services = self.services.clone();
         let driver_tx = self.driver_tx.clone();
-        let profile_id = profile.id;
 
         services.runtime.clone().spawn(async move {
             let password = match &profile.secret_ref {
@@ -424,24 +509,9 @@ impl RemoteDesktopView {
             }
 
             while let Some(event) = events.recv().await {
-                if let RemoteDesktopEvent::ClipboardReceived(ref text) = event
-                    && services
-                        .ui_tx
-                        .send(UiEvent::WriteClipboard(text.clone()))
-                        .is_err()
-                {
-                    tracing::debug!("UI closed before remote desktop clipboard sync");
-                }
-                if let RemoteDesktopEvent::TlsFingerprintLearned(ref fp) = event
-                    && services
-                        .ui_tx
-                        .send(UiEvent::RemoteDesktopTlsLearned {
-                            profile_id,
-                            fingerprint_sha256: fp.clone(),
-                        })
-                        .is_err()
-                {
-                    tracing::debug!("UI closed before saving learned TLS fingerprint");
+                if cancel.is_cancelled() {
+                    handle.disconnect();
+                    break;
                 }
                 let is_terminal = matches!(event, RemoteDesktopEvent::Closed);
                 if driver_tx
@@ -537,10 +607,69 @@ impl RemoteDesktopView {
                         }
                         self.handle = None;
                         self.mailbox = None;
+                        self.active_session_endpoint = None;
                     }
-                    RemoteDesktopEvent::ClipboardReceived(_)
-                    | RemoteDesktopEvent::TlsFingerprintLearned(_) => {}
+                    RemoteDesktopEvent::ClipboardReceived(text) => {
+                        if self
+                            .services
+                            .ui_tx
+                            .send(UiEvent::WriteClipboard(text))
+                            .is_err()
+                        {
+                            tracing::debug!("UI closed before remote desktop clipboard sync");
+                        }
+                    }
+                    RemoteDesktopEvent::TlsFingerprintLearned(fingerprint_sha256) => {
+                        if let Some((profile_id, host, port)) = self.active_session_endpoint.clone()
+                            && self
+                                .services
+                                .ui_tx
+                                .send(UiEvent::RemoteDesktopTlsLearned {
+                                    profile_id,
+                                    host,
+                                    port,
+                                    fingerprint_sha256,
+                                })
+                                .is_err()
+                        {
+                            tracing::debug!("UI closed before saving learned TLS fingerprint");
+                        }
+                    }
                 }
+                cx.notify();
+            }
+            DriverUiMessage::SharesResolved {
+                connect_generation,
+                profile,
+                resolved,
+                force_connect,
+            } => {
+                if connect_generation != self.pending_connect_gen {
+                    return;
+                }
+                let mut profile = *profile;
+                if !force_connect && !resolved.root_paths.is_empty() {
+                    self.pending_approved_shares = Some((profile.id, resolved.approved_rules));
+                    (self.on_request_root_confirm)(profile.id, resolved.root_paths, cx);
+                } else {
+                    profile.options.shared_folders = resolved.approved_rules;
+                    self.start_session(profile, cx);
+                    if !resolved.warnings.is_empty() {
+                        self.last_warning = Some(resolved.warnings.join("; "));
+                        cx.notify();
+                    }
+                }
+            }
+            DriverUiMessage::ShareCheckFailed {
+                connect_generation,
+                error,
+            } => {
+                if connect_generation != self.pending_connect_gen {
+                    return;
+                }
+                self.last_error = Some(error.clone());
+                self.phase = RemoteDesktopPhase::Failed;
+                self.notify_tab_status(TabStatus::Error(error));
                 cx.notify();
             }
         }
@@ -568,7 +697,13 @@ impl RemoteDesktopView {
             fb_w,
             fb_h,
         );
-        map_pointer_to_remote(local_x, local_y, placement, fb_w, fb_h)
+        let (scroll_x, scroll_y) = if self.scale_mode == CanvasScaleMode::Native {
+            let offset = self.native_scroll_handle.offset();
+            (f32::from(offset.x), f32::from(offset.y))
+        } else {
+            (0.0, 0.0)
+        };
+        map_native_scrolled_pointer(local_x, local_y, scroll_x, scroll_y, placement, fb_w, fb_h)
     }
 
     fn dispatch_input(&self, event: RemoteInputEvent) {
@@ -725,13 +860,16 @@ impl RemoteDesktopView {
         let Some((x, y)) = self.pointer_to_remote(event.position) else {
             return;
         };
-        let (delta_x, delta_y) = match event.delta {
-            ScrollDelta::Lines(offset) => (offset.x.round() as i32, offset.y.round() as i32),
-            ScrollDelta::Pixels(offset) => (
-                (f32::from(offset.x) / 24.0).round() as i32,
-                (f32::from(offset.y) / 24.0).round() as i32,
-            ),
+        let (raw_dx, raw_dy) = match event.delta {
+            ScrollDelta::Lines(offset) => (offset.x, offset.y),
+            ScrollDelta::Pixels(offset) => (f32::from(offset.x) / 24.0, f32::from(offset.y) / 24.0),
         };
+        let (delta_x, delta_y) = accumulate_scroll_delta(
+            &mut self.scroll_remainder_x,
+            &mut self.scroll_remainder_y,
+            raw_dx,
+            raw_dy,
+        );
         if delta_x != 0 || delta_y != 0 {
             self.dispatch_input(RemoteInputEvent::Scroll {
                 x,
@@ -755,16 +893,65 @@ impl RemoteDesktopView {
     }
 }
 
-/// Pick the best initial profile matching the workspace's linked SSH server or locked profile ID.
+/// Canonicalize RDP shared folder paths off the UI thread, catching symlink-to-root targets and
+/// pinning approved canonical paths for the upcoming connection.
+fn resolve_and_check_shared_folders(rules: &[SharedFolderRule]) -> ResolvedSharedFolders {
+    let mut result = ResolvedSharedFolders::default();
+    let mut seen_names = HashSet::new();
+
+    for rule in rules {
+        if let Err(err) = rule.validate() {
+            result
+                .warnings
+                .push(format!("shared folder '{}' skipped: {err}", rule.name));
+            continue;
+        }
+        let clean_name = rule.name.trim().to_string();
+        if !seen_names.insert(clean_name.to_ascii_lowercase()) {
+            result
+                .warnings
+                .push(format!("duplicate share name '{}' skipped", rule.name));
+            continue;
+        }
+        if is_root_shared_path_str(&rule.local_path) {
+            result.root_paths.push(rule.local_path.clone());
+        }
+        match std::fs::canonicalize(Path::new(rule.local_path.trim())) {
+            Ok(canonical) => {
+                let canon_str = canonical.to_string_lossy().into_owned();
+                if is_root_shared_path(&canonical)
+                    && !result
+                        .root_paths
+                        .iter()
+                        .any(|existing| existing == &canon_str)
+                {
+                    result.root_paths.push(canon_str.clone());
+                }
+                result.approved_rules.push(SharedFolderRule {
+                    name: clean_name,
+                    local_path: canon_str,
+                    read_only: rule.read_only,
+                });
+            }
+            Err(err) => {
+                result.warnings.push(format!(
+                    "shared folder '{}' cannot be accessed: {err}",
+                    rule.name
+                ));
+            }
+        }
+    }
+    result
+}
+
+/// Pick the best initial profile matching the workspace's locked profile ID or linked SSH server.
 fn pick_default_profile(
     server_id: Option<ServerId>,
     locked_profile_id: Option<RemoteDesktopId>,
     profiles: &[RemoteDesktopProfile],
 ) -> Option<RemoteDesktopId> {
-    if let Some(id) = locked_profile_id
-        && profiles.iter().any(|item| item.id == id)
-    {
-        return Some(id);
+    if let Some(id) = locked_profile_id {
+        return profiles.iter().any(|item| item.id == id).then_some(id);
     }
     if let Some(sid) = server_id
         && let Some(linked) = profiles.iter().find(|item| item.server_id == Some(sid))
@@ -942,6 +1129,7 @@ impl Render for RemoteDesktopView {
                     )
                     .on_click(cx.listener(|view, _e, _w, cx| {
                         view.scale_mode = CanvasScaleMode::Fit;
+                        view.native_scroll_handle.set_offset(Point::default());
                         cx.notify();
                     })),
             )
@@ -1138,8 +1326,10 @@ impl Render for RemoteDesktopView {
 
             if self.scale_mode == CanvasScaleMode::Native {
                 surface
+                    .overflow_scroll()
+                    .track_scroll(&self.native_scroll_handle)
+                    .scrollbar(&self.native_scroll_handle, ScrollbarAxis::Both)
                     .child(frame_el)
-                    .overflow_scrollbar()
                     .into_any_element()
             } else {
                 surface.overflow_hidden().child(frame_el).into_any_element()
@@ -1200,9 +1390,9 @@ impl Render for RemoteDesktopView {
                                         if dyn_resize_enabled
                                             && view.last_resize_sent != Some((target_w, target_h))
                                             && let Some(handle) = &view.handle
+                                            && handle.request_resize(target_w, target_h).is_ok()
                                         {
                                             view.last_resize_sent = Some((target_w, target_h));
-                                            drop(handle.request_resize(target_w, target_h));
                                         }
                                         if size_changed {
                                             view_cx.notify();
@@ -1296,5 +1486,54 @@ mod tests {
             services.pool.shutdown().await;
         });
         assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn locked_profile_selector_never_falls_back_and_canonical_share_check_resolves() {
+        let first = RemoteDesktopId::generate();
+        let second = RemoteDesktopId::generate();
+        let missing = RemoteDesktopId::generate();
+        let make = |id| RemoteDesktopProfile {
+            id,
+            server_id: None,
+            name: "Host".into(),
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            username: None,
+            domain: None,
+            secret_ref: None,
+            transport: RemoteDesktopTransport::DirectTcp,
+            options: RemoteDesktopOptions::default(),
+            tls_fingerprint_sha256: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let profiles = vec![make(first), make(second)];
+        assert_eq!(
+            pick_default_profile(None, Some(second), &profiles),
+            Some(second)
+        );
+        assert_eq!(pick_default_profile(None, Some(missing), &profiles), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing_sub = dir.path().join("work");
+        std::fs::create_dir_all(&existing_sub).expect("mkdir");
+        let missing_sub = dir.path().join("does-not-exist");
+        let resolved = resolve_and_check_shared_folders(&[
+            SharedFolderRule {
+                name: "work".into(),
+                local_path: existing_sub.to_string_lossy().into_owned(),
+                read_only: true,
+            },
+            SharedFolderRule {
+                name: "gone".into(),
+                local_path: missing_sub.to_string_lossy().into_owned(),
+                read_only: true,
+            },
+        ]);
+        assert_eq!(resolved.approved_rules.len(), 1);
+        assert!(resolved.root_paths.is_empty());
+        assert_eq!(resolved.warnings.len(), 1);
     }
 }

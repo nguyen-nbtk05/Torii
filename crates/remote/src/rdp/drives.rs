@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use domain::model::SharedFolderRule;
 use ironrdp_rdpdr::Rdpdr;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use ironrdp_rdpdr::pdu::efs::{CreateDisposition, CreateOptions, DesiredAccess};
 
 const FIRST_TORII_DRIVE_DEVICE_ID: u32 = 100;
 
@@ -439,22 +441,8 @@ mod platform {
                 )]))
             }
             ServerDriveIoRequest::ServerCreateDriveRequest(r) => {
-                let wants_write = r.desired_access.intersects(
-                    DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
-                        | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY
-                        | DesiredAccess::DELETE
-                        | DesiredAccess::GENERIC_WRITE
-                        | DesiredAccess::GENERIC_ALL,
-                ) || r
-                    .create_options
-                    .contains(CreateOptions::FILE_DELETE_ON_CLOSE)
-                    || matches!(
-                        r.create_disposition,
-                        CreateDisposition::FILE_CREATE
-                            | CreateDisposition::FILE_SUPERSEDE
-                            | CreateDisposition::FILE_OVERWRITE
-                            | CreateDisposition::FILE_OVERWRITE_IF
-                    );
+                let wants_write =
+                    request_implies_write(r.desired_access, r.create_options, r.create_disposition);
                 if wants_write {
                     Ok(Some(vec![SvcMessage::from(
                         RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
@@ -509,6 +497,29 @@ mod platform {
     ) -> Result<Rdpdr, String> {
         Err("RDPDR folder redirection is not supported on this platform".into())
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn request_implies_write(
+    desired_access: DesiredAccess,
+    create_options: CreateOptions,
+    create_disposition: CreateDisposition,
+) -> bool {
+    desired_access.intersects(
+        DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
+            | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY
+            | DesiredAccess::DELETE
+            | DesiredAccess::GENERIC_WRITE
+            | DesiredAccess::GENERIC_ALL,
+    ) || create_options.contains(CreateOptions::FILE_DELETE_ON_CLOSE)
+        || matches!(
+            create_disposition,
+            CreateDisposition::FILE_CREATE
+                | CreateDisposition::FILE_SUPERSEDE
+                | CreateDisposition::FILE_OVERWRITE
+                | CreateDisposition::FILE_OVERWRITE_IF
+                | CreateDisposition::FILE_OPEN_IF
+        )
 }
 
 #[cfg(test)]
@@ -572,6 +583,30 @@ mod tests {
         assert!(!prepared.valid[0].is_root_path);
         // Five invalid/duplicate rules must produce explicit warnings without failing.
         assert_eq!(prepared.warnings.len(), 6);
+    }
+
+    #[test]
+    fn read_only_create_filter_blocks_open_if_and_write_flags_while_allowing_plain_read() {
+        assert!(request_implies_write(
+            DesiredAccess::GENERIC_READ,
+            CreateOptions::empty(),
+            CreateDisposition::FILE_OPEN_IF,
+        ));
+        assert!(request_implies_write(
+            DesiredAccess::GENERIC_WRITE,
+            CreateOptions::empty(),
+            CreateDisposition::FILE_OPEN,
+        ));
+        assert!(request_implies_write(
+            DesiredAccess::GENERIC_READ,
+            CreateOptions::FILE_DELETE_ON_CLOSE,
+            CreateDisposition::FILE_OPEN,
+        ));
+        assert!(!request_implies_write(
+            DesiredAccess::GENERIC_READ,
+            CreateOptions::empty(),
+            CreateDisposition::FILE_OPEN,
+        ));
     }
 
     #[test]

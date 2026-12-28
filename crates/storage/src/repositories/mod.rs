@@ -784,7 +784,7 @@ pub(crate) fn reconcile_backup_host_key(
 }
 
 /// Reconcile a validated, normalized host key in the caller's transaction.
-fn upsert_synced_host_key(
+pub(crate) fn upsert_synced_host_key(
     transaction: &Transaction<'_>,
     mut record: HostKeyRecord,
 ) -> DomainResult<()> {

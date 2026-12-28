@@ -94,7 +94,7 @@ pub fn clamp_and_fit_display_size(
     requested_height: u32,
     caps: Option<DisplayControlCapabilities>,
 ) -> Result<(u32, u32), String> {
-    let (mut width, mut height) =
+    let (width, height) =
         MonitorLayoutEntry::adjust_display_size(requested_width.max(1), requested_height.max(1));
 
     let Some(caps) = caps else {
@@ -115,37 +115,46 @@ pub fn clamp_and_fit_display_size(
     let wide_width = u128::from(width);
     let wide_height = u128::from(height);
     let wide_area = u128::from(max_area);
-    let mut scaled_w = ((wide_width * wide_width * wide_area) / (wide_width * wide_height)).isqrt();
-    let mut scaled_h = (scaled_w * wide_height) / wide_width;
+    let scaled_w = ((wide_width * wide_width * wide_area) / (wide_width * wide_height)).isqrt();
+    let mut candidate_w = u32::try_from(scaled_w).unwrap_or(DISPLAY_CONTROL_MAX_DIM);
+    candidate_w = candidate_w.min(DISPLAY_CONTROL_MAX_DIM);
+    // Round down to an even width so we stay proportional within `max_area`.
+    candidate_w &= !1;
+    let mut candidate_h = u32::try_from((u128::from(candidate_w) * wide_height) / wide_width)
+        .unwrap_or(DISPLAY_CONTROL_MAX_DIM)
+        .min(DISPLAY_CONTROL_MAX_DIM);
 
-    width = u32::try_from(scaled_w).unwrap_or(DISPLAY_CONTROL_MAX_DIM);
-    height = u32::try_from(scaled_h).unwrap_or(DISPLAY_CONTROL_MAX_DIM);
-    (width, height) = MonitorLayoutEntry::adjust_display_size(width, height);
-
-    while u64::from(width).saturating_mul(u64::from(height)) > max_area {
-        if width <= DISPLAY_CONTROL_MIN_DIM && height <= DISPLAY_CONTROL_MIN_DIM {
-            break;
-        }
-        if width > DISPLAY_CONTROL_MIN_DIM + 1 {
-            width -= 2;
-        }
-        if u64::from(width).saturating_mul(u64::from(height)) > max_area
-            && height > DISPLAY_CONTROL_MIN_DIM
-        {
-            height -= 1;
-        }
-        scaled_w = u128::from(width);
-        scaled_h = u128::from(height);
-        let _ = (scaled_w, scaled_h);
+    if candidate_w < DISPLAY_CONTROL_MIN_DIM || candidate_h < DISPLAY_CONTROL_MIN_DIM {
+        return Err(format!(
+            "cannot resize proportionally to {requested_width}x{requested_height} within server area limit ({max_area} px)"
+        ));
     }
 
-    if u64::from(width).saturating_mul(u64::from(height)) > max_area {
+    while u64::from(candidate_w).saturating_mul(u64::from(candidate_h)) > max_area {
+        if candidate_w <= DISPLAY_CONTROL_MIN_DIM + 1 {
+            return Err(format!(
+                "cannot resize proportionally to {requested_width}x{requested_height} within server area limit ({max_area} px)"
+            ));
+        }
+        candidate_w -= 2;
+        candidate_h = u32::try_from((u128::from(candidate_w) * wide_height) / wide_width)
+            .unwrap_or(DISPLAY_CONTROL_MAX_DIM)
+            .min(DISPLAY_CONTROL_MAX_DIM);
+        if candidate_h < DISPLAY_CONTROL_MIN_DIM {
+            return Err(format!(
+                "cannot resize proportionally to {requested_width}x{requested_height} within server area limit ({max_area} px)"
+            ));
+        }
+    }
+
+    let (fit_w, fit_h) = MonitorLayoutEntry::adjust_display_size(candidate_w, candidate_h);
+    if u64::from(fit_w).saturating_mul(u64::from(fit_h)) > max_area {
         return Err(format!(
             "cannot resize to {requested_width}x{requested_height} within server area limit ({max_area} px)"
         ));
     }
 
-    Ok((width, height))
+    Ok((fit_w, fit_h))
 }
 
 /// Debouncing scheduler (`>= 200ms`) for dynamic RDP Display Control resize PDUs.
@@ -175,9 +184,9 @@ impl DisplayResizeScheduler {
         self.pending_since.get_or_insert(now);
     }
 
-    /// Pop a sanitized resize request once the debounce interval has elapsed since the previous emit.
-    pub fn take_ready_at(
-        &mut self,
+    /// Peek at the debounced, fitted resize target without consuming `pending` until transmission succeeds.
+    pub fn peek_ready_at(
+        &self,
         now: Instant,
         caps: Option<DisplayControlCapabilities>,
     ) -> Result<Option<(u32, u32)>, String> {
@@ -196,16 +205,93 @@ impl DisplayResizeScheduler {
             return Ok(None);
         }
 
-        self.pending = None;
-        self.pending_since = None;
-
         let (fit_w, fit_h) = clamp_and_fit_display_size(req_w, req_h, caps)?;
         if self.last_sent_size == Some((fit_w, fit_h)) {
             return Ok(None);
         }
-        self.last_sent_at = Some(now);
-        self.last_sent_size = Some((fit_w, fit_h));
         Ok(Some((fit_w, fit_h)))
+    }
+
+    /// Drop any staged resize request (for instance after rejecting unsupported server caps).
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+        self.pending_since = None;
+    }
+
+    /// Commit a resize target after Display Control encoded a layout PDU.
+    pub fn mark_sent(&mut self, now: Instant, size: (u32, u32)) {
+        self.pending = None;
+        self.pending_since = None;
+        self.last_sent_at = Some(now);
+        self.last_sent_size = Some(size);
+    }
+
+    /// Pop a sanitized resize request once the debounce interval has elapsed since the previous emit.
+    pub fn take_ready_at(
+        &mut self,
+        now: Instant,
+        caps: Option<DisplayControlCapabilities>,
+    ) -> Result<Option<(u32, u32)>, String> {
+        let Some((fit_w, fit_h)) = self.peek_ready_at(now, caps).inspect_err(|_| {
+            self.clear_pending();
+        })?
+        else {
+            if self.pending.is_some()
+                && let Some(last) = self.last_sent_size
+                && let Ok(fitted) = self
+                    .pending
+                    .map(|(w, h)| clamp_and_fit_display_size(w, h, caps))
+                    .transpose()
+                && fitted == Some(last)
+            {
+                let elapsed_ok = self
+                    .last_sent_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= self.debounce)
+                    && self.pending_since.is_none_or(|t| {
+                        self.last_sent_at.is_some()
+                            || now.saturating_duration_since(t) >= Duration::from_millis(25)
+                    });
+                if elapsed_ok {
+                    self.clear_pending();
+                }
+            }
+            return Ok(None);
+        };
+        self.mark_sent(now, (fit_w, fit_h));
+        Ok(Some((fit_w, fit_h)))
+    }
+}
+
+async fn run_cancellable<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        res = fut => Some(res),
+    }
+}
+
+async fn send_graceful_shutdown<S>(active_stage: &mut ActiveStage, framed: &mut TokioFramed<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    if let Ok(outputs) = active_stage.graceful_shutdown()
+        && tokio::time::timeout(Duration::from_secs(2), async {
+            for out in outputs {
+                if let ActiveStageOutput::ResponseFrame(frame) = out
+                    && let Err(err) = framed.write_all(&frame).await
+                {
+                    tracing::debug!(error = %err, "RDP graceful shutdown write error");
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err()
+    {
+        tracing::debug!("RDP graceful shutdown write timed out");
     }
 }
 
@@ -640,15 +726,7 @@ where
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                if let Ok(outputs) = active_stage.graceful_shutdown() {
-                    for out in outputs {
-                        if let ActiveStageOutput::ResponseFrame(frame) = out
-                            && let Err(err) = framed.write_all(&frame).await
-                        {
-                            tracing::debug!(error = %err, "RDP graceful shutdown write error");
-                        }
-                    }
-                }
+                send_graceful_shutdown(&mut active_stage, &mut framed).await;
                 break 'session None;
             }
             pdu_res = framed.read_pdu() => {
@@ -659,7 +737,10 @@ where
                                 for output in outputs {
                                     match output {
                                         ActiveStageOutput::ResponseFrame(resp) => {
-                                            if let Err(err) = framed.write_all(&resp).await {
+                                            let Some(res) = run_cancellable(&cancel, framed.write_all(&resp)).await else {
+                                                break 'session None;
+                                            };
+                                            if let Err(err) = res {
                                                 break 'session Some(format!("RDP write failed: {err}"));
                                             }
                                         }
@@ -679,7 +760,7 @@ where
                                         }
                                         ActiveStageOutput::DeactivateAll => {
                                             let mut seq = activation_factory.create();
-                                            let reactivate_res: Result<_, String> = async {
+                                            let Some(reactivate_res) = run_cancellable(&cancel, async {
                                                 loop {
                                                     write_buf.clear();
                                                     single_sequence_step(&mut framed, &mut seq, &mut write_buf)
@@ -711,7 +792,9 @@ where
                                                         ));
                                                     }
                                                 }
-                                            }.await;
+                                            }).await else {
+                                                break 'session None;
+                                            };
 
                                             match reactivate_res {
                                                 Ok((
@@ -781,7 +864,15 @@ where
                         cliprdr_ready = true;
                         if pending_local_announce {
                             pending_local_announce = false;
-                            if let Err(err) = send_cliprdr_copy_offer(&mut active_stage, &mut framed).await {
+                            let Some(res) = run_cancellable(
+                                &cancel,
+                                send_cliprdr_copy_offer(&mut active_stage, &mut framed),
+                            )
+                            .await
+                            else {
+                                break 'session None;
+                            };
+                            if let Err(err) = res {
                                 emit_event(&event_tx, RemoteDesktopEvent::Warning(err));
                             }
                         }
@@ -793,10 +884,13 @@ where
                             )];
                             if let Ok(msgs) = cliprdr.initiate_copy(&formats) {
                                 let svc_msgs: SvcProcessorMessages<CliprdrClient> = msgs;
-                                if let Ok(frame) = active_stage.process_svc_processor_messages(svc_msgs)
-                                    && let Err(err) = framed.write_all(&frame).await
-                                {
-                                    break 'session Some(format!("RDP clipboard write failed: {err}"));
+                                if let Ok(frame) = active_stage.process_svc_processor_messages(svc_msgs) {
+                                    let Some(res) = run_cancellable(&cancel, framed.write_all(&frame)).await else {
+                                        break 'session None;
+                                    };
+                                    if let Err(err) = res {
+                                        break 'session Some(format!("RDP clipboard write failed: {err}"));
+                                    }
                                 }
                             }
                         }
@@ -805,18 +899,26 @@ where
                         if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>()
                             && let Ok(msgs) = cliprdr.initiate_paste(format_id)
                             && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
-                            && let Err(err) = framed.write_all(&frame).await
                         {
-                            break 'session Some(format!("RDP clipboard paste failed: {err}"));
+                            let Some(res) = run_cancellable(&cancel, framed.write_all(&frame)).await else {
+                                break 'session None;
+                            };
+                            if let Err(err) = res {
+                                break 'session Some(format!("RDP clipboard paste failed: {err}"));
+                            }
                         }
                     }
                     RdpClipboardAction::SubmitFormatData(resp) => {
                         if let Some(cliprdr) = active_stage.get_svc_processor::<CliprdrClient>()
                             && let Ok(msgs) = cliprdr.submit_format_data(resp)
                             && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
-                            && let Err(err) = framed.write_all(&frame).await
                         {
-                            break 'session Some(format!("RDP clipboard response failed: {err}"));
+                            let Some(res) = run_cancellable(&cancel, framed.write_all(&frame)).await else {
+                                break 'session None;
+                            };
+                            if let Err(err) = res {
+                                break 'session Some(format!("RDP clipboard response failed: {err}"));
+                            }
                         }
                     }
                     RdpClipboardAction::RemoteTextReceived(text) => {
@@ -832,30 +934,42 @@ where
                     RemoteDesktopCommand::Disconnect => break 'session None,
                     RemoteDesktopCommand::Input(event) => {
                         let use_fastpath = supports_fastpath_input(input_flags);
-                        if let Err(err) = send_rdp_input(
-                            &mut active_stage,
-                            &mut image,
-                            &mut framed,
-                            &event,
-                            use_fastpath,
+                        let Some(res) = run_cancellable(
+                            &cancel,
+                            send_rdp_input(
+                                &mut active_stage,
+                                &mut image,
+                                &mut framed,
+                                &event,
+                                use_fastpath,
+                            ),
                         )
                         .await
-                        {
+                        else {
+                            break 'session None;
+                        };
+                        if let Err(err) = res {
                             break 'session Some(err);
                         }
                     }
                     RemoteDesktopCommand::CtrlAltDel => {
                         let use_fastpath = supports_fastpath_input(input_flags);
                         let events = ctrl_alt_del_fastpath_events();
-                        if let Err(err) = send_fastpath_or_slowpath(
-                            &mut active_stage,
-                            &mut image,
-                            &mut framed,
-                            &events,
-                            use_fastpath,
+                        let Some(res) = run_cancellable(
+                            &cancel,
+                            send_fastpath_or_slowpath(
+                                &mut active_stage,
+                                &mut image,
+                                &mut framed,
+                                &events,
+                                use_fastpath,
+                            ),
                         )
                         .await
-                        {
+                        else {
+                            break 'session None;
+                        };
+                        if let Err(err) = res {
                             break 'session Some(err);
                         }
                     }
@@ -874,7 +988,15 @@ where
                             );
                         }
                         if cliprdr_ready {
-                            if let Err(err) = send_cliprdr_copy_offer(&mut active_stage, &mut framed).await {
+                            let Some(res) = run_cancellable(
+                                &cancel,
+                                send_cliprdr_copy_offer(&mut active_stage, &mut framed),
+                            )
+                            .await
+                            else {
+                                break 'session None;
+                            };
+                            if let Err(err) = res {
                                 emit_event(&event_tx, RemoteDesktopEvent::Warning(err));
                             }
                         } else {
@@ -902,7 +1024,10 @@ where
                             suppress_output_support,
                         ) {
                             for frame in frames {
-                                if let Err(err) = framed.write_all(&frame).await {
+                                let Some(res) = run_cancellable(&cancel, framed.write_all(&frame)).await else {
+                                    break 'session None;
+                                };
+                                if let Err(err) = res {
                                     break 'session Some(format!("RDP refresh failed: {err}"));
                                 }
                             }
@@ -915,12 +1040,17 @@ where
                     Ok(guard) => *guard,
                     Err(poisoned) => *poisoned.into_inner(),
                 };
-                match resize_scheduler.take_ready_at(Instant::now(), caps) {
+                let now = Instant::now();
+                match resize_scheduler.peek_ready_at(now, caps) {
                     Ok(Some((w, h))) => {
                         if let Some(encoded_res) = active_stage.encode_resize(w, h, None, None) {
+                            resize_scheduler.mark_sent(now, (w, h));
                             match encoded_res {
                                 Ok(frame) => {
-                                    if let Err(err) = framed.write_all(&frame).await {
+                                    let Some(res) = run_cancellable(&cancel, framed.write_all(&frame)).await else {
+                                        break 'session None;
+                                    };
+                                    if let Err(err) = res {
                                         emit_event(
                                             &event_tx,
                                             RemoteDesktopEvent::Warning(format!("RDP resize send failed: {err}")),
@@ -937,7 +1067,10 @@ where
                         }
                     }
                     Ok(None) => {}
-                    Err(err_msg) => emit_event(&event_tx, RemoteDesktopEvent::Warning(err_msg)),
+                    Err(err_msg) => {
+                        resize_scheduler.clear_pending();
+                        emit_event(&event_tx, RemoteDesktopEvent::Warning(err_msg));
+                    }
                 }
             }
         }
@@ -1254,6 +1387,35 @@ mod tests {
         // Caps smaller than 200x200 are explicitly rejected.
         let tiny_caps = DisplayControlCapabilities::new(1, 100, 100).unwrap();
         assert!(clamp_and_fit_display_size(800, 600, Some(tiny_caps)).is_err());
+
+        // Caps that would crush a 16:9 size into 200x200 (1:1 distortion) return Err instead.
+        let min_square_caps = DisplayControlCapabilities::new(1, 200, 200).unwrap();
+        assert!(clamp_and_fit_display_size(3840, 2160, Some(min_square_caps)).is_err());
+    }
+
+    #[test]
+    fn display_resize_scheduler_retains_pending_until_mark_sent() {
+        let mut sched = DisplayResizeScheduler::new(Duration::from_millis(200));
+        let start = Instant::now();
+        sched.request(1920, 1080, start);
+        let ready = sched
+            .peek_ready_at(start + Duration::from_millis(30), None)
+            .unwrap();
+        assert_eq!(ready, Some((1920, 1080)));
+        // Before `mark_sent` (when DVC is not ready yet), a subsequent tick with server caps still sees it.
+        let caps = DisplayControlCapabilities::new(1, 1600, 900).unwrap();
+        let refitted = sched
+            .peek_ready_at(start + Duration::from_millis(50), Some(caps))
+            .unwrap();
+        assert_eq!(refitted, Some((1600, 900)));
+
+        sched.mark_sent(start + Duration::from_millis(50), (1600, 900));
+        assert_eq!(
+            sched
+                .peek_ready_at(start + Duration::from_millis(60), Some(caps))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

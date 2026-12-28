@@ -450,12 +450,13 @@ impl SyncBackend for S3Backend {
     ) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(async move {
             let clean_key = validate_remote_key(key)?;
+            let strong_etag = normalize_strong_etag(etag).ok_or_else(|| {
+                DomainError::SyncBackend(format!(
+                    "refusing S3 conditional DELETE of '{clean_key}' without a strong ETag"
+                ))
+            })?;
             let s3_key = self.full_s3_key(clean_key);
-            let extra_headers = if etag.is_empty() {
-                Vec::new()
-            } else {
-                vec![("if-match", etag)]
-            };
+            let extra_headers = [("if-match", strong_etag.as_str())];
             let response = self
                 .send_signed(
                     Method::DELETE,
@@ -780,171 +781,186 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
-                    let header_end;
                     loop {
-                        let n = stream.read(&mut tmp).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = pos + 4;
-                            break;
-                        }
-                    }
-                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                    let mut lines = header_text.lines();
-                    let req_line = lines.next().unwrap_or("");
-                    let mut parts = req_line.split_whitespace();
-                    let method = parts.next().unwrap_or("");
-                    let raw_target = parts.next().unwrap_or("/");
-                    let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
-                    let mut content_length = 0usize;
-                    let mut headers = HashMap::new();
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':') {
-                            let kl = k.trim().to_ascii_lowercase();
-                            let vv = v.trim().to_string();
-                            if kl == "content-length" {
-                                content_length = vv.parse().unwrap_or(0);
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
                             }
-                            headers.insert(kl, vv);
-                        }
-                    }
-                    while buf.len() < header_end + content_length {
-                        let n = stream.read(&mut tmp).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let body = buf[header_end..header_end + content_length].to_vec();
-
-                    let auth = headers.get("authorization").cloned().unwrap_or_default();
-                    let payload_sha = headers
-                        .get("x-amz-content-sha256")
-                        .cloned()
-                        .unwrap_or_default();
-                    if !auth.starts_with("AWS4-HMAC-SHA256 ") || payload_sha != sha256_hex(&body) {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                            .await;
-                        return;
-                    }
-
-                    let mut st = state.lock().await;
-                    st.last_auth_headers.push((auth, payload_sha));
-
-                    let key_path = path.trim_start_matches('/').to_string();
-                    let object_key = key_path
-                        .strip_prefix("my-bucket/")
-                        .unwrap_or("")
-                        .to_string();
-
-                    if method == "GET" && object_key.is_empty() {
-                        let query_pairs: HashMap<String, String> =
-                            url::form_urlencoded::parse(query_str.as_bytes())
-                                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                                .collect();
-                        let prefix = query_pairs.get("prefix").cloned().unwrap_or_default();
-                        let page_idx: usize = query_pairs
-                            .get("continuation-token")
-                            .and_then(|t| t.parse().ok())
-                            .unwrap_or(0);
-                        let mut matching: Vec<(String, String, usize)> = st
-                            .objects
-                            .iter()
-                            .filter(|(k, _)| k.starts_with(&prefix))
-                            .map(|(k, (etag, bytes))| (k.clone(), etag.clone(), bytes.len()))
-                            .collect();
-                        matching.sort_by(|a, b| a.0.cmp(&b.0));
-
-                        // Paginate 1 key per page so pagination is exercised deterministically.
-                        let page_slice = if page_idx < matching.len() {
-                            &matching[page_idx..=page_idx]
-                        } else {
-                            &[][..]
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
                         };
-                        let truncated = page_idx + 1 < matching.len();
-                        let mut xml = String::from(
-                            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>"#,
-                        );
-                        xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
-                        if truncated {
-                            xml.push_str(&format!(
-                                "<NextContinuationToken>{}</NextContinuationToken>",
-                                page_idx + 1
-                            ));
+                        let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = header_text.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let raw_target = parts.next().unwrap_or("/");
+                        let (path, query_str) =
+                            raw_target.split_once('?').unwrap_or((raw_target, ""));
+                        let mut content_length = 0usize;
+                        let mut headers = HashMap::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                let vv = v.trim().to_string();
+                                if kl == "content-length" {
+                                    content_length = vv.parse().unwrap_or(0);
+                                }
+                                headers.insert(kl, vv);
+                            }
                         }
-                        for (k, etag, sz) in page_slice {
-                            xml.push_str(&format!(
-                                "<Contents><Key>{k}</Key><ETag>{etag}</ETag><Size>{sz}</Size></Contents>"
-                            ));
+                        while buf.len() < header_end + content_length {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
                         }
-                        xml.push_str("</ListBucketResult>");
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
-                            xml.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes()).await;
-                    } else if method == "PUT" {
-                        if st.fail_next_put_conflict {
-                            st.fail_next_put_conflict = false;
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
-                                .await;
-                            return;
-                        }
-                        let existing = st.objects.get(&object_key).map(|(e, _)| e.clone());
-                        if headers.get("if-none-match").map(String::as_str) == Some("*")
-                            && existing.is_some()
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        buf.drain(..header_end + content_length);
+
+                        let auth = headers.get("authorization").cloned().unwrap_or_default();
+                        let payload_sha = headers
+                            .get("x-amz-content-sha256")
+                            .cloned()
+                            .unwrap_or_default();
+                        if !auth.starts_with("AWS4-HMAC-SHA256 ")
+                            || payload_sha != sha256_hex(&body)
                         {
                             let _ = stream
-                                .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                                 .await;
-                            return;
+                            continue;
                         }
-                        if let Some(expected) = headers.get("if-match")
-                            && existing.as_deref() != Some(expected.as_str())
-                        {
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
-                                .await;
-                            return;
-                        }
-                        st.counter += 1;
-                        let etag = format!("\"s3-etag-{}\"", st.counter);
-                        st.objects.insert(object_key, (etag.clone(), body));
-                        let resp =
-                            format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n");
-                        let _ = stream.write_all(resp.as_bytes()).await;
-                    } else if method == "GET" {
-                        if let Some((etag, bytes)) = st.objects.get(&object_key) {
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
-                                bytes.len()
+
+                        let mut st = state.lock().await;
+                        st.last_auth_headers.push((auth, payload_sha));
+
+                        let key_path = path.trim_start_matches('/').to_string();
+                        let object_key = key_path
+                            .strip_prefix("my-bucket/")
+                            .unwrap_or("")
+                            .to_string();
+
+                        if method == "GET" && object_key.is_empty() {
+                            let query_pairs: HashMap<String, String> =
+                                url::form_urlencoded::parse(query_str.as_bytes())
+                                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                                    .collect();
+                            let prefix = query_pairs.get("prefix").cloned().unwrap_or_default();
+                            let page_idx: usize = query_pairs
+                                .get("continuation-token")
+                                .and_then(|t| t.parse().ok())
+                                .unwrap_or(0);
+                            let mut matching: Vec<(String, String, usize)> = st
+                                .objects
+                                .iter()
+                                .filter(|(k, _)| k.starts_with(&prefix))
+                                .map(|(k, (etag, bytes))| (k.clone(), etag.clone(), bytes.len()))
+                                .collect();
+                            matching.sort_by(|a, b| a.0.cmp(&b.0));
+
+                            // Paginate 1 key per page so pagination is exercised deterministically.
+                            let page_slice = if page_idx < matching.len() {
+                                &matching[page_idx..=page_idx]
+                            } else {
+                                &[][..]
+                            };
+                            let truncated = page_idx + 1 < matching.len();
+                            let mut xml = String::from(
+                                r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>"#,
                             );
-                            let _ = stream.write_all(head.as_bytes()).await;
-                            let _ = stream.write_all(bytes).await;
-                        } else {
+                            xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
+                            if truncated {
+                                xml.push_str(&format!(
+                                    "<NextContinuationToken>{}</NextContinuationToken>",
+                                    page_idx + 1
+                                ));
+                            }
+                            for (k, etag, sz) in page_slice {
+                                xml.push_str(&format!(
+                                    "<Contents><Key>{k}</Key><ETag>{etag}</ETag><Size>{sz}</Size></Contents>"
+                                ));
+                            }
+                            xml.push_str("</ListBucketResult>");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+                                xml.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else if method == "PUT" {
+                            if st.fail_next_put_conflict {
+                                st.fail_next_put_conflict = false;
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            let existing = st.objects.get(&object_key).map(|(e, _)| e.clone());
+                            if headers.get("if-none-match").map(String::as_str) == Some("*")
+                                && existing.is_some()
+                            {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            if let Some(expected) = headers.get("if-match")
+                                && existing.as_deref() != Some(expected.as_str())
+                            {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            st.counter += 1;
+                            let etag = format!("\"s3-etag-{}\"", st.counter);
+                            st.objects.insert(object_key, (etag.clone(), body));
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else if method == "GET" {
+                            if let Some((etag, bytes)) = st.objects.get(&object_key) {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
+                                    bytes.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(bytes).await;
+                            } else {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                        } else if method == "DELETE" {
+                            let existing = st.objects.get(&object_key).map(|(e, _)| e.clone());
+                            if let Some(expected) = headers.get("if-match")
+                                && existing.as_deref() != Some(expected.as_str())
+                            {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            st.objects.remove(&object_key);
                             let _ = stream
-                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                                 .await;
                         }
-                    } else if method == "DELETE" {
-                        let existing = st.objects.get(&object_key).map(|(e, _)| e.clone());
-                        if let Some(expected) = headers.get("if-match")
-                            && existing.as_deref() != Some(expected.as_str())
-                        {
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
-                                .await;
-                            return;
-                        }
-                        st.objects.remove(&object_key);
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                            .await;
                     }
                 });
             }
@@ -1114,5 +1130,19 @@ mod tests {
             .await
             .unwrap();
         assert!(next_plan.report.conflicts_resolved >= 1);
+
+        // Weak or empty ETags must fail closed rather than issuing an unconditional DELETE.
+        assert!(matches!(
+            backend
+                .delete_object("objects/folder/alpha.enc", "", &cancel)
+                .await,
+            Err(DomainError::SyncBackend(_))
+        ));
+        assert!(matches!(
+            backend
+                .delete_object("objects/folder/alpha.enc", "W/\"weak\"", &cancel)
+                .await,
+            Err(DomainError::SyncBackend(_))
+        ));
     }
 }

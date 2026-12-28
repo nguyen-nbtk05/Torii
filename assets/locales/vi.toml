@@ -486,6 +486,11 @@ created_toast = "Đã khởi tạo và mở khóa kho bí mật cục bộ."
 unlocked_toast = "Đã mở khóa kho bí mật cục bộ."
 locked_toast = "Đã khóa kho bí mật cục bộ và xóa khóa khỏi bộ nhớ."
 rotated_toast = "Đã cập nhật mật khẩu chính cho kho bí mật."
+enable_requires_unlocked = "Hãy khởi tạo và mở khóa vault.enc trước khi chuyển khỏi trình quản lý khóa hệ thống."
+unlock_before_switch = "Hãy mở khóa vault.enc trước khi chuyển đổi kho lưu bí mật."
+keyring_unavailable = "Trình quản lý khóa hệ thống (OS keyring) không khả dụng; hãy giữ kho bí mật cục bộ."
+switch_failed_migration = "Không thể sao chép thông tin đăng nhập sang kho đích: {error}"
+switched_toast = "Đã cập nhật nơi lưu bí mật (đã chuyển {migrated} thông tin đăng nhập)."
 
 [sync]
 title = "Đồng bộ mã hóa đầu cuối (E2EE)"

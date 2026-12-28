@@ -24,7 +24,10 @@ pub use repositories::{
     SqliteSettingsRepository, SqliteSnippetRepository, SqliteSyncStateRepository,
     SqliteSyncTombstoneRepository,
 };
-pub use sync_store::{apply_remote_sync_changes, collect_local_sync_snapshot};
+pub use sync_store::{
+    LocalSyncBaseline, apply_remote_sync_changes, apply_remote_sync_changes_if_unchanged,
+    collect_local_sync_snapshot, collect_local_sync_snapshot_with_baseline,
+};
 
 #[cfg(test)]
 mod tests {

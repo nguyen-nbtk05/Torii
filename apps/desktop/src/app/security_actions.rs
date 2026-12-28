@@ -1,21 +1,24 @@
 //! Action handlers and async task orchestration for Remote Desktop profiles,
 //! Encrypted Backup/Restore, Headless Local Secret Vault, and E2EE Sync.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use domain::model::{
-    BackupExportOptions, BackupRestoreMode, RemoteDesktopId, RemoteDesktopProtocol, SecretKeyRef,
-    SharedFolderRule,
+    BackupExportOptions, BackupRestoreMode, CloudflareAuthMode, RemoteDesktopId,
+    RemoteDesktopProtocol, SecretKeyRef, SharedFolderRule, SyncConfig, TransportKind,
 };
-use domain::traits::{RemoteDesktopRepository, SecretStore, SettingsRepository};
-use domain::{DomainError, SecretString};
+use domain::traits::{
+    IdentityRepository, RemoteDesktopRepository, SecretStore, ServerRepository, SettingsRepository,
+};
+use domain::{DomainError, DomainResult, SecretString};
 use gpui_kit::{Context, Window};
-use storage::{export_backup_to_file, restore_backup_from_file};
+use storage::{OsKeyringSecretStore, export_backup_to_file, restore_backup_from_file};
 use tokio_util::sync::CancellationToken;
 
 use super::sync_coordinator::{run_sync_cycle, test_sync_connection};
-use super::vault_store::VaultUiStatus;
-use super::{ToriiApp, UiEvent, current_epoch_ms};
+use super::vault_store::{SwitchablePersistentStore, VaultUiStatus};
+use super::{AppServices, ToriiApp, UiEvent, current_epoch_ms};
 use crate::app::state::{
     NavSection, PendingRebootstrapSyncDialog, PendingReplaceBackupDialog, TabStatus,
     WorkspaceTabTarget,
@@ -136,7 +139,7 @@ impl ToriiApp {
         cx: &mut Context<Self>,
     ) {
         let now_ms = current_epoch_ms();
-        let (profile, entered_password) = match self.remote_desktop_form.build_profile(now_ms, cx) {
+        let built = match self.remote_desktop_form.build_profile(now_ms, cx) {
             Ok(parsed) => parsed,
             Err(err) => {
                 self.state.toast_message = Some(err.to_string());
@@ -144,6 +147,9 @@ impl ToriiApp {
                 return;
             }
         };
+        let profile = built.profile;
+        let entered_password = built.entered_password;
+        let superseded_ref = built.superseded_secret_ref;
         self.remote_desktop_form.clear_password(window, cx);
 
         let services = self.services.clone();
@@ -155,7 +161,7 @@ impl ToriiApp {
             .to_string();
 
         self.services.runtime.spawn(async move {
-            let mut stored_new_ref: Option<SecretKeyRef> = None;
+            let mut staged_new_ref: Option<SecretKeyRef> = None;
             if let (Some(secret_ref), Some(raw_pw)) = (&profile.secret_ref, entered_password) {
                 let secret = SecretString::new(raw_pw);
                 let result = if session_only {
@@ -164,7 +170,7 @@ impl ToriiApp {
                     services.secrets.set_persistent(secret_ref, secret).await
                 };
                 match result {
-                    Ok(()) => stored_new_ref = Some(secret_ref.clone()),
+                    Ok(()) => staged_new_ref = Some(secret_ref.clone()),
                     Err(DomainError::KeyringUnavailable) => {
                         drop(services.ui_tx.send(UiEvent::KeyringUnavailable(keyring_notice)));
                         return;
@@ -177,21 +183,30 @@ impl ToriiApp {
             }
 
             if let Err(err) = services.remote_desktops.save(&profile).await {
-                if let Some(ref_to_delete) = stored_new_ref
+                if let Some(ref_to_delete) = staged_new_ref
                     && let Err(del_err) = services.secrets.delete(&ref_to_delete).await
                 {
-                    tracing::debug!(error = %del_err, "failed rollback of RDP secret after save error");
+                    tracing::debug!(error = %del_err, "failed rollback of staged RDP secret after save error");
                 }
                 drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
                 return;
             }
 
+            if let Some(old_ref) = superseded_ref
+                && let Err(del_err) = services.secrets.delete(&old_ref).await
+                && !matches!(del_err, DomainError::SecretNotFound)
+            {
+                tracing::debug!(error = %del_err, "failed deleting superseded RDP password ref");
+            }
+
             let profiles = services.remote_desktops.list().await.unwrap_or_default();
-            drop(services.ui_tx.send(UiEvent::RemoteDesktopProfilesUpdated(profiles)));
-            drop(services.ui_tx.send(UiEvent::Toast(saved_msg)));
+            drop(services.ui_tx.send(UiEvent::RemoteDesktopSaveSucceeded {
+                profiles,
+                saved_id: profile.id,
+                toast: saved_msg,
+            }));
             Self::spawn_reload_data(services);
         });
-        self.state.clear_remote_desktop_form = true;
         cx.notify();
     }
 
@@ -287,6 +302,8 @@ impl ToriiApp {
     pub(super) fn handle_tls_learned(
         &mut self,
         profile_id: RemoteDesktopId,
+        host: String,
+        port: u16,
         fingerprint_sha256: String,
         cx: &mut Context<Self>,
     ) {
@@ -294,14 +311,30 @@ impl ToriiApp {
             .state
             .remote_desktops
             .iter_mut()
-            .find(|item| item.id == profile_id)
+            .find(|item| item.id == profile_id && item.host == host && item.port == port)
         {
-            profile.tls_fingerprint_sha256 = Some(fingerprint_sha256);
+            profile.tls_fingerprint_sha256 = Some(fingerprint_sha256.clone());
             profile.updated_at_ms = current_epoch_ms();
-            let updated = profile.clone();
             let services = self.services.clone();
             self.services.runtime.spawn(async move {
-                if let Err(err) = services.remote_desktops.save(&updated).await {
+                let mut current = match services.remote_desktops.get(profile_id).await {
+                    Ok(Some(item)) => item,
+                    Ok(None) => {
+                        tracing::debug!("skipped TLS fingerprint persistence for missing profile");
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "skipped TLS fingerprint persistence after load error");
+                        return;
+                    }
+                };
+                if current.host != host || current.port != port {
+                    tracing::debug!("skipped TLS fingerprint persistence after profile endpoint changed");
+                    return;
+                }
+                current.tls_fingerprint_sha256 = Some(fingerprint_sha256);
+                current.updated_at_ms = current_epoch_ms();
+                if let Err(err) = services.remote_desktops.save(&current).await {
                     tracing::warn!(error = %err, "failed persisting learned RDP TLS fingerprint");
                 }
             });
@@ -374,7 +407,7 @@ impl ToriiApp {
         self.services.runtime.spawn(async move {
             match export_backup_to_file(
                 &services.storage,
-                &services.secrets,
+                services.secrets.persistent().as_ref(),
                 &passphrase,
                 options,
                 &path,
@@ -483,19 +516,133 @@ impl ToriiApp {
 
     pub(super) fn handle_toggle_local_vault(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = !self.state.settings.use_local_vault;
-        self.state.settings.use_local_vault = next;
-        self.services.persistent_store.set_use_local_vault(next);
-        self.save_settings(window, cx);
-        self.refresh_vault_status_async();
+        let services = self.services.clone();
+        let msg_requires_unlocked = self
+            .i18n
+            .text("vault", "enable_requires_unlocked")
+            .to_string();
+        let msg_unlock_first = self.i18n.text("vault", "unlock_before_switch").to_string();
+        let msg_keyring_unavail = self.i18n.text("vault", "keyring_unavailable").to_string();
+        let i18n = self.i18n.clone();
+
+        self.services.runtime.spawn(async move {
+            let _settings_guard = services.settings_lock.lock().await;
+            let mut latest = match services.settings.load().await {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
+            let next_use_local = !latest.use_local_vault;
+            let (initialized, unlocked) = match services.persistent_store.local_vault_flags().await
+            {
+                Ok(flags) => flags,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
+
+            if next_use_local {
+                if !initialized || !unlocked {
+                    drop(services.ui_tx.send(UiEvent::Toast(msg_requires_unlocked)));
+                    return;
+                }
+            } else {
+                let keyring_ok = tokio::task::spawn_blocking(OsKeyringSecretStore::is_available)
+                    .await
+                    .unwrap_or(false);
+                if !keyring_ok {
+                    drop(services.ui_tx.send(UiEvent::Toast(msg_keyring_unavail)));
+                    return;
+                }
+                if initialized && !unlocked {
+                    drop(services.ui_tx.send(UiEvent::Toast(msg_unlock_first)));
+                    return;
+                }
+            }
+
+            let active_refs = match collect_active_secret_refs(&services, &latest).await {
+                Ok(refs) => refs,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
+
+            let (source, destination): (&dyn SecretStore, &dyn SecretStore) = if next_use_local {
+                (
+                    services.persistent_store.os_keyring(),
+                    services.persistent_store.local_vault(),
+                )
+            } else {
+                (
+                    services.persistent_store.local_vault(),
+                    services.persistent_store.os_keyring(),
+                )
+            };
+
+            let (migrated_count, created_in_dest) =
+                match copy_missing_secrets(source, destination, &active_refs).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let detail = err.to_string();
+                        drop(services.ui_tx.send(UiEvent::Toast(i18n.format(
+                            "vault",
+                            "switch_failed_migration",
+                            &[("error", &detail)],
+                        ))));
+                        return;
+                    }
+                };
+
+            latest.use_local_vault = next_use_local;
+            if let Err(err) = latest.validate() {
+                rollback_copied_secrets(destination, &created_in_dest).await;
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+            if let Err(err) = services.settings.save(&latest).await {
+                rollback_copied_secrets(destination, &created_in_dest).await;
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+
+            services
+                .persistent_store
+                .set_use_local_vault(next_use_local);
+            let status = services
+                .persistent_store
+                .status()
+                .await
+                .unwrap_or(VaultUiStatus::Disabled);
+            let (final_init, final_unlocked) = services
+                .persistent_store
+                .local_vault_flags()
+                .await
+                .unwrap_or((initialized, unlocked));
+            let migrated_text = migrated_count.to_string();
+            let toast = i18n.format("vault", "switched_toast", &[("migrated", &migrated_text)]);
+            drop(services.ui_tx.send(UiEvent::VaultSwitchSucceeded {
+                settings: latest,
+                status,
+                initialized: final_init,
+                unlocked: final_unlocked,
+                toast,
+            }));
+            drop(_settings_guard);
+            Self::spawn_reload_data(services);
+        });
+        cx.notify();
     }
 
     pub(super) fn handle_save_vault_auto_lock(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let raw = self
@@ -518,10 +665,32 @@ impl ToriiApp {
             cx.notify();
             return;
         }
-        self.state.settings.local_vault_auto_lock_mins = mins;
-        self.services.persistent_store.set_auto_lock_mins(mins);
-        self.save_settings(window, cx);
-        self.refresh_vault_status_async();
+        let services = self.services.clone();
+        let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
+        self.services.runtime.spawn(async move {
+            let _settings_guard = services.settings_lock.lock().await;
+            let mut latest = match services.settings.load().await {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
+            latest.local_vault_auto_lock_mins = mins;
+            if let Err(err) = latest.validate() {
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+            if let Err(err) = services.settings.save(&latest).await {
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+            services.persistent_store.set_auto_lock_mins(mins);
+            drop(services.ui_tx.send(UiEvent::SettingsSaved(latest)));
+            drop(services.ui_tx.send(UiEvent::Toast(saved_msg)));
+            drop(_settings_guard);
+            Self::spawn_reload_data(services);
+        });
     }
 
     pub(super) fn handle_vault_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -556,13 +725,12 @@ impl ToriiApp {
                 .await
             {
                 Ok(()) => {
-                    let status = services
-                        .persistent_store
-                        .status()
-                        .await
-                        .unwrap_or(VaultUiStatus::Unlocked);
+                    let (status, initialized, unlocked) =
+                        query_vault_snapshot(&services.persistent_store).await;
                     drop(services.ui_tx.send(UiEvent::VaultStatusChanged {
                         status,
+                        initialized,
+                        unlocked,
                         toast: Some(ok_toast),
                     }));
                 }
@@ -593,13 +761,12 @@ impl ToriiApp {
                 .await
             {
                 Ok(()) => {
-                    let status = services
-                        .persistent_store
-                        .status()
-                        .await
-                        .unwrap_or(VaultUiStatus::Unlocked);
+                    let (status, initialized, unlocked) =
+                        query_vault_snapshot(&services.persistent_store).await;
                     drop(services.ui_tx.send(UiEvent::VaultStatusChanged {
                         status,
+                        initialized,
+                        unlocked,
                         toast: Some(ok_toast),
                     }));
                 }
@@ -613,13 +780,12 @@ impl ToriiApp {
         let ok_toast = self.i18n.text("vault", "locked_toast").to_string();
         self.services.runtime.spawn(async move {
             services.persistent_store.local_vault().lock().await;
-            let status = services
-                .persistent_store
-                .status()
-                .await
-                .unwrap_or(VaultUiStatus::Locked);
+            let (status, initialized, unlocked) =
+                query_vault_snapshot(&services.persistent_store).await;
             drop(services.ui_tx.send(UiEvent::VaultStatusChanged {
                 status,
+                initialized,
+                unlocked,
                 toast: Some(ok_toast),
             }));
         });
@@ -663,10 +829,16 @@ impl ToriiApp {
                 .change_master_password(SecretString::new(current), SecretString::new(next))
                 .await
             {
-                Ok(()) => drop(services.ui_tx.send(UiEvent::VaultStatusChanged {
-                    status: VaultUiStatus::Unlocked,
-                    toast: Some(ok_toast),
-                })),
+                Ok(()) => {
+                    let (status, initialized, unlocked) =
+                        query_vault_snapshot(&services.persistent_store).await;
+                    drop(services.ui_tx.send(UiEvent::VaultStatusChanged {
+                        status,
+                        initialized,
+                        unlocked,
+                        toast: Some(ok_toast),
+                    }));
+                }
                 Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
             }
         });
@@ -675,13 +847,12 @@ impl ToriiApp {
     pub(super) fn refresh_vault_status_async(&self) {
         let services = self.services.clone();
         self.services.runtime.spawn(async move {
-            let status = services
-                .persistent_store
-                .status()
-                .await
-                .unwrap_or(VaultUiStatus::Disabled);
+            let (status, initialized, unlocked) =
+                query_vault_snapshot(&services.persistent_store).await;
             drop(services.ui_tx.send(UiEvent::VaultStatusChanged {
                 status,
+                initialized,
+                unlocked,
                 toast: None,
             }));
         });
@@ -705,18 +876,53 @@ impl ToriiApp {
 
     pub(super) fn handle_toggle_sync_enabled(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut next = self.state.settings.sync.clone();
-        next.enabled = !next.enabled;
-        if let Err(err) = next.validate() {
+        let mut candidate = self.state.settings.sync.clone();
+        candidate.enabled = !candidate.enabled;
+        if let Err(err) = candidate.validate() {
             self.state.toast_message = Some(err.to_string());
             cx.notify();
             return;
         }
-        self.state.settings.sync = next;
-        self.save_settings(window, cx);
+        let target_enabled = candidate.enabled;
+        let services = self.services.clone();
+        let saved_msg = self.i18n.text("settings", "saved_toast").to_string();
+
+        self.services.runtime.spawn(async move {
+            let _settings_guard = services.settings_lock.lock().await;
+            let mut latest = match services.settings.load().await {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
+            latest.sync.enabled = target_enabled;
+            if let Err(err) = latest.validate() {
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+            if let Err(err) = services.settings.save(&latest).await {
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+            let updated_sync = latest.sync;
+            services.sync_scheduler.reconfigure(
+                &services.runtime,
+                services.clone(),
+                services.persistent_store.clone(),
+                updated_sync.clone(),
+            );
+            drop(services.ui_tx.send(UiEvent::SyncConfigSaved {
+                sync: updated_sync,
+                toast: saved_msg,
+            }));
+            drop(_settings_guard);
+            Self::spawn_reload_data(services);
+        });
+        cx.notify();
     }
 
     pub(super) fn handle_save_sync_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -733,7 +939,7 @@ impl ToriiApp {
                 )
             });
 
-        let (next_sync, secrets_to_save) = match self.settings_form.sync.build_sync_settings(
+        let built = match self.settings_form.sync.build_sync_settings(
             &self.state.settings.sync,
             device_id,
             cx,
@@ -747,42 +953,65 @@ impl ToriiApp {
         };
         self.settings_form.sync.clear_secrets(window, cx);
 
-        let mut candidate_settings = self.state.settings.clone();
-        candidate_settings.sync = next_sync.clone();
-        if let Err(err) = candidate_settings.validate() {
-            self.state.toast_message = Some(err.to_string());
-            cx.notify();
-            return;
-        }
-
         let services = self.services.clone();
         let ok_msg = self.i18n.text("sync", "config_saved").to_string();
-        self.state.settings = candidate_settings.clone();
 
         self.services.runtime.spawn(async move {
-            for (secret_ref, raw_val) in secrets_to_save {
-                if let Err(err) = services
-                    .secrets
-                    .set_persistent(&secret_ref, SecretString::new(raw_val))
-                    .await
-                {
+            let _settings_guard = services.settings_lock.lock().await;
+            let mut latest = match services.settings.load().await {
+                Ok(cfg) => cfg,
+                Err(err) => {
                     drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
                     return;
                 }
+            };
+            latest.sync = built.settings;
+            if let Err(err) = latest.validate() {
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
             }
-            match services.settings.save(&candidate_settings).await {
-                Ok(()) => {
-                    services.sync_scheduler.reconfigure(
-                        &services.runtime,
-                        services.clone(),
-                        services.persistent_store.clone(),
-                        next_sync,
-                    );
-                    drop(services.ui_tx.send(UiEvent::Toast(ok_msg)));
-                    Self::spawn_reload_data(services);
+
+            let persistent = services.secrets.persistent().as_ref();
+            let mut written_staged = Vec::with_capacity(built.staged_secrets.len());
+            for (secret_ref, raw_val) in built.staged_secrets {
+                if let Err(err) = persistent
+                    .set(&secret_ref, SecretString::new(raw_val))
+                    .await
+                {
+                    rollback_copied_secrets(persistent, &written_staged).await;
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
                 }
-                Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
+                written_staged.push(secret_ref);
             }
+
+            if let Err(err) = services.settings.save(&latest).await {
+                rollback_copied_secrets(persistent, &written_staged).await;
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+
+            for old_ref in built.superseded_refs {
+                if let Err(del_err) = persistent.delete(&old_ref).await
+                    && !matches!(del_err, DomainError::SecretNotFound)
+                {
+                    tracing::debug!(error = %del_err, "failed removing superseded sync credential ref");
+                }
+            }
+
+            let saved_sync = latest.sync;
+            services.sync_scheduler.reconfigure(
+                &services.runtime,
+                services.clone(),
+                services.persistent_store.clone(),
+                saved_sync.clone(),
+            );
+            drop(services.ui_tx.send(UiEvent::SyncConfigSaved {
+                sync: saved_sync,
+                toast: ok_msg,
+            }));
+            drop(_settings_guard);
+            Self::spawn_reload_data(services);
         });
         cx.notify();
     }
@@ -836,7 +1065,6 @@ impl ToriiApp {
                         report,
                         silent: false,
                     }));
-                    Self::spawn_reload_data(services);
                 }
                 Err(error) => {
                     drop(services.ui_tx.send(UiEvent::SyncFailed {
@@ -866,5 +1094,241 @@ impl ToriiApp {
         } else {
             cx.notify();
         }
+    }
+}
+
+async fn query_vault_snapshot(store: &SwitchablePersistentStore) -> (VaultUiStatus, bool, bool) {
+    let status = store.status().await.unwrap_or(VaultUiStatus::Disabled);
+    let (initialized, unlocked) = store.local_vault_flags().await.unwrap_or((false, false));
+    (status, initialized, unlocked)
+}
+
+async fn collect_active_secret_refs(
+    services: &AppServices,
+    settings: &domain::model::AppSettings,
+) -> DomainResult<Vec<SecretKeyRef>> {
+    let mut refs = BTreeSet::new();
+    for identity in services.identities.list().await? {
+        if let Some(r) = identity.secret_ref {
+            refs.insert(r);
+        }
+        if let Some(r) = identity.passphrase_ref {
+            refs.insert(r);
+        }
+    }
+    for server in services.servers.list().await? {
+        if let Some(r) = server.secret_ref {
+            refs.insert(r);
+        }
+        if let Some(r) = server.passphrase_ref {
+            refs.insert(r);
+        }
+        if let TransportKind::CloudflareAccessWs { auth, .. } = server.transport {
+            match auth {
+                CloudflareAuthMode::ServiceToken { secret_ref, .. } => {
+                    refs.insert(secret_ref);
+                }
+                CloudflareAuthMode::InteractiveSso { jwt_ref, .. } => {
+                    if let Some(r) = jwt_ref {
+                        refs.insert(r);
+                    }
+                }
+            }
+        }
+    }
+    for profile in services.remote_desktops.list().await? {
+        if let Some(r) = profile.secret_ref {
+            refs.insert(r);
+        }
+    }
+    if let Some(backend) = &settings.sync.backend {
+        match backend {
+            SyncConfig::WebDav { secret_ref, .. } | SyncConfig::Git { secret_ref, .. } => {
+                if let Some(r) = secret_ref {
+                    refs.insert(r.clone());
+                }
+            }
+            SyncConfig::S3 { secret_ref, .. } => {
+                refs.insert(secret_ref.clone());
+            }
+        }
+    }
+    if let Some(r) = &settings.sync.passphrase_ref {
+        refs.insert(r.clone());
+    }
+    Ok(refs.into_iter().collect())
+}
+
+async fn copy_missing_secrets(
+    source: &dyn SecretStore,
+    destination: &dyn SecretStore,
+    refs: &[SecretKeyRef],
+) -> DomainResult<(usize, Vec<SecretKeyRef>)> {
+    let mut created = Vec::new();
+    for secret_ref in refs {
+        match destination.get(secret_ref).await {
+            Ok(_) => continue,
+            Err(DomainError::SecretNotFound) => {}
+            Err(err) => {
+                rollback_copied_secrets(destination, &created).await;
+                return Err(err);
+            }
+        }
+        match source.get(secret_ref).await {
+            Ok(secret) => {
+                if let Err(err) = destination.set(secret_ref, secret).await {
+                    rollback_copied_secrets(destination, &created).await;
+                    return Err(err);
+                }
+                created.push(secret_ref.clone());
+            }
+            Err(DomainError::SecretNotFound) => {}
+            Err(err) => {
+                rollback_copied_secrets(destination, &created).await;
+                return Err(err);
+            }
+        }
+    }
+    Ok((created.len(), created))
+}
+
+async fn rollback_copied_secrets(destination: &dyn SecretStore, refs: &[SecretKeyRef]) {
+    for secret_ref in refs.iter().rev() {
+        if let Err(err) = destination.delete(secret_ref).await
+            && !matches!(err, DomainError::SecretNotFound)
+        {
+            tracing::debug!(error = %err, "failed removing copied secret during rollback");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    use domain::model::SecretKind;
+    use domain::traits::BoxFuture;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FaultyDestStore {
+        entries: StdMutex<HashMap<SecretKeyRef, String>>,
+        fail_on_nth_set: StdMutex<Option<usize>>,
+    }
+
+    impl SecretStore for FaultyDestStore {
+        fn get<'a>(
+            &'a self,
+            reference: &'a SecretKeyRef,
+        ) -> BoxFuture<'a, DomainResult<SecretString>> {
+            let res = {
+                let guard = self.entries.lock().expect("lock");
+                guard
+                    .get(reference)
+                    .map(|s| SecretString::new(s.clone()))
+                    .ok_or(DomainError::SecretNotFound)
+            };
+            Box::pin(async move { res })
+        }
+
+        fn set<'a>(
+            &'a self,
+            reference: &'a SecretKeyRef,
+            value: SecretString,
+        ) -> BoxFuture<'a, DomainResult<()>> {
+            let mut n_guard = self.fail_on_nth_set.lock().expect("lock");
+            if let Some(remaining) = *n_guard {
+                if remaining == 0 {
+                    return Box::pin(async { Err(DomainError::KeyringUnavailable) });
+                }
+                *n_guard = Some(remaining - 1);
+            }
+            self.entries
+                .lock()
+                .expect("lock")
+                .insert(reference.clone(), value.expose_secret().to_string());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete<'a>(&'a self, reference: &'a SecretKeyRef) -> BoxFuture<'a, DomainResult<()>> {
+            let removed = self.entries.lock().expect("lock").remove(reference);
+            Box::pin(async move {
+                if removed.is_some() {
+                    Ok(())
+                } else {
+                    Err(DomainError::SecretNotFound)
+                }
+            })
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_missing_secrets_preserves_existing_and_rolls_back_partial_writes_on_error() {
+        let src = storage::SessionSecretCache::new();
+        let existing_dst_ref = SecretKeyRef::generate(SecretKind::Password);
+        let first_new_ref = SecretKeyRef::generate(SecretKind::RemoteDesktopPassword);
+        let second_new_ref = SecretKeyRef::generate(SecretKind::SyncPassphrase);
+
+        src.set(&existing_dst_ref, SecretString::new("old-src"))
+            .await
+            .unwrap();
+        src.set(&first_new_ref, SecretString::new("rdp-pw"))
+            .await
+            .unwrap();
+        src.set(&second_new_ref, SecretString::new("sync-pass"))
+            .await
+            .unwrap();
+
+        let dst = FaultyDestStore {
+            entries: StdMutex::new(HashMap::from([(
+                existing_dst_ref.clone(),
+                "keep-existing-dest".to_string(),
+            )])),
+            fail_on_nth_set: StdMutex::new(Some(1)),
+        };
+
+        let refs = vec![
+            existing_dst_ref.clone(),
+            first_new_ref.clone(),
+            second_new_ref.clone(),
+        ];
+        let err = copy_missing_secrets(&src, &dst, &refs)
+            .await
+            .expect_err("second new write should fail and trigger rollback");
+        assert!(matches!(err, DomainError::KeyringUnavailable));
+
+        // Existing destination secret kept intact; partial `first_new_ref` was rolled back!
+        assert_eq!(
+            dst.get(&existing_dst_ref).await.unwrap().expose_secret(),
+            "keep-existing-dest"
+        );
+        assert!(matches!(
+            dst.get(&first_new_ref).await,
+            Err(DomainError::SecretNotFound)
+        ));
+
+        // Clean migration succeeds and only copies missing refs.
+        *dst.fail_on_nth_set.lock().unwrap() = None;
+        let (count, created) = copy_missing_secrets(&src, &dst, &refs).await.unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(created, vec![first_new_ref.clone(), second_new_ref.clone()]);
+        assert_eq!(
+            dst.get(&existing_dst_ref).await.unwrap().expose_secret(),
+            "keep-existing-dest"
+        );
+        assert_eq!(
+            dst.get(&first_new_ref).await.unwrap().expose_secret(),
+            "rdp-pw"
+        );
+        assert_eq!(
+            dst.get(&second_new_ref).await.unwrap().expose_secret(),
+            "sync-pass"
+        );
     }
 }

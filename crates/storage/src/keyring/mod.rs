@@ -466,6 +466,11 @@ impl CompositeSecretStore {
     pub fn session_cache(&self) -> &SessionSecretCache {
         &self.session
     }
+
+    /// Access the underlying persistent store directly, excluding session-only cache entries.
+    pub fn persistent(&self) -> &Arc<dyn SecretStore> {
+        &self.persistent
+    }
 }
 
 impl SecretStore for CompositeSecretStore {

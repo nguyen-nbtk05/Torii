@@ -13,6 +13,7 @@ use gpui_kit::{
     App, AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Styled, Window, div,
     px, relative, rems, rgb,
 };
+#[cfg(test)]
 use remote::rdp::drives::is_root_shared_path_str;
 
 use crate::app::i18n::I18n;
@@ -27,12 +28,42 @@ pub const fn default_port_for_protocol(protocol: RemoteDesktopProtocol) -> u16 {
 }
 
 /// Detect filesystem root or UNC share-root directories configured for RDPDR sharing.
+#[cfg(test)]
 pub fn collect_root_share_paths(rules: &[SharedFolderRule]) -> Vec<String> {
     rules
         .iter()
         .filter(|rule| is_root_shared_path_str(&rule.local_path))
         .map(|rule| rule.local_path.clone())
         .collect()
+}
+
+/// Built Remote Desktop profile plus optional newly entered password and superseded secret ref
+/// (which must only be removed after SQLite persistence succeeds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltRemoteDesktopProfile {
+    pub profile: RemoteDesktopProfile,
+    pub entered_password: Option<String>,
+    pub superseded_secret_ref: Option<SecretKeyRef>,
+}
+
+struct RemoteDesktopFormDraft {
+    editing_id: Option<RemoteDesktopId>,
+    name: String,
+    protocol: RemoteDesktopProtocol,
+    host: String,
+    port_raw: String,
+    username: Option<String>,
+    domain: Option<String>,
+    entered_password: Option<String>,
+    use_ssh_tunnel: bool,
+    selected_server_id: Option<ServerId>,
+    enable_clipboard: bool,
+    enable_audio: bool,
+    enable_dynamic_resize: bool,
+    shared_folders: Vec<SharedFolderRule>,
+    preserved_tls_fingerprint: Option<String>,
+    preserved_secret_ref: Option<SecretKeyRef>,
+    preserved_created_at_ms: i64,
 }
 
 /// Form input entities and draft options for creating or editing a [`RemoteDesktopProfile`].
@@ -58,6 +89,7 @@ pub struct RemoteDesktopForm {
     pub preserved_tls_fingerprint: Option<String>,
     pub preserved_secret_ref: Option<SecretKeyRef>,
     pub preserved_created_at_ms: i64,
+    pub baseline_profile: Option<RemoteDesktopProfile>,
 }
 
 impl RemoteDesktopForm {
@@ -111,6 +143,7 @@ impl RemoteDesktopForm {
             preserved_tls_fingerprint: None,
             preserved_secret_ref: None,
             preserved_created_at_ms: 0,
+            baseline_profile: None,
         }
     }
 
@@ -186,6 +219,7 @@ impl RemoteDesktopForm {
         self.preserved_tls_fingerprint = profile.tls_fingerprint_sha256.clone();
         self.preserved_secret_ref = profile.secret_ref.clone();
         self.preserved_created_at_ms = profile.created_at_ms;
+        self.baseline_profile = Some(profile.clone());
 
         let name = profile.name.clone();
         let host = profile.host.clone();
@@ -217,6 +251,7 @@ impl RemoteDesktopForm {
         self.preserved_tls_fingerprint = None;
         self.preserved_secret_ref = None;
         self.preserved_created_at_ms = 0;
+        self.baseline_profile = None;
 
         self.name.update(cx, |i, cx| i.set_value("", window, cx));
         self.host.update(cx, |i, cx| i.set_value("", window, cx));
@@ -239,79 +274,120 @@ impl RemoteDesktopForm {
             .update(cx, |i, cx| i.set_value("", window, cx));
     }
 
-    /// Build a validated [`RemoteDesktopProfile`] and optional freshly entered password.
-    pub fn build_profile(
-        &self,
-        now_ms: i64,
-        cx: &App,
-    ) -> DomainResult<(RemoteDesktopProfile, Option<String>)> {
-        let name = self.name.read(cx).value().trim().to_string();
-        let host = self.host.read(cx).value().trim().to_string();
-        if name.is_empty() || host.is_empty() {
-            return Err(DomainError::Validation(
-                "profile name and host are required".into(),
-            ));
-        }
-        let port: u16 = self
-            .port
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .map_err(|_| DomainError::Validation("invalid port number".into()))?;
-        let username = non_empty_trimmed(&self.username.read(cx).value());
-        let domain = non_empty_trimmed(&self.domain.read(cx).value());
+    /// Build a validated [`RemoteDesktopProfile`], optional freshly entered password, and any
+    /// superseded secret reference to clean up only after persistence succeeds.
+    pub fn build_profile(&self, now_ms: i64, cx: &App) -> DomainResult<BuiltRemoteDesktopProfile> {
         let raw_password = self.password.read(cx).value().to_string();
-        let entered_password = (!raw_password.is_empty()).then_some(raw_password);
-
-        let transport = if self.use_ssh_tunnel {
-            let server_id = self.selected_server_id.ok_or_else(|| {
-                DomainError::Validation("SSH tunnel requires selecting a bastion server".into())
-            })?;
-            RemoteDesktopTransport::SshTunnel { server_id }
-        } else {
-            RemoteDesktopTransport::DirectTcp
-        };
-
-        let secret_ref = if entered_password.is_some() {
-            Some(
-                self.preserved_secret_ref
-                    .clone()
-                    .unwrap_or_else(|| SecretKeyRef::generate(SecretKind::RemoteDesktopPassword)),
-            )
-        } else {
-            self.preserved_secret_ref.clone()
-        };
-
-        let created_at_ms = if self.editing_id.is_some() {
-            self.preserved_created_at_ms
-        } else {
-            now_ms
-        };
-        let profile = RemoteDesktopProfile {
-            id: self.editing_id.unwrap_or_else(RemoteDesktopId::generate),
-            server_id: self.selected_server_id,
-            name,
+        let draft = RemoteDesktopFormDraft {
+            editing_id: self.editing_id,
+            name: self.name.read(cx).value().trim().to_string(),
             protocol: self.protocol,
-            host,
-            port,
-            username,
-            domain,
-            secret_ref,
-            transport,
-            options: RemoteDesktopOptions {
-                enable_clipboard: self.enable_clipboard,
-                enable_audio: self.enable_audio,
-                enable_dynamic_resize: self.enable_dynamic_resize,
-                shared_folders: self.shared_folders.clone(),
-            },
-            tls_fingerprint_sha256: self.preserved_tls_fingerprint.clone(),
-            created_at_ms,
-            updated_at_ms: now_ms,
+            host: self.host.read(cx).value().trim().to_string(),
+            port_raw: self.port.read(cx).value().trim().to_string(),
+            username: non_empty_trimmed(&self.username.read(cx).value()),
+            domain: non_empty_trimmed(&self.domain.read(cx).value()),
+            entered_password: (!raw_password.is_empty()).then_some(raw_password),
+            use_ssh_tunnel: self.use_ssh_tunnel,
+            selected_server_id: self.selected_server_id,
+            enable_clipboard: self.enable_clipboard,
+            enable_audio: self.enable_audio,
+            enable_dynamic_resize: self.enable_dynamic_resize,
+            shared_folders: self.shared_folders.clone(),
+            preserved_tls_fingerprint: self.preserved_tls_fingerprint.clone(),
+            preserved_secret_ref: self.preserved_secret_ref.clone(),
+            preserved_created_at_ms: self.preserved_created_at_ms,
         };
-        profile.validate()?;
-        Ok((profile, entered_password))
+        build_profile_from_draft(self.baseline_profile.as_ref(), draft, now_ms)
     }
+}
+
+fn build_profile_from_draft(
+    baseline: Option<&RemoteDesktopProfile>,
+    draft: RemoteDesktopFormDraft,
+    now_ms: i64,
+) -> DomainResult<BuiltRemoteDesktopProfile> {
+    if draft.name.is_empty() || draft.host.is_empty() {
+        return Err(DomainError::Validation(
+            "profile name and host are required".into(),
+        ));
+    }
+    let port: u16 = draft
+        .port_raw
+        .parse()
+        .map_err(|_| DomainError::Validation("invalid port number".into()))?;
+    let transport = if draft.use_ssh_tunnel {
+        let server_id = draft.selected_server_id.ok_or_else(|| {
+            DomainError::Validation("SSH tunnel requires selecting a bastion server".into())
+        })?;
+        RemoteDesktopTransport::SshTunnel { server_id }
+    } else {
+        RemoteDesktopTransport::DirectTcp
+    };
+
+    let (secret_ref, superseded_secret_ref) = if draft.entered_password.is_some() {
+        (
+            Some(SecretKeyRef::generate(SecretKind::RemoteDesktopPassword)),
+            draft.preserved_secret_ref,
+        )
+    } else {
+        (draft.preserved_secret_ref, None)
+    };
+
+    let tls_fingerprint_sha256 = match baseline {
+        Some(orig)
+            if orig.protocol != draft.protocol
+                || orig.host != draft.host
+                || orig.port != port
+                || orig.transport != transport =>
+        {
+            None
+        }
+        _ => draft.preserved_tls_fingerprint,
+    };
+
+    let created_at_ms = if draft.editing_id.is_some() {
+        draft.preserved_created_at_ms
+    } else {
+        now_ms
+    };
+    let mut profile = RemoteDesktopProfile {
+        id: draft.editing_id.unwrap_or_else(RemoteDesktopId::generate),
+        server_id: draft.selected_server_id,
+        name: draft.name,
+        protocol: draft.protocol,
+        host: draft.host,
+        port,
+        username: draft.username,
+        domain: draft.domain,
+        secret_ref,
+        transport,
+        options: RemoteDesktopOptions {
+            enable_clipboard: draft.enable_clipboard,
+            enable_audio: draft.enable_audio,
+            enable_dynamic_resize: draft.enable_dynamic_resize,
+            shared_folders: if draft.protocol == RemoteDesktopProtocol::Rdp {
+                draft.shared_folders.clone()
+            } else {
+                Vec::new()
+            },
+        },
+        tls_fingerprint_sha256,
+        created_at_ms,
+        updated_at_ms: now_ms,
+    };
+
+    if let Some(orig) = baseline {
+        let mut local_candidate = orig.clone();
+        local_candidate.options.shared_folders = draft.shared_folders;
+        profile = profile.with_local_shared_folders(Some(&local_candidate));
+    }
+    profile.validate()?;
+
+    Ok(BuiltRemoteDesktopProfile {
+        profile,
+        entered_password: draft.entered_password,
+        superseded_secret_ref,
+    })
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<String> {
@@ -796,5 +872,131 @@ mod tests {
         );
         assert_eq!(default_port_for_protocol(RemoteDesktopProtocol::Vnc), 5900);
         assert_eq!(default_port_for_protocol(RemoteDesktopProtocol::Rdp), 3389);
+    }
+
+    #[test]
+    fn edit_guards_rotate_secret_refs_and_clear_tls_and_shares_on_target_change() {
+        let orig_secret = SecretKeyRef::generate(SecretKind::RemoteDesktopPassword);
+        let baseline = RemoteDesktopProfile {
+            id: RemoteDesktopId::generate(),
+            server_id: None,
+            name: "Prod Win".into(),
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "win1.internal".into(),
+            port: 3389,
+            username: Some("alice".into()),
+            domain: Some("CORP".into()),
+            secret_ref: Some(orig_secret.clone()),
+            transport: RemoteDesktopTransport::DirectTcp,
+            options: RemoteDesktopOptions {
+                enable_clipboard: true,
+                enable_audio: true,
+                enable_dynamic_resize: true,
+                shared_folders: vec![SharedFolderRule {
+                    name: "docs".into(),
+                    local_path: "/home/alice/docs".into(),
+                    read_only: true,
+                }],
+            },
+            tls_fingerprint_sha256: Some("aa:bb:cc".into()),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+
+        // Rename + password rotation on same peer keeps TLS fingerprint & shared folders,
+        // allocates fresh SecretKeyRef, and records old ref as superseded.
+        let rename_only = build_profile_from_draft(
+            Some(&baseline),
+            RemoteDesktopFormDraft {
+                editing_id: Some(baseline.id),
+                name: "Prod Win Renamed".into(),
+                protocol: RemoteDesktopProtocol::Rdp,
+                host: "win1.internal".into(),
+                port_raw: "3389".into(),
+                username: Some("alice".into()),
+                domain: Some("CORP".into()),
+                entered_password: Some("rotated-pw".into()),
+                use_ssh_tunnel: false,
+                selected_server_id: None,
+                enable_clipboard: true,
+                enable_audio: false,
+                enable_dynamic_resize: true,
+                shared_folders: baseline.options.shared_folders.clone(),
+                preserved_tls_fingerprint: baseline.tls_fingerprint_sha256.clone(),
+                preserved_secret_ref: baseline.secret_ref.clone(),
+                preserved_created_at_ms: baseline.created_at_ms,
+            },
+            200,
+        )
+        .expect("valid rename");
+        assert_eq!(
+            rename_only.profile.tls_fingerprint_sha256.as_deref(),
+            Some("aa:bb:cc")
+        );
+        assert_eq!(
+            rename_only.profile.options.shared_folders,
+            baseline.options.shared_folders
+        );
+        assert_ne!(rename_only.profile.secret_ref.as_ref(), Some(&orig_secret));
+        assert_eq!(rename_only.superseded_secret_ref, Some(orig_secret));
+
+        // Changing host clears BOTH pinned TLS fingerprint and prior shared folders.
+        let changed_host = build_profile_from_draft(
+            Some(&baseline),
+            RemoteDesktopFormDraft {
+                editing_id: Some(baseline.id),
+                name: "Prod Win".into(),
+                protocol: RemoteDesktopProtocol::Rdp,
+                host: "win2.internal".into(),
+                port_raw: "3389".into(),
+                username: Some("alice".into()),
+                domain: Some("CORP".into()),
+                entered_password: None,
+                use_ssh_tunnel: false,
+                selected_server_id: None,
+                enable_clipboard: true,
+                enable_audio: true,
+                enable_dynamic_resize: true,
+                shared_folders: baseline.options.shared_folders.clone(),
+                preserved_tls_fingerprint: baseline.tls_fingerprint_sha256.clone(),
+                preserved_secret_ref: baseline.secret_ref.clone(),
+                preserved_created_at_ms: baseline.created_at_ms,
+            },
+            200,
+        )
+        .expect("valid host edit");
+        assert_eq!(changed_host.profile.tls_fingerprint_sha256, None);
+        assert!(changed_host.profile.options.shared_folders.is_empty());
+
+        // Changing username keeps TLS fingerprint (same endpoint) but clears shared folders.
+        let changed_user = build_profile_from_draft(
+            Some(&baseline),
+            RemoteDesktopFormDraft {
+                editing_id: Some(baseline.id),
+                name: "Prod Win".into(),
+                protocol: RemoteDesktopProtocol::Rdp,
+                host: "win1.internal".into(),
+                port_raw: "3389".into(),
+                username: Some("bob".into()),
+                domain: Some("CORP".into()),
+                entered_password: None,
+                use_ssh_tunnel: false,
+                selected_server_id: None,
+                enable_clipboard: true,
+                enable_audio: true,
+                enable_dynamic_resize: true,
+                shared_folders: baseline.options.shared_folders.clone(),
+                preserved_tls_fingerprint: baseline.tls_fingerprint_sha256.clone(),
+                preserved_secret_ref: baseline.secret_ref.clone(),
+                preserved_created_at_ms: baseline.created_at_ms,
+            },
+            200,
+        )
+        .expect("valid user edit");
+        assert_eq!(
+            changed_user.profile.tls_fingerprint_sha256.as_deref(),
+            Some("aa:bb:cc")
+        );
+        assert!(changed_user.profile.options.shared_folders.is_empty());
     }
 }

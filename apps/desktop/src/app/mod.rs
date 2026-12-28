@@ -24,8 +24,8 @@ use domain::model::{
     FolderId, HostKeyDecision, HostKeyPrompt, Identity, IdentityId, KeepalivePolicy,
     KnownHostsImportSummary, LocalShellKind, LocalShellProfile, Osc52Policy, RemoteDesktopId,
     RemoteDesktopProfile, RemotePath, SecretKeyRef, SecretKind, ServerId, ServerProfile,
-    SyncBackendKind, SyncReport, TlsCertificateInfo, TlsTrustDecision, TransportKind, UiLocale,
-    UiThemeMode,
+    SyncBackendKind, SyncReport, SyncSettings, TlsCertificateInfo, TlsTrustDecision, TransportKind,
+    UiLocale, UiThemeMode,
 };
 use domain::traits::{
     BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, RemoteDesktopRepository,
@@ -109,6 +109,8 @@ pub enum UiEvent {
         remote_desktops: Vec<RemoteDesktopProfile>,
         settings: AppSettings,
         vault_status: VaultUiStatus,
+        vault_initialized: bool,
+        vault_unlocked: bool,
     },
     ServerSaved {
         folders: Vec<Folder>,
@@ -179,12 +181,19 @@ pub enum UiEvent {
         show_fallback_toast: bool,
     },
     RemoteDesktopProfilesUpdated(Vec<RemoteDesktopProfile>),
+    RemoteDesktopSaveSucceeded {
+        profiles: Vec<RemoteDesktopProfile>,
+        saved_id: RemoteDesktopId,
+        toast: String,
+    },
     RemoteDesktopTlsVerifyRequested {
         prompt: TlsCertificateInfo,
         responder: oneshot::Sender<TlsTrustDecision>,
     },
     RemoteDesktopTlsLearned {
         profile_id: RemoteDesktopId,
+        host: String,
+        port: u16,
         fingerprint_sha256: String,
     },
     RemoteDesktopTabStatusChanged {
@@ -198,9 +207,23 @@ pub enum UiEvent {
     BackupFailed(String),
     VaultStatusChanged {
         status: VaultUiStatus,
+        initialized: bool,
+        unlocked: bool,
         toast: Option<String>,
     },
+    VaultSwitchSucceeded {
+        settings: AppSettings,
+        status: VaultUiStatus,
+        initialized: bool,
+        unlocked: bool,
+        toast: String,
+    },
     SyncTestFinished(DomainResult<()>),
+    SyncConfigSaved {
+        sync: SyncSettings,
+        toast: String,
+    },
+    SettingsSaved(AppSettings),
     SyncCompleted {
         report: SyncReport,
         silent: bool,
@@ -306,6 +329,8 @@ pub struct AppServices {
     pub remote_desktops: SqliteRemoteDesktopRepository,
     pub sync_engine: Arc<SyncEngine>,
     pub sync_scheduler: AutoSyncScheduler,
+    pub sync_cycle_lock: Arc<tokio::sync::Mutex<()>>,
+    pub settings_lock: Arc<tokio::sync::Mutex<()>>,
     pub forward_manager: ForwardManager,
     pub snippet_runner: BatchSnippetRunner,
     pub transfer_queue: TransferQueue,
@@ -372,6 +397,8 @@ impl AppServices {
         let remote_desktops = SqliteRemoteDesktopRepository::new(storage.clone());
         let sync_engine = Arc::new(SyncEngine::new());
         let sync_scheduler = AutoSyncScheduler::new();
+        let sync_cycle_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let settings_lock = Arc::new(tokio::sync::Mutex::new(()));
         let forward_manager = ForwardManager::new(pool.clone(), Arc::new(forwards.clone()));
         let snippet_runner = BatchSnippetRunner::new(pool.clone());
         let local_ptys = LocalPtyRegistry::new();
@@ -394,6 +421,8 @@ impl AppServices {
                 remote_desktops,
                 sync_engine,
                 sync_scheduler,
+                sync_cycle_lock,
+                settings_lock,
                 forward_manager,
                 snippet_runner,
                 transfer_queue: TransferQueue::new(),
@@ -773,6 +802,11 @@ impl ToriiApp {
                 .status()
                 .await
                 .unwrap_or(VaultUiStatus::Disabled);
+            let (vault_initialized, vault_unlocked) = services
+                .persistent_store
+                .local_vault_flags()
+                .await
+                .unwrap_or((false, false));
             drop(services.ui_tx.send(UiEvent::DataLoaded {
                 folders,
                 servers,
@@ -780,6 +814,8 @@ impl ToriiApp {
                 remote_desktops,
                 settings,
                 vault_status,
+                vault_initialized,
+                vault_unlocked,
             }));
         });
     }
@@ -793,6 +829,8 @@ impl ToriiApp {
                 remote_desktops,
                 settings,
                 vault_status,
+                vault_initialized,
+                vault_unlocked,
             } => {
                 let shell_changed = self.state.settings.terminal.local_shell_program
                     != settings.terminal.local_shell_program;
@@ -809,10 +847,13 @@ impl ToriiApp {
                 self.state.identities = identities;
                 self.state.remote_desktops = remote_desktops;
                 self.state.vault_status = vault_status;
+                self.state.local_vault_initialized = vault_initialized;
+                self.state.local_vault_unlocked = vault_unlocked;
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
                 self.refresh_workflow_context(cx);
                 if sync_changed {
+                    self.state.sync_refresh_form = true;
                     self.services.sync_scheduler.reconfigure(
                         &self.services.runtime,
                         self.services.clone(),
@@ -1045,6 +1086,21 @@ impl ToriiApp {
                 self.state.remote_desktops = profiles;
                 self.refresh_workflow_context(cx);
             }
+            UiEvent::RemoteDesktopSaveSucceeded {
+                profiles,
+                saved_id,
+                toast,
+            } => {
+                self.state.remote_desktops = profiles;
+                self.state.toast_message = Some(toast);
+                if self.state.editing_remote_desktop_id.is_none()
+                    || self.state.editing_remote_desktop_id == Some(saved_id)
+                {
+                    self.state.editing_remote_desktop_id = None;
+                    self.state.clear_remote_desktop_form = true;
+                }
+                self.refresh_workflow_context(cx);
+            }
             UiEvent::RemoteDesktopTlsVerifyRequested { prompt, responder } => {
                 self.state
                     .pending_tls_verify
@@ -1055,9 +1111,11 @@ impl ToriiApp {
             }
             UiEvent::RemoteDesktopTlsLearned {
                 profile_id,
+                host,
+                port,
                 fingerprint_sha256,
             } => {
-                self.handle_tls_learned(profile_id, fingerprint_sha256, cx);
+                self.handle_tls_learned(profile_id, host, port, fingerprint_sha256, cx);
             }
             UiEvent::RemoteDesktopTabStatusChanged { profile_id, status } => {
                 self.handle_remote_desktop_tab_status(profile_id, status);
@@ -1068,6 +1126,7 @@ impl ToriiApp {
             } => {
                 self.state.backup_ui.in_progress = false;
                 self.state.backup_ui.last_error = None;
+                self.state.backup_ui.last_is_restore = is_restore;
                 let s = summary.servers.to_string();
                 let i = summary.identities.to_string();
                 let rd = summary.remote_desktops.to_string();
@@ -1094,11 +1153,32 @@ impl ToriiApp {
                 self.state.backup_ui.last_error = Some(message.clone());
                 self.state.toast_message = Some(message);
             }
-            UiEvent::VaultStatusChanged { status, toast } => {
+            UiEvent::VaultStatusChanged {
+                status,
+                initialized,
+                unlocked,
+                toast,
+            } => {
                 self.state.vault_status = status;
+                self.state.local_vault_initialized = initialized;
+                self.state.local_vault_unlocked = unlocked;
                 if let Some(msg) = toast {
                     self.state.toast_message = Some(msg);
                 }
+            }
+            UiEvent::VaultSwitchSucceeded {
+                settings,
+                status,
+                initialized,
+                unlocked,
+                toast,
+            } => {
+                self.state.settings = settings;
+                self.state.vault_status = status;
+                self.state.local_vault_initialized = initialized;
+                self.state.local_vault_unlocked = unlocked;
+                self.state.toast_message = Some(toast);
+                self.refresh_workflow_context(cx);
             }
             UiEvent::SyncTestFinished(result) => {
                 self.state.sync_ui.in_progress = false;
@@ -1111,12 +1191,27 @@ impl ToriiApp {
                     Err(err) => {
                         if matches!(err, DomainError::VaultLocked) {
                             self.state.vault_status = VaultUiStatus::Locked;
+                            self.state.local_vault_unlocked = false;
                         }
                         let msg = err.to_string();
                         self.state.sync_ui.last_error = Some(msg.clone());
                         self.state.toast_message = Some(msg);
                     }
                 }
+            }
+            UiEvent::SyncConfigSaved { sync, toast } => {
+                self.state.settings.sync = sync;
+                self.state.sync_refresh_form = true;
+                self.state.toast_message = Some(toast);
+                self.refresh_workflow_context(cx);
+            }
+            UiEvent::SettingsSaved(saved) => {
+                let sync_changed = self.state.settings.sync != saved.sync;
+                self.state.settings = saved;
+                if sync_changed {
+                    self.state.sync_refresh_form = true;
+                }
+                self.refresh_workflow_context(cx);
             }
             UiEvent::SyncCompleted { report, silent } => {
                 self.state.sync_ui.in_progress = false;
@@ -1140,11 +1235,13 @@ impl ToriiApp {
                         ],
                     ));
                 }
+                Self::spawn_reload_data(self.services.clone());
             }
             UiEvent::SyncFailed { error, silent } => {
                 self.state.sync_ui.in_progress = false;
                 if matches!(error, DomainError::VaultLocked) {
                     self.state.vault_status = VaultUiStatus::Locked;
+                    self.state.local_vault_unlocked = false;
                 }
                 if !silent
                     && let DomainError::SyncRebootstrapRequired {
@@ -1360,10 +1457,27 @@ impl ToriiApp {
         self.local_shell_discovery_gen = self.local_shell_discovery_gen.wrapping_add(1);
         let discovery_generation = self.local_shell_discovery_gen;
         self.services.runtime.spawn(async move {
-            match services.settings.save(&settings).await {
+            let _settings_guard = services.settings_lock.lock().await;
+            let mut merged = match services.settings.load().await {
+                Ok(latest) => latest,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
+            merged.ui_locale = settings.ui_locale;
+            merged.ui_theme = settings.ui_theme;
+            merged.terminal = settings.terminal;
+            merged.monitor = settings.monitor;
+            if let Err(err) = merged.validate() {
+                drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                return;
+            }
+            match services.settings.save(&merged).await {
                 Ok(()) => {
-                    let discovery =
-                        discover_local_shells_async(settings.terminal.local_shell_program).await;
+                    let shell_program = merged.terminal.local_shell_program.clone();
+                    drop(services.ui_tx.send(UiEvent::SettingsSaved(merged)));
+                    let discovery = discover_local_shells_async(shell_program).await;
                     let has_fallback = discovery.fallback_override.is_some();
                     if services
                         .ui_tx
@@ -2835,6 +2949,19 @@ impl Render for ToriiApp {
                 }));
             });
         }
+        if self.state.sync_refresh_form {
+            self.state.sync_refresh_form = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    let sync = app.state.settings.sync.clone();
+                    app.settings_form
+                        .sync
+                        .reload_from_settings(&sync, window, app_cx);
+                    app_cx.notify();
+                }));
+            });
+        }
         if !self.pending_editor_open.is_empty() {
             let pending = std::mem::take(&mut self.pending_editor_open);
             let weak = cx.entity().downgrade();
@@ -3930,6 +4057,8 @@ impl Render for ToriiApp {
                     &self.settings_form,
                     &self.state.backup_ui,
                     self.state.vault_status,
+                    self.state.local_vault_initialized,
+                    self.state.local_vault_unlocked,
                     &self.state.sync_ui,
                     &self.i18n,
                     &callbacks,
@@ -4027,6 +4156,7 @@ impl Render for ToriiApp {
             ));
         }
 
+        self.state.prune_closed_tls_verifies();
         if let Some(dialog) = self.state.pending_tls_verify.front() {
             let on_decision = {
                 let weak = app_weak.clone();

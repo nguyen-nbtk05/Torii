@@ -157,6 +157,7 @@ pub struct BackupUiState {
     pub mode: BackupRestoreMode,
     pub include_secrets: bool,
     pub last_summary: Option<BackupSummary>,
+    pub last_is_restore: bool,
     pub last_error: Option<String>,
 }
 
@@ -167,6 +168,7 @@ impl Default for BackupUiState {
             mode: BackupRestoreMode::Merge,
             include_secrets: true,
             last_summary: None,
+            last_is_restore: false,
             last_error: None,
         }
     }
@@ -217,6 +219,8 @@ pub struct AppState {
     pub db_recovery_path: Option<String>,
     pub keyring_unavailable_notice: bool,
     pub vault_status: VaultUiStatus,
+    pub local_vault_initialized: bool,
+    pub local_vault_unlocked: bool,
     pub backup_ui: BackupUiState,
     pub sync_ui: SyncUiState,
     pub toast_message: Option<String>,
@@ -235,6 +239,7 @@ pub struct AppState {
     pub clear_identity_form: bool,
     pub clear_folder_form: bool,
     pub clear_remote_desktop_form: bool,
+    pub sync_refresh_form: bool,
 }
 
 impl AppState {
@@ -431,13 +436,28 @@ impl AppState {
         }
     }
 
-    /// Reply to the front pending RDP TLS TOFU prompt without dropping queued prompts.
+    /// Drop queued TLS TOFU prompts whose async session waiter has already been cancelled.
+    pub fn prune_closed_tls_verifies(&mut self) {
+        self.pending_tls_verify.retain(|dialog| {
+            dialog
+                .responder
+                .as_ref()
+                .is_some_and(|responder| !responder.is_closed())
+        });
+    }
+
+    /// Reply to the front active pending RDP TLS TOFU prompt without dropping queued prompts.
     pub fn resolve_tls_verify(&mut self, decision: TlsTrustDecision) {
-        if let Some(mut dialog) = self.pending_tls_verify.pop_front()
-            && let Some(responder) = dialog.responder.take()
-            && responder.send(decision).is_err()
-        {
-            tracing::debug!("RDP TLS prompt waiter dropped before decision arrived");
+        while let Some(mut dialog) = self.pending_tls_verify.pop_front() {
+            if let Some(responder) = dialog.responder.take() {
+                if responder.is_closed() {
+                    continue;
+                }
+                if responder.send(decision).is_err() {
+                    tracing::debug!("RDP TLS prompt waiter dropped before decision arrived");
+                }
+                break;
+            }
         }
     }
 
@@ -686,5 +706,31 @@ mod tests {
         state.resolve_tls_verify(TlsTrustDecision::TrustAndSave);
         assert!(state.pending_tls_verify.is_empty());
         assert_eq!(rx.try_recv(), Ok(TlsTrustDecision::TrustAndSave));
+
+        // Closed TLS prompts (cancelled session waiters) are pruned before presenting next live one.
+        let (closed_tx, closed_rx) = oneshot::channel();
+        drop(closed_rx);
+        let (live_tx, mut live_rx) = oneshot::channel();
+        state.pending_tls_verify.push_back(PendingTlsVerifyDialog {
+            prompt: TlsCertificateInfo {
+                host: "stale.example".into(),
+                port: 3389,
+                fingerprint_sha256: "00".into(),
+            },
+            responder: Some(closed_tx),
+        });
+        state.pending_tls_verify.push_back(PendingTlsVerifyDialog {
+            prompt: TlsCertificateInfo {
+                host: "live.example".into(),
+                port: 3389,
+                fingerprint_sha256: "11".into(),
+            },
+            responder: Some(live_tx),
+        });
+        state.prune_closed_tls_verifies();
+        assert_eq!(state.pending_tls_verify.len(), 1);
+        assert_eq!(state.pending_tls_verify[0].prompt.host, "live.example");
+        state.resolve_tls_verify(TlsTrustDecision::TrustOnce);
+        assert_eq!(live_rx.try_recv(), Ok(TlsTrustDecision::TrustOnce));
     }
 }

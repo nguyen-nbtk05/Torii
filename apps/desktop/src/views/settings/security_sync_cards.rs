@@ -375,134 +375,342 @@ impl SyncForm {
         });
     }
 
+    /// Synchronize visible sync form fields with the saved [`SyncSettings`] state.
+    pub fn reload_from_settings(
+        &mut self,
+        settings: &SyncSettings,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (
+            backend_kind,
+            endpoint,
+            username,
+            region,
+            bucket,
+            prefix,
+            path_style,
+            access_key_id,
+            remote_url,
+            branch,
+            local_directory,
+        ) = sync_form_fields_from_settings(settings);
+        let auto_interval = settings
+            .auto_sync_interval_mins
+            .map(|mins| mins.to_string())
+            .unwrap_or_default();
+
+        self.backend_kind = backend_kind;
+        self.path_style = path_style;
+        self.endpoint
+            .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+        self.username
+            .update(cx, |i, cx| i.set_value(username, window, cx));
+        self.region
+            .update(cx, |i, cx| i.set_value(region, window, cx));
+        self.bucket
+            .update(cx, |i, cx| i.set_value(bucket, window, cx));
+        self.prefix
+            .update(cx, |i, cx| i.set_value(prefix, window, cx));
+        self.access_key_id
+            .update(cx, |i, cx| i.set_value(access_key_id, window, cx));
+        self.remote_url
+            .update(cx, |i, cx| i.set_value(remote_url, window, cx));
+        self.branch
+            .update(cx, |i, cx| i.set_value(branch, window, cx));
+        self.local_directory
+            .update(cx, |i, cx| i.set_value(local_directory, window, cx));
+        self.auto_interval_mins
+            .update(cx, |i, cx| i.set_value(auto_interval, window, cx));
+        self.clear_secrets(window, cx);
+    }
+
     /// Clear sensitive sync passphrase and backend credential inputs immediately after read.
-    pub fn clear_secrets<T>(&self, window: &mut Window, cx: &mut Context<T>) {
+    pub fn clear_secrets(&self, window: &mut Window, cx: &mut App) {
         self.backend_secret
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.passphrase
             .update(cx, |i, cx| i.set_value("", window, cx));
     }
 
-    /// Construct validated device-local [`SyncSettings`] plus any newly entered secrets to store.
+    /// Construct validated device-local [`SyncSettings`], freshly staged secrets, and refs superseded
+    /// only after SQLite commit succeeds.
     pub fn build_sync_settings(
         &self,
         existing: &SyncSettings,
         device_id: String,
         cx: &App,
-    ) -> DomainResult<(SyncSettings, Vec<(SecretKeyRef, String)>)> {
-        let entered_backend_secret = self.backend_secret.read(cx).value().to_string();
-        let entered_passphrase = self.passphrase.read(cx).value().to_string();
-        let mut secrets_to_save = Vec::new();
-
-        let existing_backend_ref = existing
-            .backend
-            .as_ref()
-            .and_then(|cfg| match cfg {
-                SyncConfig::WebDav { secret_ref, .. } | SyncConfig::Git { secret_ref, .. } => {
-                    secret_ref.clone()
-                }
-                SyncConfig::S3 { secret_ref, .. } => Some(secret_ref.clone()),
-            })
-            .filter(|r| r.kind() == SecretKind::SyncBackendSecret);
-
-        let resolve_backend_ref = |required: bool| -> DomainResult<Option<SecretKeyRef>> {
-            if !entered_backend_secret.is_empty() {
-                let reference = existing_backend_ref
-                    .clone()
-                    .unwrap_or_else(|| SecretKeyRef::generate(SecretKind::SyncBackendSecret));
-                Ok(Some(reference))
-            } else if required && existing_backend_ref.is_none() {
-                Err(DomainError::Validation(
-                    "sync backend secret is required".into(),
-                ))
-            } else {
-                Ok(existing_backend_ref.clone())
-            }
+    ) -> DomainResult<BuiltSyncSettings> {
+        let draft = SyncFormDraft {
+            backend_kind: self.backend_kind,
+            endpoint: self.endpoint.read(cx).value().trim().to_string(),
+            username: opt_trimmed(&self.username.read(cx).value()),
+            region: self.region.read(cx).value().trim().to_string(),
+            bucket: self.bucket.read(cx).value().trim().to_string(),
+            prefix: opt_trimmed(&self.prefix.read(cx).value()),
+            path_style: self.path_style,
+            access_key_id: self.access_key_id.read(cx).value().trim().to_string(),
+            remote_url: self.remote_url.read(cx).value().trim().to_string(),
+            branch: self.branch.read(cx).value().trim().to_string(),
+            local_directory: opt_trimmed(&self.local_directory.read(cx).value()),
+            entered_backend_secret: self.backend_secret.read(cx).value().to_string(),
+            entered_passphrase: self.passphrase.read(cx).value().to_string(),
+            auto_interval_raw: self.auto_interval_mins.read(cx).value().trim().to_string(),
         };
-
-        let backend = match self.backend_kind {
-            SyncBackendKind::WebDav => {
-                let secret_ref = resolve_backend_ref(false)?;
-                if let Some(reference) = &secret_ref
-                    && !entered_backend_secret.is_empty()
-                {
-                    secrets_to_save.push((reference.clone(), entered_backend_secret.clone()));
-                }
-                SyncConfig::WebDav {
-                    endpoint: self.endpoint.read(cx).value().trim().to_string(),
-                    username: opt_trimmed(&self.username.read(cx).value()),
-                    secret_ref,
-                }
-            }
-            SyncBackendKind::S3 => {
-                let secret_ref = resolve_backend_ref(true)?
-                    .ok_or_else(|| DomainError::Validation("S3 secret key is required".into()))?;
-                if !entered_backend_secret.is_empty() {
-                    secrets_to_save.push((secret_ref.clone(), entered_backend_secret.clone()));
-                }
-                SyncConfig::S3 {
-                    endpoint: self.endpoint.read(cx).value().trim().to_string(),
-                    region: self.region.read(cx).value().trim().to_string(),
-                    bucket: self.bucket.read(cx).value().trim().to_string(),
-                    prefix: opt_trimmed(&self.prefix.read(cx).value()),
-                    path_style: self.path_style,
-                    access_key_id: self.access_key_id.read(cx).value().trim().to_string(),
-                    secret_ref,
-                }
-            }
-            SyncBackendKind::Git => {
-                let secret_ref = resolve_backend_ref(false)?;
-                if let Some(reference) = &secret_ref
-                    && !entered_backend_secret.is_empty()
-                {
-                    secrets_to_save.push((reference.clone(), entered_backend_secret.clone()));
-                }
-                SyncConfig::Git {
-                    remote_url: self.remote_url.read(cx).value().trim().to_string(),
-                    branch: self.branch.read(cx).value().trim().to_string(),
-                    local_directory: opt_trimmed(&self.local_directory.read(cx).value()),
-                    secret_ref,
-                }
-            }
-        };
-        backend.validate()?;
-
-        let passphrase_ref = if !entered_passphrase.is_empty() {
-            let reference = existing
-                .passphrase_ref
-                .clone()
-                .filter(|r| r.kind() == SecretKind::SyncPassphrase)
-                .unwrap_or_else(|| SecretKeyRef::generate(SecretKind::SyncPassphrase));
-            secrets_to_save.push((reference.clone(), entered_passphrase));
-            Some(reference)
-        } else {
-            existing.passphrase_ref.clone()
-        };
-
-        let interval_raw = self.auto_interval_mins.read(cx).value().trim().to_string();
-        let auto_sync_interval_mins = if interval_raw.is_empty() {
-            None
-        } else {
-            let mins = interval_raw
-                .parse::<u16>()
-                .ok()
-                .filter(|m| *m > 0)
-                .ok_or_else(|| {
-                    DomainError::Validation("auto-sync interval must be positive minutes".into())
-                })?;
-            Some(mins)
-        };
-
-        let settings = SyncSettings {
-            enabled: existing.enabled,
-            auto_sync_interval_mins,
-            device_id: Some(device_id),
-            backend: Some(backend),
-            passphrase_ref,
-        };
-        settings.validate()?;
-        Ok((settings, secrets_to_save))
+        resolve_sync_settings(existing, device_id, draft)
     }
+}
+
+/// Validated sync settings plus newly staged secrets and old refs to delete only after DB save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltSyncSettings {
+    pub settings: SyncSettings,
+    pub staged_secrets: Vec<(SecretKeyRef, String)>,
+    pub superseded_refs: Vec<SecretKeyRef>,
+}
+
+struct SyncFormDraft {
+    backend_kind: SyncBackendKind,
+    endpoint: String,
+    username: Option<String>,
+    region: String,
+    bucket: String,
+    prefix: Option<String>,
+    path_style: bool,
+    access_key_id: String,
+    remote_url: String,
+    branch: String,
+    local_directory: Option<String>,
+    entered_backend_secret: String,
+    entered_passphrase: String,
+    auto_interval_raw: String,
+}
+
+fn sync_form_fields_from_settings(
+    initial: &SyncSettings,
+) -> (
+    SyncBackendKind,
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    String,
+    String,
+    String,
+) {
+    match &initial.backend {
+        Some(SyncConfig::WebDav {
+            endpoint, username, ..
+        }) => (
+            SyncBackendKind::WebDav,
+            endpoint.clone(),
+            username.clone().unwrap_or_default(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            String::new(),
+            String::new(),
+            String::from("main"),
+            String::new(),
+        ),
+        Some(SyncConfig::S3 {
+            endpoint,
+            region,
+            bucket,
+            prefix,
+            path_style,
+            access_key_id,
+            ..
+        }) => (
+            SyncBackendKind::S3,
+            endpoint.clone(),
+            String::new(),
+            region.clone(),
+            bucket.clone(),
+            prefix.clone().unwrap_or_default(),
+            *path_style,
+            access_key_id.clone(),
+            String::new(),
+            String::from("main"),
+            String::new(),
+        ),
+        Some(SyncConfig::Git {
+            remote_url,
+            branch,
+            local_directory,
+            ..
+        }) => (
+            SyncBackendKind::Git,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            String::new(),
+            remote_url.clone(),
+            branch.clone(),
+            local_directory.clone().unwrap_or_default(),
+        ),
+        None => (
+            SyncBackendKind::WebDav,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            true,
+            String::new(),
+            String::new(),
+            String::from("main"),
+            String::new(),
+        ),
+    }
+}
+
+fn resolve_sync_settings(
+    existing: &SyncSettings,
+    device_id: String,
+    draft: SyncFormDraft,
+) -> DomainResult<BuiltSyncSettings> {
+    let mut staged_secrets = Vec::new();
+    let mut superseded_refs = Vec::new();
+
+    let previous_backend_ref = existing.backend.as_ref().and_then(|cfg| match cfg {
+        SyncConfig::WebDav { secret_ref, .. } | SyncConfig::Git { secret_ref, .. } => {
+            secret_ref.clone()
+        }
+        SyncConfig::S3 { secret_ref, .. } => Some(secret_ref.clone()),
+    });
+
+    // Only carry forward an existing backend credential when the target backend identity is unchanged.
+    let scoped_existing_backend_ref = existing
+        .backend
+        .as_ref()
+        .and_then(|cfg| match (draft.backend_kind, cfg) {
+            (
+                SyncBackendKind::WebDav,
+                SyncConfig::WebDav {
+                    endpoint,
+                    username,
+                    secret_ref,
+                },
+            ) if endpoint == &draft.endpoint && username == &draft.username => secret_ref.clone(),
+            (
+                SyncBackendKind::S3,
+                SyncConfig::S3 {
+                    endpoint,
+                    region,
+                    bucket,
+                    access_key_id,
+                    secret_ref,
+                    ..
+                },
+            ) if endpoint == &draft.endpoint
+                && region == &draft.region
+                && bucket == &draft.bucket
+                && access_key_id == &draft.access_key_id =>
+            {
+                Some(secret_ref.clone())
+            }
+            (
+                SyncBackendKind::Git,
+                SyncConfig::Git {
+                    remote_url,
+                    secret_ref,
+                    ..
+                },
+            ) if remote_url == &draft.remote_url => secret_ref.clone(),
+            _ => None,
+        })
+        .filter(|r| r.kind() == SecretKind::SyncBackendSecret);
+
+    let backend_secret_ref = if !draft.entered_backend_secret.is_empty() {
+        let fresh = SecretKeyRef::generate(SecretKind::SyncBackendSecret);
+        staged_secrets.push((fresh.clone(), draft.entered_backend_secret));
+        if let Some(prev) = previous_backend_ref {
+            superseded_refs.push(prev);
+        }
+        Some(fresh)
+    } else {
+        if let Some(prev) = previous_backend_ref
+            && scoped_existing_backend_ref.as_ref() != Some(&prev)
+        {
+            superseded_refs.push(prev);
+        }
+        scoped_existing_backend_ref
+    };
+
+    let backend = match draft.backend_kind {
+        SyncBackendKind::WebDav => SyncConfig::WebDav {
+            endpoint: draft.endpoint,
+            username: draft.username,
+            secret_ref: backend_secret_ref,
+        },
+        SyncBackendKind::S3 => {
+            let secret_ref = backend_secret_ref
+                .ok_or_else(|| DomainError::Validation("S3 secret key is required".into()))?;
+            SyncConfig::S3 {
+                endpoint: draft.endpoint,
+                region: draft.region,
+                bucket: draft.bucket,
+                prefix: draft.prefix,
+                path_style: draft.path_style,
+                access_key_id: draft.access_key_id,
+                secret_ref,
+            }
+        }
+        SyncBackendKind::Git => SyncConfig::Git {
+            remote_url: draft.remote_url,
+            branch: draft.branch,
+            local_directory: draft.local_directory,
+            secret_ref: backend_secret_ref,
+        },
+    };
+    backend.validate()?;
+
+    let passphrase_ref = if !draft.entered_passphrase.is_empty() {
+        let fresh = SecretKeyRef::generate(SecretKind::SyncPassphrase);
+        staged_secrets.push((fresh.clone(), draft.entered_passphrase));
+        if let Some(prev) = existing.passphrase_ref.clone() {
+            superseded_refs.push(prev);
+        }
+        Some(fresh)
+    } else {
+        existing.passphrase_ref.clone()
+    };
+
+    let auto_sync_interval_mins = if draft.auto_interval_raw.is_empty() {
+        None
+    } else {
+        let mins = draft
+            .auto_interval_raw
+            .parse::<u16>()
+            .ok()
+            .filter(|m| *m > 0)
+            .ok_or_else(|| {
+                DomainError::Validation("auto-sync interval must be positive minutes".into())
+            })?;
+        Some(mins)
+    };
+
+    let settings = SyncSettings {
+        enabled: existing.enabled,
+        auto_sync_interval_mins,
+        device_id: Some(device_id),
+        backend: Some(backend),
+        passphrase_ref,
+    };
+    settings.validate()?;
+    Ok(BuiltSyncSettings {
+        settings,
+        staged_secrets,
+        superseded_refs,
+    })
 }
 
 fn opt_trimmed(raw: &str) -> Option<String> {
@@ -537,6 +745,8 @@ pub fn render_security_sync_cards(
     settings: &AppSettings,
     backup_ui: &BackupUiState,
     vault_status: VaultUiStatus,
+    local_vault_initialized: bool,
+    local_vault_unlocked: bool,
     sync_ui: &SyncUiState,
     backup_form: &BackupForm,
     vault_form: &VaultForm,
@@ -547,7 +757,16 @@ pub fn render_security_sync_cards(
 ) -> Vec<AnyElement> {
     vec![
         render_backup_card(backup_ui, backup_form, i18n, callbacks, cx),
-        render_vault_card(settings, vault_status, vault_form, i18n, callbacks, cx),
+        render_vault_card(
+            settings,
+            vault_status,
+            local_vault_initialized,
+            local_vault_unlocked,
+            vault_form,
+            i18n,
+            callbacks,
+            cx,
+        ),
         render_sync_card(settings, sync_ui, sync_form, i18n, callbacks, cx),
     ]
 }
@@ -687,9 +906,14 @@ fn render_backup_card(
         let i = summary.identities.to_string();
         let rd = summary.remote_desktops.to_string();
         let sec = summary.secrets.to_string();
+        let key = if backup_ui.last_is_restore {
+            "restore_success"
+        } else {
+            "export_success"
+        };
         card = card.child(div().text_xs().text_color(rgb(0x2E7D4F)).child(i18n.format(
             "backup",
-            "restore_success",
+            key,
             &[
                 ("servers", &s),
                 ("identities", &i),
@@ -701,9 +925,12 @@ fn render_backup_card(
     card.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_vault_card(
     settings: &AppSettings,
     vault_status: VaultUiStatus,
+    local_vault_initialized: bool,
+    local_vault_unlocked: bool,
     form: &VaultForm,
     i18n: &I18n,
     callbacks: &SecuritySyncCallbacks,
@@ -776,9 +1003,60 @@ fn render_vault_card(
                 ),
         );
 
-    match vault_status {
-        VaultUiStatus::Uninitialized => {
-            card = card.child(
+    if !local_vault_initialized {
+        card = card.child(
+            h_flex()
+                .gap(rems(0.5))
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .child(Input::new(&form.master_password).mask_toggle()),
+                )
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .child(Input::new(&form.confirm_password).mask_toggle()),
+                )
+                .child(
+                    Button::new("vault-create-btn")
+                        .primary()
+                        .label(i18n.text("vault", "create_button"))
+                        .on_click(move |_e, w, cx| create_cb(w, cx)),
+                ),
+        );
+    } else if !local_vault_unlocked {
+        card = card.child(
+            h_flex()
+                .gap(rems(0.5))
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .child(Input::new(&form.master_password).mask_toggle()),
+                )
+                .child(
+                    Button::new("vault-unlock-btn")
+                        .primary()
+                        .label(i18n.text("vault", "unlock_button"))
+                        .on_click(move |_e, w, cx| unlock_cb(w, cx)),
+                ),
+        );
+    } else {
+        card = card
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("vault-lock-btn")
+                        .danger()
+                        .label(i18n.text("vault", "lock_button"))
+                        .on_click(move |_e, w, cx| lock_cb(w, cx)),
+                ),
+            )
+            .child(
                 h_flex()
                     .gap(rems(0.5))
                     .child(
@@ -786,7 +1064,14 @@ fn render_vault_card(
                             .flex_grow(1.0)
                             .flex_shrink(1.0)
                             .flex_basis(relative(0.0))
-                            .child(Input::new(&form.master_password).mask_toggle()),
+                            .child(Input::new(&form.current_password).mask_toggle()),
+                    )
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0))
+                            .child(Input::new(&form.new_password).mask_toggle()),
                     )
                     .child(
                         div()
@@ -796,75 +1081,12 @@ fn render_vault_card(
                             .child(Input::new(&form.confirm_password).mask_toggle()),
                     )
                     .child(
-                        Button::new("vault-create-btn")
-                            .primary()
-                            .label(i18n.text("vault", "create_button"))
-                            .on_click(move |_e, w, cx| create_cb(w, cx)),
+                        Button::new("vault-rotate-btn")
+                            .ghost()
+                            .label(i18n.text("vault", "rotate_button"))
+                            .on_click(move |_e, w, cx| rotate_cb(w, cx)),
                     ),
             );
-        }
-        VaultUiStatus::Locked => {
-            card = card.child(
-                h_flex()
-                    .gap(rems(0.5))
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.master_password).mask_toggle()),
-                    )
-                    .child(
-                        Button::new("vault-unlock-btn")
-                            .primary()
-                            .label(i18n.text("vault", "unlock_button"))
-                            .on_click(move |_e, w, cx| unlock_cb(w, cx)),
-                    ),
-            );
-        }
-        VaultUiStatus::Unlocked => {
-            card = card
-                .child(
-                    h_flex().justify_end().child(
-                        Button::new("vault-lock-btn")
-                            .danger()
-                            .label(i18n.text("vault", "lock_button"))
-                            .on_click(move |_e, w, cx| lock_cb(w, cx)),
-                    ),
-                )
-                .child(
-                    h_flex()
-                        .gap(rems(0.5))
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .child(Input::new(&form.current_password).mask_toggle()),
-                        )
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .child(Input::new(&form.new_password).mask_toggle()),
-                        )
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .child(Input::new(&form.confirm_password).mask_toggle()),
-                        )
-                        .child(
-                            Button::new("vault-rotate-btn")
-                                .ghost()
-                                .label(i18n.text("vault", "rotate_button"))
-                                .on_click(move |_e, w, cx| rotate_cb(w, cx)),
-                        ),
-                );
-        }
-        VaultUiStatus::Disabled => {}
     }
 
     card.into_any_element()
@@ -1122,6 +1344,7 @@ mod tests {
         assert_eq!(backup.mode, BackupRestoreMode::Merge);
         assert!(backup.include_secrets);
         assert!(!backup.in_progress);
+        assert!(!backup.last_is_restore);
 
         assert!(opt_trimmed("   ").is_none());
         assert_eq!(opt_trimmed("  abc  ").as_deref(), Some("abc"));
@@ -1134,5 +1357,106 @@ mod tests {
             ..SyncSettings::default()
         };
         assert!(invalid_interval.validate().is_err());
+    }
+
+    #[test]
+    fn sync_form_scopes_existing_backend_secrets_and_stages_fresh_refs() {
+        let old_backend_ref = SecretKeyRef::generate(SecretKind::SyncBackendSecret);
+        let old_pass_ref = SecretKeyRef::generate(SecretKind::SyncPassphrase);
+        let existing = SyncSettings {
+            enabled: true,
+            auto_sync_interval_mins: Some(15),
+            device_id: Some("dev-1".into()),
+            backend: Some(SyncConfig::S3 {
+                endpoint: "https://s3.one.test".into(),
+                region: "us-east-1".into(),
+                bucket: "vault-a".into(),
+                prefix: None,
+                path_style: true,
+                access_key_id: "AKIAOLD".into(),
+                secret_ref: old_backend_ref.clone(),
+            }),
+            passphrase_ref: Some(old_pass_ref.clone()),
+        };
+
+        // Changing S3 bucket without entering a new backend secret rejects reusing old account ref.
+        let switched_bucket = SyncFormDraft {
+            backend_kind: SyncBackendKind::S3,
+            endpoint: "https://s3.one.test".into(),
+            username: None,
+            region: "us-east-1".into(),
+            bucket: "vault-b".into(),
+            prefix: None,
+            path_style: true,
+            access_key_id: "AKIAOLD".into(),
+            remote_url: String::new(),
+            branch: "main".into(),
+            local_directory: None,
+            entered_backend_secret: String::new(),
+            entered_passphrase: String::new(),
+            auto_interval_raw: "15".into(),
+        };
+        assert!(matches!(
+            resolve_sync_settings(&existing, "dev-1".into(), switched_bucket),
+            Err(DomainError::Validation(_))
+        ));
+
+        // Same endpoint & replacing secrets stages fresh refs and preserves old refs as superseded.
+        let replaced = SyncFormDraft {
+            backend_kind: SyncBackendKind::S3,
+            endpoint: "https://s3.one.test".into(),
+            username: None,
+            region: "us-east-1".into(),
+            bucket: "vault-a".into(),
+            prefix: None,
+            path_style: true,
+            access_key_id: "AKIAOLD".into(),
+            remote_url: String::new(),
+            branch: "main".into(),
+            local_directory: None,
+            entered_backend_secret: "new-s3-secret".into(),
+            entered_passphrase: "new-sync-pass".into(),
+            auto_interval_raw: "30".into(),
+        };
+        let built =
+            resolve_sync_settings(&existing, "dev-1".into(), replaced).expect("valid replacement");
+        assert_eq!(built.staged_secrets.len(), 2);
+        assert_eq!(
+            built.superseded_refs,
+            vec![old_backend_ref.clone(), old_pass_ref.clone()]
+        );
+        assert_ne!(built.settings.passphrase_ref.as_ref(), Some(&old_pass_ref));
+        let Some(SyncConfig::S3 { secret_ref, .. }) = &built.settings.backend else {
+            panic!("expected S3 config");
+        };
+        assert_ne!(secret_ref, &old_backend_ref);
+
+        // Switching WebDAV -> Git on another endpoint drops old WebDAV ref without reusing it.
+        let switched_kind = SyncFormDraft {
+            backend_kind: SyncBackendKind::Git,
+            endpoint: String::new(),
+            username: None,
+            region: String::new(),
+            bucket: String::new(),
+            prefix: None,
+            path_style: false,
+            access_key_id: String::new(),
+            remote_url: "ssh://git@git.two.test/vault.git".into(),
+            branch: "main".into(),
+            local_directory: None,
+            entered_backend_secret: String::new(),
+            entered_passphrase: String::new(),
+            auto_interval_raw: String::new(),
+        };
+        let switched = resolve_sync_settings(&existing, "dev-1".into(), switched_kind)
+            .expect("git without token");
+        assert_eq!(switched.superseded_refs, vec![old_backend_ref]);
+        assert!(matches!(
+            switched.settings.backend,
+            Some(SyncConfig::Git {
+                secret_ref: None,
+                ..
+            })
+        ));
     }
 }

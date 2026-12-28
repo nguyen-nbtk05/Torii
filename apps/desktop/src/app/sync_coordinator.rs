@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::model::{SyncConfig, SyncRecord, SyncReport, SyncSettings, TrustState};
-use domain::traits::{HostKeyRepository, SecretStore, SyncBackend};
+use domain::traits::{CancellationSignal, HostKeyRepository, SecretStore, SyncBackend};
 use domain::{DomainError, DomainResult};
-use storage::{apply_remote_sync_changes, collect_local_sync_snapshot};
+use storage::{apply_remote_sync_changes_if_unchanged, collect_local_sync_snapshot_with_baseline};
 use sync::{
     ApplySyncPlan, GitBackend, GitBackendConfig, S3Backend, S3BackendConfig, SyncCancellation,
     WebDavBackend,
@@ -107,6 +107,7 @@ pub async fn run_sync_cycle(
     rebootstrap: bool,
     cancel: CancellationToken,
 ) -> DomainResult<SyncReport> {
+    let _cycle_guard = services.sync_cycle_lock.lock().await;
     sync_settings.validate()?;
     let device_id = sync_settings
         .device_id
@@ -121,12 +122,13 @@ pub async fn run_sync_cycle(
         .as_ref()
         .ok_or_else(|| DomainError::Validation("sync passphrase reference is missing".into()))?;
 
-    let passphrase = services.secrets.get(passphrase_ref).await?;
-    let backend = build_sync_backend(config, &services.secrets, None).await?;
+    let persistent_secrets = services.secrets.persistent().as_ref();
+    let passphrase = persistent_secrets.get(passphrase_ref).await?;
+    let backend = build_sync_backend(config, persistent_secrets, None).await?;
     let signal = SyncCancellation(cancel);
-    let now_ms = current_epoch_ms()?;
 
-    let plan: ApplySyncPlan = if rebootstrap {
+    if rebootstrap {
+        let now_ms = current_epoch_ms()?;
         let host_keys = services.host_keys.list().await?;
         let revoked: Vec<SyncRecord> = host_keys
             .into_iter()
@@ -140,14 +142,34 @@ pub async fn run_sync_cycle(
                 }
             })
             .collect();
-        services
+        let plan: ApplySyncPlan = services
             .sync_engine
             .rebootstrap_from_remote(backend.as_ref(), &revoked, &passphrase, now_ms, &signal)
-            .await?
-    } else {
-        let local_snapshot =
-            collect_local_sync_snapshot(&services.storage, &services.secrets, device_id).await?;
-        services
+            .await?;
+        apply_remote_sync_changes_if_unchanged(
+            &services.storage,
+            persistent_secrets,
+            &plan.state,
+            &plan.local_upserts,
+            &plan.local_deletes,
+            plan.prune_tombstones_before_ms,
+            plan.is_rebootstrap,
+            None,
+        )
+        .await?;
+        return Ok(plan.report);
+    }
+
+    let mut retried = false;
+    loop {
+        let now_ms = current_epoch_ms()?;
+        let (local_snapshot, baseline) = collect_local_sync_snapshot_with_baseline(
+            &services.storage,
+            persistent_secrets,
+            device_id,
+        )
+        .await?;
+        let plan: ApplySyncPlan = services
             .sync_engine
             .sync_once(
                 backend.as_ref(),
@@ -156,21 +178,30 @@ pub async fn run_sync_cycle(
                 now_ms,
                 &signal,
             )
-            .await?
-    };
+            .await?;
 
-    apply_remote_sync_changes(
-        &services.storage,
-        &services.secrets,
-        &plan.state,
-        &plan.local_upserts,
-        &plan.local_deletes,
-        plan.prune_tombstones_before_ms,
-        plan.is_rebootstrap,
-    )
-    .await?;
-
-    Ok(plan.report)
+        match apply_remote_sync_changes_if_unchanged(
+            &services.storage,
+            persistent_secrets,
+            &plan.state,
+            &plan.local_upserts,
+            &plan.local_deletes,
+            plan.prune_tombstones_before_ms,
+            plan.is_rebootstrap,
+            Some(&baseline),
+        )
+        .await
+        {
+            Ok(()) => return Ok(plan.report),
+            Err(DomainError::SyncConflict(_)) if !retried && !signal.is_cancelled() => {
+                retried = true;
+                tracing::info!(
+                    "local state changed concurrently during sync cycle; retrying once from refreshed baseline"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 struct SchedulerSlot {
@@ -190,7 +221,8 @@ impl AutoSyncScheduler {
         Self::default()
     }
 
-    /// Reconfigure the background timer to reflect updated [`SyncSettings`].
+    /// Reconfigure the background timer to reflect updated [`SyncSettings`], draining any
+    /// superseded task gracefully before launching replacement ticks.
     pub fn reconfigure(
         &self,
         runtime: &AsyncRuntime,
@@ -205,24 +237,48 @@ impl AutoSyncScheduler {
             };
             guard.take()
         };
-        if let Some(prev) = previous {
-            prev.cancel.cancel();
-            prev.handle.abort();
-        }
 
-        if self.shutting_down.load(Ordering::Acquire) || !settings.enabled {
+        let next_interval = if self.shutting_down.load(Ordering::Acquire) || !settings.enabled {
+            None
+        } else {
+            settings.auto_sync_interval_mins.filter(|mins| *mins > 0)
+        };
+
+        if next_interval.is_none() && previous.is_none() {
             return;
         }
-        let Some(interval_mins) = settings.auto_sync_interval_mins.filter(|mins| *mins > 0) else {
-            return;
-        };
 
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
         let shutting_down = self.shutting_down.clone();
-        let period = Duration::from_secs(u64::from(interval_mins) * 60);
 
         let handle = runtime.spawn(async move {
+            if let Some(mut prev) = previous {
+                prev.cancel.cancel();
+                tokio::select! {
+                    biased;
+                    _ = loop_cancel.cancelled() => {
+                        if tokio::time::timeout(Duration::from_secs(5), &mut prev.handle)
+                            .await
+                            .is_err()
+                        {
+                            prev.handle.abort();
+                        }
+                        return;
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(5), &mut prev.handle) => {
+                        if res.is_err() {
+                            tracing::warn!("superseded sync scheduler task exceeded graceful drain window");
+                            prev.handle.abort();
+                        }
+                    }
+                }
+            }
+
+            let Some(interval_mins) = next_interval else {
+                return;
+            };
+            let period = Duration::from_secs(u64::from(interval_mins) * 60);
             let mut ticker = tokio::time::interval(period);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate cold tick so manual setup/vault unlock settles first.
@@ -272,7 +328,7 @@ impl AutoSyncScheduler {
         };
         if self.shutting_down.load(Ordering::Acquire) {
             cancel.cancel();
-            handle.abort();
+            std::mem::drop(handle);
         } else {
             *guard = Some(SchedulerSlot { cancel, handle });
         }
@@ -288,11 +344,17 @@ impl AutoSyncScheduler {
             };
             guard.take()
         };
-        let Some(slot) = active else {
+        let Some(mut slot) = active else {
             return;
         };
         slot.cancel.cancel();
-        let _timed_out = tokio::time::timeout(timeout, slot.handle).await;
+        if tokio::time::timeout(timeout, &mut slot.handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!("sync scheduler task exceeded shutdown timeout; aborting");
+            slot.handle.abort();
+        }
     }
 }
 
@@ -338,6 +400,44 @@ mod tests {
 
         let scheduler = AutoSyncScheduler::new();
         scheduler.shutdown(Duration::from_millis(50)).await;
+        assert!(scheduler.shutting_down.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn scheduler_reconfigure_drains_previous_task_and_shuts_down() {
+        let rt = AsyncRuntime::new().expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = storage::StorageHandle::open_in_memory().expect("storage");
+        let (services, _ui_rx) = AppServices::build_with_data_dir(
+            rt.clone(),
+            storage,
+            dir.path(),
+            &Default::default(),
+            None,
+        );
+
+        let scheduler = AutoSyncScheduler::new();
+        let enabled_cfg = SyncSettings {
+            enabled: true,
+            auto_sync_interval_mins: Some(5),
+            ..SyncSettings::default()
+        };
+        scheduler.reconfigure(
+            &rt,
+            services.clone(),
+            services.persistent_store.clone(),
+            enabled_cfg,
+        );
+        scheduler.reconfigure(
+            &rt,
+            services.clone(),
+            services.persistent_store.clone(),
+            SyncSettings::default(),
+        );
+        rt.block_on(async {
+            scheduler.shutdown(Duration::from_millis(200)).await;
+            services.pool.shutdown().await;
+        });
         assert!(scheduler.shutting_down.load(Ordering::Acquire));
     }
 }

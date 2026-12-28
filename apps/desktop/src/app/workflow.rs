@@ -462,21 +462,15 @@ impl ToriiApp {
                 }
             }
             PaneAction::Split(id, axis) => {
-                let is_local = self
+                let (is_local, remote_desktop_only) = self
                     .state
                     .workspace_layouts
                     .get(&workspace_id)
                     .and_then(|layout| layout.root.pane(id))
-                    .is_some_and(|pane| pane.is_local);
-                let is_remote_desktop_tab = self
-                    .state
-                    .workspace_tabs
-                    .iter()
-                    .find(|tab| tab.id == workspace_id)
-                    .is_some_and(|tab| {
-                        matches!(tab.target, WorkspaceTabTarget::RemoteDesktop { .. })
+                    .map_or((false, false), |pane| {
+                        (pane.is_local, pane.remote_desktop_only)
                     });
-                let split_tool = if is_remote_desktop_tab {
+                let split_tool = if remote_desktop_only {
                     PaneTool::RemoteDesktop
                 } else if is_local {
                     PaneTool::Terminal

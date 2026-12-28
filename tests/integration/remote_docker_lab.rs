@@ -16,7 +16,7 @@ use domain::model::{
     TlsTrustDecision,
 };
 use remote::{
-    RdpDriver, RemoteDesktopConnectionConfig, RemoteDesktopDriver, RemoteDesktopEvent,
+    FrameBuffer, RdpDriver, RemoteDesktopConnectionConfig, RemoteDesktopDriver, RemoteDesktopEvent,
     TlsTrustVerifier, VncDriver,
 };
 use tokio::net::TcpStream;
@@ -164,10 +164,14 @@ async fn rdp_driver_connects_verifies_tofu_receives_bgra_framebuffer_sends_input
 
     let mut learned_tls = false;
     let mut connected = false;
+    let mut latest_frame: Option<FrameBuffer> = None;
     let frame = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(frame) = handle.frame_mailbox().try_take() {
-                return Some(frame);
+                latest_frame = Some(frame);
+            }
+            if learned_tls && connected && latest_frame.is_some() {
+                return latest_frame.take();
             }
             match events.recv().await {
                 Some(RemoteDesktopEvent::TlsFingerprintLearned(_)) => learned_tls = true,
@@ -176,7 +180,7 @@ async fn rdp_driver_connects_verifies_tofu_receives_bgra_framebuffer_sends_input
                 }
                 Some(RemoteDesktopEvent::FrameAvailable) => {
                     if let Some(frame) = handle.frame_mailbox().try_take() {
-                        return Some(frame);
+                        latest_frame = Some(frame);
                     }
                 }
                 Some(RemoteDesktopEvent::Failed(reason)) => panic!("RDP failed: {reason}"),

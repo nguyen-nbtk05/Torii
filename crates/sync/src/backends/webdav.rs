@@ -421,13 +421,16 @@ impl SyncBackend for WebDavBackend {
     ) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(async move {
             let clean_key = validate_remote_key(key)?;
+            let strong_etag = normalize_strong_etag(etag).ok_or_else(|| {
+                DomainError::SyncBackend(format!(
+                    "refusing WebDAV conditional DELETE of '{clean_key}' without a strong ETag"
+                ))
+            })?;
             let url = self.url_for_relative(clean_key)?;
             let response = run_cancellable(cancel, async {
-                let mut req = self.apply_auth(self.client.delete(url));
-                if !etag.is_empty() {
-                    req = req.header("If-Match", etag);
-                }
-                req.send()
+                self.apply_auth(self.client.delete(url))
+                    .header("If-Match", &strong_etag)
+                    .send()
                     .await
                     .map_err(|err| DomainError::SyncBackend(format!("WebDAV DELETE failed: {err}")))
             })
@@ -604,180 +607,185 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
-                    let header_end;
                     loop {
-                        let n = stream.read(&mut tmp).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = pos + 4;
-                            break;
-                        }
-                    }
-                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                    let mut lines = header_text.lines();
-                    let request_line = lines.next().unwrap_or("");
-                    let mut parts = request_line.split_whitespace();
-                    let method = parts.next().unwrap_or("");
-                    let path = parts.next().unwrap_or("/");
-                    let mut content_length = 0usize;
-                    let mut headers = HashMap::new();
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':') {
-                            let kl = k.trim().to_ascii_lowercase();
-                            let vv = v.trim().to_string();
-                            if kl == "content-length" {
-                                content_length = vv.parse().unwrap_or(0);
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
                             }
-                            headers.insert(kl, vv);
-                        }
-                    }
-                    while buf.len() < header_end + content_length {
-                        let n = stream.read(&mut tmp).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let body = buf[header_end..header_end + content_length].to_vec();
-
-                    let mut st = state.lock().await;
-                    if let Some(expected_auth) = &st.require_auth
-                        && headers.get("authorization") != Some(expected_auth)
-                    {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
-                            .await;
-                        return;
-                    }
-
-                    let rel = path.trim_start_matches("/dav/").to_string();
-                    match method {
-                        "MKCOL" => {
-                            let dir = rel.trim_end_matches('/').to_string();
-                            let status = if st.dirs.insert(dir) {
-                                "201 Created"
-                            } else {
-                                "405 Method Not Allowed"
-                            };
-                            let _ = stream
-                                .write_all(
-                                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n")
-                                        .as_bytes(),
-                                )
-                                .await;
-                        }
-                        "PROPFIND" => {
-                            let dir = rel.trim_end_matches('/').to_string();
-                            if !dir.is_empty() && !st.dirs.contains(&dir) {
-                                let _ = stream
-                                    .write_all(
-                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
-                                    )
-                                    .await;
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
                                 return;
                             }
-                            let mut xml = String::from(
-                                r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">"#,
-                            );
-                            let prefix = if dir.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{dir}/")
-                            };
-                            xml.push_str(&format!(
-                                "<D:response><D:href>/dav/{prefix}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>"
-                            ));
-                            let mut child_dirs = HashSet::new();
-                            for (k, (etag, bytes)) in &st.files {
-                                if let Some(rem) = k.strip_prefix(&prefix) {
-                                    if let Some((sub, _)) = rem.split_once('/') {
-                                        child_dirs.insert(format!("{prefix}{sub}"));
-                                    } else {
-                                        xml.push_str(&format!(
-                                            "<D:response><D:href>/dav/{k}</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>{etag}</D:getetag><D:getcontentlength>{}</D:getcontentlength></D:prop></D:propstat></D:response>",
-                                            bytes.len()
-                                        ));
+                            buf.extend_from_slice(&tmp[..n]);
+                        };
+                        let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = header_text.lines();
+                        let request_line = lines.next().unwrap_or("");
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("/");
+                        let mut content_length = 0usize;
+                        let mut headers = HashMap::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                let vv = v.trim().to_string();
+                                if kl == "content-length" {
+                                    content_length = vv.parse().unwrap_or(0);
+                                }
+                                headers.insert(kl, vv);
+                            }
+                        }
+                        while buf.len() < header_end + content_length {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        buf.drain(..header_end + content_length);
+
+                        let mut st = state.lock().await;
+                        if let Some(expected_auth) = &st.require_auth
+                            && headers.get("authorization") != Some(expected_auth)
+                        {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            continue;
+                        }
+
+                        let rel = path.trim_start_matches("/dav/").to_string();
+                        match method {
+                            "MKCOL" => {
+                                let dir = rel.trim_end_matches('/').to_string();
+                                let status = if st.dirs.insert(dir) {
+                                    "201 Created"
+                                } else {
+                                    "405 Method Not Allowed"
+                                };
+                                let _ = stream
+                                    .write_all(
+                                        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n")
+                                            .as_bytes(),
+                                    )
+                                    .await;
+                            }
+                            "PROPFIND" => {
+                                let dir = rel.trim_end_matches('/').to_string();
+                                if !dir.is_empty() && !st.dirs.contains(&dir) {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                let mut xml = String::from(
+                                    r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">"#,
+                                );
+                                let prefix = if dir.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{dir}/")
+                                };
+                                xml.push_str(&format!(
+                                    "<D:response><D:href>/dav/{prefix}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>"
+                                ));
+                                let mut child_dirs = HashSet::new();
+                                for (k, (etag, bytes)) in &st.files {
+                                    if let Some(rem) = k.strip_prefix(&prefix) {
+                                        if let Some((sub, _)) = rem.split_once('/') {
+                                            child_dirs.insert(format!("{prefix}{sub}"));
+                                        } else {
+                                            xml.push_str(&format!(
+                                                "<D:response><D:href>/dav/{k}</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>{etag}</D:getetag><D:getcontentlength>{}</D:getcontentlength></D:prop></D:propstat></D:response>",
+                                                bytes.len()
+                                            ));
+                                        }
                                     }
                                 }
-                            }
-                            for d in child_dirs {
-                                xml.push_str(&format!(
-                                    "<D:response><D:href>/dav/{d}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>"
-                                ));
-                            }
-                            xml.push_str("</D:multistatus>");
-                            let resp = format!(
-                                "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-                                xml.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes()).await;
-                        }
-                        "PUT" => {
-                            let existing = st.files.get(&rel).map(|(e, _)| e.clone());
-                            if headers.get("if-none-match").map(String::as_str) == Some("*")
-                                && existing.is_some()
-                            {
-                                let _ = stream
-                                    .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
-                                    .await;
-                                return;
-                            }
-                            if let Some(expected_etag) = headers.get("if-match")
-                                && existing.as_deref() != Some(expected_etag.as_str())
-                            {
-                                let _ = stream
-                                    .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
-                                    .await;
-                                return;
-                            }
-                            st.counter += 1;
-                            let new_etag = format!("\"etag-{}\"", st.counter);
-                            st.files.insert(rel, (new_etag.clone(), body));
-                            let resp = format!(
-                                "HTTP/1.1 201 Created\r\nETag: {new_etag}\r\nContent-Length: 0\r\n\r\n"
-                            );
-                            let _ = stream.write_all(resp.as_bytes()).await;
-                        }
-                        "GET" => {
-                            if let Some((etag, bytes)) = st.files.get(&rel) {
-                                let head = format!(
-                                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
-                                    bytes.len()
+                                for d in child_dirs {
+                                    xml.push_str(&format!(
+                                        "<D:response><D:href>/dav/{d}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>"
+                                    ));
+                                }
+                                xml.push_str("</D:multistatus>");
+                                let resp = format!(
+                                    "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
+                                    xml.len()
                                 );
-                                let _ = stream.write_all(head.as_bytes()).await;
-                                let _ = stream.write_all(bytes).await;
-                            } else {
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            "PUT" => {
+                                let existing = st.files.get(&rel).map(|(e, _)| e.clone());
+                                if headers.get("if-none-match").map(String::as_str) == Some("*")
+                                    && existing.is_some()
+                                {
+                                    let _ = stream
+                                        .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                                        .await;
+                                    continue;
+                                }
+                                if let Some(expected_etag) = headers.get("if-match")
+                                    && existing.as_deref() != Some(expected_etag.as_str())
+                                {
+                                    let _ = stream
+                                        .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                                        .await;
+                                    continue;
+                                }
+                                st.counter += 1;
+                                let new_etag = format!("\"etag-{}\"", st.counter);
+                                st.files.insert(rel, (new_etag.clone(), body));
+                                let resp = format!(
+                                    "HTTP/1.1 201 Created\r\nETag: {new_etag}\r\nContent-Length: 0\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            "GET" => {
+                                if let Some((etag, bytes)) = st.files.get(&rel) {
+                                    let head = format!(
+                                        "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n",
+                                        bytes.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    let _ = stream.write_all(bytes).await;
+                                } else {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                            }
+                            "DELETE" => {
+                                let existing = st.files.get(&rel).map(|(e, _)| e.clone());
+                                if let Some(expected_etag) = headers.get("if-match")
+                                    && existing.as_deref() != Some(expected_etag.as_str())
+                                {
+                                    let _ = stream
+                                        .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                                        .await;
+                                    continue;
+                                }
+                                st.files.remove(&rel);
                                 let _ = stream
                                     .write_all(
-                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
                                     )
                                     .await;
                             }
-                        }
-                        "DELETE" => {
-                            let existing = st.files.get(&rel).map(|(e, _)| e.clone());
-                            if let Some(expected_etag) = headers.get("if-match")
-                                && existing.as_deref() != Some(expected_etag.as_str())
-                            {
+                            _ => {
                                 let _ = stream
-                                    .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                                    .write_all(
+                                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                                    )
                                     .await;
-                                return;
                             }
-                            st.files.remove(&rel);
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                                .await;
-                        }
-                        _ => {
-                            let _ = stream
-                                .write_all(
-                                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
-                                )
-                                .await;
                         }
                     }
                 });
@@ -955,5 +963,19 @@ mod tests {
             rec.payload.entity_kind() == SyncEntityKind::Folder
                 && matches!(&rec.payload, SyncPayload::Folder(f) if f.name == "DavSyncedFolder")
         }));
+
+        // Weak or empty ETags must fail closed rather than issuing an unconditional DELETE.
+        assert!(matches!(
+            backend
+                .delete_object("objects/folder/alpha.enc", "", &cancel)
+                .await,
+            Err(DomainError::SyncBackend(_))
+        ));
+        assert!(matches!(
+            backend
+                .delete_object("objects/folder/alpha.enc", "W/\"weak\"", &cancel)
+                .await,
+            Err(DomainError::SyncBackend(_))
+        ));
     }
 }

@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use domain::model::{
-    HostKeyRecord, RemoteDesktopProfile, SyncEntityKind, SyncPayload, SyncRecord, SyncSnapshot,
-    SyncTombstone, TOMBSTONE_RETENTION_MS, TrustState,
+    HostKeyRecord, RemoteDesktopProfile, RemoteDesktopTransport, SyncEntityKind, SyncPayload,
+    SyncRecord, SyncSnapshot, SyncTombstone, TOMBSTONE_RETENTION_MS, TrustState,
 };
 use domain::{DomainError, DomainResult};
 
@@ -288,6 +288,8 @@ pub fn rebootstrap_snapshot(
         }
     }
 
+    sanitize_rebootstrap_relations(&mut local_upserts, &mut merged_records);
+
     Ok(MergeOutcome {
         merged_records,
         surviving_tombstones,
@@ -301,6 +303,85 @@ pub fn rebootstrap_snapshot(
         conflicts_resolved: 0,
         is_rebootstrap: true,
     })
+}
+
+fn sanitize_rebootstrap_relations(
+    local_upserts: &mut Vec<SyncRecord>,
+    merged_records: &mut Vec<SyncRecord>,
+) {
+    let surviving_folders: BTreeSet<_> = local_upserts
+        .iter()
+        .filter_map(|rec| match &rec.payload {
+            SyncPayload::Folder(f) => Some(f.id),
+            _ => None,
+        })
+        .collect();
+    let surviving_identities: BTreeSet<_> = local_upserts
+        .iter()
+        .filter_map(|rec| match &rec.payload {
+            SyncPayload::Identity(i) => Some(i.id),
+            _ => None,
+        })
+        .collect();
+    let surviving_servers: BTreeSet<_> = local_upserts
+        .iter()
+        .filter_map(|rec| match &rec.payload {
+            SyncPayload::Server(s) => Some(s.id),
+            _ => None,
+        })
+        .collect();
+
+    let sanitize_vec = |records: &mut Vec<SyncRecord>| {
+        records.retain_mut(|rec| match &mut rec.payload {
+            SyncPayload::Folder(folder) => {
+                if let Some(pid) = folder.parent_id
+                    && !surviving_folders.contains(&pid)
+                {
+                    folder.parent_id = None;
+                }
+                true
+            }
+            SyncPayload::Server(server) => {
+                if let Some(fid) = server.folder_id
+                    && !surviving_folders.contains(&fid)
+                {
+                    server.folder_id = None;
+                }
+                if let Some(iid) = server.identity_id
+                    && !surviving_identities.contains(&iid)
+                {
+                    server.identity_id = None;
+                }
+                true
+            }
+            SyncPayload::Snippet(snippet) => {
+                if let Some(fid) = snippet.folder_id
+                    && !surviving_folders.contains(&fid)
+                {
+                    snippet.folder_id = None;
+                }
+                true
+            }
+            SyncPayload::PortForward(rule) => surviving_servers.contains(&rule.server_id),
+            SyncPayload::RemoteDesktop(profile) => match profile.transport {
+                RemoteDesktopTransport::DirectTcp => {
+                    if let Some(sid) = profile.server_id
+                        && !surviving_servers.contains(&sid)
+                    {
+                        profile.server_id = None;
+                    }
+                    true
+                }
+                RemoteDesktopTransport::SshTunnel { server_id } => {
+                    surviving_servers.contains(&server_id)
+                }
+            },
+            _ => true,
+        });
+    };
+
+    sanitize_vec(local_upserts);
+    sanitize_vec(merged_records);
 }
 
 fn sanitize_record(record: &SyncRecord) -> SyncRecord {
@@ -913,5 +994,57 @@ mod tests {
             surviving_id.as_canonical_string()
         );
         assert_eq!(outcome.surviving_tombstones.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rebootstrap_clears_dangling_nullable_parents_of_tombstoned_records() {
+        let (vault, _) = test_vault(0).await;
+        let deleted_parent_id = FolderId::generate();
+        let child_folder_id = FolderId::generate();
+        let remote = SyncSnapshot {
+            records: vec![
+                SyncRecord {
+                    payload: SyncPayload::Folder(Folder {
+                        id: deleted_parent_id,
+                        name: "DeletedParent".into(),
+                        parent_id: None,
+                        sort_order: 1,
+                        created_at_ms: 10,
+                        updated_at_ms: 100,
+                    }),
+                    updated_at_ms: 100,
+                    device_id: "dev-a".into(),
+                },
+                SyncRecord {
+                    payload: SyncPayload::Folder(Folder {
+                        id: child_folder_id,
+                        name: "SurvivingChild".into(),
+                        parent_id: Some(deleted_parent_id),
+                        sort_order: 2,
+                        created_at_ms: 10,
+                        updated_at_ms: 300,
+                    }),
+                    updated_at_ms: 300,
+                    device_id: "dev-a".into(),
+                },
+            ],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::Folder,
+                entity_id: deleted_parent_id.as_canonical_string(),
+                deleted_at_ms: 200,
+                device_id: "dev-b".into(),
+            }],
+            state: None,
+        };
+
+        let outcome = rebootstrap_snapshot(&[], &remote, &vault).unwrap();
+        assert_eq!(outcome.local_upserts.len(), 1);
+        match &outcome.local_upserts[0].payload {
+            SyncPayload::Folder(f) => {
+                assert_eq!(f.id, child_folder_id);
+                assert_eq!(f.parent_id, None);
+            }
+            other => panic!("expected folder upsert, got {other:?}"),
+        }
     }
 }

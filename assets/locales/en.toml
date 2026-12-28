@@ -486,6 +486,11 @@ created_toast = "Local secret vault initialized and unlocked."
 unlocked_toast = "Local secret vault unlocked."
 locked_toast = "Local secret vault locked and keys zeroized."
 rotated_toast = "Local secret vault master password updated."
+enable_requires_unlocked = "Initialize and unlock vault.enc first before switching away from the OS keyring."
+unlock_before_switch = "Unlock vault.enc first before switching secret storage backend."
+keyring_unavailable = "OS keyring is unavailable on this system; keep local vault enabled."
+switch_failed_migration = "Failed copying existing credentials into the target secret store: {error}"
+switched_toast = "Secret storage backend updated ({migrated} credentials migrated)."
 
 [sync]
 title = "End-to-End Encrypted Sync"

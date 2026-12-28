@@ -4,6 +4,7 @@
 //! `RemoteDesktopEvent::ClipboardReceived` and `RemoteDesktopCommand::SendClipboard` capped at
 //! 1 MiB of decoded UTF-8 text.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use ironrdp_cliprdr::backend::CliprdrBackend;
@@ -134,7 +135,7 @@ impl SharedLocalClipboard {
 pub(crate) struct ToriiCliprdrBackend {
     local: SharedLocalClipboard,
     action_tx: mpsc::UnboundedSender<RdpClipboardAction>,
-    last_requested_format: Option<ClipboardFormatId>,
+    pending_requested_formats: VecDeque<ClipboardFormatId>,
     temp_dir: String,
     start_instant: std::time::Instant,
 }
@@ -147,7 +148,7 @@ impl ToriiCliprdrBackend {
         Self {
             local,
             action_tx,
-            last_requested_format: None,
+            pending_requested_formats: VecDeque::new(),
             temp_dir: std::env::temp_dir().to_string_lossy().into_owned(),
             start_instant: std::time::Instant::now(),
         }
@@ -208,10 +209,8 @@ impl CliprdrBackend for ToriiCliprdrBackend {
             });
 
         if let Some(fmt) = chosen {
-            self.last_requested_format = Some(fmt.id);
+            self.pending_requested_formats.push_back(fmt.id);
             self.emit(RdpClipboardAction::InitiatePaste(fmt.id));
-        } else {
-            self.last_requested_format = None;
         }
     }
 
@@ -243,10 +242,11 @@ impl CliprdrBackend for ToriiCliprdrBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        let requested = self.pending_requested_formats.pop_front();
         if response.is_error() {
             return;
         }
-        let text = match self.last_requested_format {
+        let text = match requested {
             Some(ClipboardFormatId::CF_TEXT) => {
                 decode_ansi_clipboard(response.data(), MAX_CLIPBOARD_BYTES)
             }
@@ -310,5 +310,35 @@ mod tests {
             decode_ansi_clipboard(&encoded.bytes, MAX_CLIPBOARD_BYTES),
             "ok ?"
         );
+    }
+
+    #[test]
+    fn queued_format_requests_stay_fifo_even_when_error_response_arrives() {
+        let shared = SharedLocalClipboard::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut backend = ToriiCliprdrBackend::new(shared, tx);
+
+        backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_TEXT)]);
+        backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RdpClipboardAction::InitiatePaste(id)) if id == ClipboardFormatId::CF_TEXT
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RdpClipboardAction::InitiatePaste(id)) if id == ClipboardFormatId::CF_UNICODETEXT
+        ));
+
+        // First response errors -> must consume CF_TEXT from the front so the second decodes as UTF-16LE.
+        backend.on_format_data_response(FormatDataResponse::new_error());
+        assert!(rx.try_recv().is_err());
+
+        let utf16 = encode_utf16le_clipboard("héllo", MAX_CLIPBOARD_BYTES).bytes;
+        let data_resp = FormatDataResponse::new_data(&utf16);
+        backend.on_format_data_response(data_resp);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RdpClipboardAction::RemoteTextReceived(text)) if text == "héllo"
+        ));
     }
 }

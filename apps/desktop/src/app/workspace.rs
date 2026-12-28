@@ -30,6 +30,20 @@ pub struct WorkspacePane {
     pub tool: PaneTool,
     pub terminal_id: Option<u64>,
     pub is_local: bool,
+    pub remote_desktop_only: bool,
+}
+
+impl WorkspacePane {
+    /// Return whether `tool` is allowed inside this pane.
+    pub fn supports_tool(&self, tool: PaneTool) -> bool {
+        if self.remote_desktop_only {
+            tool == PaneTool::RemoteDesktop
+        } else if self.is_local {
+            !tool.is_remote_only()
+        } else {
+            true
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +85,7 @@ impl PaneNode {
             Self::Leaf(pane) if pane.id == target => {
                 let mut inherited = new_pane;
                 inherited.is_local = pane.is_local;
+                inherited.remote_desktop_only = pane.remote_desktop_only;
                 *self = Self::Split {
                     id: branch_id,
                     axis,
@@ -161,6 +176,7 @@ impl WorkspaceLayout {
                 tool: PaneTool::Terminal,
                 terminal_id: Some(terminal_id),
                 is_local,
+                remote_desktop_only: false,
             }),
             active: 1,
             next_id: 2,
@@ -175,6 +191,7 @@ impl WorkspaceLayout {
                 tool,
                 terminal_id: None,
                 is_local,
+                remote_desktop_only: tool == PaneTool::RemoteDesktop && !is_local,
             }),
             active: 1,
             next_id: 2,
@@ -196,6 +213,10 @@ impl WorkspaceLayout {
     }
 
     pub fn split(&mut self, id: PaneId, axis: SplitAxis, tool: PaneTool) -> Option<PaneId> {
+        let pane = self.root.pane(id)?;
+        if !pane.supports_tool(tool) {
+            return None;
+        }
         let branch_id = self.next_id;
         let new_id = branch_id.checked_add(1)?;
         let next = new_id.checked_add(1)?;
@@ -207,7 +228,8 @@ impl WorkspaceLayout {
                 id: new_id,
                 tool,
                 terminal_id: None,
-                is_local: false,
+                is_local: pane.is_local,
+                remote_desktop_only: pane.remote_desktop_only,
             },
         ) {
             return None;
@@ -221,7 +243,7 @@ impl WorkspaceLayout {
         let Some(pane) = self.root.pane_mut(id) else {
             return false;
         };
-        if pane.is_local && tool.is_remote_only() {
+        if !pane.supports_tool(tool) {
             return false;
         }
         pane.tool = tool;
@@ -304,10 +326,26 @@ mod tests {
             PaneTool::RemoteDesktop
         );
         assert!(!standalone.root.pane(1).unwrap().is_local);
+        assert!(standalone.root.pane(1).unwrap().remote_desktop_only);
+        assert!(!standalone.switch(1, PaneTool::Terminal));
+        assert!(!standalone.switch(1, PaneTool::Sftp));
+        assert!(!standalone.switch(1, PaneTool::Editor));
+        assert!(!standalone.switch(1, PaneTool::Monitor));
+        assert!(standalone.switch(1, PaneTool::RemoteDesktop));
         assert!(
             standalone
-                .split(1, SplitAxis::Horizontal, PaneTool::RemoteDesktop)
-                .is_some()
+                .split(1, SplitAxis::Horizontal, PaneTool::Terminal)
+                .is_none()
+        );
+        let rd_sibling = standalone
+            .split(1, SplitAxis::Horizontal, PaneTool::RemoteDesktop)
+            .expect("standalone RD split should allow RemoteDesktop");
+        assert!(
+            standalone
+                .root
+                .pane(rd_sibling)
+                .unwrap()
+                .remote_desktop_only
         );
     }
 

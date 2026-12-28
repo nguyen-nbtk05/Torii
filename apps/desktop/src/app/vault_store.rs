@@ -53,9 +53,25 @@ impl SwitchablePersistentStore {
         self.use_local_vault.load(Ordering::Acquire)
     }
 
+    /// Borrow the native OS keyring secret store handle.
+    pub fn os_keyring(&self) -> &OsKeyringSecretStore {
+        &self.os_keyring
+    }
+
     /// Borrow the underlying opt-in local vault handle.
     pub fn local_vault(&self) -> &LocalVaultSecretStore {
         &self.local_vault
+    }
+
+    /// Inspect `vault.enc` existence and unlock state regardless of whether local vault routing is enabled.
+    pub async fn local_vault_flags(&self) -> DomainResult<(bool, bool)> {
+        let initialized = self.local_vault.exists().await?;
+        let unlocked = if initialized {
+            self.local_vault.is_unlocked().await
+        } else {
+            false
+        };
+        Ok((initialized, unlocked))
     }
 
     /// Update the local vault idle auto-lock timeout (`0` disables idle locking).
@@ -144,6 +160,7 @@ mod tests {
             15,
         );
         assert_eq!(store.status().await.unwrap(), VaultUiStatus::Disabled);
+        assert_eq!(store.local_vault_flags().await.unwrap(), (false, false));
 
         store.set_use_local_vault(true);
         assert_eq!(store.status().await.unwrap(), VaultUiStatus::Uninitialized);

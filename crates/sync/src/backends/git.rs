@@ -103,7 +103,8 @@ impl GitBackend {
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         if with_auth && let Some(header) = &self.auth_header {
             // Pass HTTP credentials exclusively via environment configuration so nothing enters
@@ -485,6 +486,12 @@ impl SyncBackend for GitBackend {
         cancel: &'a dyn CancellationSignal,
     ) -> BoxFuture<'a, DomainResult<SyncObjectMeta>> {
         Box::pin(async move {
+            if contents.len() as u64 > MAX_GIT_SYNC_OBJECT_BYTES {
+                return Err(DomainError::SyncBackend(format!(
+                    "Git sync object '{key}' exceeds maximum write size ({} bytes)",
+                    MAX_GIT_SYNC_OBJECT_BYTES
+                )));
+            }
             let mut state = self.state.lock().await;
             self.ensure_ready_for_read(&mut state, cancel).await?;
             let (clean_key, path) = self.resolve_safe_path(key)?;
@@ -1228,6 +1235,20 @@ mod tests {
         assert!(matches!(
             backend.commit_batch(&cancelled).await,
             Err(DomainError::Cancelled)
+        ));
+
+        // Oversized writes are rejected before mutating the working tree.
+        let oversized = vec![0u8; (MAX_GIT_SYNC_OBJECT_BYTES as usize) + 1];
+        assert!(matches!(
+            backend
+                .put_object(
+                    "objects/folder/too-big.enc",
+                    &oversized,
+                    PutPrecondition::CreateOnly,
+                    &active_cancel,
+                )
+                .await,
+            Err(DomainError::SyncBackend(_))
         ));
     }
 }

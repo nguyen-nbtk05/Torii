@@ -59,6 +59,41 @@ pub fn compute_viewport_placement(
     }
 }
 
+/// Map local viewport pointer coordinates (incorporating active `1:1` scroll offset when
+/// in [`CanvasScaleMode::Native`]) into remote framebuffer coordinates `(x, y)`.
+pub fn map_native_scrolled_pointer(
+    local_x: f32,
+    local_y: f32,
+    scroll_offset_x: f32,
+    scroll_offset_y: f32,
+    placement: ViewportPlacement,
+    fb_w: u32,
+    fb_h: u32,
+) -> Option<(u32, u32)> {
+    // `ScrollHandle::offset()` is negative when scrolled down/right, shifting viewport coordinates
+    // deeper into the scrolled content canvas.
+    let content_x = local_x - scroll_offset_x;
+    let content_y = local_y - scroll_offset_y;
+    map_pointer_to_remote(content_x, content_y, placement, fb_w, fb_h)
+}
+
+/// Accumulate fractional wheel deltas (touchpad pixel streams or fractional line counts) into
+/// discrete integer scroll steps without losing sub-unit increments.
+pub fn accumulate_scroll_delta(
+    remainder_x: &mut f32,
+    remainder_y: &mut f32,
+    raw_dx: f32,
+    raw_dy: f32,
+) -> (i32, i32) {
+    *remainder_x += raw_dx;
+    *remainder_y += raw_dy;
+    let step_x = remainder_x.trunc() as i32;
+    let step_y = remainder_y.trunc() as i32;
+    *remainder_x -= step_x as f32;
+    *remainder_y -= step_y as f32;
+    (step_x, step_y)
+}
+
 /// Map local pointer coordinates relative to the viewport top-left into remote framebuffer
 /// pixel coordinates `(x, y)`, returning `None` for points in empty letterbox margins.
 pub fn map_pointer_to_remote(
@@ -81,12 +116,12 @@ pub fn map_pointer_to_remote(
     {
         return None;
     }
-    let remote_x = ((rel_x / placement.rendered_width) * fb_w as f32)
+    let remote_x = ((f64::from(rel_x) * f64::from(fb_w)) / f64::from(placement.rendered_width))
         .floor()
-        .clamp(0.0, (fb_w - 1) as f32) as u32;
-    let remote_y = ((rel_y / placement.rendered_height) * fb_h as f32)
+        .clamp(0.0, f64::from(fb_w - 1)) as u32;
+    let remote_y = ((f64::from(rel_y) * f64::from(fb_h)) / f64::from(placement.rendered_height))
         .floor()
-        .clamp(0.0, (fb_h - 1) as f32) as u32;
+        .clamp(0.0, f64::from(fb_h - 1)) as u32;
     Some((remote_x, remote_y))
 }
 
@@ -181,5 +216,45 @@ mod tests {
         .expect("build RenderImage");
         assert_eq!(image.size(0).width.0, 2);
         assert_eq!(image.size(0).height.0, 2);
+    }
+
+    #[test]
+    fn native_scroll_offset_and_fractional_wheel_deltas_accumulate_accurately() {
+        let placement =
+            compute_viewport_placement(CanvasScaleMode::Native, 640.0, 480.0, 1920, 1080);
+        // Viewport scrolled right by 500px and down by 300px => GPUI ScrollHandle offset is (-500, -300).
+        assert_eq!(
+            map_native_scrolled_pointer(100.0, 50.0, -500.0, -300.0, placement, 1920, 1080),
+            Some((600, 350))
+        );
+
+        let mut rem_x = 0.0;
+        let mut rem_y = 0.0;
+        assert_eq!(
+            accumulate_scroll_delta(&mut rem_x, &mut rem_y, 0.0, 0.25),
+            (0, 0)
+        );
+        assert_eq!(
+            accumulate_scroll_delta(&mut rem_x, &mut rem_y, 0.0, 0.25),
+            (0, 0)
+        );
+        assert_eq!(
+            accumulate_scroll_delta(&mut rem_x, &mut rem_y, 0.0, 0.25),
+            (0, 0)
+        );
+        assert_eq!(
+            accumulate_scroll_delta(&mut rem_x, &mut rem_y, 0.0, 0.25),
+            (0, 1)
+        );
+        assert!((rem_y).abs() < 1e-6);
+
+        assert_eq!(
+            accumulate_scroll_delta(&mut rem_x, &mut rem_y, -1.5, 0.75),
+            (-1, 0)
+        );
+        assert_eq!(
+            accumulate_scroll_delta(&mut rem_x, &mut rem_y, -0.5, 0.25),
+            (-1, 1)
+        );
     }
 }

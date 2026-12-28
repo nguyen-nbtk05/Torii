@@ -262,6 +262,11 @@ impl SyncEngine {
                 RemoteDeleteCategory::Tombstone => tombstone_object_key(*kind, entity_id),
             };
             if let Some(etag) = etag_by_key.get(&key) {
+                if etag.is_empty() {
+                    return Err(DomainError::SyncBackend(format!(
+                        "refusing conditional delete of '{key}' without a strong ETag"
+                    )));
+                }
                 backend.delete_object(&key, etag, cancel).await?;
             }
         }

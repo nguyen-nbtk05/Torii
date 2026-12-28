@@ -1,10 +1,10 @@
 //! Opt-in encrypted Master Password local vault (`<data_dir>/vault.enc`) for headless Linux
 //! environments lacking a Secret Service daemon.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -76,13 +76,103 @@ struct LocalVaultInner {
     vault_path: PathBuf,
     auto_lock_timeout: StdMutex<Option<Duration>>,
     state: Arc<AsyncMutex<Option<UnlockedVault>>>,
+    idle_abort: StdMutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for LocalVaultInner {
+    fn drop(&mut self) {
+        self.abort_idle_watchdog();
+    }
+}
+
+impl LocalVaultInner {
+    fn abort_idle_watchdog(&self) {
+        if let Ok(mut guard) = self.idle_abort.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+
+    fn reschedule_idle_watchdog(self: &Arc<Self>) {
+        self.abort_idle_watchdog();
+        let timeout = match self.auto_lock_timeout.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        let Some(limit) = timeout else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let join = rt.spawn(async move {
+            tokio::time::sleep(limit).await;
+            loop {
+                let sleep_for = {
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let mut guard = inner.state.lock().await;
+                    let timeout = match inner.auto_lock_timeout.lock() {
+                        Ok(g) => *g,
+                        Err(p) => *p.into_inner(),
+                    };
+                    match (guard.as_ref(), timeout) {
+                        (Some(unlocked), Some(limit)) => {
+                            let elapsed = unlocked.last_activity.elapsed();
+                            if elapsed >= limit {
+                                drop(guard.take());
+                                return;
+                            }
+                            limit.saturating_sub(elapsed)
+                        }
+                        _ => return,
+                    }
+                };
+                tokio::time::sleep(sleep_for).await;
+            }
+        });
+        if let Ok(mut guard) = self.idle_abort.lock() {
+            *guard = Some(join.abort_handle());
+        } else {
+            join.abort();
+        }
+    }
+}
+
+fn vault_registry() -> &'static StdMutex<HashMap<PathBuf, Weak<LocalVaultInner>>> {
+    static REGISTRY: OnceLock<StdMutex<HashMap<PathBuf, Weak<LocalVaultInner>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn normalize_vault_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let Some(file_name) = path.file_name()
+        && let Some(parent) = path.parent()
+    {
+        let abs_parent = if parent.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            parent.to_path_buf()
+        };
+        if let Ok(canon_parent) = fs::canonicalize(&abs_parent) {
+            return canon_parent.join(file_name);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Persistent, explicitly opt-in local secret vault sealed under an interactive Master Password.
 ///
 /// Stored at `<data_dir>/vault.enc` with `0o600` owner-only permissions on Unix, using Argon2id
 /// key derivation off the UI thread and `XChaCha20-Poly1305` with fresh random 24-byte nonces on
-/// every mutation. Locking or dropping the store zeroizes decrypted entries and derived keys.
+/// every mutation. Locking, dropping the store, or exceeding the configured idle auto-lock timeout
+/// zeroizes decrypted entries and derived keys in memory. Assumes single-process ownership per
+/// `vault.enc`; handles constructed for the same canonical path inside one process share state.
 #[derive(Clone)]
 pub struct LocalVaultSecretStore {
     inner: Arc<LocalVaultInner>,
@@ -94,15 +184,27 @@ impl LocalVaultSecretStore {
         Self::with_path(data_dir.as_ref().join(LOCAL_VAULT_FILE_NAME))
     }
 
-    /// Construct a vault handle targeting an explicit `vault.enc` path.
+    /// Construct a vault handle targeting an explicit `vault.enc` path, sharing in-process state
+    /// across handles that resolve to the same canonical vault file.
     pub fn with_path(vault_path: impl AsRef<Path>) -> Self {
-        Self {
-            inner: Arc::new(LocalVaultInner {
-                vault_path: vault_path.as_ref().to_path_buf(),
-                auto_lock_timeout: StdMutex::new(None),
-                state: Arc::new(AsyncMutex::new(None)),
-            }),
+        let raw_path = vault_path.as_ref().to_path_buf();
+        let key = normalize_vault_path(&raw_path);
+        let mut reg = match vault_registry().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        reg.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = reg.get(&key).and_then(Weak::upgrade) {
+            return Self { inner: existing };
         }
+        let inner = Arc::new(LocalVaultInner {
+            vault_path: raw_path,
+            auto_lock_timeout: StdMutex::new(None),
+            state: Arc::new(AsyncMutex::new(None)),
+            idle_abort: StdMutex::new(None),
+        });
+        reg.insert(key, Arc::downgrade(&inner));
+        Self { inner }
     }
 
     /// Configure the idle auto-lock duration (or `None` to disable idle locking).
@@ -111,6 +213,7 @@ impl LocalVaultSecretStore {
             Ok(mut guard) => *guard = timeout,
             Err(poisoned) => *poisoned.into_inner() = timeout,
         }
+        self.inner.reschedule_idle_watchdog();
     }
 
     /// Return the path to `vault.enc`.
@@ -175,10 +278,12 @@ impl LocalVaultSecretStore {
                 entries,
                 last_activity: Instant::now(),
             });
-            Ok(())
+            Ok::<(), DomainError>(())
         })
         .await
-        .map_err(|err| DomainError::Storage(format!("vault commit task failed: {err}")))?
+        .map_err(|err| DomainError::Storage(format!("vault commit task failed: {err}")))??;
+        self.inner.reschedule_idle_watchdog();
+        Ok(())
     }
 
     /// Decrypt and unlock an existing `vault.enc` into memory using `master_password`.
@@ -222,11 +327,14 @@ impl LocalVaultSecretStore {
             entries: std::mem::take(&mut payload.entries),
             last_activity: Instant::now(),
         });
+        drop(guard);
+        self.inner.reschedule_idle_watchdog();
         Ok(())
     }
 
     /// Lock the vault and zeroize all derived key material and cached secrets in memory.
     pub async fn lock(&self) {
+        self.inner.abort_idle_watchdog();
         let mut guard = self.inner.state.lock().await;
         drop(guard.take());
     }
@@ -286,10 +394,12 @@ impl LocalVaultSecretStore {
             unlocked.salt = new_salt;
             unlocked.kdf = new_kdf;
             unlocked.last_activity = Instant::now();
-            Ok(())
+            Ok::<(), DomainError>(())
         })
         .await
-        .map_err(|err| DomainError::Storage(format!("vault rotation task failed: {err}")))?
+        .map_err(|err| DomainError::Storage(format!("vault rotation task failed: {err}")))??;
+        self.inner.reschedule_idle_watchdog();
+        Ok(())
     }
 
     fn current_timeout(&self) -> Option<Duration> {
@@ -322,11 +432,14 @@ impl SecretStore for LocalVaultSecretStore {
             let mut guard = self.inner.state.lock().await;
             let unlocked = self.check_idle_and_get(&mut guard)?;
             unlocked.last_activity = Instant::now();
-            unlocked
+            let result = unlocked
                 .entries
                 .get(&key)
                 .map(ZeroizedSecretText::to_secret_string)
-                .ok_or(DomainError::SecretNotFound)
+                .ok_or(DomainError::SecretNotFound);
+            drop(guard);
+            self.inner.reschedule_idle_watchdog();
+            result
         })
     }
 
@@ -359,10 +472,12 @@ impl SecretStore for LocalVaultSecretStore {
                 let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
                 unlocked.entries = updated_entries;
                 unlocked.last_activity = Instant::now();
-                Ok(())
+                Ok::<(), DomainError>(())
             })
             .await
-            .map_err(|err| DomainError::Storage(format!("vault write task failed: {err}")))?
+            .map_err(|err| DomainError::Storage(format!("vault write task failed: {err}")))??;
+            self.inner.reschedule_idle_watchdog();
+            Ok(())
         })
     }
 
@@ -374,6 +489,8 @@ impl SecretStore for LocalVaultSecretStore {
                 let unlocked = self.check_idle_and_get(&mut guard)?;
                 if !unlocked.entries.contains_key(&key) {
                     unlocked.last_activity = Instant::now();
+                    drop(guard);
+                    self.inner.reschedule_idle_watchdog();
                     return Ok(());
                 }
                 (
@@ -398,7 +515,9 @@ impl SecretStore for LocalVaultSecretStore {
                 Ok(())
             })
             .await
-            .map_err(|err| DomainError::Storage(format!("vault delete task failed: {err}")))?
+            .map_err(|err| DomainError::Storage(format!("vault delete task failed: {err}")))??;
+            self.inner.reschedule_idle_watchdog();
+            Ok(())
         })
     }
 
@@ -714,6 +833,45 @@ mod tests {
             fresh.unlock(rotated_password).await,
             Err(DomainError::AuthFailed(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn background_idle_timer_zeroizes_state_without_lazy_read_and_same_path_shares_state() {
+        let dir = tempdir().unwrap();
+        let vault_a = LocalVaultSecretStore::in_data_dir(dir.path());
+        let vault_b = LocalVaultSecretStore::with_path(dir.path().join(LOCAL_VAULT_FILE_NAME));
+        vault_a
+            .create(SecretString::new("shared-master"))
+            .await
+            .unwrap();
+        assert!(vault_b.is_unlocked().await);
+
+        let key_ref = SecretKeyRef::generate(SecretKind::Password);
+        vault_a
+            .set(&key_ref, SecretString::new("top-secret"))
+            .await
+            .unwrap();
+        assert_eq!(
+            vault_b.get(&key_ref).await.unwrap().expose_secret(),
+            "top-secret"
+        );
+
+        // Background timer must drop in-memory UnlockedVault without calling `get`/`is_unlocked`.
+        vault_a.set_auto_lock_timeout(Some(Duration::from_millis(30)));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let cleared_in_background = vault_a
+            .inner
+            .state
+            .try_lock()
+            .is_ok_and(|guard| guard.is_none());
+        assert!(
+            cleared_in_background,
+            "idle watchdog must zeroize vault in background without polling"
+        );
+        assert_eq!(
+            vault_b.get(&key_ref).await.unwrap_err(),
+            DomainError::VaultLocked
+        );
     }
 
     #[cfg(unix)]
