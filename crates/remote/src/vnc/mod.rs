@@ -142,7 +142,8 @@ fn prepare_vnc_rs_cut_text(
     }
 
     // `vnc-rs::X11Event::CopyText` transmits UTF-8 `String` bytes verbatim on the wire, so keep
-    // Latin-1 fallback 1-byte clean by replacing non-ASCII glyphs while emitting an explicit warning.
+    // Latin-1 fallback 1-byte clean by replacing bytes 0x80..=0xFF as well as non-Latin-1 glyphs.
+    // These Latin-1 bytes would otherwise become multi-byte UTF-8 on the wire with vnc-rs 0.6.1.
     let mut ascii = String::with_capacity(encoded.bytes.len());
     let mut lost_extended_latin = false;
     for &b in &encoded.bytes {
@@ -154,10 +155,7 @@ fn prepare_vnc_rs_cut_text(
         }
     }
     let warn = if encoded.replaced_non_latin || lost_extended_latin || encoded.truncated {
-        Some(
-            "VNC baseline clipboard converted non-Latin-1 or extended characters to '?'"
-                .to_string(),
-        )
+        Some("VNC baseline clipboard converted non-ASCII characters to '?'".to_string())
     } else {
         None
     };
@@ -574,8 +572,12 @@ fn handle_vnc_event(
             }
         }
         VncEvent::Text(text) if clipboard_enabled => {
-            let bounded = decode_rfb_clipboard(text.as_bytes(), false, MAX_CLIPBOARD_BYTES);
-            emit_event(event_tx, RemoteDesktopEvent::ClipboardReceived(bounded));
+            // vnc-rs already decoded ServerCutText into a UTF-8 String.
+            let end = text.floor_char_boundary(MAX_CLIPBOARD_BYTES.min(text.len()));
+            emit_event(
+                event_tx,
+                RemoteDesktopEvent::ClipboardReceived(text[..end].to_owned()),
+            );
         }
         VncEvent::Error(msg) => {
             return Ok(Some(msg));
@@ -934,7 +936,7 @@ mod tests {
                             sock.write_all(&fb).await.unwrap();
 
                             // Also send ServerCutText back to client.
-                            let clip = b"server-clipboard";
+                            let clip = "café tiếng Việt".as_bytes();
                             let mut cut = vec![3u8, 0, 0, 0];
                             cut.extend_from_slice(&(clip.len() as u32).to_be_bytes());
                             cut.extend_from_slice(clip);
@@ -1007,7 +1009,7 @@ mod tests {
                     }
                 }
                 Ok(Some(RemoteDesktopEvent::ClipboardReceived(txt))) => {
-                    assert_eq!(txt, "server-clipboard");
+                    assert_eq!(txt, "café tiếng Việt");
                     got_clip = true;
                 }
                 Ok(Some(_)) => {}

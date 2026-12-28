@@ -9,8 +9,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use domain::model::{
     AppSettings, BackupExportOptions, BackupRestoreMode, BackupSummary, CloudflareAuthMode, Folder,
-    FolderId, HostKeyRecord, Identity, PortForwardRule, RemoteDesktopProfile, SecretKeyRef,
-    SecretKind, ServerProfile, Snippet, SyncConfig,
+    FolderId, HostKeyRecord, Identity, PortForwardRule, RemoteDesktopProfile,
+    RemoteDesktopTransport, SecretKeyRef, SecretKind, ServerProfile, Snippet, SyncConfig,
+    TransportKind,
 };
 use domain::traits::SecretStore;
 use domain::{DomainError, DomainResult, SecretString};
@@ -156,7 +157,8 @@ pub async fn export_backup_to_file(
     let target_path = path.as_ref().to_path_buf();
     tokio::task::spawn_blocking(move || atomic_write_private_file(&target_path, &archive_bytes))
         .await
-        .map_err(|err| DomainError::Storage(format!("backup file write worker failed: {err}")))??;
+        .map_err(|err| DomainError::Storage(format!("backup file write worker failed: {err}")))??
+        .durability?;
     Ok(summary)
 }
 
@@ -224,16 +226,19 @@ fn current_epoch_ms() -> DomainResult<i64> {
 }
 
 fn read_archive_file(path: &Path) -> DomainResult<Vec<u8>> {
-    let metadata = std::fs::metadata(path).map_err(|err| {
+    let file = std::fs::File::open(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DomainError::NotFound(format!("backup file '{}' does not exist", path.display()))
         } else {
             DomainError::Storage(format!(
-                "failed to stat backup file '{}': {err}",
+                "failed to open backup file '{}': {err}",
                 path.display()
             ))
         }
     })?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| DomainError::Storage(format!("failed to inspect backup file: {err}")))?;
     if !metadata.is_file() {
         return Err(DomainError::BackupFormatInvalid(format!(
             "backup path '{}' is not a regular file",
@@ -245,12 +250,16 @@ fn read_archive_file(path: &Path) -> DomainResult<Vec<u8>> {
             "backup archive exceeds maximum supported size".into(),
         ));
     }
-    std::fs::read(path).map_err(|err| {
-        DomainError::Storage(format!(
-            "failed to read backup file '{}': {err}",
-            path.display()
-        ))
-    })
+    let mut bytes = Vec::new();
+    file.take(MAX_ARCHIVE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| DomainError::Storage(format!("failed to read backup file: {err}")))?;
+    if bytes.len() as u64 > MAX_ARCHIVE_FILE_BYTES {
+        return Err(DomainError::BackupFormatInvalid(
+            "backup archive exceeds maximum supported size".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 async fn seal_backup_archive(
@@ -348,7 +357,12 @@ async fn open_and_validate_backup(
         })??;
 
     let mut payload: BackupPayload = serde_json::from_slice(&json_bytes).map_err(|err| {
-        DomainError::BackupFormatInvalid(format!("invalid decrypted payload schema: {err}"))
+        DomainError::BackupFormatInvalid(format!(
+            "invalid decrypted payload schema ({:?}, line {}, column {})",
+            err.classify(),
+            err.line(),
+            err.column()
+        ))
     })?;
     validate_and_normalize_payload(&mut payload, archive.header.includes_secrets, mode)?;
     Ok(payload)
@@ -430,9 +444,14 @@ fn validate_and_normalize_payload(
     }
 
     for secret_key in payload.secrets.keys() {
-        SecretKeyRef::parse(secret_key).map_err(|err| {
-            DomainError::BackupFormatInvalid(format!("invalid backup secret reference: {err}"))
+        let reference = SecretKeyRef::parse(secret_key).map_err(|_| {
+            DomainError::BackupFormatInvalid("invalid backup secret reference".into())
         })?;
+        if reference.as_key_string() != *secret_key {
+            return Err(DomainError::BackupFormatInvalid(
+                "non-canonical backup secret reference".into(),
+            ));
+        }
     }
 
     let folder_ids = collect_unique_ids(&payload.folders, |item| item.id, "folder")?;
@@ -479,6 +498,7 @@ fn validate_and_normalize_payload(
         }
     }
 
+    collect_unique_ids(&payload.host_keys, |item| item.id, "host_key")?;
     for host_key in &mut payload.host_keys {
         *host_key = normalize_host_key(host_key)
             .map_err(|err| DomainError::BackupFormatInvalid(err.to_string()))?;
@@ -528,6 +548,10 @@ fn validate_and_normalize_payload(
         }
     }
 
+    if mode == BackupRestoreMode::Replace {
+        validate_backup_transports(&payload.servers, &payload.remote_desktops)?;
+    }
+
     if let Some(entry) = &payload.settings {
         entry
             .settings
@@ -536,6 +560,71 @@ fn validate_and_normalize_payload(
     }
 
     Ok(())
+}
+
+fn validate_backup_transports(
+    servers: &[ServerProfile],
+    desktops: &[RemoteDesktopProfile],
+) -> DomainResult<()> {
+    let jumps: HashMap<_, _> = servers
+        .iter()
+        .map(|server| {
+            (
+                server.id,
+                match server.transport {
+                    TransportKind::ProxyJump { jump_server_id } => Some(jump_server_id),
+                    _ => None,
+                },
+            )
+        })
+        .collect();
+    let mut checked = HashSet::new();
+    for start in jumps.keys().copied() {
+        let mut chain = HashSet::new();
+        let mut cursor = Some(start);
+        while let Some(id) = cursor {
+            if checked.contains(&id) {
+                break;
+            }
+            if !chain.insert(id) {
+                return Err(DomainError::BackupFormatInvalid(
+                    "backup ProxyJump chain contains a cycle".into(),
+                ));
+            }
+            cursor = *jumps.get(&id).ok_or_else(|| {
+                DomainError::BackupFormatInvalid(
+                    "backup ProxyJump references a missing server".into(),
+                )
+            })?;
+        }
+        checked.extend(chain);
+    }
+    for desktop in desktops {
+        if let RemoteDesktopTransport::SshTunnel { server_id } = desktop.transport
+            && !jumps.contains_key(&server_id)
+        {
+            return Err(DomainError::BackupFormatInvalid(
+                "backup SSH tunnel references a missing server".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_merged_transports(tx: &Transaction<'_>) -> DomainResult<()> {
+    let servers = query_snapshot_vec(
+        tx,
+        "SELECT id, folder_id, name, host, port, username, identity_id, auth_method, secret_ref, passphrase_ref, transport_kind, transport_config_json, keepalive_interval_secs, created_at_ms, updated_at_ms FROM servers",
+        "merged servers",
+        read_server,
+    )?;
+    let desktops = query_snapshot_vec(
+        tx,
+        "SELECT id, server_id, name, protocol, host, port, username, domain, secret_ref, transport_json, options_json, tls_fingerprint_sha256, created_at_ms, updated_at_ms FROM remote_desktops",
+        "merged remote desktops",
+        read_profile,
+    )?;
+    validate_backup_transports(&servers, &desktops)
 }
 
 fn collect_unique_ids<T, Id: Eq + std::hash::Hash + Copy>(
@@ -775,7 +864,7 @@ fn collect_settings_refs(settings: &AppSettings, mut emit: impl FnMut(&SecretKey
     }
 }
 
-fn collect_db_active_refs(conn: &Connection) -> DomainResult<HashSet<SecretKeyRef>> {
+pub(crate) fn collect_db_active_refs(conn: &Connection) -> DomainResult<HashSet<SecretKeyRef>> {
     let mut active = HashSet::new();
     {
         let mut stmt = conn
@@ -792,9 +881,10 @@ fn collect_db_active_refs(conn: &Connection) -> DomainResult<HashSet<SecretKeyRe
                 if let Some(raw) = row
                     .get::<_, Option<String>>(idx)
                     .map_err(|err| map_sql_err("read identity ref column", err))?
-                    && let Ok(parsed) = SecretKeyRef::parse(&raw)
                 {
-                    active.insert(parsed);
+                    active.insert(SecretKeyRef::parse(&raw).map_err(|_| {
+                        DomainError::Storage("invalid stored identity secret reference".into())
+                    })?);
                 }
             }
         }
@@ -834,9 +924,10 @@ fn collect_db_active_refs(conn: &Connection) -> DomainResult<HashSet<SecretKeyRe
             if let Some(raw) = row
                 .get::<_, Option<String>>(0)
                 .map_err(|err| map_sql_err("read remote desktop ref column", err))?
-                && let Ok(parsed) = SecretKeyRef::parse(&raw)
             {
-                active.insert(parsed);
+                active.insert(SecretKeyRef::parse(&raw).map_err(|_| {
+                    DomainError::Storage("invalid stored remote desktop secret reference".into())
+                })?);
             }
         }
     }
@@ -1010,18 +1101,17 @@ async fn apply_replace_restore(
     };
 
     let all_staged_refs: Vec<SecretKeyRef> = staged_map.values().cloned().collect();
-    let mut secrets_count = 0usize;
     for identity in &mut payload.identities {
-        secrets_count += remap_identity_refs(identity, &staged_map).len();
+        remap_identity_refs(identity, &staged_map);
     }
     for server in &mut payload.servers {
-        secrets_count += remap_server_refs(server, &staged_map).len();
+        remap_server_refs(server, &staged_map);
     }
     for profile in &mut payload.remote_desktops {
-        secrets_count += remap_remote_desktop_refs(profile, &staged_map).len();
+        remap_remote_desktop_refs(profile, &staged_map);
     }
     if let Some(entry) = &mut payload.settings {
-        secrets_count += remap_settings_refs(&mut entry.settings, &staged_map).len();
+        remap_settings_refs(&mut entry.settings, &staged_map);
     }
     let staged_map_len = all_staged_refs.len();
     let summary_template = BackupSummary {
@@ -1033,7 +1123,7 @@ async fn apply_replace_restore(
         port_forwards: payload.port_forwards.len(),
         remote_desktops: payload.remote_desktops.len(),
         includes_settings: payload.settings.is_some(),
-        secrets: staged_map_len.min(secrets_count.max(staged_map_len)),
+        secrets: staged_map_len,
         warnings: Vec::new(),
     };
 
@@ -1064,10 +1154,10 @@ fn replace_database_contents(
     payload: &BackupPayload,
     summary: BackupSummary,
 ) -> DomainResult<ReplaceDbOutcome> {
-    let old_refs = collect_db_active_refs(conn)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sql_err("begin replace restore transaction", err))?;
+    let old_refs = collect_db_active_refs(&tx)?;
 
     // Delete app_settings first so bulk delete triggers do not synthesize tombstones for local
     // entities, then clear every table while preserving locally revoked host keys.
@@ -1087,9 +1177,6 @@ fn replace_database_contents(
             .map_err(|err| map_sql_err("clear tables during replace restore", err))?;
     }
 
-    if let Some(entry) = &payload.settings {
-        insert_or_replace_settings(&tx, entry)?;
-    }
     for folder in &payload.folders {
         insert_folder(&tx, folder)?;
     }
@@ -1110,6 +1197,9 @@ fn replace_database_contents(
     }
     for host_key in &payload.host_keys {
         reconcile_backup_host_key(&tx, host_key.clone())?;
+    }
+    if let Some(entry) = &payload.settings {
+        insert_or_replace_settings(&tx, entry)?;
     }
 
     let remaining_refs = collect_db_active_refs(&tx)?;
@@ -1133,20 +1223,37 @@ async fn create_pre_restore_snapshot(handle: &StorageHandle) -> DomainResult<Pat
             "cannot snapshot in-memory database".into(),
         ));
     };
-    let snapshot_path = allocate_pre_restore_path(&db_path)?;
-    let snapshot_arg = snapshot_path
-        .to_str()
-        .ok_or_else(|| DomainError::Storage("pre-restore snapshot path is not valid UTF-8".into()))?
-        .to_string();
-
     handle
         .with_connection(move |conn| {
-            conn.execute("VACUUM INTO ?1", params![snapshot_arg])
+            let snapshot_path = allocate_pre_restore_path(&db_path)?;
+            let absolute = std::path::absolute(&snapshot_path).map_err(|err| {
+                DomainError::Storage(format!("resolve pre-restore snapshot path: {err}"))
+            })?;
+            let snapshot_arg = absolute
+                .to_str()
+                .ok_or_else(|| {
+                    DomainError::Storage("pre-restore snapshot path is not valid UTF-8".into())
+                })?
+                .to_string();
+            #[cfg(windows)]
+            let snapshot_arg = snapshot_arg.replace('\\', "/");
+            const URI_ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+                .add(b'%')
+                .add(b'?')
+                .add(b'#')
+                .add(b' ');
+            let encoded = percent_encoding::utf8_percent_encode(&snapshot_arg, URI_ESCAPES);
+            let separator = if snapshot_arg.starts_with('/') {
+                ""
+            } else {
+                "/"
+            };
+            let uri = format!("file:{separator}{encoded}");
+            conn.execute("VACUUM INTO ?1", params![uri])
                 .map_err(|err| map_sql_err("create pre-restore SQLite snapshot", err))?;
-            Ok(())
+            Ok(snapshot_path)
         })
-        .await?;
-    Ok(snapshot_path)
+        .await
 }
 
 fn allocate_pre_restore_path(db_path: &Path) -> DomainResult<PathBuf> {
@@ -1164,11 +1271,16 @@ fn allocate_pre_restore_path(db_path: &Path) -> DomainResult<PathBuf> {
     candidate_name.push(format!(".pre-restore.{timestamp}"));
     let mut candidate = parent.join(candidate_name);
     let mut suffix = 1u32;
-    while candidate.exists() {
+    while candidate
+        .try_exists()
+        .map_err(|err| DomainError::Storage(format!("inspect pre-restore snapshot path: {err}")))?
+    {
         let mut alt_name = base_name.clone();
         alt_name.push(format!(".pre-restore.{timestamp}.{suffix}"));
         candidate = parent.join(alt_name);
-        suffix = suffix.saturating_add(1);
+        suffix = suffix
+            .checked_add(1)
+            .ok_or_else(|| DomainError::Storage("pre-restore snapshot names exhausted".into()))?;
     }
     Ok(candidate)
 }
@@ -1176,8 +1288,16 @@ fn allocate_pre_restore_path(db_path: &Path) -> DomainResult<PathBuf> {
 async fn apply_merge_restore(
     handle: &StorageHandle,
     secret_store: &dyn SecretStore,
-    mut payload: BackupPayload,
+    payload: BackupPayload,
 ) -> DomainResult<BackupSummary> {
+    // Validate the exact effective merge before touching the secret store. The transaction rolls back.
+    let mut payload = handle
+        .with_connection(move |conn| {
+            let mut payload = payload;
+            merge_database_contents(conn, &mut payload, &HashMap::new(), false)?;
+            Ok(payload)
+        })
+        .await?;
     let refs_to_stage = collect_all_payload_secret_refs(&payload);
 
     let staged_map = if refs_to_stage.is_empty() {
@@ -1188,7 +1308,7 @@ async fn apply_merge_restore(
     let all_staged_refs: Vec<SecretKeyRef> = staged_map.values().cloned().collect();
 
     let db_result = handle
-        .with_connection(move |conn| merge_database_contents(conn, &mut payload, &staged_map))
+        .with_connection(move |conn| merge_database_contents(conn, &mut payload, &staged_map, true))
         .await;
 
     let mut outcome = match db_result {
@@ -1292,11 +1412,14 @@ fn merge_database_contents(
     conn: &mut Connection,
     payload: &mut BackupPayload,
     staged_map: &HashMap<SecretKeyRef, SecretKeyRef>,
+    commit: bool,
 ) -> DomainResult<MergeDbOutcome> {
-    let refs_before = collect_db_active_refs(conn)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sql_err("begin merge restore transaction", err))?;
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")
+        .map_err(|err| map_sql_err("defer merge foreign keys", err))?;
+    let refs_before = collect_db_active_refs(&tx)?;
 
     let mut summary = BackupSummary::default();
     let mut unused_staged = Vec::new();
@@ -1329,8 +1452,9 @@ fn merge_database_contents(
     }
 
     for host_key in &payload.host_keys {
-        reconcile_backup_host_key(&tx, host_key.clone())?;
-        summary.host_keys += 1;
+        if reconcile_backup_host_key(&tx, host_key.clone())? {
+            summary.host_keys += 1;
+        }
     }
 
     for snippet in &payload.snippets {
@@ -1367,14 +1491,36 @@ fn merge_database_contents(
 
     summary.secrets = applied_secrets.len();
     validate_merged_folder_hierarchy(&tx)?;
+    {
+        let mut check = tx
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|err| map_sql_err("prepare backup relation check", err))?;
+        if check
+            .query([])
+            .map_err(|err| map_sql_err("query backup relation check", err))?
+            .next()
+            .map_err(|err| map_sql_err("read backup relation check", err))?
+            .is_some()
+        {
+            return Err(DomainError::BackupFormatInvalid(
+                "merged backup references a missing entity".into(),
+            ));
+        }
+    }
+    validate_merged_transports(&tx)?;
     let refs_after = collect_db_active_refs(&tx)?;
     for staged_ref in staged_map.values() {
         if !refs_after.contains(staged_ref) {
             unused_staged.push(staged_ref.clone());
         }
     }
-    tx.commit()
-        .map_err(|err| map_sql_err("commit merge restore transaction", err))?;
+    if commit {
+        tx.commit()
+            .map_err(|err| map_sql_err("commit merge restore transaction", err))?;
+    } else {
+        tx.rollback()
+            .map_err(|err| map_sql_err("rollback backup preflight", err))?;
+    }
 
     let superseded_old_refs: Vec<SecretKeyRef> = refs_before
         .into_iter()
@@ -2615,5 +2761,84 @@ mod tests {
         let restored = target_folders.list().await.unwrap();
         let a_after = restored.iter().find(|f| f.id == folder_a).unwrap();
         assert_eq!(a_after.parent_id, None);
+    }
+    #[tokio::test]
+    async fn merge_foreign_keys_are_validated_before_secret_staging() {
+        let source = StorageHandle::open_in_memory().unwrap();
+        let target = StorageHandle::open_in_memory().unwrap();
+        let source_secrets = SessionSecretCache::new();
+        let target_secrets = FaultySecretStore::new();
+        let (server, _, _, _) =
+            populate_sample_workspace(&source, &source_secrets, 50, "fixture-password").await;
+        let mut payload = source.with_connection(read_backup_snapshot).await.unwrap();
+        payload.folders.clear();
+        if let Some(reference) = server.secret_ref {
+            payload.secrets.insert(
+                reference.as_key_string(),
+                ZeroizedSecretText::from_secret(&SecretString::new("fixture-password")),
+            );
+        }
+        validate_and_normalize_payload(&mut payload, true, BackupRestoreMode::Merge).unwrap();
+        *target_secrets.fail_after_sets.lock().unwrap() = Some(0);
+        assert!(matches!(
+            apply_merge_restore(&target, &target_secrets, payload).await,
+            Err(DomainError::BackupFormatInvalid(_))
+        ));
+        assert!(target_secrets.entries.lock().unwrap().is_empty());
+        assert!(
+            SqliteServerRepository::new(target)
+                .list()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_key_ids_and_invalid_transport_graphs_are_rejected() {
+        let source = StorageHandle::open_in_memory().unwrap();
+        let secrets = SessionSecretCache::new();
+        let (_, _, _, host_key) = populate_sample_workspace(&source, &secrets, 50, "fixture").await;
+        let mut payload = source.with_connection(read_backup_snapshot).await.unwrap();
+        payload.host_keys.push(host_key);
+        assert!(matches!(
+            validate_and_normalize_payload(&mut payload, false, BackupRestoreMode::Replace),
+            Err(DomainError::BackupFormatInvalid(_))
+        ));
+        payload.host_keys.pop();
+        let mut first = payload.servers[0].clone();
+        let mut second = first.clone();
+        second.id = domain::model::ServerId::generate();
+        first.transport = TransportKind::ProxyJump {
+            jump_server_id: second.id,
+        };
+        second.transport = TransportKind::ProxyJump {
+            jump_server_id: first.id,
+        };
+        assert!(matches!(
+            validate_backup_transports(&[first.clone(), second], &[]),
+            Err(DomainError::BackupFormatInvalid(_))
+        ));
+        assert!(matches!(
+            validate_backup_transports(&[first], &[]),
+            Err(DomainError::BackupFormatInvalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn pre_restore_snapshot_uses_literal_path_with_uri_delimiters() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let path = dir.path().join("data#with?and%uri.db");
+        #[cfg(not(unix))]
+        let path = dir.path().join("data#with%uri.db");
+        let (handle, _) = StorageHandle::open(&path).unwrap();
+        let snapshot = create_pre_restore_snapshot(&handle).await.unwrap();
+        assert!(snapshot.is_file());
+        let conn = Connection::open(&snapshot).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM folders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

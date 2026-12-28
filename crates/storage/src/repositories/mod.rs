@@ -59,6 +59,31 @@ fn parse_required_id<T: FromStr<Err = DomainError>>(value: String) -> rusqlite::
     })
 }
 
+/// Record nullable relationship changes as local revisions before deleting a parent.
+fn delete_with_detached_children(
+    conn: &mut rusqlite::Connection,
+    id: &str,
+    table: &str,
+    children: &[(&str, &str)],
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sql_err("begin parent deletion", err))?;
+    for (child, foreign_key) in children {
+        let reset_shares = if *child == "remote_desktops" {
+            ", options_json = json_set(options_json, '$.shared_folders', json('[]'))"
+        } else {
+            ""
+        };
+        tx.execute(&format!("UPDATE {child} SET {foreign_key} = NULL, updated_at_ms = MAX(updated_at_ms + (updated_at_ms < 9223372036854775807), CAST(unixepoch('subsec') * 1000 AS INTEGER)){reset_shares} WHERE {foreign_key} = ?1"), [id])
+            .map_err(|err| map_sql_err("detach synced child", err))?;
+    }
+    tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+        .map_err(|err| map_sql_err("delete synced parent", err))?;
+    tx.commit()
+        .map_err(|err| map_sql_err("commit parent deletion", err))
+}
+
 /// SQLite implementation of [`FolderRepository`].
 #[derive(Clone)]
 pub struct SqliteFolderRepository {
@@ -130,7 +155,15 @@ impl FolderRepository for SqliteFolderRepository {
             folder.validate()?;
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|err| map_sql_err("begin folder save", err))?;
+                    if let Some(parent) = folder.parent_id
+                        && tx.query_row("WITH RECURSIVE ancestors(id) AS (SELECT ?1 UNION SELECT f.parent_id FROM folders f JOIN ancestors a ON f.id = a.id WHERE f.parent_id IS NOT NULL) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)", params![parent.as_canonical_string(), folder.id.as_canonical_string()], |row| row.get::<_, bool>(0))
+                            .map_err(|err| map_sql_err("check folder ancestry", err))?
+                    {
+                        return Err(DomainError::Validation("folder parent would create a cycle".into()));
+                    }
+                    tx.execute(
                         "INSERT INTO folders (id, name, parent_id, sort_order, created_at_ms, updated_at_ms)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                          ON CONFLICT(id) DO UPDATE SET
@@ -148,7 +181,7 @@ impl FolderRepository for SqliteFolderRepository {
                         ],
                     )
                     .map_err(|err| map_sql_err("save folder", err))?;
-                    Ok(())
+                    tx.commit().map_err(|err| map_sql_err("commit folder save", err))
                 })
                 .await
         })
@@ -159,12 +192,16 @@ impl FolderRepository for SqliteFolderRepository {
         Box::pin(async move {
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
-                        "DELETE FROM folders WHERE id = ?1",
-                        params![id.as_canonical_string()],
+                    delete_with_detached_children(
+                        conn,
+                        &id.as_canonical_string(),
+                        "folders",
+                        &[
+                            ("folders", "parent_id"),
+                            ("servers", "folder_id"),
+                            ("snippets", "folder_id"),
+                        ],
                     )
-                    .map_err(|err| map_sql_err("delete folder", err))?;
-                    Ok(())
                 })
                 .await
         })
@@ -290,12 +327,12 @@ impl IdentityRepository for SqliteIdentityRepository {
         Box::pin(async move {
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
-                        "DELETE FROM identities WHERE id = ?1",
-                        params![id.as_canonical_string()],
+                    delete_with_detached_children(
+                        conn,
+                        &id.as_canonical_string(),
+                        "identities",
+                        &[("servers", "identity_id")],
                     )
-                    .map_err(|err| map_sql_err("delete identity", err))?;
-                    Ok(())
                 })
                 .await
         })
@@ -558,12 +595,12 @@ impl ServerRepository for SqliteServerRepository {
         Box::pin(async move {
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
-                        "DELETE FROM servers WHERE id = ?1",
-                        params![id.as_canonical_string()],
+                    delete_with_detached_children(
+                        conn,
+                        &id.as_canonical_string(),
+                        "servers",
+                        &[("remote_desktops", "server_id")],
                     )
-                    .map_err(|err| map_sql_err("delete server", err))?;
-                    Ok(())
                 })
                 .await
         })
@@ -648,10 +685,21 @@ fn upsert_host_key(transaction: &Transaction<'_>, record: &HostKeyRecord) -> Dom
     if updated > 0 {
         return Ok(());
     }
+    let mut id = record.id.as_canonical_string();
+    if transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM host_keys WHERE id = ?1)",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|err| map_sql_err("check host key row ID", err))?
+    {
+        id = HostKeyId::generate().as_canonical_string();
+    }
     transaction.execute(
         "INSERT INTO host_keys (id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![record.id.as_canonical_string(), record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.public_key_blob, record.fingerprint_sha256, record.trust_state.as_str(), record.first_seen_ms, record.last_seen_ms],
+        params![id, record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.public_key_blob, record.fingerprint_sha256, record.trust_state.as_str(), record.first_seen_ms, record.last_seen_ms],
     ).map_err(|err| map_sql_err("upsert host key by natural key", err))?;
     Ok(())
 }
@@ -659,7 +707,7 @@ fn upsert_host_key(transaction: &Transaction<'_>, record: &HostKeyRecord) -> Dom
 fn upsert_revoked_host_key(
     transaction: &Transaction<'_>,
     record: &HostKeyRecord,
-) -> DomainResult<()> {
+) -> DomainResult<bool> {
     upsert_host_key(transaction, record)?;
     // Preserve cross-representation revocation when an exact host and its OpenSSH hash coexist.
     let opposite_ids = match record.host_pattern_kind {
@@ -699,11 +747,12 @@ fn upsert_revoked_host_key(
             matching
         }
     };
+    let changed = !opposite_ids.is_empty();
     for id in opposite_ids {
         transaction.execute("UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = MAX(last_seen_ms, ?1) WHERE id = ?2", params![record.last_seen_ms, id])
             .map_err(|err| map_sql_err("revoke corresponding host key", err))?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Reconcile a validated, normalized host key from an encrypted backup archive inside the
@@ -711,7 +760,7 @@ fn upsert_revoked_host_key(
 pub(crate) fn reconcile_backup_host_key(
     transaction: &Transaction<'_>,
     mut record: HostKeyRecord,
-) -> DomainResult<()> {
+) -> DomainResult<bool> {
     let existing: Option<HostKeyRecord> = transaction
         .query_row(
             "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
@@ -749,7 +798,13 @@ pub(crate) fn reconcile_backup_host_key(
     };
     if revoked || record.trust_state == TrustState::Revoked {
         record.trust_state = TrustState::Revoked;
-        return upsert_revoked_host_key(transaction, &record);
+        let changed = existing.as_ref().is_none_or(|old| {
+            old.trust_state != record.trust_state
+                || old.first_seen_ms != record.first_seen_ms
+                || old.last_seen_ms != record.last_seen_ms
+        });
+        let opposite_changed = upsert_revoked_host_key(transaction, &record)?;
+        return Ok(changed || opposite_changed);
     }
 
     let competing: Option<HostKeyRecord> = transaction
@@ -767,11 +822,12 @@ pub(crate) fn reconcile_backup_host_key(
         )
         .optional()
         .map_err(|err| map_sql_err("lookup competing backup trusted host key", err))?;
+    let replaced = competing.is_some();
     if let Some(competing) = competing {
         if (competing.last_seen_ms, &competing.fingerprint_sha256)
             > (record.last_seen_ms, &record.fingerprint_sha256)
         {
-            return Ok(());
+            return Ok(false);
         }
         transaction
             .execute(
@@ -780,7 +836,13 @@ pub(crate) fn reconcile_backup_host_key(
             )
             .map_err(|err| map_sql_err("remove superseded backup host key", err))?;
     }
-    upsert_host_key(transaction, &record)
+    let changed = existing.as_ref().is_none_or(|old| {
+        old.trust_state != record.trust_state
+            || old.first_seen_ms != record.first_seen_ms
+            || old.last_seen_ms != record.last_seen_ms
+    });
+    upsert_host_key(transaction, &record)?;
+    Ok(replaced || changed)
 }
 
 /// Reconcile a validated, normalized host key in the caller's transaction.
@@ -815,7 +877,7 @@ pub(crate) fn upsert_synced_host_key(
     };
     if revoked || record.trust_state == TrustState::Revoked {
         record.trust_state = TrustState::Revoked;
-        return upsert_revoked_host_key(transaction, &record);
+        return upsert_revoked_host_key(transaction, &record).map(|_| ());
     }
 
     if let Some(tombstone) =

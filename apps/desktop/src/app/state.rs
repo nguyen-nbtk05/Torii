@@ -148,8 +148,7 @@ pub struct PendingReplaceBackupDialog {
 /// Pending confirmation modal before stale-device E2EE sync rebootstrap runs.
 #[derive(Debug, Clone, Copy)]
 pub struct PendingRebootstrapSyncDialog {
-    pub last_sync_at_ms: i64,
-    pub tombstone_horizon_ms: i64,
+    pub stale_history: Option<(i64, i64)>,
 }
 
 /// UI state for encrypted `.torii-backup` export/restore workflows.
@@ -180,6 +179,7 @@ impl Default for BackupUiState {
 #[derive(Debug, Clone, Default)]
 pub struct SyncUiState {
     pub in_progress: bool,
+    pub testing: bool,
     pub last_report: Option<SyncReport>,
     pub last_error: Option<String>,
 }
@@ -243,6 +243,7 @@ pub struct AppState {
     pub clear_folder_form: bool,
     pub clear_remote_desktop_form: bool,
     pub sync_refresh_form: bool,
+    pub settings_refresh_form: bool,
 }
 
 impl AppState {

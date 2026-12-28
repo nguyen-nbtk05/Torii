@@ -30,6 +30,7 @@ pub struct ApplySyncPlan {
     pub state: SyncState,
     pub local_upserts: Vec<SyncRecord>,
     pub local_deletes: Vec<(SyncEntityKind, String)>,
+    pub surviving_tombstones: Vec<SyncTombstone>,
     pub prune_tombstones_before_ms: Option<i64>,
     pub is_rebootstrap: bool,
 }
@@ -121,16 +122,34 @@ impl SyncEngine {
     ) -> DomainResult<ApplySyncPlan> {
         let mut object_cache: HashMap<String, CachedRemoteEntry> = HashMap::new();
         let mut cached_vault: Option<CachedVaultSession> = None;
-        let mut total_conflicts = 0usize;
+        let mut object_cache_vault = None;
         let mut total_downloaded = 0usize;
 
         for attempt in 0..MAX_CONFLICT_ATTEMPTS {
             cancel.check()?;
 
             let cycle_res: DomainResult<ApplySyncPlan> = async {
-                let vault_session =
-                    load_or_init_vault_session(backend, passphrase, &mut cached_vault, cancel)
-                        .await?;
+                backend.begin_batch(cancel).await?;
+                let vault_session = load_or_init_vault_session(
+                    backend,
+                    passphrase,
+                    &mut cached_vault,
+                    rebootstrap_revoked_keys.is_none(),
+                    cancel,
+                )
+                .await?;
+                if let Some(state) = local.state.as_ref()
+                    && state.vault_id == vault_session.metadata.vault_id
+                    && state.last_sync_at_ms.is_some_and(|last| now_ms < last)
+                {
+                    return Err(DomainError::SyncConflict(
+                        "local clock precedes last successful sync".into(),
+                    ));
+                }
+                if object_cache_vault != Some(vault_session.metadata.vault_id) {
+                    object_cache.clear();
+                    object_cache_vault = Some(vault_session.metadata.vault_id);
+                }
 
                 let remote_listing = backend.list_objects(SYNC_OBJECTS_PREFIX, cancel).await?;
                 let (remote_snapshot, etag_by_key, downloaded_now) = fetch_remote_snapshot(
@@ -149,7 +168,6 @@ impl SyncEngine {
                 } else {
                     merge_snapshots(local, &remote_snapshot, &vault_session.metadata, now_ms)?
                 };
-                total_conflicts += merge_outcome.conflicts_resolved;
 
                 let uploaded = self
                     .publish_merge_outcome(
@@ -166,7 +184,7 @@ impl SyncEngine {
                         uploaded,
                         downloaded: total_downloaded,
                         deleted: merge_outcome.local_deletes.len(),
-                        conflicts_resolved: total_conflicts,
+                        conflicts_resolved: merge_outcome.conflicts_resolved + attempt,
                         pruned_tombstones: merge_outcome.pruned_tombstones.len(),
                         completed_at_ms: now_ms,
                     },
@@ -177,6 +195,7 @@ impl SyncEngine {
                     },
                     local_upserts: merge_outcome.local_upserts,
                     local_deletes: merge_outcome.local_deletes,
+                    surviving_tombstones: merge_outcome.surviving_tombstones,
                     prune_tombstones_before_ms: merge_outcome.prune_cutoff_ms,
                     is_rebootstrap: merge_outcome.is_rebootstrap,
                 })
@@ -186,7 +205,7 @@ impl SyncEngine {
             match cycle_res {
                 Ok(plan) => return Ok(plan),
                 Err(DomainError::SyncConflict(msg)) => {
-                    total_conflicts += 1;
+                    backend.abort_batch().await;
                     cached_vault = None;
                     if attempt + 1 >= MAX_CONFLICT_ATTEMPTS {
                         return Err(DomainError::SyncConflict(format!(
@@ -194,7 +213,10 @@ impl SyncEngine {
                         )));
                     }
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    backend.abort_batch().await;
+                    return Err(err);
+                }
             }
         }
 
@@ -226,10 +248,7 @@ impl SyncEngine {
                     seal_sync_tombstone(&vault_session.key, vault_id, tombstone)?,
                 ),
             };
-            let precondition = match etag_by_key.get(&key) {
-                Some(etag) if !etag.is_empty() => PutPrecondition::IfMatch(etag.clone()),
-                Some(_) | None => PutPrecondition::CreateOnly,
-            };
+            let precondition = write_precondition(etag_by_key.get(&key).map(String::as_str), &key)?;
             backend
                 .put_object(&key, &bytes, precondition, cancel)
                 .await?;
@@ -245,10 +264,8 @@ impl SyncEngine {
             let meta_bytes = serde_json::to_vec(&next_meta).map_err(|err| {
                 DomainError::SyncCrypto(format!("serialize updated vault metadata: {err}"))
             })?;
-            let meta_precondition = match &vault_session.meta_etag {
-                Some(etag) if !etag.is_empty() => PutPrecondition::IfMatch(etag.clone()),
-                _ => PutPrecondition::CreateOnly,
-            };
+            let meta_precondition =
+                write_precondition(vault_session.meta_etag.as_deref(), VAULT_META_KEY)?;
             backend
                 .put_object(VAULT_META_KEY, &meta_bytes, meta_precondition, cancel)
                 .await?;
@@ -276,10 +293,21 @@ impl SyncEngine {
     }
 }
 
+fn write_precondition(etag: Option<&str>, key: &str) -> DomainResult<PutPrecondition> {
+    match etag {
+        None => Ok(PutPrecondition::CreateOnly),
+        Some(etag) if !etag.trim().is_empty() => Ok(PutPrecondition::IfMatch(etag.to_owned())),
+        Some(_) => Err(DomainError::SyncBackend(format!(
+            "refusing conditional write of '{key}' without a strong ETag"
+        ))),
+    }
+}
+
 async fn load_or_init_vault_session(
     backend: &dyn SyncBackend,
     passphrase: &SecretString,
     cached_vault: &mut Option<CachedVaultSession>,
+    allow_init: bool,
     cancel: &dyn CancellationSignal,
 ) -> DomainResult<CachedVaultSession> {
     if let Some(remote_meta_obj) = backend.get_object(VAULT_META_KEY, cancel).await? {
@@ -307,6 +335,12 @@ async fn load_or_init_vault_session(
         });
         Ok(session)
     } else {
+        if !allow_init {
+            return Err(DomainError::NotFound(
+                "remote sync vault metadata is missing; rebootstrap requires an existing vault"
+                    .into(),
+            ));
+        }
         let (metadata, key) = init_vault_metadata(passphrase.clone()).await?;
         let raw = serde_json::to_vec(&metadata).map_err(|err| {
             DomainError::SyncCrypto(format!("serialize initial vault metadata: {err}"))
@@ -593,6 +627,36 @@ mod tests {
         ) -> BoxFuture<'a, DomainResult<()>> {
             Box::pin(async move { cancel.check() })
         }
+    }
+
+    #[tokio::test]
+    async fn rebootstrap_requires_existing_metadata_without_initializing_a_vault() {
+        let backend = MemoryConflictBackend::new();
+        let engine = SyncEngine::new();
+        let passphrase = SecretString::new("fixture");
+        let cancel = SyncCancellation(CancellationToken::new());
+        assert!(matches!(
+            engine
+                .rebootstrap_from_remote(&backend, &[], &passphrase, 100, &cancel)
+                .await,
+            Err(DomainError::NotFound(_))
+        ));
+        assert!(backend.objects.lock().await.is_empty());
+    }
+
+    #[test]
+    fn existing_empty_etags_fail_closed() {
+        assert!(matches!(
+            write_precondition(None, VAULT_META_KEY),
+            Ok(PutPrecondition::CreateOnly)
+        ));
+        assert!(matches!(
+            write_precondition(Some(""), VAULT_META_KEY),
+            Err(DomainError::SyncBackend(_))
+        ));
+        assert!(
+            matches!(write_precondition(Some("etag"), VAULT_META_KEY), Ok(PutPrecondition::IfMatch(tag)) if tag == "etag")
+        );
     }
 
     #[tokio::test]

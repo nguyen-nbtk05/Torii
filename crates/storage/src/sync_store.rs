@@ -2,23 +2,24 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use domain::model::folder::normalize_folder_parents;
 use domain::model::{
     AppSettings, CloudflareAuthMode, Folder, HostKeyRecord, Identity, PortForwardRule,
-    RemoteDesktopProfile, SecretKeyRef, SecretKind, ServerProfile, Snippet, SyncEntityKind,
-    SyncPayload, SyncRecord, SyncSnapshot, SyncState, SyncTombstone, TOMBSTONE_RETENTION_MS,
-    TransportKind,
+    RemoteDesktopProfile, SecretKeyRef, ServerProfile, Snippet, SyncEntityKind, SyncPayload,
+    SyncRecord, SyncSnapshot, SyncState, SyncTombstone, TOMBSTONE_RETENTION_MS, TransportKind,
 };
 use domain::traits::SecretStore;
 use domain::{DomainError, DomainResult};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
+use crate::backup::collect_db_active_refs;
 use crate::db::StorageHandle;
 use crate::repositories::port_forward::read_rule;
 use crate::repositories::remote_desktop::read_profile;
 use crate::repositories::snippet::read_snippet;
 use crate::repositories::sync_state::read_state;
-use crate::repositories::sync_tombstone::read_tombstone;
+use crate::repositories::sync_tombstone::{read_tombstone, save_tombstone};
 use crate::repositories::{
     APP_SETTINGS_KEY, map_sql_err, normalize_host_key, read_app_settings_entry, read_folder,
     read_host_key, read_identity, read_server, upsert_synced_host_key,
@@ -31,6 +32,7 @@ pub struct LocalSyncBaseline {
     fingerprint: String,
 }
 
+#[derive(serde::Serialize)]
 struct LocalSnapshotRows {
     folders: Vec<Folder>,
     identities: Vec<Identity>,
@@ -72,6 +74,11 @@ pub async fn collect_local_sync_snapshot_with_baseline(
 
     let mut records = Vec::new();
     let mut bundle_targets = Vec::new();
+    let mut tombstones: BTreeMap<_, _> = rows
+        .tombstones
+        .into_iter()
+        .map(|t| ((t.entity_kind, t.entity_id.clone()), t))
+        .collect();
 
     for folder in rows.folders {
         let updated_at_ms = folder.updated_at_ms;
@@ -88,9 +95,7 @@ pub async fn collect_local_sync_snapshot_with_baseline(
                 .into_iter()
                 .flatten()
                 .collect();
-        if !refs.is_empty() {
-            bundle_targets.push((identity.id.as_uuid(), updated_at_ms, refs));
-        }
+        bundle_targets.push((identity.id.as_uuid(), updated_at_ms, refs));
         records.push(SyncRecord {
             payload: SyncPayload::Identity(identity),
             updated_at_ms,
@@ -113,11 +118,9 @@ pub async fn collect_local_sync_snapshot_with_baseline(
         .into_iter()
         .flatten()
         .collect();
-        if !refs.is_empty() {
-            bundle_targets.push((server.id.as_uuid(), updated_at_ms, refs));
-        }
+        bundle_targets.push((server.id.as_uuid(), updated_at_ms, refs));
         records.push(SyncRecord {
-            payload: SyncPayload::Server(server),
+            payload: SyncPayload::Server(server.portable()),
             updated_at_ms,
             device_id: device_id.to_string(),
         });
@@ -148,9 +151,11 @@ pub async fn collect_local_sync_snapshot_with_baseline(
     }
     for profile in rows.remote_desktops {
         let updated_at_ms = profile.updated_at_ms;
-        if let Some(secret_ref) = profile.secret_ref.clone() {
-            bundle_targets.push((profile.id.as_uuid(), updated_at_ms, vec![secret_ref]));
-        }
+        bundle_targets.push((
+            profile.id.as_uuid(),
+            updated_at_ms,
+            collect_remote_desktop_portable_refs(&profile),
+        ));
         records.push(SyncRecord {
             payload: SyncPayload::RemoteDesktop(profile.portable()),
             updated_at_ms,
@@ -166,6 +171,16 @@ pub async fn collect_local_sync_snapshot_with_baseline(
     }
 
     for (bundle_id, updated_at_ms, refs) in bundle_targets {
+        if refs.is_empty() {
+            let tombstone = SyncTombstone {
+                entity_kind: SyncEntityKind::SecretBundle,
+                entity_id: bundle_id.to_string(),
+                deleted_at_ms: updated_at_ms,
+                device_id: device_id.to_owned(),
+            };
+            insert_snapshot_tombstone(&mut tombstones, tombstone);
+            continue;
+        }
         let mut entries = BTreeMap::new();
         for secret_ref in refs {
             match secret_store.get(&secret_ref).await {
@@ -188,18 +203,12 @@ pub async fn collect_local_sync_snapshot_with_baseline(
         }
     }
 
-    let mut tombstones = rows.tombstones;
-    let existing_keys: HashSet<(SyncEntityKind, String)> = tombstones
-        .iter()
-        .map(|t| (t.entity_kind, t.entity_id.clone()))
-        .collect();
     let mut extra_secret_tombstones = Vec::new();
-    for tomb in &tombstones {
+    for tomb in tombstones.values() {
         if matches!(
             tomb.entity_kind,
             SyncEntityKind::Identity | SyncEntityKind::Server | SyncEntityKind::RemoteDesktop
-        ) && !existing_keys.contains(&(SyncEntityKind::SecretBundle, tomb.entity_id.clone()))
-        {
+        ) {
             extra_secret_tombstones.push(SyncTombstone {
                 entity_kind: SyncEntityKind::SecretBundle,
                 entity_id: tomb.entity_id.clone(),
@@ -208,23 +217,50 @@ pub async fn collect_local_sync_snapshot_with_baseline(
             });
         }
     }
-    tombstones.extend(extra_secret_tombstones);
+    for tombstone in extra_secret_tombstones {
+        insert_snapshot_tombstone(&mut tombstones, tombstone);
+    }
 
     Ok((
         SyncSnapshot {
             records,
-            tombstones,
+            tombstones: tombstones.into_values().collect(),
             state: rows.state,
         },
         baseline,
     ))
 }
 
+fn insert_snapshot_tombstone(
+    tombstones: &mut BTreeMap<(SyncEntityKind, String), SyncTombstone>,
+    tombstone: SyncTombstone,
+) {
+    let key = (tombstone.entity_kind, tombstone.entity_id.clone());
+    if tombstones.get(&key).is_none_or(|prior| {
+        (tombstone.deleted_at_ms, &tombstone.device_id) > (prior.deleted_at_ms, &prior.device_id)
+    }) {
+        tombstones.insert(key, tombstone);
+    }
+}
+
 async fn rollback_sync_secrets(
     secret_store: &dyn SecretStore,
-    rollbacks: Vec<(SecretKeyRef, Option<domain::SecretString>)>,
+    rollbacks: Vec<(
+        SecretKeyRef,
+        domain::SecretString,
+        Option<domain::SecretString>,
+    )>,
 ) {
-    for (secret_ref, previous) in rollbacks.into_iter().rev() {
+    for (secret_ref, written, previous) in rollbacks.into_iter().rev() {
+        // A newer local credential edit supersedes this failed sync's staged value.
+        match secret_store.get(&secret_ref).await {
+            Ok(current) if current.expose_secret() == written.expose_secret() => {}
+            Ok(_) | Err(DomainError::SecretNotFound) => continue,
+            Err(err) => {
+                tracing::warn!(error = %err, kind = %secret_ref.kind(), "could not verify staged sync secret before rollback");
+                continue;
+            }
+        }
         let outcome = match previous {
             Some(old_secret) => secret_store.set(&secret_ref, old_secret).await,
             None => match secret_store.delete(&secret_ref).await {
@@ -262,6 +298,7 @@ pub async fn apply_remote_sync_changes(
         prune_tombstones_before_ms,
         is_rebootstrap,
         None,
+        None,
     )
     .await
 }
@@ -281,8 +318,11 @@ pub async fn apply_remote_sync_changes_if_unchanged(
     prune_tombstones_before_ms: Option<i64>,
     is_rebootstrap: bool,
     expected_baseline: Option<&LocalSyncBaseline>,
+    surviving_tombstones: Option<&[SyncTombstone]>,
 ) -> DomainResult<()> {
     state.validate()?;
+
+    verify_local_baseline(handle, expected_baseline).await?;
 
     let desired_secrets =
         collect_validated_bundle_secrets(handle, local_upserts, local_deletes, is_rebootstrap)
@@ -297,19 +337,44 @@ pub async fn apply_remote_sync_changes_if_unchanged(
         }
     }
 
+    verify_local_baseline(handle, expected_baseline).await?;
+
     let mut applied_rollbacks = Vec::with_capacity(desired_secrets.len());
     for ((secret_ref, secret), (_, prev)) in desired_secrets.into_iter().zip(prior_secrets) {
-        if let Err(err) = secret_store.set(&secret_ref, secret).await {
+        let current = match secret_store.get(&secret_ref).await {
+            Ok(value) => Some(value),
+            Err(DomainError::SecretNotFound) => None,
+            Err(err) => {
+                rollback_sync_secrets(secret_store, applied_rollbacks).await;
+                return Err(err);
+            }
+        };
+        if current.as_ref().map(domain::SecretString::expose_secret)
+            != prev.as_ref().map(domain::SecretString::expose_secret)
+        {
+            rollback_sync_secrets(secret_store, applied_rollbacks).await;
+            return Err(DomainError::SyncConflict(
+                "local credential changed during sync staging".into(),
+            ));
+        }
+        if current
+            .as_ref()
+            .is_some_and(|value| value.expose_secret() == secret.expose_secret())
+        {
+            continue;
+        }
+        if let Err(err) = secret_store.set(&secret_ref, secret.clone()).await {
             rollback_sync_secrets(secret_store, applied_rollbacks).await;
             return Err(err);
         }
-        applied_rollbacks.push((secret_ref, prev));
+        applied_rollbacks.push((secret_ref, secret, prev));
     }
 
     let state = state.clone();
     let upserts = local_upserts.to_vec();
     let deletes = local_deletes.to_vec();
     let expected_baseline = expected_baseline.cloned();
+    let surviving_tombstones = surviving_tombstones.map(<[SyncTombstone]>::to_vec);
 
     let db_result = handle
         .with_connection(move |conn| {
@@ -321,27 +386,58 @@ pub async fn apply_remote_sync_changes_if_unchanged(
                 prune_tombstones_before_ms,
                 is_rebootstrap,
                 expected_baseline.as_ref(),
+                surviving_tombstones.as_deref(),
             )
         })
         .await;
 
-    if let Err(err) = db_result {
-        rollback_sync_secrets(secret_store, applied_rollbacks).await;
-        return Err(err);
+    let obsolete_refs = match db_result {
+        Ok(refs) => refs,
+        Err(err) => {
+            rollback_sync_secrets(secret_store, applied_rollbacks).await;
+            return Err(err);
+        }
+    };
+    if obsolete_refs.is_empty() {
+        return Ok(());
+    }
+    let current_refs = match handle
+        .with_connection(|conn| collect_db_active_refs(conn))
+        .await
+    {
+        Ok(refs) => refs,
+        Err(err) => {
+            tracing::warn!(error = %err, "skipped obsolete credential cleanup after committed sync");
+            return Ok(());
+        }
+    };
+    for reference in obsolete_refs
+        .into_iter()
+        .filter(|reference| !current_refs.contains(reference))
+    {
+        if let Err(err) = secret_store.delete(&reference).await
+            && err != DomainError::SecretNotFound
+        {
+            tracing::warn!(error = %err, kind = %reference.kind(), "could not clean up obsolete synced credential");
+        }
     }
 
     Ok(())
 }
 
-const fn is_portable_synced_secret_kind(kind: SecretKind) -> bool {
-    matches!(
-        kind,
-        SecretKind::Password
-            | SecretKind::PrivateKeyPem
-            | SecretKind::KeyPassphrase
-            | SecretKind::CloudflareServiceTokenSecret
-            | SecretKind::RemoteDesktopPassword
-    )
+async fn verify_local_baseline(
+    handle: &StorageHandle,
+    expected: Option<&LocalSyncBaseline>,
+) -> DomainResult<()> {
+    if let Some(expected) = expected.cloned() {
+        let (_, current) = handle.with_connection(read_local_rows_and_baseline).await?;
+        if current != expected {
+            return Err(DomainError::SyncConflict(
+                "local workspace changed during remote sync; retry required".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn collect_identity_portable_refs(identity: &Identity) -> Vec<SecretKeyRef> {
@@ -398,7 +494,7 @@ async fn collect_validated_bundle_secrets(
                     .into_iter()
                     .collect();
                 for r in &refs {
-                    if !is_portable_synced_secret_kind(r.kind()) {
+                    if !r.kind().is_sync_portable() {
                         return Err(DomainError::Validation(format!(
                             "synced identity {id_str} carries non-portable secret kind"
                         )));
@@ -411,7 +507,7 @@ async fn collect_validated_bundle_secrets(
                 let refs: HashSet<SecretKeyRef> =
                     collect_server_portable_refs(server).into_iter().collect();
                 for r in &refs {
-                    if !is_portable_synced_secret_kind(r.kind()) {
+                    if !r.kind().is_sync_portable() {
                         return Err(DomainError::Validation(format!(
                             "synced server {id_str} carries non-portable secret kind"
                         )));
@@ -425,7 +521,7 @@ async fn collect_validated_bundle_secrets(
                     .into_iter()
                     .collect();
                 for r in &refs {
-                    if !is_portable_synced_secret_kind(r.kind()) {
+                    if !r.kind().is_sync_portable() {
                         return Err(DomainError::Validation(format!(
                             "synced remote desktop {id_str} carries non-portable secret kind"
                         )));
@@ -514,9 +610,7 @@ async fn collect_validated_bundle_secrets(
             )));
         };
         for (secret_ref, secret) in entries {
-            if !is_portable_synced_secret_kind(secret_ref.kind())
-                || !allowed_refs.contains(secret_ref)
-            {
+            if !secret_ref.kind().is_sync_portable() || !allowed_refs.contains(secret_ref) {
                 return Err(DomainError::Validation(format!(
                     "secret bundle {bundle_id} attempted unauthorized write outside entity scope"
                 )));
@@ -546,19 +640,19 @@ fn query_vec<T>(
 fn read_snapshot_parts_in_tx(tx: &Transaction<'_>) -> DomainResult<LocalSnapshotRows> {
     let folders = query_vec(
         tx,
-        "SELECT id, name, parent_id, sort_order, created_at_ms, updated_at_ms FROM folders ORDER BY sort_order ASC, name ASC",
+        "SELECT id, name, parent_id, sort_order, created_at_ms, updated_at_ms FROM folders ORDER BY sort_order ASC, name ASC, id ASC",
         "folders",
         read_folder,
     )?;
     let identities = query_vec(
         tx,
-        "SELECT id, name, username, auth_method, secret_ref, passphrase_ref, created_at_ms, updated_at_ms FROM identities ORDER BY name ASC",
+        "SELECT id, name, username, auth_method, secret_ref, passphrase_ref, created_at_ms, updated_at_ms FROM identities ORDER BY name ASC, id ASC",
         "identities",
         read_identity,
     )?;
     let servers = query_vec(
         tx,
-        "SELECT id, folder_id, name, host, port, username, identity_id, auth_method, secret_ref, passphrase_ref, transport_kind, transport_config_json, keepalive_interval_secs, created_at_ms, updated_at_ms FROM servers ORDER BY name ASC",
+        "SELECT id, folder_id, name, host, port, username, identity_id, auth_method, secret_ref, passphrase_ref, transport_kind, transport_config_json, keepalive_interval_secs, created_at_ms, updated_at_ms FROM servers ORDER BY name ASC, id ASC",
         "servers",
         read_server,
     )?;
@@ -570,19 +664,19 @@ fn read_snapshot_parts_in_tx(tx: &Transaction<'_>) -> DomainResult<LocalSnapshot
     )?;
     let snippets = query_vec(
         tx,
-        "SELECT id, folder_id, name, description, command, tags_json, created_at_ms, updated_at_ms FROM snippets ORDER BY name ASC",
+        "SELECT id, folder_id, name, description, command, tags_json, created_at_ms, updated_at_ms FROM snippets ORDER BY name ASC, id ASC",
         "snippets",
         read_snippet,
     )?;
     let port_forwards = query_vec(
         tx,
-        "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start_on_connect, created_at_ms, updated_at_ms FROM port_forwards ORDER BY name ASC",
+        "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start_on_connect, created_at_ms, updated_at_ms FROM port_forwards ORDER BY name ASC, id ASC",
         "port_forwards",
         read_rule,
     )?;
     let remote_desktops = query_vec(
         tx,
-        "SELECT id, server_id, name, protocol, host, port, username, domain, secret_ref, transport_json, options_json, tls_fingerprint_sha256, created_at_ms, updated_at_ms FROM remote_desktops ORDER BY name ASC",
+        "SELECT id, server_id, name, protocol, host, port, username, domain, secret_ref, transport_json, options_json, tls_fingerprint_sha256, created_at_ms, updated_at_ms FROM remote_desktops ORDER BY name ASC, id ASC",
         "remote_desktops",
         read_profile,
     )?;
@@ -609,82 +703,11 @@ fn read_snapshot_parts_in_tx(tx: &Transaction<'_>) -> DomainResult<LocalSnapshot
     })
 }
 
-fn hash_len_str(hasher: &mut Sha256, tag: &str, value: &str) {
-    hasher.update(tag.as_bytes());
-    hasher.update((value.len() as u64).to_be_bytes());
-    hasher.update(value.as_bytes());
-}
-
 fn compute_baseline(rows: &LocalSnapshotRows) -> DomainResult<LocalSyncBaseline> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"torii.sync_baseline.v1\0");
-
-    hasher.update((rows.folders.len() as u64).to_be_bytes());
-    for f in &rows.folders {
-        hash_len_str(&mut hasher, "f", &f.id.as_canonical_string());
-        hasher.update(f.updated_at_ms.to_be_bytes());
-    }
-    hasher.update((rows.identities.len() as u64).to_be_bytes());
-    for i in &rows.identities {
-        hash_len_str(&mut hasher, "i", &i.id.as_canonical_string());
-        hasher.update(i.updated_at_ms.to_be_bytes());
-    }
-    hasher.update((rows.servers.len() as u64).to_be_bytes());
-    for s in &rows.servers {
-        hash_len_str(&mut hasher, "s", &s.id.as_canonical_string());
-        hasher.update(s.updated_at_ms.to_be_bytes());
-    }
-    hasher.update((rows.host_keys.len() as u64).to_be_bytes());
-    for hk in &rows.host_keys {
-        hash_len_str(&mut hasher, "hk", &hk.id.as_canonical_string());
-        hash_len_str(&mut hasher, "st", hk.trust_state.as_str());
-        hash_len_str(&mut hasher, "fp", &hk.fingerprint_sha256);
-        hasher.update(hk.last_seen_ms.to_be_bytes());
-    }
-    hasher.update((rows.snippets.len() as u64).to_be_bytes());
-    for sn in &rows.snippets {
-        hash_len_str(&mut hasher, "sn", &sn.id.as_canonical_string());
-        hasher.update(sn.updated_at_ms.to_be_bytes());
-    }
-    hasher.update((rows.port_forwards.len() as u64).to_be_bytes());
-    for pf in &rows.port_forwards {
-        hash_len_str(&mut hasher, "pf", &pf.id.as_canonical_string());
-        hasher.update(pf.updated_at_ms.to_be_bytes());
-    }
-    hasher.update((rows.remote_desktops.len() as u64).to_be_bytes());
-    for rd in &rows.remote_desktops {
-        hash_len_str(&mut hasher, "rd", &rd.id.as_canonical_string());
-        hasher.update(rd.updated_at_ms.to_be_bytes());
-    }
-    if let Some((settings, updated_at_ms)) = &rows.settings_entry {
-        let json = serde_json::to_vec(settings)
-            .map_err(|err| DomainError::Storage(format!("serialize baseline settings: {err}")))?;
-        hasher.update(updated_at_ms.to_be_bytes());
-        hasher.update((json.len() as u64).to_be_bytes());
-        hasher.update(&json);
-    } else {
-        hasher.update(b"no_settings");
-    }
-    hasher.update((rows.tombstones.len() as u64).to_be_bytes());
-    for t in &rows.tombstones {
-        hash_len_str(&mut hasher, "tk", t.entity_kind.as_str());
-        hash_len_str(&mut hasher, "ti", &t.entity_id);
-        hash_len_str(&mut hasher, "td", &t.device_id);
-        hasher.update(t.deleted_at_ms.to_be_bytes());
-    }
-    if let Some(st) = &rows.state {
-        hash_len_str(&mut hasher, "st_v", &st.vault_id.to_string());
-        hasher.update(st.last_sync_at_ms.unwrap_or(-1).to_be_bytes());
-        hasher.update(st.tombstone_horizon_ms.to_be_bytes());
-    } else {
-        hasher.update(b"no_sync_state");
-    }
-
-    let digest = hasher.finalize();
-    let fingerprint = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let bytes = serde_json::to_vec(rows)
+        .map_err(|err| DomainError::Storage(format!("serialize local sync baseline: {err}")))?;
+    let digest = Sha256::digest(bytes);
+    let fingerprint = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(LocalSyncBaseline { fingerprint })
 }
 
@@ -701,6 +724,19 @@ fn read_local_rows_and_baseline(
     Ok((rows, baseline))
 }
 
+/// Capture workspace metadata and revision state without accessing credentials.
+pub async fn collect_local_sync_baseline(
+    handle: &StorageHandle,
+) -> DomainResult<LocalSyncBaseline> {
+    handle
+        .with_connection(|conn| read_local_rows_and_baseline(conn).map(|(_, baseline)| baseline))
+        .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit sync apply transaction inputs"
+)]
 fn apply_plan_in_tx(
     conn: &mut Connection,
     state: &SyncState,
@@ -709,39 +745,33 @@ fn apply_plan_in_tx(
     prune_tombstones_before_ms: Option<i64>,
     is_rebootstrap: bool,
     expected_baseline: Option<&LocalSyncBaseline>,
-) -> DomainResult<()> {
+    surviving_tombstones: Option<&[SyncTombstone]>,
+) -> DomainResult<Vec<SecretKeyRef>> {
+    if let Some(cutoff) = prune_tombstones_before_ms
+        && (cutoff < 0
+            || state.tombstone_horizon_ms < cutoff
+            || state
+                .last_sync_at_ms
+                .is_none_or(|sync_time| cutoff > sync_time.saturating_sub(TOMBSTONE_RETENTION_MS)))
+    {
+        return Err(DomainError::SyncConflict(
+            "tombstone pruning requires an authenticated horizon and an expired cutoff".into(),
+        ));
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sql_err("begin apply sync plan transaction", err))?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON;")
         .map_err(|err| map_sql_err("defer foreign keys during sync apply", err))?;
-
-    if let Some(expected) = expected_baseline {
-        let current_rows = read_snapshot_parts_in_tx(&tx)?;
-        let current_baseline = compute_baseline(&current_rows)?;
-        if current_baseline != *expected {
-            return Err(DomainError::SyncConflict(
-                "local workspace changed during remote sync; retry required".into(),
-            ));
-        }
+    let current_rows = read_snapshot_parts_in_tx(&tx)?;
+    if let Some(expected) = expected_baseline
+        && compute_baseline(&current_rows)? != *expected
+    {
+        return Err(DomainError::SyncConflict(
+            "local workspace changed during remote sync; retry required".into(),
+        ));
     }
-
-    let mut before_tombstones: HashMap<(String, String), Option<SyncTombstone>> = HashMap::new();
-    for (kind, entity_id) in deletes {
-        if *kind == SyncEntityKind::SecretBundle {
-            continue;
-        }
-        let kind_str = kind.as_str().to_string();
-        let existing: Option<SyncTombstone> = tx
-            .query_row(
-                "SELECT entity_kind, entity_id, deleted_at_ms, device_id FROM sync_tombstones WHERE entity_kind = ?1 AND entity_id = ?2",
-                params![kind_str, entity_id],
-                read_tombstone,
-            )
-            .optional()
-            .map_err(|err| map_sql_err("snapshot tombstone before sync delete", err))?;
-        before_tombstones.insert((kind_str, entity_id.clone()), existing);
-    }
+    let refs_before = collect_db_active_refs(&tx)?;
 
     if is_rebootstrap {
         for stmt in [
@@ -759,53 +789,43 @@ fn apply_plan_in_tx(
         }
     }
 
-    upsert_sync_records(&tx, upserts)?;
+    // Delete remote losers first, including replaced host keys. Cascade deletions must not mint
+    // unrelated wall-clock tombstones on this device.
     apply_sync_deletes(&tx, deletes)?;
-
-    // Incoming remote deletions should not mint fresh local tombstones at device wall time.
-    for ((kind_str, entity_id), previous) in before_tombstones {
-        match previous {
-            Some(prev) => {
-                tx.execute(
-                    "INSERT INTO sync_tombstones (entity_kind, entity_id, deleted_at_ms, device_id)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
-                         deleted_at_ms = excluded.deleted_at_ms,
-                         device_id = excluded.device_id",
-                    params![kind_str, entity_id, prev.deleted_at_ms, prev.device_id],
-                )
-                .map_err(|err| map_sql_err("restore prior tombstone after sync delete", err))?;
-            }
-            None => {
-                tx.execute(
-                    "DELETE FROM sync_tombstones WHERE entity_kind = ?1 AND entity_id = ?2",
-                    params![kind_str, entity_id],
-                )
-                .map_err(|err| map_sql_err("clear synthetic tombstone after sync delete", err))?;
-            }
+    if is_rebootstrap || surviving_tombstones.is_some() || !deletes.is_empty() {
+        tx.execute("DELETE FROM sync_tombstones", [])
+            .map_err(|err| map_sql_err("clear synthetic sync-delete tombstones", err))?;
+        let retained = surviving_tombstones.unwrap_or(if is_rebootstrap {
+            &[]
+        } else {
+            &current_rows.tombstones
+        });
+        for tombstone in retained {
+            save_tombstone(&tx, tombstone)?;
         }
     }
+    upsert_sync_records(&tx, upserts, &current_rows)?;
+    normalize_sync_relations(&tx)?;
 
     save_sync_state_in_tx(&tx, state, is_rebootstrap)?;
     if let Some(cutoff) = prune_tombstones_before_ms {
-        let current_ms = current_epoch_ms()?;
-        if cutoff < 0 || cutoff > current_ms.saturating_sub(TOMBSTONE_RETENTION_MS) {
-            return Err(DomainError::Validation(
-                "tombstone prune cutoff must be at least 90 days old".into(),
-            ));
-        }
         tx.execute(
             "DELETE FROM sync_tombstones WHERE deleted_at_ms < ?1",
             [cutoff],
         )
         .map_err(|err| map_sql_err("prune expired sync tombstones", err))?;
     }
-
+    let refs_after = collect_db_active_refs(&tx)?;
     tx.commit()
-        .map_err(|err| map_sql_err("commit apply sync plan transaction", err))
+        .map_err(|err| map_sql_err("commit apply sync plan transaction", err))?;
+    Ok(refs_before.difference(&refs_after).cloned().collect())
 }
 
-fn upsert_sync_records(tx: &Transaction<'_>, records: &[SyncRecord]) -> DomainResult<()> {
+fn upsert_sync_records(
+    tx: &Transaction<'_>,
+    records: &[SyncRecord],
+    local: &LocalSnapshotRows,
+) -> DomainResult<()> {
     let mut folders = Vec::new();
     let mut identities = Vec::new();
     let mut servers = Vec::new();
@@ -880,6 +900,12 @@ fn upsert_sync_records(tx: &Transaction<'_>, records: &[SyncRecord]) -> DomainRe
     }
 
     for server in servers {
+        let server = server.with_local_cloudflare_jwt(
+            local
+                .servers
+                .iter()
+                .find(|existing| existing.id == server.id),
+        );
         server.validate()?;
         let transport_json = serde_json::to_string(&server.transport).map_err(|err| {
             DomainError::Storage(format!("serialize synced server transport: {err}"))
@@ -989,15 +1015,12 @@ fn upsert_sync_records(tx: &Transaction<'_>, records: &[SyncRecord]) -> DomainRe
 
     for incoming in remote_desktops {
         incoming.validate()?;
-        let existing = tx
-            .query_row(
-                "SELECT id, server_id, name, protocol, host, port, username, domain, secret_ref, transport_json, options_json, tls_fingerprint_sha256, created_at_ms, updated_at_ms FROM remote_desktops WHERE id = ?1",
-                [incoming.id.as_canonical_string()],
-                read_profile,
-            )
-            .optional()
-            .map_err(|err| map_sql_err("lookup existing remote desktop during sync", err))?;
-        let reconciled = incoming.with_local_shared_folders(existing.as_ref());
+        let reconciled = incoming.with_local_shared_folders(
+            local
+                .remote_desktops
+                .iter()
+                .find(|existing| existing.id == incoming.id),
+        );
         let transport_json = serde_json::to_string(&reconciled.transport).map_err(|err| {
             DomainError::Storage(format!("serialize synced remote desktop transport: {err}"))
         })?;
@@ -1090,12 +1113,20 @@ fn apply_sync_deletes(
                     tx.execute("DELETE FROM snippets WHERE id = ?1", [entity_id])
                 }
                 SyncEntityKind::Server => {
+                    tx.execute("UPDATE remote_desktops SET server_id = NULL, options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE server_id = ?1", [entity_id])
+                        .map_err(|err| map_sql_err("detach remote desktops before synced server delete", err))?;
                     tx.execute("DELETE FROM servers WHERE id = ?1", [entity_id])
                 }
                 SyncEntityKind::Identity => {
+                    tx.execute("UPDATE servers SET identity_id = NULL, updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE identity_id = ?1", [entity_id])
+                        .map_err(|err| map_sql_err("detach servers before synced identity delete", err))?;
                     tx.execute("DELETE FROM identities WHERE id = ?1", [entity_id])
                 }
                 SyncEntityKind::Folder => {
+                    for (table, column) in [("folders", "parent_id"), ("servers", "folder_id"), ("snippets", "folder_id")] {
+                        tx.execute(&format!("UPDATE {table} SET {column} = NULL, updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE {column} = ?1"), [entity_id])
+                            .map_err(|err| map_sql_err("detach children before synced folder delete", err))?;
+                    }
                     tx.execute("DELETE FROM folders WHERE id = ?1", [entity_id])
                 }
                 SyncEntityKind::HostKey => tx.execute(
@@ -1106,6 +1137,84 @@ fn apply_sync_deletes(
                 SyncEntityKind::Settings | SyncEntityKind::SecretBundle => continue,
             }
             .map_err(|err| map_sql_err("delete synced entity", err))?;
+        }
+    }
+    Ok(())
+}
+
+/// Repair the final graph after all incoming revisions and deletes, before SQLite checks deferred
+/// foreign keys. Nullable relationships stay null when their parent lost reconciliation.
+fn normalize_sync_relations(tx: &Transaction<'_>) -> DomainResult<()> {
+    let folders = query_vec(
+        tx,
+        "SELECT id, name, parent_id, sort_order, created_at_ms, updated_at_ms FROM folders ORDER BY id",
+        "folder ancestry",
+        read_folder,
+    )?;
+    let mut parents: BTreeMap<_, _> = folders
+        .iter()
+        .map(|folder| (folder.id, folder.parent_id))
+        .collect();
+    normalize_folder_parents(&mut parents);
+    for folder in folders {
+        if parents.get(&folder.id).copied().flatten() != folder.parent_id {
+            tx.execute("UPDATE folders SET parent_id = NULL, updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE id = ?1", [folder.id.as_canonical_string()])
+                .map_err(|err| map_sql_err("repair synced folder ancestry", err))?;
+        }
+    }
+    for (table, column, parent) in [
+        ("servers", "folder_id", "folders"),
+        ("servers", "identity_id", "identities"),
+        ("snippets", "folder_id", "folders"),
+    ] {
+        tx.execute(&format!("UPDATE {table} SET {column} = NULL, updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE {column} IS NOT NULL AND NOT EXISTS(SELECT 1 FROM {parent} WHERE id = {table}.{column})"), [])
+            .map_err(|err| map_sql_err("repair dangling synced relationship", err))?;
+    }
+    let orphan_profiles = query_vec(
+        tx,
+        "SELECT id, server_id, name, protocol, host, port, username, domain, secret_ref, transport_json, options_json, tls_fingerprint_sha256, created_at_ms, updated_at_ms FROM remote_desktops WHERE server_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM servers WHERE id = remote_desktops.server_id)",
+        "unlinked remote desktops",
+        read_profile,
+    )?;
+    for mut profile in orphan_profiles {
+        profile.options.shared_folders.clear();
+        let options = serde_json::to_string(&profile.options).map_err(|err| {
+            DomainError::Storage(format!("serialize unlinked remote desktop options: {err}"))
+        })?;
+        tx.execute("UPDATE remote_desktops SET server_id = NULL, options_json = ?1, updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE id = ?2", params![options, profile.id.as_canonical_string()])
+            .map_err(|err| map_sql_err("repair synced remote desktop link", err))?;
+    }
+    let orphan_forwards = query_vec(
+        tx,
+        "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start_on_connect, created_at_ms, updated_at_ms FROM port_forwards WHERE NOT EXISTS(SELECT 1 FROM servers WHERE id = port_forwards.server_id)",
+        "orphaned forwards",
+        read_rule,
+    )?;
+    let device_id = read_app_settings_entry(tx)?.and_then(|(settings, _)| settings.sync.device_id);
+    for rule in orphan_forwards {
+        let id = rule.id.as_canonical_string();
+        let prior = tx.query_row("SELECT entity_kind, entity_id, deleted_at_ms, device_id FROM sync_tombstones WHERE entity_kind = 'port_forward' AND entity_id = ?1", [&id], read_tombstone)
+            .optional().map_err(|err| map_sql_err("read orphan forward tombstone", err))?;
+        tx.execute("DELETE FROM port_forwards WHERE id = ?1", [&id])
+            .map_err(|err| map_sql_err("remove orphaned synced forward", err))?;
+        if let Some(device_id) = &device_id {
+            tx.execute(
+                "DELETE FROM sync_tombstones WHERE entity_kind = 'port_forward' AND entity_id = ?1",
+                [&id],
+            )
+            .map_err(|err| map_sql_err("clear synthetic orphan forward tombstone", err))?;
+            if let Some(prior) = prior {
+                save_tombstone(tx, &prior)?;
+            }
+            save_tombstone(
+                tx,
+                &SyncTombstone {
+                    entity_kind: SyncEntityKind::PortForward,
+                    entity_id: id,
+                    deleted_at_ms: rule.updated_at_ms.max(0),
+                    device_id: device_id.clone(),
+                },
+            )?;
         }
     }
     Ok(())
@@ -1134,18 +1243,10 @@ fn save_sync_state_in_tx(
          ON CONFLICT(key) DO UPDATE SET
              value_json = excluded.value_json,
              updated_at_ms = excluded.updated_at_ms",
-        params![json, current_epoch_ms()?],
+        params![json, state.last_sync_at_ms.unwrap_or(0)],
     )
     .map_err(|err| map_sql_err("save applied sync state", err))?;
     Ok(())
-}
-
-fn current_epoch_ms() -> DomainResult<i64> {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|err| DomainError::Storage(format!("system time precedes Unix epoch: {err}")))?;
-    i64::try_from(elapsed.as_millis())
-        .map_err(|err| DomainError::Storage(format!("system timestamp out of range: {err}")))
 }
 
 #[cfg(test)]
@@ -1382,6 +1483,7 @@ mod tests {
             None,
             false,
             Some(&baseline),
+            None,
         )
         .await
         .unwrap_err();
@@ -1653,5 +1755,359 @@ mod tests {
         assert_eq!(snap_ba.tombstones.len(), 1);
         assert_eq!(snap_ab.tombstones[0].deleted_at_ms, older.last_seen_ms);
         assert_eq!(snap_ba.tombstones[0].deleted_at_ms, older.last_seen_ms);
+    }
+    #[tokio::test]
+    async fn auth_removal_emits_secret_tombstone_and_remote_owner_delete_cleans_secret() {
+        use crate::SqliteServerRepository;
+        use domain::model::{AuthMethod, KeepalivePolicy};
+        use domain::traits::ServerRepository;
+
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let secrets = SessionSecretCache::new();
+        let repo = SqliteServerRepository::new(handle.clone());
+        let reference = SecretKeyRef::generate(SecretKind::Password);
+        secrets
+            .set(&reference, domain::SecretString::new("old-password"))
+            .await
+            .unwrap();
+        let mut server = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "host".into(),
+            host: "localhost".into(),
+            port: 22,
+            username: Some("user".into()),
+            identity_id: None,
+            auth_method: Some(AuthMethod::Password),
+            secret_ref: Some(reference.clone()),
+            passphrase_ref: None,
+            transport: TransportKind::DirectTcp,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 1,
+            updated_at_ms: 10,
+        };
+        repo.save(&server).await.unwrap();
+        let state = SyncState {
+            vault_id: SyncVaultId::generate(),
+            last_sync_at_ms: Some(100),
+            tombstone_horizon_ms: 0,
+        };
+        let mut removed = server.clone();
+        removed.auth_method = None;
+        removed.secret_ref = None;
+        removed.updated_at_ms = 20;
+        apply_remote_sync_changes(
+            &handle,
+            &secrets,
+            &state,
+            &[SyncRecord {
+                payload: SyncPayload::Server(removed.clone()),
+                updated_at_ms: 20,
+                device_id: "peer".into(),
+            }],
+            &[],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let snapshot = collect_local_sync_snapshot(&handle, &secrets, "device")
+            .await
+            .unwrap();
+        assert!(
+            snapshot
+                .tombstones
+                .iter()
+                .any(|t| t.entity_kind == SyncEntityKind::SecretBundle
+                    && t.entity_id == server.id.as_canonical_string()
+                    && t.deleted_at_ms == 20)
+        );
+        assert!(matches!(
+            secrets.get(&reference).await,
+            Err(DomainError::SecretNotFound)
+        ));
+
+        server.updated_at_ms = 30;
+        repo.save(&server).await.unwrap();
+        secrets
+            .set(&reference, domain::SecretString::new("new-password"))
+            .await
+            .unwrap();
+        let tomb = SyncTombstone {
+            entity_kind: SyncEntityKind::Server,
+            entity_id: server.id.as_canonical_string(),
+            deleted_at_ms: 40,
+            device_id: "peer".into(),
+        };
+        apply_remote_sync_changes_if_unchanged(
+            &handle,
+            &secrets,
+            &state,
+            &[],
+            &[(SyncEntityKind::Server, server.id.as_canonical_string())],
+            None,
+            false,
+            None,
+            Some(std::slice::from_ref(&tomb)),
+        )
+        .await
+        .unwrap();
+        assert!(repo.get(server.id).await.unwrap().is_none());
+        assert!(matches!(
+            secrets.get(&reference).await,
+            Err(DomainError::SecretNotFound)
+        ));
+        assert!(
+            collect_local_sync_snapshot(&handle, &secrets, "device")
+                .await
+                .unwrap()
+                .tombstones
+                .contains(&tomb)
+        );
+    }
+
+    #[tokio::test]
+    async fn cloudflare_jwt_is_device_local_and_rotation_invalidates_baseline() {
+        use crate::SqliteServerRepository;
+        use domain::model::KeepalivePolicy;
+        use domain::traits::ServerRepository;
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let secrets = SessionSecretCache::new();
+        let repo = SqliteServerRepository::new(handle.clone());
+        let first = SecretKeyRef::generate(SecretKind::CloudflareJwt);
+        let rotated = SecretKeyRef::generate(SecretKind::CloudflareJwt);
+        let server = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "cloud".into(),
+            host: "localhost".into(),
+            port: 22,
+            username: None,
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::CloudflareAccessWs {
+                hostname: "access.example".into(),
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: Some(first),
+                    jwt_expires_at_ms: Some(500),
+                },
+            },
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 1,
+            updated_at_ms: 10,
+        };
+        repo.save(&server).await.unwrap();
+        let (snapshot, baseline) =
+            collect_local_sync_snapshot_with_baseline(&handle, &secrets, "device")
+                .await
+                .unwrap();
+        let mut incoming = snapshot
+            .records
+            .iter()
+            .find(|record| record.payload.entity_kind() == SyncEntityKind::Server)
+            .unwrap()
+            .clone();
+        assert!(
+            matches!(&incoming.payload, SyncPayload::Server(profile) if matches!(&profile.transport, TransportKind::CloudflareAccessWs { auth: CloudflareAuthMode::InteractiveSso { jwt_ref: None, jwt_expires_at_ms: None }, .. }))
+        );
+        assert!(
+            repo.compare_and_set_cloudflare_jwt(
+                server.id,
+                &server.transport,
+                Some(rotated.clone()),
+                Some(900)
+            )
+            .await
+            .unwrap()
+        );
+        let state = SyncState {
+            vault_id: SyncVaultId::generate(),
+            last_sync_at_ms: Some(100),
+            tombstone_horizon_ms: 0,
+        };
+        if let SyncPayload::Server(profile) = &mut incoming.payload {
+            profile.name = "remote rename".into();
+            profile.updated_at_ms = 20;
+        }
+        incoming.updated_at_ms = 20;
+        assert!(matches!(
+            apply_remote_sync_changes_if_unchanged(
+                &handle,
+                &secrets,
+                &state,
+                std::slice::from_ref(&incoming),
+                &[],
+                None,
+                false,
+                Some(&baseline),
+                None
+            )
+            .await,
+            Err(DomainError::SyncConflict(_))
+        ));
+        let (_, fresh) = collect_local_sync_snapshot_with_baseline(&handle, &secrets, "device")
+            .await
+            .unwrap();
+        apply_remote_sync_changes_if_unchanged(
+            &handle,
+            &secrets,
+            &state,
+            &[incoming],
+            &[],
+            None,
+            false,
+            Some(&fresh),
+            None,
+        )
+        .await
+        .unwrap();
+        let saved = repo.get(server.id).await.unwrap().unwrap();
+        assert_eq!(saved.name, "remote rename");
+        assert!(
+            matches!(saved.transport, TransportKind::CloudflareAccessWs { auth: CloudflareAuthMode::InteractiveSso { jwt_ref: Some(reference), jwt_expires_at_ms: Some(900) }, .. } if reference == rotated)
+        );
+    }
+
+    #[tokio::test]
+    async fn applying_dangling_relations_and_folder_cycle_repairs_before_commit() {
+        use crate::{SqliteFolderRepository, SqlitePortForwardRepository};
+        use domain::model::{FolderId, ForwardKind, PortForwardId};
+        use domain::traits::{FolderRepository, PortForwardRepository};
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let a = FolderId::generate();
+        let b = FolderId::generate();
+        let make = |id, parent_id| SyncRecord {
+            payload: SyncPayload::Folder(Folder {
+                id,
+                name: "folder".into(),
+                parent_id,
+                sort_order: 0,
+                created_at_ms: 1,
+                updated_at_ms: 10,
+            }),
+            updated_at_ms: 10,
+            device_id: "peer".into(),
+        };
+        let forward = PortForwardRule {
+            id: PortForwardId::generate(),
+            server_id: ServerId::generate(),
+            name: "orphan".into(),
+            kind: ForwardKind::DynamicSocks5,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 1080,
+            target_host: None,
+            target_port: None,
+            auto_start_on_connect: false,
+            created_at_ms: 1,
+            updated_at_ms: 11,
+        };
+        let state = SyncState {
+            vault_id: SyncVaultId::generate(),
+            last_sync_at_ms: Some(100),
+            tombstone_horizon_ms: 0,
+        };
+        let secrets = SessionSecretCache::new();
+        apply_remote_sync_changes(
+            &handle,
+            &secrets,
+            &state,
+            &[
+                make(a, Some(b)),
+                make(b, Some(a)),
+                make(FolderId::generate(), Some(FolderId::generate())),
+                SyncRecord {
+                    payload: SyncPayload::PortForward(forward.clone()),
+                    updated_at_ms: 11,
+                    device_id: "peer".into(),
+                },
+            ],
+            &[],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let folders = SqliteFolderRepository::new(handle.clone())
+            .list()
+            .await
+            .unwrap();
+        assert_eq!(
+            folders
+                .iter()
+                .filter(|folder| folder.parent_id.is_none())
+                .count(),
+            2
+        );
+        assert!(
+            folders
+                .iter()
+                .any(|folder| folder.id == a.min(b) && folder.parent_id.is_none())
+        );
+        assert!(
+            SqlitePortForwardRepository::new(handle)
+                .list()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_host_key_is_kept_even_when_its_clock_is_older() {
+        use crate::SqliteHostKeyRepository;
+        use domain::model::{HostKeyId, HostKeyRecord, HostPatternKind, TrustState};
+        use domain::traits::HostKeyRepository;
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let secrets = SessionSecretCache::new();
+        let state = SyncState {
+            vault_id: SyncVaultId::generate(),
+            last_sync_at_ms: Some(1000),
+            tombstone_horizon_ms: 0,
+        };
+        let make = |fingerprint: &str, last_seen_ms, key| SyncRecord {
+            payload: SyncPayload::HostKey(HostKeyRecord {
+                id: HostKeyId::generate(),
+                host_pattern_kind: HostPatternKind::Exact,
+                host: "host".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                public_key_blob: vec![key],
+                fingerprint_sha256: fingerprint.into(),
+                trust_state: TrustState::Trusted,
+                first_seen_ms: 1,
+                last_seen_ms,
+            }),
+            updated_at_ms: last_seen_ms,
+            device_id: "peer".into(),
+        };
+        let old = make("SHA256:old", 500, 1);
+        let replacement = make("SHA256:replacement", 450, 2);
+        apply_remote_sync_changes(
+            &handle,
+            &secrets,
+            &state,
+            std::slice::from_ref(&old),
+            &[],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        apply_remote_sync_changes(
+            &handle,
+            &secrets,
+            &state,
+            &[replacement],
+            &[(SyncEntityKind::HostKey, old.payload.entity_id())],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let keys = SqliteHostKeyRepository::new(handle).list().await.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].fingerprint_sha256, "SHA256:replacement");
     }
 }

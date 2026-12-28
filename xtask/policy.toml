@@ -6,6 +6,8 @@ frozen_paths = [
 
 [naming]
 identifier_exceptions = [
+  { path = "crates/storage/src/crypto.rs", identifier = "V0x13", reason = "Argon2 crate enum variant pins the standardized Argon2id version 0x13 for stored encrypted data." },
+  { path = "crates/sync/src/crypto/mod.rs", identifier = "V0x13", reason = "Argon2 crate enum variant pins the standardized Argon2id version 0x13 for interoperable vaults." },
   { path = "xtask/src/naming.rs", identifier = "session_v2", reason = "Unit-test fixture exercising temporary revision marker detection." },
   { path = "xtask/src/naming.rs", identifier = "ClientRev3", reason = "Unit-test fixture exercising CamelCase revision marker detection." },
   { path = "xtask/src/naming.rs", identifier = "crawler2", reason = "Unit-test fixture exercising trailing counter detection." },

@@ -6,6 +6,19 @@ use crate::traits::{BoxFuture, CancellationSignal};
 
 /// Stores only encrypted entity objects and the public vault envelope.
 pub trait SyncBackend: Send + Sync {
+    /// Start a fresh attempt, discarding staged work from abandoned attempts.
+    fn begin_batch<'a>(
+        &'a self,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(async move { cancel.check() })
+    }
+
+    /// Release staged attempt state after failure or cancellation, even with a cancelled signal.
+    fn abort_batch(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     fn test_connection<'a>(
         &'a self,
         cancel: &'a dyn CancellationSignal,

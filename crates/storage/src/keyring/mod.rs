@@ -499,7 +499,11 @@ impl SecretStore for CompositeSecretStore {
             let removed_from_session = self.session.remove(&reference)?;
             match self.persistent.delete(&reference).await {
                 Ok(()) => Ok(()),
-                Err(DomainError::KeyringUnavailable) if removed_from_session => Ok(()),
+                Err(DomainError::KeyringUnavailable | DomainError::VaultLocked)
+                    if removed_from_session =>
+                {
+                    Ok(())
+                }
                 Err(err) => Err(err),
             }
         })

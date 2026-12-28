@@ -1,22 +1,29 @@
 //! Pure-Rust AWS Signature Version 4 S3-compatible sync backend over `reqwest`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use domain::model::sync::validate_s3_prefix;
 use domain::model::{PutPrecondition, SyncObject, SyncObjectMeta};
 use domain::traits::{BoxFuture, CancellationSignal, SyncBackend};
 use domain::{DomainError, DomainResult, SecretString};
 use hmac::{Hmac, KeyInit, Mac};
+use percent_encoding::percent_decode_str;
 use reqwest::header::{AUTHORIZATION, ETAG, HOST, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method, StatusCode};
 use sha2::{Digest, Sha256};
-use url::Url;
+use url::{Host, Url};
+use zeroize::Zeroizing;
 
-use super::{is_loopback_http_url, normalize_strong_etag, run_cancellable, validate_remote_key};
+use super::{
+    http_client_builder, is_loopback_http_url, normalize_strong_etag, parse_http_endpoint,
+    read_response_bytes, read_response_text, run_cancellable, validate_remote_key,
+};
 
 const HEADER_AMZ_DATE: &str = "x-amz-date";
 const HEADER_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
+const MAX_LIST_PAGES: usize = 10_000;
 
 /// Configuration for S3 and S3-compatible object storage backends.
 pub struct S3BackendConfig {
@@ -44,13 +51,7 @@ pub struct S3Backend {
 impl S3Backend {
     /// Construct and validate an S3-compatible backend instance.
     pub fn new(config: S3BackendConfig) -> DomainResult<Self> {
-        let endpoint = Url::parse(config.endpoint.trim_end_matches('/'))
-            .map_err(|err| DomainError::Validation(format!("invalid S3 endpoint URL: {err}")))?;
-        if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
-            return Err(DomainError::Validation(
-                "S3 endpoint must be an http or https URL with a host".into(),
-            ));
-        }
+        let endpoint = parse_http_endpoint(&config.endpoint, "S3")?;
         if endpoint.scheme() == "http" && !is_loopback_http_url(&endpoint) {
             return Err(DomainError::Validation(
                 "S3 credentials require https:// (cleartext http:// is allowed only for loopback addresses)"
@@ -67,8 +68,22 @@ impl S3Backend {
             ));
         }
 
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let bucket = config.bucket.trim();
+        if !config.path_style
+            && (!matches!(endpoint.host(), Some(Host::Domain(_))) || !valid_dns_bucket(bucket))
+        {
+            return Err(DomainError::Validation(
+                "virtual-host S3 requires a DNS endpoint and bucket name".into(),
+            ));
+        }
+        if bucket.contains(['/', '\\'])
+            || matches!(bucket, "." | "..")
+            || bucket.contains(char::is_control)
+        {
+            return Err(DomainError::Validation("invalid S3 bucket".into()));
+        }
+        validate_s3_prefix(config.prefix.as_deref().unwrap_or(""))?;
+        let client = http_client_builder()
             .build()
             .map_err(|err| DomainError::SyncBackend(format!("build S3 HTTP client: {err}")))?;
         let prefix = config
@@ -102,55 +117,61 @@ impl S3Backend {
     }
 
     fn strip_vault_prefix(&self, raw_key: &str) -> Option<String> {
-        let trimmed = raw_key.trim_start_matches('/');
         if self.prefix.is_empty() {
-            return Some(trimmed.to_string());
+            return Some(raw_key.to_string());
         }
         let with_slash = format!("{}/", self.prefix);
-        trimmed.strip_prefix(&with_slash).map(str::to_string)
+        raw_key.strip_prefix(&with_slash).map(str::to_string)
     }
 
     fn build_target_url_and_host(
         &self,
         s3_key: Option<&str>,
         query: &[(&str, &str)],
-    ) -> (Url, String, String) {
-        let base_path = self.endpoint.path().trim_end_matches('/');
+    ) -> DomainResult<(Url, String, String)> {
+        let base_path = self
+            .endpoint
+            .path()
+            .trim_end_matches('/')
+            .split('/')
+            .map(|segment| {
+                percent_decode_str(segment)
+                    .decode_utf8()
+                    .map(|value| aws_uri_encode(&value))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| DomainError::Validation("S3 endpoint path is not UTF-8".into()))?
+            .join("/");
         let mut url = self.endpoint.clone();
-        let host_header;
-
+        let mut canonical_uri = base_path;
         if self.path_style {
-            host_header = format_host_header(&self.endpoint, None);
-            let mut path = format!("{base_path}/{}", self.bucket);
-            if let Some(key) = s3_key
-                && !key.is_empty()
-            {
-                path.push('/');
-                path.push_str(key);
-            }
-            url.set_path(&path);
+            canonical_uri.push('/');
+            canonical_uri.push_str(&aws_uri_encode(&self.bucket));
         } else {
-            let bucket_host = format!("{}.{}", self.bucket, self.endpoint.host_str().unwrap_or(""));
-            let _ = url.set_host(Some(&bucket_host));
-            host_header = format_host_header(&self.endpoint, Some(&bucket_host));
-            let mut path = if base_path.is_empty() {
-                String::new()
-            } else {
-                base_path.to_string()
-            };
-            if let Some(key) = s3_key
-                && !key.is_empty()
-            {
-                path.push('/');
-                path.push_str(key);
-            }
-            if path.is_empty() {
-                path.push('/');
-            }
-            url.set_path(&path);
+            let host = self
+                .endpoint
+                .host_str()
+                .ok_or_else(|| DomainError::Validation("S3 endpoint host missing".into()))?;
+            let bucket_host = format!("{}.{host}", self.bucket);
+            url.set_host(Some(&bucket_host)).map_err(|_| {
+                DomainError::Validation("invalid virtual-host S3 bucket endpoint".into())
+            })?;
         }
-
-        let canonical_uri = encode_s3_canonical_uri(url.path());
+        if let Some(key) = s3_key
+            && !key.is_empty()
+        {
+            canonical_uri.push_str(&encode_s3_canonical_uri(key));
+        }
+        if canonical_uri.is_empty() {
+            canonical_uri.push('/');
+        }
+        url.set_path(&canonical_uri);
+        if url.path() != canonical_uri {
+            return Err(DomainError::Validation(
+                "S3 URL altered canonical object path".into(),
+            ));
+        }
+        let host_header = format_host_header(&url);
         if query.is_empty() {
             url.set_query(None);
         } else {
@@ -158,7 +179,7 @@ impl S3Backend {
             url.set_query(Some(&encoded_query));
         }
 
-        (url, host_header, canonical_uri)
+        Ok((url, host_header, canonical_uri))
     }
 
     async fn send_signed(
@@ -196,7 +217,7 @@ impl S3Backend {
         date_stamp: &str,
         cancel: &dyn CancellationSignal,
     ) -> DomainResult<reqwest::Response> {
-        let (url, host_header, canonical_uri) = self.build_target_url_and_host(s3_key, query);
+        let (url, host_header, canonical_uri) = self.build_target_url_and_host(s3_key, query)?;
         let payload_sha256 = sha256_hex(&body);
         let canonical_query = encode_canonical_query(query);
 
@@ -284,8 +305,8 @@ impl SyncBackend for S3Backend {
             let full_prefix = self.full_s3_key(prefix);
             let mut continuation: Option<String> = None;
             let mut objects = Vec::new();
-
-            loop {
+            let mut tokens = HashSet::new();
+            for _ in 0..MAX_LIST_PAGES {
                 let mut query: Vec<(&str, &str)> = vec![("list-type", "2")];
                 if !full_prefix.is_empty() {
                     query.push(("prefix", full_prefix.as_str()));
@@ -311,16 +332,13 @@ impl SyncBackend for S3Backend {
                     }
                 }
 
-                let xml_body = run_cancellable(cancel, async {
-                    response
-                        .text()
-                        .await
-                        .map_err(|err| DomainError::SyncBackend(format!("read S3 XML body: {err}")))
-                })
-                .await?;
+                let xml_body = read_response_text(response, cancel).await?;
                 let page = parse_s3_list_xml(&xml_body)?;
                 for item in page.items {
-                    if let Some(rel_key) = self.strip_vault_prefix(&item.key) {
+                    if item.key.starts_with(&full_prefix)
+                        && let Some(rel_key) = self.strip_vault_prefix(&item.key)
+                        && validate_remote_key(&rel_key).ok() == Some(rel_key.as_str())
+                    {
                         objects.push(SyncObjectMeta {
                             key: rel_key,
                             etag: item.etag,
@@ -331,14 +349,20 @@ impl SyncBackend for S3Backend {
                 }
 
                 if let Some(next_token) = page.next_continuation_token {
+                    if !tokens.insert(next_token.clone()) {
+                        return Err(DomainError::SyncBackend(
+                            "S3 repeated a continuation token".into(),
+                        ));
+                    }
                     continuation = Some(next_token);
                 } else {
-                    break;
+                    objects.sort_by(|a, b| a.key.cmp(&b.key));
+                    return Ok(objects);
                 }
             }
-
-            objects.sort_by(|a, b| a.key.cmp(&b.key));
-            Ok(objects)
+            Err(DomainError::SyncBackend(
+                "S3 listing exceeded its page limit".into(),
+            ))
         })
     }
 
@@ -369,14 +393,7 @@ impl SyncBackend for S3Backend {
                 _ => {}
             }
             let etag = extract_etag(response.headers()).unwrap_or_default();
-            let contents = run_cancellable(cancel, async {
-                response
-                    .bytes()
-                    .await
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|err| DomainError::SyncBackend(format!("read S3 body: {err}")))
-            })
-            .await?;
+            let contents = read_response_bytes(response, cancel).await?;
             Ok(Some(SyncObject {
                 meta: SyncObjectMeta {
                     key: clean_key.to_string(),
@@ -399,9 +416,15 @@ impl SyncBackend for S3Backend {
         Box::pin(async move {
             let clean_key = validate_remote_key(key)?;
             let s3_key = self.full_s3_key(clean_key);
+            let strong_etag;
             let extra_headers = match &precondition {
                 PutPrecondition::CreateOnly => vec![("if-none-match", "*")],
-                PutPrecondition::IfMatch(etag) => vec![("if-match", etag.as_str())],
+                PutPrecondition::IfMatch(etag) => {
+                    strong_etag = normalize_strong_etag(etag).ok_or_else(|| {
+                        DomainError::SyncBackend("S3 conditional PUT requires a strong ETag".into())
+                    })?;
+                    vec![("if-match", strong_etag.as_str())]
+                }
             };
             let response = self
                 .send_signed(
@@ -414,7 +437,7 @@ impl SyncBackend for S3Backend {
                 )
                 .await?;
             match response.status() {
-                StatusCode::PRECONDITION_FAILED => {
+                StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
                     return Err(DomainError::SyncConflict(format!(
                         "S3 conditional PUT conflict for '{clean_key}'"
                     )));
@@ -472,9 +495,11 @@ impl SyncBackend for S3Backend {
                 | StatusCode::NO_CONTENT
                 | StatusCode::ACCEPTED
                 | StatusCode::NOT_FOUND => Ok(()),
-                StatusCode::PRECONDITION_FAILED => Err(DomainError::SyncConflict(format!(
-                    "S3 conditional DELETE conflict for '{clean_key}'"
-                ))),
+                StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
+                    Err(DomainError::SyncConflict(format!(
+                        "S3 conditional DELETE conflict for '{clean_key}'"
+                    )))
+                }
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(DomainError::SyncBackend(
                     "S3 DELETE authentication failed".into(),
                 )),
@@ -519,9 +544,13 @@ fn parse_s3_list_xml(xml_body: &str) -> DomainResult<ParsedS3ListPage> {
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "NextContinuationToken")
         .and_then(|n| n.text())
-        .map(str::trim)
-        .filter(|txt| !txt.is_empty())
+        .filter(|txt| !txt.trim().is_empty())
         .map(str::to_string);
+    if is_truncated && next_token.is_none() {
+        return Err(DomainError::SyncBackend(
+            "truncated S3 listing has no continuation token".into(),
+        ));
+    }
 
     let mut items = Vec::new();
     for node in doc
@@ -531,8 +560,7 @@ fn parse_s3_list_xml(xml_body: &str) -> DomainResult<ParsedS3ListPage> {
         let key = node
             .descendants()
             .find(|n| n.is_element() && n.tag_name().name() == "Key")
-            .and_then(|n| n.text())
-            .map(str::trim);
+            .and_then(|n| n.text());
         let Some(key) = key else {
             continue;
         };
@@ -566,12 +594,30 @@ fn extract_etag(headers: &HeaderMap) -> Option<String> {
     normalize_strong_etag(raw)
 }
 
-fn format_host_header(endpoint: &Url, override_host: Option<&str>) -> String {
-    let host = override_host.unwrap_or_else(|| endpoint.host_str().unwrap_or(""));
+fn format_host_header(endpoint: &Url) -> String {
+    let host = endpoint.host_str().unwrap_or("");
     match endpoint.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     }
+}
+
+fn valid_dns_bucket(bucket: &str) -> bool {
+    (3..=63).contains(&bucket.len())
+        && bucket.parse::<std::net::IpAddr>().is_err()
+        && bucket.split('.').all(|label| {
+            label
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
 }
 
 fn aws_uri_encode(input: &str) -> String {
@@ -640,12 +686,12 @@ fn sign_sigv4_request(
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
 
-    let k_secret = format!("AWS4{}", secret_access_key.expose_secret());
-    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"s3")?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+    let k_secret = Zeroizing::new(format!("AWS4{}", secret_access_key.expose_secret()));
+    let k_date = Zeroizing::new(hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes())?);
+    let k_region = Zeroizing::new(hmac_sha256(k_date.as_ref(), region.as_bytes())?);
+    let k_service = Zeroizing::new(hmac_sha256(k_region.as_ref(), b"s3")?);
+    let k_signing = Zeroizing::new(hmac_sha256(k_service.as_ref(), b"aws4_request")?);
+    let signature = hex_lower(&hmac_sha256(k_signing.as_ref(), string_to_sign.as_bytes())?);
 
     Ok(format!(
         "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
@@ -722,6 +768,57 @@ mod tests {
     use super::*;
     use crate::SyncCancellation;
 
+    fn config(endpoint: &str, path_style: bool) -> S3BackendConfig {
+        S3BackendConfig {
+            endpoint: endpoint.into(),
+            region: "us-east-1".into(),
+            bucket: "test-bucket".into(),
+            prefix: Some("vault space/é%".into()),
+            path_style,
+            access_key_id: "fixture-id".into(),
+            secret_access_key: SecretString::new("fixture-secret"),
+        }
+    }
+
+    #[test]
+    fn canonical_uri_equals_encoded_request_path_and_rejects_invalid_endpoints() {
+        let backend = S3Backend::new(config("http://127.0.0.1:9000/root%20path/", true)).unwrap();
+        let key = backend.full_s3_key("objects/folder/a+b.enc");
+        let (url, host, canonical) = backend.build_target_url_and_host(Some(&key), &[]).unwrap();
+        assert_eq!(
+            canonical,
+            "/root%20path/test-bucket/vault%20space/%C3%A9%25/objects/folder/a%2Bb.enc"
+        );
+        assert_eq!(url.path(), canonical);
+        assert_eq!(host, "127.0.0.1:9000");
+        assert!(S3Backend::new(config("http://127.0.0.1", false)).is_err());
+        for endpoint in [
+            "https://name:secret@example.invalid",
+            "https://example.invalid/?query",
+            "https://example.invalid/#fragment",
+        ] {
+            assert!(S3Backend::new(config(endpoint, true)).is_err());
+        }
+        let virtual_host = S3Backend::new(config("https://example.invalid/base", false)).unwrap();
+        let (url, host, canonical) = virtual_host
+            .build_target_url_and_host(Some("a b"), &[])
+            .unwrap();
+        assert_eq!(host, "test-bucket.example.invalid");
+        assert_eq!(url.path(), canonical);
+        assert_eq!(canonical, "/base/a%20b");
+    }
+
+    #[test]
+    fn truncated_listing_without_continuation_is_an_error() {
+        assert!(
+            parse_s3_list_xml(
+                "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+            )
+            .is_err()
+        );
+        assert!(parse_s3_list_xml("<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken> </NextContinuationToken></ListBucketResult>").is_err());
+    }
+
     #[test]
     fn sigv4_signature_matches_deterministic_hmac_sha256_calculation() {
         let mut headers = BTreeMap::new();
@@ -770,6 +867,7 @@ mod tests {
         counter: usize,
         last_auth_headers: Vec<(String, String)>,
         fail_next_put_conflict: bool,
+        repeat_list_token: bool,
     }
 
     async fn spawn_mock_s3(state: Arc<AsyncMutex<MockS3State>>) -> String {
@@ -869,7 +967,7 @@ mod tests {
                             } else {
                                 &[][..]
                             };
-                            let truncated = page_idx + 1 < matching.len();
+                            let truncated = st.repeat_list_token || page_idx + 1 < matching.len();
                             let mut xml = String::from(
                                 r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>"#,
                             );
@@ -877,7 +975,11 @@ mod tests {
                             if truncated {
                                 xml.push_str(&format!(
                                     "<NextContinuationToken>{}</NextContinuationToken>",
-                                    page_idx + 1
+                                    if st.repeat_list_token {
+                                        1
+                                    } else {
+                                        page_idx + 1
+                                    }
                                 ));
                             }
                             for (k, etag, sz) in page_slice {
@@ -896,7 +998,7 @@ mod tests {
                                 st.fail_next_put_conflict = false;
                                 let _ = stream
                                     .write_all(
-                                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
+                                        b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n",
                                     )
                                     .await;
                                 continue;
@@ -975,6 +1077,7 @@ mod tests {
             counter: 0,
             last_auth_headers: Vec::new(),
             fail_next_put_conflict: false,
+            repeat_list_token: false,
         }));
         let endpoint = spawn_mock_s3(state.clone()).await;
         let cancel = SyncCancellation(CancellationToken::new());
@@ -1029,6 +1132,12 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].key, "objects/folder/alpha.enc");
         assert_eq!(listed[1].key, "objects/server/bravo.enc");
+        state.lock().await.repeat_list_token = true;
+        assert!(matches!(
+            backend.list_objects("objects/", &cancel).await,
+            Err(DomainError::SyncBackend(_))
+        ));
+        state.lock().await.repeat_list_token = false;
 
         assert!(matches!(
             backend
@@ -1078,6 +1187,7 @@ mod tests {
             counter: 0,
             last_auth_headers: Vec::new(),
             fail_next_put_conflict: false,
+            repeat_list_token: false,
         }));
         let s3_engine_endpoint = spawn_mock_s3(s3_engine_state.clone()).await;
         let s3_backend = S3Backend::new(S3BackendConfig {

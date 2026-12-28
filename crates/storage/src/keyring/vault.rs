@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,7 @@ use domain::model::SecretKeyRef;
 use domain::traits::{BoxFuture, SecretStore};
 use domain::{DomainError, DomainResult, SecretString};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -76,68 +79,65 @@ struct LocalVaultInner {
     vault_path: PathBuf,
     auto_lock_timeout: StdMutex<Option<Duration>>,
     state: Arc<AsyncMutex<Option<UnlockedVault>>>,
-    idle_abort: StdMutex<Option<tokio::task::AbortHandle>>,
-}
-
-impl Drop for LocalVaultInner {
-    fn drop(&mut self) {
-        self.abort_idle_watchdog();
-    }
+    idle_wakeup: StdMutex<Option<SyncSender<()>>>,
 }
 
 impl LocalVaultInner {
-    fn abort_idle_watchdog(&self) {
-        if let Ok(mut guard) = self.idle_abort.lock()
-            && let Some(handle) = guard.take()
-        {
-            handle.abort();
-        }
-    }
-
     fn reschedule_idle_watchdog(self: &Arc<Self>) {
-        self.abort_idle_watchdog();
-        let timeout = match self.auto_lock_timeout.lock() {
-            Ok(guard) => *guard,
-            Err(poisoned) => *poisoned.into_inner(),
-        };
-        let Some(limit) = timeout else {
-            return;
-        };
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
+        let mut sender = self
+            .idle_wakeup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = sender.as_ref() {
+            match existing.try_send(()) {
+                Ok(()) | Err(TrySendError::Full(())) => return,
+                Err(TrySendError::Disconnected(())) => {}
+            }
+        }
+        let (wake, receiver) = mpsc::sync_channel(1);
         let weak = Arc::downgrade(self);
-        let join = rt.spawn(async move {
-            tokio::time::sleep(limit).await;
-            loop {
-                let sleep_for = {
-                    let Some(inner) = weak.upgrade() else {
-                        return;
+        let worker = std::thread::Builder::new()
+            .name("vault-idle".into())
+            .spawn(move || {
+                loop {
+                    let remaining = {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        let mut state = inner.state.blocking_lock();
+                        let timeout = *inner
+                            .auto_lock_timeout
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match (state.as_ref(), timeout) {
+                            (Some(unlocked), Some(limit)) => {
+                                let elapsed = unlocked.last_activity.elapsed();
+                                if elapsed >= limit {
+                                    drop(state.take());
+                                    None
+                                } else {
+                                    Some(limit.saturating_sub(elapsed))
+                                }
+                            }
+                            _ => None,
+                        }
                     };
-                    let mut guard = inner.state.lock().await;
-                    let timeout = match inner.auto_lock_timeout.lock() {
-                        Ok(g) => *g,
-                        Err(p) => *p.into_inner(),
-                    };
-                    match (guard.as_ref(), timeout) {
-                        (Some(unlocked), Some(limit)) => {
-                            let elapsed = unlocked.last_activity.elapsed();
-                            if elapsed >= limit {
-                                drop(guard.take());
+                    match remaining {
+                        Some(duration) => match receiver.recv_timeout(duration) {
+                            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        },
+                        None => {
+                            if receiver.recv().is_err() {
                                 return;
                             }
-                            limit.saturating_sub(elapsed)
                         }
-                        _ => return,
                     }
-                };
-                tokio::time::sleep(sleep_for).await;
-            }
-        });
-        if let Ok(mut guard) = self.idle_abort.lock() {
-            *guard = Some(join.abort_handle());
-        } else {
-            join.abort();
+                }
+            });
+        match worker {
+            Ok(_) => *sender = Some(wake),
+            Err(err) => tracing::error!(error = %err, "failed to start local vault idle watchdog"),
         }
     }
 }
@@ -148,22 +148,22 @@ fn vault_registry() -> &'static StdMutex<HashMap<PathBuf, Weak<LocalVaultInner>>
 }
 
 fn normalize_vault_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    if let Some(file_name) = path.file_name()
-        && let Some(parent) = path.parent()
-    {
-        let abs_parent = if parent.as_os_str().is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        } else {
-            parent.to_path_buf()
-        };
-        if let Ok(canon_parent) = fs::canonicalize(&abs_parent) {
-            return canon_parent.join(file_name);
+    let absolute = match std::path::absolute(path) {
+        Ok(absolute) => absolute,
+        Err(_) => path.to_path_buf(),
+    };
+    for ancestor in absolute.ancestors() {
+        if let Ok(canonical) = fs::canonicalize(ancestor)
+            && let Ok(suffix) = absolute.strip_prefix(ancestor)
+        {
+            return if suffix.as_os_str().is_empty() {
+                canonical
+            } else {
+                canonical.join(suffix)
+            };
         }
     }
-    path.to_path_buf()
+    absolute
 }
 
 /// Persistent, explicitly opt-in local secret vault sealed under an interactive Master Password.
@@ -198,10 +198,10 @@ impl LocalVaultSecretStore {
             return Self { inner: existing };
         }
         let inner = Arc::new(LocalVaultInner {
-            vault_path: raw_path,
+            vault_path: key.clone(),
             auto_lock_timeout: StdMutex::new(None),
             state: Arc::new(AsyncMutex::new(None)),
-            idle_abort: StdMutex::new(None),
+            idle_wakeup: StdMutex::new(None),
         });
         reg.insert(key, Arc::downgrade(&inner));
         Self { inner }
@@ -265,12 +265,14 @@ impl LocalVaultSecretStore {
         let entries = BTreeMap::new();
         let encoded = seal_vault_bytes(&key, &kdf, &entries)?;
         // Keep `OwnedMutexGuard` inside the spawned task so cancellation cannot leave disk and RAM out of sync.
+        let inner = self.inner.clone();
         tokio::spawn(async move {
-            tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-                .await
-                .map_err(|err| {
-                    DomainError::Storage(format!("vault write worker failed: {err}"))
-                })??;
+            let commit =
+                tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                    .await
+                    .map_err(|err| {
+                        DomainError::Storage(format!("vault write worker failed: {err}"))
+                    })??;
             *guard = Some(UnlockedVault {
                 key,
                 salt,
@@ -278,11 +280,13 @@ impl LocalVaultSecretStore {
                 entries,
                 last_activity: Instant::now(),
             });
-            Ok::<(), DomainError>(())
+            drop(guard);
+            inner.reschedule_idle_watchdog();
+            commit.durability
         })
         .await
         .map_err(|err| DomainError::Storage(format!("vault commit task failed: {err}")))??;
-        self.inner.reschedule_idle_watchdog();
+
         Ok(())
     }
 
@@ -317,7 +321,12 @@ impl LocalVaultSecretStore {
                 },
             )?;
         let mut payload: VaultPayload = serde_json::from_slice(&plaintext).map_err(|err| {
-            DomainError::Storage(format!("invalid local vault payload schema: {err}"))
+            DomainError::Storage(format!(
+                "invalid local vault payload schema ({:?}, line {}, column {})",
+                err.classify(),
+                err.line(),
+                err.column()
+            ))
         })?;
 
         *guard = Some(UnlockedVault {
@@ -334,9 +343,10 @@ impl LocalVaultSecretStore {
 
     /// Lock the vault and zeroize all derived key material and cached secrets in memory.
     pub async fn lock(&self) {
-        self.inner.abort_idle_watchdog();
         let mut guard = self.inner.state.lock().await;
         drop(guard.take());
+        drop(guard);
+        self.inner.reschedule_idle_watchdog();
     }
 
     /// Re-encrypt `vault.enc` under a fresh salt and `new_password` after verifying
@@ -364,7 +374,7 @@ impl LocalVaultSecretStore {
 
         let candidate_key =
             derive_argon2id_key(current_password, current_salt, m_cost_kib, t_cost, p_cost).await?;
-        if !constant_time_eq(&candidate_key, &expected_key) {
+        if !bool::from(candidate_key.as_ref().ct_eq(expected_key.as_ref())) {
             return Err(DomainError::AuthFailed(
                 "current local vault master password is incorrect".into(),
             ));
@@ -382,23 +392,27 @@ impl LocalVaultSecretStore {
         .await?;
         let encoded = seal_vault_bytes(&new_key, &new_kdf, &entries_snapshot)?;
         let path = self.inner.vault_path.clone();
+        let inner = self.inner.clone();
         tokio::spawn(async move {
-            tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-                .await
-                .map_err(|err| {
-                    DomainError::Storage(format!("vault write worker failed: {err}"))
-                })??;
+            let commit =
+                tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                    .await
+                    .map_err(|err| {
+                        DomainError::Storage(format!("vault write worker failed: {err}"))
+                    })??;
 
             let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
             unlocked.key = new_key;
             unlocked.salt = new_salt;
             unlocked.kdf = new_kdf;
             unlocked.last_activity = Instant::now();
-            Ok::<(), DomainError>(())
+            drop(guard);
+            inner.reschedule_idle_watchdog();
+            commit.durability
         })
         .await
         .map_err(|err| DomainError::Storage(format!("vault rotation task failed: {err}")))??;
-        self.inner.reschedule_idle_watchdog();
+
         Ok(())
     }
 
@@ -462,21 +476,25 @@ impl SecretStore for LocalVaultSecretStore {
             updated_entries.insert(key, ZeroizedSecretText::from_secret(&value));
             let encoded = seal_vault_bytes(&vault_key, &kdf, &updated_entries)?;
             let path = self.inner.vault_path.clone();
+            let inner = self.inner.clone();
             tokio::spawn(async move {
-                tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-                    .await
-                    .map_err(|err| {
-                        DomainError::Storage(format!("vault write worker failed: {err}"))
-                    })??;
+                let commit =
+                    tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                        .await
+                        .map_err(|err| {
+                            DomainError::Storage(format!("vault write worker failed: {err}"))
+                        })??;
 
                 let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
                 unlocked.entries = updated_entries;
                 unlocked.last_activity = Instant::now();
-                Ok::<(), DomainError>(())
+                drop(guard);
+                inner.reschedule_idle_watchdog();
+                commit.durability
             })
             .await
             .map_err(|err| DomainError::Storage(format!("vault write task failed: {err}")))??;
-            self.inner.reschedule_idle_watchdog();
+
             Ok(())
         })
     }
@@ -502,21 +520,25 @@ impl SecretStore for LocalVaultSecretStore {
             updated_entries.remove(&key);
             let encoded = seal_vault_bytes(&vault_key, &kdf, &updated_entries)?;
             let path = self.inner.vault_path.clone();
+            let inner = self.inner.clone();
             tokio::spawn(async move {
-                tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
-                    .await
-                    .map_err(|err| {
-                        DomainError::Storage(format!("vault write worker failed: {err}"))
-                    })??;
+                let commit =
+                    tokio::task::spawn_blocking(move || atomic_write_private_file(&path, &encoded))
+                        .await
+                        .map_err(|err| {
+                            DomainError::Storage(format!("vault write worker failed: {err}"))
+                        })??;
 
                 let unlocked = guard.as_mut().ok_or(DomainError::VaultLocked)?;
                 unlocked.entries = updated_entries;
                 unlocked.last_activity = Instant::now();
-                Ok(())
+                drop(guard);
+                inner.reschedule_idle_watchdog();
+                commit.durability
             })
             .await
             .map_err(|err| DomainError::Storage(format!("vault delete task failed: {err}")))??;
-            self.inner.reschedule_idle_watchdog();
+
             Ok(())
         })
     }
@@ -535,25 +557,20 @@ fn validate_non_empty_password(password: &SecretString, label: &str) -> DomainRe
     Ok(())
 }
 
-fn constant_time_eq(left: &[u8; KEY_LEN], right: &[u8; KEY_LEN]) -> bool {
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
 fn read_vault_file(path: &Path) -> DomainResult<Vec<u8>> {
-    let metadata = fs::metadata(path).map_err(|err| {
+    let file = fs::File::open(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DomainError::NotFound(format!("local vault '{}' does not exist", path.display()))
         } else {
             DomainError::Storage(format!(
-                "failed to stat local vault '{}': {err}",
+                "failed to open local vault '{}': {err}",
                 path.display()
             ))
         }
     })?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| DomainError::Storage(format!("failed to inspect local vault: {err}")))?;
     if !metadata.is_file() {
         return Err(DomainError::Storage(format!(
             "local vault '{}' is not a regular file",
@@ -566,12 +583,16 @@ fn read_vault_file(path: &Path) -> DomainResult<Vec<u8>> {
             path.display()
         )));
     }
-    fs::read(path).map_err(|err| {
-        DomainError::Storage(format!(
-            "failed to read local vault '{}': {err}",
-            path.display()
-        ))
-    })
+    let mut bytes = Vec::new();
+    file.take(MAX_VAULT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| DomainError::Storage(format!("failed to read local vault: {err}")))?;
+    if bytes.len() as u64 > MAX_VAULT_FILE_BYTES {
+        return Err(DomainError::Storage(
+            "local vault exceeds maximum supported size".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn parse_and_validate_envelope(envelope: &VaultEnvelope) -> DomainResult<ParsedAeadEnvelope> {
@@ -872,6 +893,47 @@ mod tests {
             vault_b.get(&key_ref).await.unwrap_err(),
             DomainError::VaultLocked
         );
+    }
+
+    #[test]
+    fn missing_parent_canonicalization_and_shortened_idle_timeout_work_outside_runtime() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("missing").join("nested");
+        let first = LocalVaultSecretStore::in_data_dir(&path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(first.create(SecretString::new("fixture-master")))
+            .unwrap();
+        let second = LocalVaultSecretStore::in_data_dir(&path);
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
+        runtime.block_on(async {
+            first
+                .inner
+                .state
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .last_activity = Instant::now() - Duration::from_secs(20);
+        });
+        drop(runtime);
+        first.set_auto_lock_timeout(Some(Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if first
+                .inner
+                .state
+                .try_lock()
+                .is_ok_and(|state| state.is_none())
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("shortened timeout must immediately zeroize the expired vault outside Tokio");
     }
 
     #[cfg(unix)]

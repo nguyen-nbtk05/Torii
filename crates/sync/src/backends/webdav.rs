@@ -7,12 +7,20 @@ use base64::engine::general_purpose::STANDARD;
 use domain::model::{PutPrecondition, SyncObject, SyncObjectMeta};
 use domain::traits::{BoxFuture, CancellationSignal, SyncBackend};
 use domain::{DomainError, DomainResult, SecretString};
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, ETAG, HeaderMap, HeaderValue};
+use percent_encoding::percent_decode_str;
+use reqwest::header::{AUTHORIZATION, ETAG, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, StatusCode};
 use tokio::sync::Mutex;
 use url::Url;
+use zeroize::Zeroizing;
 
-use super::{is_loopback_http_url, normalize_strong_etag, run_cancellable, validate_remote_key};
+use super::{
+    http_client_builder, is_loopback_http_url, normalize_strong_etag, parse_http_endpoint,
+    read_response_bytes, read_response_text, run_cancellable, validate_remote_key,
+};
+
+const MAX_COLLECTION_DEPTH: usize = 4;
+const MAX_COLLECTIONS: usize = 10_000;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:">
@@ -38,14 +46,10 @@ impl WebDavBackend {
         username: Option<&str>,
         secret: Option<SecretString>,
     ) -> DomainResult<Self> {
-        let normalized_endpoint = format!("{}/", endpoint.trim_end_matches('/'));
-        let base_url = Url::parse(&normalized_endpoint).map_err(|err| {
-            DomainError::Validation(format!("invalid WebDAV endpoint URL: {err}"))
-        })?;
-        if !matches!(base_url.scheme(), "http" | "https") {
-            return Err(DomainError::Validation(
-                "WebDAV endpoint must use http or https scheme".into(),
-            ));
+        let mut base_url = parse_http_endpoint(endpoint, "WebDAV")?;
+        if !base_url.path().ends_with('/') {
+            let path = format!("{}/", base_url.path());
+            base_url.set_path(&path);
         }
 
         let auth_header = build_auth_header(username, secret.as_ref())?;
@@ -56,8 +60,7 @@ impl WebDavBackend {
                     .into(),
             ));
         }
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = http_client_builder()
             .build()
             .map_err(|err| DomainError::SyncBackend(format!("build WebDAV HTTP client: {err}")))?;
 
@@ -212,13 +215,7 @@ impl WebDavBackend {
             }
         }
 
-        let body_text = run_cancellable(cancel, async {
-            response
-                .text()
-                .await
-                .map_err(|err| DomainError::SyncBackend(format!("read WebDAV XML body: {err}")))
-        })
-        .await?;
+        let body_text = read_response_text(response, cancel).await?;
         parse_propfind_xml(&self.base_url, &target, &body_text).map(Some)
     }
 }
@@ -265,6 +262,10 @@ impl SyncBackend for WebDavBackend {
     ) -> BoxFuture<'a, DomainResult<Vec<SyncObjectMeta>>> {
         Box::pin(async move {
             let clean_prefix = prefix.trim_matches('/');
+            if !clean_prefix.is_empty() {
+                validate_remote_key(clean_prefix)?;
+            }
+            let prefix_boundary = format!("{clean_prefix}/");
             let mut queue = VecDeque::new();
             let mut visited_dirs = HashSet::new();
             queue.push_back(clean_prefix.to_string());
@@ -274,16 +275,28 @@ impl SyncBackend for WebDavBackend {
                 if !visited_dirs.insert(dir.clone()) {
                     continue;
                 }
+                if visited_dirs.len() > MAX_COLLECTIONS {
+                    return Err(DomainError::SyncBackend(
+                        "WebDAV listing exceeded its collection limit".into(),
+                    ));
+                }
                 let Some(items) = self.propfind_dir(&dir, cancel).await? else {
                     continue;
                 };
                 for item in items {
                     if item.is_collection {
                         let sub = item.relative_key.trim_matches('/').to_string();
+                        if sub.split('/').count() > MAX_COLLECTION_DEPTH {
+                            return Err(DomainError::SyncBackend(
+                                "WebDAV listing exceeded its collection depth".into(),
+                            ));
+                        }
                         if !sub.is_empty() && !visited_dirs.contains(&sub) {
                             queue.push_back(sub);
                         }
-                    } else if clean_prefix.is_empty() || item.relative_key.starts_with(prefix) {
+                    } else if clean_prefix.is_empty()
+                        || item.relative_key.starts_with(&prefix_boundary)
+                    {
                         results.push(SyncObjectMeta {
                             key: item.relative_key,
                             etag: item.etag,
@@ -331,14 +344,7 @@ impl SyncBackend for WebDavBackend {
             }
 
             let headers = response.headers().clone();
-            let contents = run_cancellable(cancel, async {
-                response
-                    .bytes()
-                    .await
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|err| DomainError::SyncBackend(format!("read WebDAV body: {err}")))
-            })
-            .await?;
+            let contents = read_response_bytes(response, cancel).await?;
             let size_bytes = contents.len() as u64;
             let etag = extract_etag(&headers).unwrap_or_default();
 
@@ -363,14 +369,24 @@ impl SyncBackend for WebDavBackend {
     ) -> BoxFuture<'a, DomainResult<SyncObjectMeta>> {
         Box::pin(async move {
             let clean_key = validate_remote_key(key)?;
+            let strong_etag = match &precondition {
+                PutPrecondition::CreateOnly => None,
+                PutPrecondition::IfMatch(etag) => {
+                    Some(normalize_strong_etag(etag).ok_or_else(|| {
+                        DomainError::SyncBackend(
+                            "WebDAV conditional PUT requires a strong ETag".into(),
+                        )
+                    })?)
+                }
+            };
             self.ensure_parent_collections(clean_key, cancel).await?;
             let url = self.url_for_relative(clean_key)?;
 
             let response = run_cancellable(cancel, async {
                 let mut req = self.apply_auth(self.client.put(url.clone()));
-                req = match &precondition {
-                    PutPrecondition::CreateOnly => req.header("If-None-Match", "*"),
-                    PutPrecondition::IfMatch(etag) => req.header("If-Match", etag.as_str()),
+                req = match &strong_etag {
+                    None => req.header("If-None-Match", "*"),
+                    Some(etag) => req.header("If-Match", etag.as_str()),
                 };
                 req.body(contents.to_vec())
                     .send()
@@ -476,14 +492,15 @@ fn build_auth_header(
 ) -> DomainResult<Option<HeaderValue>> {
     let raw = match (username, secret) {
         (Some(user), Some(pass)) => {
-            let encoded = STANDARD.encode(format!("{user}:{}", pass.expose_secret()));
-            Some(format!("Basic {encoded}"))
+            let plain = Zeroizing::new(format!("{user}:{}", pass.expose_secret()));
+            let encoded = Zeroizing::new(STANDARD.encode(plain.as_bytes()));
+            Some(Zeroizing::new(format!("Basic {}", encoded.as_str())))
         }
         (Some(user), None) => {
-            let encoded = STANDARD.encode(format!("{user}:"));
-            Some(format!("Basic {encoded}"))
+            let encoded = Zeroizing::new(STANDARD.encode(format!("{user}:")));
+            Some(Zeroizing::new(format!("Basic {}", encoded.as_str())))
         }
-        (None, Some(token)) => Some(format!("Bearer {}", token.expose_secret())),
+        (None, Some(token)) => Some(Zeroizing::new(format!("Bearer {}", token.expose_secret()))),
         (None, None) => None,
     };
     let Some(header_str) = raw else {
@@ -507,65 +524,79 @@ fn parse_propfind_xml(
 ) -> DomainResult<Vec<PropfindItem>> {
     let doc = roxmltree::Document::parse(xml_body)
         .map_err(|err| DomainError::SyncBackend(format!("invalid WebDAV XML response: {err}")))?;
-    let base_path = base_url.path().trim_end_matches('/');
-    let request_path = request_dir_url.path().trim_end_matches('/');
+    let base_path = decode_dav_path(base_url.path())?;
+    let request_path = decode_dav_path(request_dir_url.path())?;
+    let base_boundary = format!("{}/", base_path.trim_end_matches('/'));
+    let request_boundary = format!("{}/", request_path.trim_end_matches('/'));
     let mut items = Vec::new();
 
-    for node in doc
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("response"))
-    {
-        let href = node
-            .descendants()
-            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("href"))
+    for node in doc.descendants().filter(|n| dav_element(n, "response")) {
+        let Some(href) = node
+            .children()
+            .find(|n| dav_element(n, "href"))
             .and_then(|n| n.text())
-            .map(str::trim);
-        let Some(href_str) = href else {
+        else {
             continue;
         };
-
-        let parsed_path = if href_str.starts_with("http://") || href_str.starts_with("https://") {
-            Url::parse(href_str)
-                .map(|u| u.path().to_string())
-                .unwrap_or_else(|_| href_str.to_string())
-        } else {
-            href_str.to_string()
+        let Ok(url) = request_dir_url.join(href.trim()) else {
+            continue;
         };
-        let normalized_path = parsed_path.trim_end_matches('/');
-        if normalized_path == request_path {
+        if url.origin() != base_url.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
             continue;
         }
-
-        let relative_key = if base_path.is_empty() || base_path == "/" {
-            normalized_path.trim_start_matches('/').to_string()
-        } else if let Some(rest) = normalized_path.strip_prefix(base_path) {
-            rest.trim_start_matches('/').to_string()
-        } else {
+        let Ok(decoded_path) = decode_dav_path(url.path()) else {
             continue;
         };
-        if relative_key.is_empty() {
+        let normalized_path = decoded_path.trim_end_matches('/');
+        let Some(child) = normalized_path.strip_prefix(&request_boundary) else {
+            continue;
+        };
+        if child.is_empty() || child.contains('/') {
             continue;
         }
-
-        let is_collection = node
-            .descendants()
-            .any(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("collection"))
-            || parsed_path.ends_with('/');
-        let etag = node
-            .descendants()
-            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("getetag"))
+        let Some(relative_key) = normalized_path.strip_prefix(&base_boundary) else {
+            continue;
+        };
+        if validate_remote_key(relative_key).is_err() {
+            continue;
+        }
+        let mut properties = node
+            .children()
+            .filter(|n| dav_element(n, "propstat"))
+            .filter(|stat| {
+                stat.children()
+                    .find(|n| dav_element(n, "status"))
+                    .and_then(|n| n.text())
+                    .is_some_and(|status| status.split_whitespace().nth(1) == Some("200"))
+            })
+            .flat_map(|stat| stat.children().filter(|n| dav_element(n, "prop")))
+            .peekable();
+        if properties.peek().is_none() {
+            continue;
+        }
+        let properties: Vec<_> = properties.collect();
+        let lookup = |name| {
+            properties
+                .iter()
+                .flat_map(|prop| prop.children())
+                .find(|n| dav_element(n, name))
+        };
+        let is_collection = lookup("resourcetype")
+            .is_some_and(|value| value.children().any(|n| dav_element(&n, "collection")));
+        let etag = lookup("getetag")
             .and_then(|n| n.text())
             .and_then(normalize_strong_etag)
             .unwrap_or_default();
-        let size_bytes = node
-            .descendants()
-            .find(|n| {
-                n.is_element() && n.tag_name().name().eq_ignore_ascii_case("getcontentlength")
-            })
+        let size_bytes = lookup("getcontentlength")
             .and_then(|n| n.text())
             .and_then(|txt| txt.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let _ = CONTENT_LENGTH;
+        let relative_key = relative_key.to_string();
 
         items.push(PropfindItem {
             relative_key,
@@ -575,6 +606,30 @@ fn parse_propfind_xml(
         });
     }
     Ok(items)
+}
+
+// Decode individual DAV path segments without turning encoded slashes into separators.
+fn decode_dav_path(path: &str) -> DomainResult<String> {
+    path.split('/')
+        .map(|segment| {
+            let decoded = percent_decode_str(segment)
+                .decode_utf8()
+                .map_err(|_| DomainError::SyncBackend("WebDAV href is not UTF-8".into()))?;
+            if decoded.contains(['/', '\\', '\0']) || matches!(decoded.as_ref(), "." | "..") {
+                return Err(DomainError::SyncBackend(
+                    "invalid WebDAV href segment".into(),
+                ));
+            }
+            Ok(decoded.into_owned())
+        })
+        .collect::<DomainResult<Vec<_>>>()
+        .map(|segments| segments.join("/"))
+}
+
+fn dav_element(node: &roxmltree::Node<'_, '_>, name: &str) -> bool {
+    node.is_element()
+        && node.tag_name().namespace() == Some("DAV:")
+        && node.tag_name().name() == name
 }
 
 #[cfg(test)]
@@ -588,6 +643,27 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+
+    #[test]
+    fn propfind_only_accepts_direct_successful_children_of_requested_origin() {
+        let base = Url::parse("https://example.invalid/dav/").unwrap();
+        let request = base.join("objects/").unwrap();
+        let xml = r#"<D:multistatus xmlns:D="DAV:">
+            <D:response><D:href>/dav/objects/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            <D:response><D:href>/dav-other/objects/escape.enc</D:href><D:propstat><D:prop><D:getetag>bad</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            <D:response><D:href>https://other.invalid/dav/objects/cross.enc</D:href><D:propstat><D:prop><D:getetag>bad</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            <D:response><D:href>/dav/objects/nested/deeper.enc</D:href><D:propstat><D:prop><D:getetag>bad</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            <D:response><D:href>/dav/objects/encoded%2Fslash.enc</D:href><D:propstat><D:prop><D:getetag>bad</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            <D:response><D:href>/dav/objects/a%20b.enc</D:href><D:propstat><D:prop><D:getetag>bad</D:getetag><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat><D:propstat><D:prop><D:getetag>good</D:getetag><D:getcontentlength>42</D:getcontentlength><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            </D:multistatus>"#;
+        let items = parse_propfind_xml(&base, &request, xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].relative_key, "objects/a b.enc");
+        assert_eq!(items[0].etag, "\"good\"");
+        assert_eq!(items[0].size_bytes, 42);
+        assert!(!items[0].is_collection);
+        assert!(WebDavBackend::new("https://user:pass@example.invalid/dav", None, None).is_err());
+    }
     use crate::SyncCancellation;
 
     #[derive(Default)]
@@ -693,7 +769,7 @@ mod tests {
                                     format!("{dir}/")
                                 };
                                 xml.push_str(&format!(
-                                    "<D:response><D:href>/dav/{prefix}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>"
+                                    "<D:response><D:href>/dav/{prefix}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
                                 ));
                                 let mut child_dirs = HashSet::new();
                                 for (k, (etag, bytes)) in &st.files {
@@ -702,7 +778,7 @@ mod tests {
                                             child_dirs.insert(format!("{prefix}{sub}"));
                                         } else {
                                             xml.push_str(&format!(
-                                                "<D:response><D:href>/dav/{k}</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>{etag}</D:getetag><D:getcontentlength>{}</D:getcontentlength></D:prop></D:propstat></D:response>",
+                                                "<D:response><D:href>/dav/{k}</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>{etag}</D:getetag><D:getcontentlength>{}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
                                                 bytes.len()
                                             ));
                                         }
@@ -710,7 +786,7 @@ mod tests {
                                 }
                                 for d in child_dirs {
                                     xml.push_str(&format!(
-                                        "<D:response><D:href>/dav/{d}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>"
+                                        "<D:response><D:href>/dav/{d}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
                                     ));
                                 }
                                 xml.push_str("</D:multistatus>");

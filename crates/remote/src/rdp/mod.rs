@@ -555,24 +555,36 @@ async fn establish_rdp_connection(
     }
 
     if !prepared_folders.valid.is_empty() {
-        match build_rdpdr_channel(&prepared_folders.valid, "ToriiDesktop") {
+        let mut warnings = Vec::new();
+        match build_rdpdr_channel(&prepared_folders.valid, "ToriiDesktop", &mut warnings) {
             Ok(rdpdr) => connector.attach_static_channel(rdpdr),
             Err(err) => {
                 emit_event(&event_tx, RemoteDesktopEvent::Warning(err));
             }
+        }
+        for warning in warnings {
+            emit_event(&event_tx, RemoteDesktopEvent::Warning(warning));
         }
     }
 
     let mut framed = TokioFramed::new(stream);
     let event_tx_hs = event_tx.clone();
     let handshake_fut = async move {
-        let should_upgrade = connect_begin(&mut framed, &mut connector)
-            .await
-            .map_err(map_connector_error)?;
+        let should_upgrade =
+            tokio::time::timeout(connect_timeout, connect_begin(&mut framed, &mut connector))
+                .await
+                .map_err(|_| DomainError::Timeout("RDP negotiation timed out".into()))?
+                .map_err(map_connector_error)?;
 
-        let (mut tls_framed, server_public_key, tls_outcome) =
-            upgrade_rdp_stream_with_tofu(framed, host.clone(), port, saved_fp, tls_verifier)
-                .await?;
+        let (mut tls_framed, server_public_key, tls_outcome) = upgrade_rdp_stream_with_tofu(
+            framed,
+            host.clone(),
+            port,
+            saved_fp,
+            tls_verifier,
+            connect_timeout,
+        )
+        .await?;
 
         if tls_outcome.should_save {
             emit_event(
@@ -583,16 +595,20 @@ async fn establish_rdp_connection(
 
         let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
         let mut net_client = NTLMOnlyNetworkClient;
-        let outcome = connect_finalize(
-            upgraded,
-            connector,
-            &mut tls_framed,
-            &mut net_client,
-            ServerName::new(host),
-            server_public_key,
-            None,
+        let outcome = tokio::time::timeout(
+            connect_timeout,
+            connect_finalize(
+                upgraded,
+                connector,
+                &mut tls_framed,
+                &mut net_client,
+                ServerName::new(host),
+                server_public_key,
+                None,
+            ),
         )
         .await
+        .map_err(|_| DomainError::Timeout("RDP authentication timed out".into()))?
         .map_err(map_connector_error)?;
 
         let conn_res = outcome.into_connected().map_err(map_connector_error)?;
@@ -605,13 +621,7 @@ async fn establish_rdp_connection(
             emit_event(&event_tx, RemoteDesktopEvent::Closed);
             return Err(DomainError::Cancelled);
         }
-        res = tokio::time::timeout(connect_timeout, handshake_fut) => {
-            match res {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => return Err(err),
-                Err(_) => return Err(DomainError::Timeout("RDP connection timed out".into())),
-            }
-        }
+        res = handshake_fut => res?,
     };
 
     let mailbox = LatestFrameMailbox::new();
@@ -931,7 +941,10 @@ where
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
-                    RemoteDesktopCommand::Disconnect => break 'session None,
+                    RemoteDesktopCommand::Disconnect => {
+                        send_graceful_shutdown(&mut active_stage, &mut framed).await;
+                        break 'session None;
+                    }
                     RemoteDesktopCommand::Input(event) => {
                         let use_fastpath = supports_fastpath_input(input_flags);
                         let Some(res) = run_cancellable(

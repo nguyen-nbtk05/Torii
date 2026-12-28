@@ -4,7 +4,8 @@ pub mod canvas;
 pub mod profile_panel;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,11 +24,12 @@ use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, ElementId, FocusHandle, Focusable, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement,
-    Styled, Window, div, img, px, relative, rgb,
+    AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Focusable, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, UTF16Selection, Window,
+    canvas as input_canvas, div, img, px, relative, rgb,
 };
 use remote::rdp::drives::{is_root_shared_path, is_root_shared_path_str};
 use remote::{
@@ -80,6 +82,11 @@ enum DriverUiMessage {
         profile: Box<RemoteDesktopProfile>,
         resolved: ResolvedSharedFolders,
     },
+    TlsMismatch {
+        generation: u64,
+        expected: String,
+        presented: String,
+    },
     ShareCheckFailed {
         connect_generation: u64,
         error: String,
@@ -114,6 +121,10 @@ pub struct RemoteDesktopView {
     session_dynamic_resize_supported: bool,
     focus_handle: FocusHandle,
     held_modifiers: HeldModifiers,
+    pressed_keys: HashMap<String, String>,
+    marked_text: Option<String>,
+    focus_subscriptions: Option<(Subscription, Subscription)>,
+    active_protocol: Option<RemoteDesktopProtocol>,
     handle: Option<RemoteDesktopSessionHandle>,
     mailbox: Option<LatestFrameMailbox>,
     frame_pending: bool,
@@ -196,6 +207,10 @@ impl RemoteDesktopView {
             session_dynamic_resize_supported: false,
             focus_handle,
             held_modifiers: HeldModifiers::default(),
+            pressed_keys: HashMap::new(),
+            marked_text: None,
+            focus_subscriptions: None,
+            active_protocol: None,
             handle: None,
             mailbox: None,
             frame_pending: false,
@@ -222,6 +237,25 @@ impl RemoteDesktopView {
     }
 
     pub fn set_profiles(&mut self, profiles: Vec<RemoteDesktopProfile>, cx: &mut Context<Self>) {
+        if let Some((id, ..)) = self.active_session_identity.as_ref()
+            && let Some(old) = self.profiles.iter().find(|profile| profile.id == *id)
+            && profiles
+                .iter()
+                .find(|profile| profile.id == *id)
+                .is_none_or(|current| {
+                    (old.tls_fingerprint_sha256.is_some()
+                        && old.tls_fingerprint_sha256 != current.tls_fingerprint_sha256)
+                        || old
+                            .options
+                            .shared_folders
+                            .iter()
+                            .any(|share| !current.options.shared_folders.contains(share))
+                })
+        {
+            self.teardown(cx);
+            self.phase = RemoteDesktopPhase::Closed;
+            self.notify_tab_status(TabStatus::Disconnected);
+        }
         self.profiles = profiles;
         if self
             .selected_profile_id
@@ -275,11 +309,14 @@ impl RemoteDesktopView {
         self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         let connect_generation = self.pending_connect_gen;
         let shares = profile.options.shared_folders.clone();
+        let i18n = self.i18n.clone();
         let driver_tx = self.driver_tx.clone();
 
         self.services.runtime.spawn(async move {
-            match tokio::task::spawn_blocking(move || resolve_and_check_shared_folders(&shares))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                resolve_and_check_shared_folders(&shares, &i18n)
+            })
+            .await
             {
                 Ok(resolved) => {
                     drop(driver_tx.send(DriverUiMessage::SharesResolved {
@@ -291,7 +328,7 @@ impl RemoteDesktopView {
                 Err(err) => {
                     drop(driver_tx.send(DriverUiMessage::ShareCheckFailed {
                         connect_generation,
-                        error: format!("failed validating shared folders: {err}"),
+                        error: err.to_string(),
                     }));
                 }
             }
@@ -315,6 +352,7 @@ impl RemoteDesktopView {
                 && current.transport == approved_profile.transport
                 && current.username == approved_profile.username
                 && current.domain == approved_profile.domain
+                && current.tls_fingerprint_sha256 == approved_profile.tls_fingerprint_sha256
         });
         if !still_matches {
             self.last_warning = Some(
@@ -357,9 +395,10 @@ impl RemoteDesktopView {
     fn disconnect_handle_only(&mut self) {
         self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         self.session_generation = self.session_generation.wrapping_add(1);
+        self.release_held_keys();
         self.active_session_identity = None;
+        self.active_protocol = None;
         self.session_dynamic_resize_supported = false;
-        self.held_modifiers = HeldModifiers::default();
         if let Some(handle) = self.handle.take() {
             handle.disconnect();
         }
@@ -389,6 +428,7 @@ impl RemoteDesktopView {
     fn start_session(&mut self, profile: RemoteDesktopProfile, cx: &mut Context<Self>) {
         self.disconnect_handle_only();
         self.session_generation = self.session_generation.wrapping_add(1);
+        self.active_protocol = Some(profile.protocol);
         self.active_session_identity = Some((
             profile.id,
             profile.host.clone(),
@@ -498,6 +538,17 @@ impl RemoteDesktopView {
 
             let (handle, mut events) = match connect_res {
                 Ok(channels) => channels,
+                Err(DomainError::RemoteDesktopTlsMismatch {
+                    expected_fingerprint,
+                    presented_fingerprint,
+                }) => {
+                    drop(driver_tx.send(DriverUiMessage::TlsMismatch {
+                        generation,
+                        expected: expected_fingerprint,
+                        presented: presented_fingerprint,
+                    }));
+                    return;
+                }
                 Err(err) => {
                     let msg = err.to_string();
                     drop(driver_tx.send(DriverUiMessage::Event {
@@ -586,10 +637,9 @@ impl RemoteDesktopView {
                             RemoteDesktopPhase::Failed => {
                                 self.handle = None;
                                 self.mailbox = None;
-                                let message = self
-                                    .last_error
-                                    .clone()
-                                    .unwrap_or_else(|| "remote desktop failed".into());
+                                let message = self.last_error.clone().unwrap_or_else(|| {
+                                    self.i18n.text("remote_desktop", "phase_failed").to_string()
+                                });
                                 self.notify_tab_status(TabStatus::Error(message));
                             }
                         }
@@ -624,6 +674,9 @@ impl RemoteDesktopView {
                         self.active_session_identity = None;
                         self.session_dynamic_resize_supported = false;
                         self.held_modifiers = HeldModifiers::default();
+                        self.pressed_keys.clear();
+                        self.marked_text = None;
+                        self.active_protocol = None;
                     }
                     RemoteDesktopEvent::ClipboardReceived(text) => {
                         if self
@@ -656,6 +709,32 @@ impl RemoteDesktopView {
                 }
                 cx.notify();
             }
+            DriverUiMessage::TlsMismatch {
+                generation,
+                expected,
+                presented,
+            } => {
+                if generation != self.session_generation {
+                    return;
+                }
+                let message = format!(
+                    "{}\n{}\n{}: {}\n{}: {}\n{}",
+                    self.i18n.text("remote_desktop", "tls_mismatch_title"),
+                    self.i18n.text("remote_desktop", "tls_mismatch_message"),
+                    self.i18n.text("remote_desktop", "tls_expected_fingerprint"),
+                    expected,
+                    self.i18n
+                        .text("remote_desktop", "tls_presented_fingerprint"),
+                    presented,
+                    self.i18n.text("remote_desktop", "tls_reset_help")
+                );
+                self.last_error = Some(message.clone());
+                self.phase = RemoteDesktopPhase::Failed;
+                self.handle = None;
+                self.mailbox = None;
+                self.notify_tab_status(TabStatus::Error(message));
+                cx.notify();
+            }
             DriverUiMessage::SharesResolved {
                 connect_generation,
                 profile,
@@ -665,6 +744,15 @@ impl RemoteDesktopView {
                     return;
                 }
                 let mut profile = *profile;
+                if !self.profiles.iter().any(|current| current == &profile) {
+                    self.last_warning = Some(
+                        self.i18n
+                            .text("remote_desktop", "share_profile_changed")
+                            .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
                 profile.options.shared_folders = resolved.approved_rules;
                 if !resolved.root_paths.is_empty() {
                     (self.on_request_root_confirm)(profile, resolved.root_paths, cx);
@@ -683,9 +771,14 @@ impl RemoteDesktopView {
                 if connect_generation != self.pending_connect_gen {
                     return;
                 }
-                self.last_error = Some(error.clone());
+                let message = self.i18n.format(
+                    "remote_desktop",
+                    "share_check_failed",
+                    &[("reason", &error)],
+                );
+                self.last_error = Some(message.clone());
                 self.phase = RemoteDesktopPhase::Failed;
-                self.notify_tab_status(TabStatus::Error(error));
+                self.notify_tab_status(TabStatus::Error(message));
                 cx.notify();
             }
         }
@@ -754,6 +847,18 @@ impl RemoteDesktopView {
         };
     }
 
+    fn release_held_keys(&mut self) {
+        for (_, logical_key) in std::mem::take(&mut self.pressed_keys) {
+            self.dispatch_input(RemoteInputEvent::Key {
+                logical_key,
+                physical_code: None,
+                pressed: false,
+            });
+        }
+        self.sync_modifier_transitions(&Modifiers::default());
+        self.marked_text = None;
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -763,8 +868,34 @@ impl RemoteDesktopView {
         if self.phase != RemoteDesktopPhase::Connected {
             return;
         }
-        self.sync_modifier_transitions(&event.keystroke.modifiers);
-        let logical_key = event.keystroke.key.clone();
+        let key = &event.keystroke;
+        self.sync_modifier_transitions(&key.modifiers);
+        if is_modifier_key(&key.key) {
+            cx.stop_propagation();
+            return;
+        }
+        // Printable input is committed by the native IME handler; shortcut and navigation keys
+        // keep paired down/up events with the keysym chosen on key-down.
+        if is_remote_text_keystroke(key) && !self.pressed_keys.contains_key(&key.key) {
+            return;
+        }
+        let logical_key = self
+            .pressed_keys
+            .entry(key.key.clone())
+            .or_insert_with(|| {
+                if self.active_protocol == Some(RemoteDesktopProtocol::Vnc) {
+                    key.key_char
+                        .as_ref()
+                        .filter(|text| {
+                            text.chars().count() == 1 && !text.chars().any(char::is_control)
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| key.key.clone())
+                } else {
+                    key.key.clone()
+                }
+            })
+            .clone();
         self.dispatch_input(RemoteInputEvent::Key {
             logical_key,
             physical_code: None,
@@ -778,13 +909,14 @@ impl RemoteDesktopView {
             return;
         }
         self.sync_modifier_transitions(&event.keystroke.modifiers);
-        let logical_key = event.keystroke.key.clone();
-        self.dispatch_input(RemoteInputEvent::Key {
-            logical_key,
-            physical_code: None,
-            pressed: false,
-        });
-        cx.stop_propagation();
+        if let Some(logical_key) = self.pressed_keys.remove(&event.keystroke.key) {
+            self.dispatch_input(RemoteInputEvent::Key {
+                logical_key,
+                physical_code: None,
+                pressed: false,
+            });
+            cx.stop_propagation();
+        }
     }
 
     fn handle_modifiers_changed(
@@ -870,7 +1002,8 @@ impl RemoteDesktopView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        if self.phase != RemoteDesktopPhase::Connected {
+        if self.phase != RemoteDesktopPhase::Connected || self.scale_mode == CanvasScaleMode::Native
+        {
             return;
         }
         let Some((x, y)) = self.pointer_to_remote(event.position) else {
@@ -911,22 +1044,29 @@ impl RemoteDesktopView {
 
 /// Canonicalize RDP shared folder paths off the UI thread, catching symlink-to-root targets and
 /// pinning approved canonical paths for the upcoming connection.
-fn resolve_and_check_shared_folders(rules: &[SharedFolderRule]) -> ResolvedSharedFolders {
+fn resolve_and_check_shared_folders(
+    rules: &[SharedFolderRule],
+    i18n: &I18n,
+) -> ResolvedSharedFolders {
     let mut result = ResolvedSharedFolders::default();
     let mut seen_names = HashSet::new();
 
     for rule in rules {
         if let Err(err) = rule.validate() {
-            result
-                .warnings
-                .push(format!("shared folder '{}' skipped: {err}", rule.name));
+            result.warnings.push(i18n.format(
+                "remote_desktop",
+                "share_invalid",
+                &[("name", &rule.name), ("reason", &err.to_string())],
+            ));
             continue;
         }
         let clean_name = rule.name.trim().to_string();
         if !seen_names.insert(clean_name.to_ascii_lowercase()) {
-            result
-                .warnings
-                .push(format!("duplicate share name '{}' skipped", rule.name));
+            result.warnings.push(i18n.format(
+                "remote_desktop",
+                "share_duplicate",
+                &[("name", &rule.name)],
+            ));
             continue;
         }
         if is_root_shared_path_str(&rule.local_path) {
@@ -950,9 +1090,10 @@ fn resolve_and_check_shared_folders(rules: &[SharedFolderRule]) -> ResolvedShare
                 });
             }
             Err(err) => {
-                result.warnings.push(format!(
-                    "shared folder '{}' cannot be accessed: {err}",
-                    rule.name
+                result.warnings.push(i18n.format(
+                    "remote_desktop",
+                    "share_unavailable",
+                    &[("name", &rule.name), ("reason", &err.to_string())],
                 ));
             }
         }
@@ -1019,8 +1160,142 @@ pub(crate) async fn open_remote_desktop_stream(
     }
 }
 
+fn is_modifier_key(key: &str) -> bool {
+    matches!(
+        key,
+        "shift" | "control" | "ctrl" | "alt" | "platform" | "super" | "win" | "cmd"
+    )
+}
+
+fn is_remote_text_keystroke(key: &Keystroke) -> bool {
+    let mods = &key.modifiers;
+    !mods.control
+        && !mods.alt
+        && !mods.platform
+        && (key.key.chars().count() == 1
+            || key.key == "space"
+            || key
+                .key_char
+                .as_ref()
+                .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)))
+}
+
+impl EntityInputHandler for RemoteDesktopView {
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.phase == RemoteDesktopPhase::Connected
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text: Vec<u16> = self.marked_text.as_deref()?.encode_utf16().collect();
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len()).max(start);
+        *adjusted = Some(start..end);
+        String::from_utf16(&text[start..end]).ok()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .marked_text
+            .as_ref()
+            .map_or(0, |text| text.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked_text
+            .as_ref()
+            .map(|text| 0..text.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.marked_text = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.marked_text = None;
+        if self.phase == RemoteDesktopPhase::Connected && !text.is_empty() {
+            self.dispatch_input(RemoteInputEvent::Text(text.to_owned()));
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _selection: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let updated = match (self.marked_text.as_deref(), range) {
+            (Some(existing), Some(range)) => {
+                let mut utf16: Vec<u16> = existing.encode_utf16().collect();
+                let start = range.start.min(utf16.len());
+                let end = range.end.min(utf16.len()).max(start);
+                utf16.splice(start..end, text.encode_utf16());
+                String::from_utf16(&utf16).unwrap_or_else(|_| text.to_owned())
+            }
+            _ => text.to_owned(),
+        };
+        self.marked_text = (!updated.is_empty()).then_some(updated);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for RemoteDesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_subscriptions.is_none() {
+            let blur = cx.on_blur(&self.focus_handle, window, |view, _, _| {
+                view.release_held_keys()
+            });
+            let activation = cx.observe_window_activation(window, |view, window, _| {
+                if !window.is_window_active() {
+                    view.release_held_keys();
+                }
+            });
+            self.focus_subscriptions = Some((blur, activation));
+        }
         if self.frame_pending {
             self.frame_pending = false;
             if let Some(mailbox) = &self.mailbox
@@ -1326,9 +1601,27 @@ impl Render for RemoteDesktopView {
                 .h(px(placement.rendered_height))
                 .child(img(ImageSource::Render(image)).size_full());
 
+            let input_view = cx.entity().clone();
+            let input_focus = self.focus_handle.clone();
+            let input_handler = input_canvas(
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    window.handle_input(
+                        &input_focus,
+                        ElementInputHandler::new(bounds, input_view),
+                        cx,
+                    );
+                },
+            )
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full();
             let surface = div()
                 .id(ElementId::Name(format!("{id_base}-surface").into()))
                 .track_focus(&self.focus_handle)
+                .relative()
+                .child(input_handler)
                 .key_context("RemoteDesktop")
                 .size_full()
                 .bg(rgb(0x0E1116))
@@ -1390,6 +1683,10 @@ impl Render for RemoteDesktopView {
                 .overflow_hidden()
                 .on_children_prepainted(move |children_bounds, window, _cx| {
                     if let Some(bounds) = children_bounds.first().copied() {
+                        if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0
+                        {
+                            return;
+                        }
                         let prev = viewport_cell.replace(Some(bounds));
                         let size_changed = prev.is_none_or(|b| {
                             (f32::from(b.size.width) - f32::from(bounds.size.width)).abs() > 1.0
@@ -1408,6 +1705,9 @@ impl Render for RemoteDesktopView {
                                 window.on_next_frame(move |_window, cx| {
                                     drop(weak.update(cx, |view, view_cx| {
                                         if dyn_resize_enabled
+                                            && view.dynamic_resize
+                                            && view.scale_mode == CanvasScaleMode::Fit
+                                            && view.phase == RemoteDesktopPhase::Connected
                                             && view.last_resize_sent != Some((target_w, target_h))
                                             && let Some(handle) = &view.handle
                                             && handle.request_resize(target_w, target_h).is_ok()
@@ -1540,20 +1840,56 @@ mod tests {
         let existing_sub = dir.path().join("work");
         std::fs::create_dir_all(&existing_sub).expect("mkdir");
         let missing_sub = dir.path().join("does-not-exist");
-        let resolved = resolve_and_check_shared_folders(&[
-            SharedFolderRule {
-                name: "work".into(),
-                local_path: existing_sub.to_string_lossy().into_owned(),
-                read_only: true,
-            },
-            SharedFolderRule {
-                name: "gone".into(),
-                local_path: missing_sub.to_string_lossy().into_owned(),
-                read_only: true,
-            },
-        ]);
+        let resolved = resolve_and_check_shared_folders(
+            &[
+                SharedFolderRule {
+                    name: "work".into(),
+                    local_path: existing_sub.to_string_lossy().into_owned(),
+                    read_only: true,
+                },
+                SharedFolderRule {
+                    name: "gone".into(),
+                    local_path: missing_sub.to_string_lossy().into_owned(),
+                    read_only: true,
+                },
+            ],
+            &I18n::default(),
+        );
         assert_eq!(resolved.approved_rules.len(), 1);
         assert!(resolved.root_paths.is_empty());
         assert_eq!(resolved.warnings.len(), 1);
+    }
+    #[test]
+    fn printable_shifted_unicode_keys_use_ime_and_shortcuts_keep_key_events() {
+        let shifted = Keystroke {
+            key: "a".into(),
+            key_char: Some("A".into()),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert!(is_remote_text_keystroke(&shifted));
+        let unicode = Keystroke {
+            key: "a".into(),
+            key_char: Some("ấ".into()),
+            modifiers: Modifiers::default(),
+        };
+        assert!(is_remote_text_keystroke(&unicode));
+        let shortcut = Keystroke {
+            key: "c".into(),
+            key_char: None,
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        };
+        assert!(!is_remote_text_keystroke(&shortcut));
+        assert!(!is_remote_text_keystroke(&Keystroke {
+            key: "enter".into(),
+            key_char: Some("\n".into()),
+            modifiers: Modifiers::default()
+        }));
+        assert!(is_modifier_key("alt"));
     }
 }

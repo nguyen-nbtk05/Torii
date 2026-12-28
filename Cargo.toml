@@ -62,6 +62,8 @@ ironrdp-tokio = "0.14"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 keyring = "4"
 open = "5"
+percent-encoding = "2"
+subtle = "2"
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "http2"] }
 roxmltree = "0.21"

@@ -112,15 +112,19 @@ pub async fn upgrade_rdp_stream_with_tofu(
     port: u16,
     saved_fingerprint: Option<String>,
     verifier: Option<TlsTrustVerifier>,
+    connect_timeout: std::time::Duration,
 ) -> DomainResult<(
     TokioFramed<TlsStream<Box<dyn RemoteByteStream>>>,
     Vec<u8>,
     TlsVerificationOutcome,
 )> {
     let (stream, leftover) = framed.into_inner();
-    let (tls_stream, tls_cert) = upgrade(stream, &host).await.map_err(|err| {
-        DomainError::RemoteDesktopProtocol(format!("RDP TLS upgrade failed: {err}"))
-    })?;
+    let (tls_stream, tls_cert) = tokio::time::timeout(connect_timeout, upgrade(stream, &host))
+        .await
+        .map_err(|_| DomainError::Timeout("RDP TLS upgrade timed out".into()))?
+        .map_err(|err| {
+            DomainError::RemoteDesktopProtocol(format!("RDP TLS upgrade failed: {err}"))
+        })?;
 
     let leaf_der = tls_stream
         .get_ref()

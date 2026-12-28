@@ -15,7 +15,6 @@ use domain::traits::{
 use domain::{DomainError, DomainResult, SecretString};
 use gpui_kit::{Context, Window};
 use storage::{OsKeyringSecretStore, export_backup_to_file, restore_backup_from_file};
-use tokio_util::sync::CancellationToken;
 
 use super::sync_coordinator::{run_sync_cycle, test_sync_connection};
 use super::vault_store::{SwitchablePersistentStore, VaultUiStatus};
@@ -138,7 +137,10 @@ impl ToriiApp {
         cx: &mut Context<Self>,
     ) {
         let now_ms = current_epoch_ms();
-        let built = match self.remote_desktop_form.build_profile(now_ms, cx) {
+        let built = match self
+            .remote_desktop_form
+            .build_profile(now_ms, &self.i18n, cx)
+        {
             Ok(parsed) => parsed,
             Err(err) => {
                 self.state.toast_message = Some(err.to_string());
@@ -316,9 +318,10 @@ impl ToriiApp {
                 && item.host == host
                 && item.port == port
                 && item.transport == transport
+                && item.tls_fingerprint_sha256.is_none()
         }) {
             profile.tls_fingerprint_sha256 = Some(fingerprint_sha256.clone());
-            profile.updated_at_ms = current_epoch_ms();
+            profile.updated_at_ms = current_epoch_ms().max(profile.updated_at_ms.saturating_add(1));
             let services = self.services.clone();
             self.services.runtime.spawn(async move {
                 let _settings_guard = services.settings_lock.lock().await;
@@ -337,12 +340,13 @@ impl ToriiApp {
                     || current.host != host
                     || current.port != port
                     || current.transport != transport
+                    || current.tls_fingerprint_sha256.is_some()
                 {
                     tracing::debug!("skipped TLS fingerprint persistence after profile endpoint changed");
                     return;
                 }
                 current.tls_fingerprint_sha256 = Some(fingerprint_sha256);
-                current.updated_at_ms = current_epoch_ms();
+                current.updated_at_ms = current_epoch_ms().max(current.updated_at_ms.saturating_add(1));
                 if let Err(err) = services.remote_desktops.save(&current).await {
                     tracing::warn!(error = %err, "failed persisting learned RDP TLS fingerprint");
                 }
@@ -952,19 +956,19 @@ impl ToriiApp {
             )
         });
 
-        let built =
-            match self
-                .settings_form
-                .sync
-                .build_sync_settings(&expected_base_sync, device_id, cx)
-            {
-                Ok(built) => built,
-                Err(err) => {
-                    self.state.toast_message = Some(err.to_string());
-                    cx.notify();
-                    return;
-                }
-            };
+        let built = match self.settings_form.sync.build_sync_settings(
+            &expected_base_sync,
+            device_id,
+            &self.i18n,
+            cx,
+        ) {
+            Ok(built) => built,
+            Err(err) => {
+                self.state.toast_message = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
         self.settings_form.sync.clear_secrets(window, cx);
 
         let services = self.services.clone();
@@ -1046,22 +1050,27 @@ impl ToriiApp {
             return;
         };
         self.state.sync_ui.in_progress = true;
+        self.state.sync_ui.testing = true;
         self.state.sync_ui.last_error = None;
         let services = self.services.clone();
-        self.services.runtime.spawn(async move {
-            let outcome =
-                test_sync_connection(&config, &services.secrets, CancellationToken::new()).await;
+        let cancel = services.manual_sync_cancel.child_token();
+        let tasks = services.manual_sync_tasks.clone();
+        self.services.runtime.spawn(tasks.track_future(async move {
+            let outcome = test_sync_connection(&config, &services.secrets, cancel).await;
             drop(services.ui_tx.send(UiEvent::SyncTestFinished(outcome)));
-        });
+        }));
         cx.notify();
     }
 
     pub(super) fn handle_sync_now(&mut self, rebootstrap: bool, cx: &mut Context<Self>) {
         self.state.sync_ui.in_progress = true;
+        self.state.sync_ui.testing = false;
         self.state.sync_ui.last_error = None;
         let services = self.services.clone();
         let validation_required_msg = self.i18n.text("sync", "validation_required").to_string();
-        self.services.runtime.spawn(async move {
+        let cancel = services.manual_sync_cancel.child_token();
+        let tasks = services.manual_sync_tasks.clone();
+        self.services.runtime.spawn(tasks.track_future(async move {
             let sync_settings = {
                 let _settings_guard = services.settings_lock.lock().await;
                 match services.settings.load().await {
@@ -1090,14 +1099,7 @@ impl ToriiApp {
                 return;
             }
 
-            match run_sync_cycle(
-                &services,
-                &sync_settings,
-                rebootstrap,
-                CancellationToken::new(),
-            )
-            .await
-            {
+            match run_sync_cycle(&services, &sync_settings, rebootstrap, cancel).await {
                 Ok(report) => {
                     drop(services.ui_tx.send(UiEvent::SyncCompleted {
                         report,
@@ -1111,14 +1113,13 @@ impl ToriiApp {
                     }));
                 }
             }
-        });
+        }));
         cx.notify();
     }
 
     pub(super) fn handle_prompt_rebootstrap(&mut self, cx: &mut Context<Self>) {
         self.state.pending_rebootstrap_sync = Some(PendingRebootstrapSyncDialog {
-            last_sync_at_ms: 0,
-            tombstone_horizon_ms: 0,
+            stale_history: None,
         });
         cx.notify();
     }

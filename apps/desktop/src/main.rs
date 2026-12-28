@@ -60,6 +60,9 @@ fn main() {
     let shutdown_ptys = services.local_ptys.clone();
     let shutdown_remote_desktops = services.remote_desktops_registry.clone();
     let shutdown_sync = services.sync_scheduler.clone();
+    let shutdown_manual_sync = services.manual_sync_cancel.clone();
+    let shutdown_manual_tasks = services.manual_sync_tasks.clone();
+    let shutdown_vault = services.persistent_store.local_vault().clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -91,9 +94,21 @@ fn main() {
         });
 
     shutdown_runtime.block_on(async {
+        shutdown_manual_sync.cancel();
+        shutdown_manual_tasks.close();
         shutdown_sync
             .shutdown(std::time::Duration::from_secs(3))
             .await;
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shutdown_manual_tasks.wait(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("manual sync tasks exceeded the graceful shutdown window");
+        }
+        shutdown_vault.lock().await;
         shutdown_remote_desktops
             .shutdown(std::time::Duration::from_secs(3))
             .await;

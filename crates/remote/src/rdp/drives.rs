@@ -161,8 +161,9 @@ pub fn prepare_shared_folders(rules: &[SharedFolderRule]) -> PreparedSharedFolde
 pub fn build_rdpdr_channel(
     folders: &[ValidatedSharedFolder],
     computer_name: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Rdpdr, String> {
-    platform::build_platform_rdpdr_channel(folders, computer_name)
+    platform::build_platform_rdpdr_channel(folders, computer_name, warnings)
 }
 
 #[cfg(windows)]
@@ -174,26 +175,29 @@ mod platform {
     pub(super) fn build_platform_rdpdr_channel(
         folders: &[ValidatedSharedFolder],
         computer_name: &str,
+        warnings: &mut Vec<String>,
     ) -> Result<Rdpdr, String> {
         let mut drives = Vec::with_capacity(folders.len());
         for folder in folders {
             let path = normalize_windows_drive_path(&folder.canonical_path);
-            let drive = RedirectedDrive::new(
+            match RedirectedDrive::new(
                 folder.device_id,
                 folder.display_name.clone(),
                 path,
                 folder.read_only,
-            )
-            .map_err(|err| {
-                format!(
+            ) {
+                Ok(drive) => drives.push(drive),
+                Err(err) => warnings.push(format!(
                     "invalid Windows RDPDR share '{}' ({}): {err}",
                     folder.display_name,
                     folder.canonical_path.display()
-                )
-            })?;
-            drives.push(drive);
+                )),
+            }
         }
 
+        if drives.is_empty() {
+            return Err("no usable Windows RDPDR shared folders".into());
+        }
         let factory = WindowsRdpdrBackendFactory::from_drives(drives)
             .map_err(|err| format!("failed to configure Windows RDPDR shares: {err}"))?;
         let initial_drives = factory.initial_drives();
@@ -230,16 +234,14 @@ mod platform {
     use ironrdp_rdpdr::pdu::efs::{
         AnyIoCtlCode, ClientDriveSetInformationResponse, ClientDriveSetSecurityResponse,
         DecodedDeviceControlRequest, DeviceCloseResponse, DeviceControlRequest,
-        DeviceCreateResponse, DeviceIoResponse, DeviceWriteResponse, Information, NtStatus,
-        PrinterIoRequest, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
+        DeviceControlResponse, DeviceCreateResponse, DeviceIoResponse, DeviceWriteResponse,
+        Information, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse,
+        ServerDriveIoRequest,
     };
     use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
     use ironrdp_rdpdr::pdu::esp::PortIoRequest;
     use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
     use ironrdp_svc::SvcMessage;
-
-    // `[MS-ERREF]` `STATUS_NO_SUCH_DEVICE`; `ironrdp-rdpdr` 0.10 omits the named constant on `NtStatus`.
-    const STATUS_NO_SUCH_DEVICE_CODE: u32 = 0xC000_000E;
 
     #[derive(Debug)]
     struct NixShareEntry {
@@ -300,13 +302,12 @@ mod platform {
             let device_id = req.request.header.device_id;
             match self.target_backend_mut(device_id) {
                 Some(entry) => entry.backend.handle_drive_device_control(req),
-                None => Ok(vec![SvcMessage::from(RdpdrPdu::DeviceCloseResponse(
-                    DeviceCloseResponse {
-                        device_io_response: DeviceIoResponse::new(
-                            req.request.header,
-                            NtStatus::from(STATUS_NO_SUCH_DEVICE_CODE),
-                        ),
-                    },
+                None => Ok(vec![SvcMessage::from(RdpdrPdu::DeviceControlResponse(
+                    DeviceControlResponse::new(
+                        req.request,
+                        NtStatus::from(STATUS_NO_SUCH_DEVICE_CODE),
+                        None,
+                    ),
                 ))]),
             }
         }
@@ -333,11 +334,11 @@ mod platform {
 
         fn handle_drive_io_request(
             &mut self,
-            req: ServerDriveIoRequest,
+            mut req: ServerDriveIoRequest,
         ) -> PduResult<Vec<SvcMessage>> {
             let device_id = drive_request_device_id(&req);
             let Some(entry) = self.shares.get_mut(&device_id) else {
-                return Ok(unsupported_missing_device_response(req));
+                return Ok(vec![SvcMessage::from(missing_device_response(req)?)]);
             };
 
             if entry.read_only
@@ -346,6 +347,11 @@ mod platform {
                 return Ok(blocked);
             }
 
+            if entry.read_only
+                && let ServerDriveIoRequest::ServerCreateDriveRequest(create) = &mut req
+            {
+                restrict_maximum_allowed(&mut create.desired_access);
+            }
             entry.backend.handle_drive_io_request(req)
         }
     }
@@ -379,35 +385,6 @@ mod platform {
             }
             ServerDriveIoRequest::ServerDriveSetSecurityRequest(r) => r.device_io_request.device_id,
         }
-    }
-
-    fn unsupported_missing_device_response(req: ServerDriveIoRequest) -> Vec<SvcMessage> {
-        let header = match req {
-            ServerDriveIoRequest::ServerCreateDriveRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::DeviceCloseRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::DeviceReadRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::DeviceWriteRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::DeviceFlushBuffersRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::ServerDriveQueryInformationRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(r) => {
-                r.device_io_request
-            }
-            ServerDriveIoRequest::ServerDriveSetInformationRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::DeviceControlRequest(r) => r.header,
-            ServerDriveIoRequest::ServerDriveLockControlRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::ServerDriveQuerySecurityRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::ServerDriveSetSecurityRequest(r) => r.device_io_request,
-            ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(_) => return Vec::new(),
-        };
-        vec![SvcMessage::from(RdpdrPdu::DeviceCloseResponse(
-            DeviceCloseResponse {
-                device_io_response: DeviceIoResponse::new(
-                    header,
-                    NtStatus::from(STATUS_NO_SUCH_DEVICE_CODE),
-                ),
-            },
-        ))]
     }
 
     fn enforce_read_only_drive_request(
@@ -467,6 +444,7 @@ mod platform {
     pub(super) fn build_platform_rdpdr_channel(
         folders: &[ValidatedSharedFolder],
         computer_name: &str,
+        _warnings: &mut Vec<String>,
     ) -> Result<Rdpdr, String> {
         let mut shares = HashMap::with_capacity(folders.len());
         let mut initial_drives = Vec::with_capacity(folders.len());
@@ -496,8 +474,122 @@ mod platform {
     pub(super) fn build_platform_rdpdr_channel(
         _folders: &[ValidatedSharedFolder],
         _computer_name: &str,
+        _warnings: &mut Vec<String>,
     ) -> Result<Rdpdr, String> {
         Err("RDPDR folder redirection is not supported on this platform".into())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const STATUS_NO_SUCH_DEVICE_CODE: u32 = 0xC000_000E;
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn missing_device_response(
+    req: ironrdp_rdpdr::pdu::efs::ServerDriveIoRequest,
+) -> ironrdp_pdu::PduResult<ironrdp_rdpdr::pdu::RdpdrPdu> {
+    use ironrdp_pdu::encode_err;
+    use ironrdp_rdpdr::pdu::RdpdrPdu;
+    use ironrdp_rdpdr::pdu::efs::{
+        ClientDriveLockControlResponse, ClientDriveNotifyChangeDirectoryResponse,
+        ClientDriveQueryDirectoryResponse, ClientDriveQueryInformationResponse,
+        ClientDriveQuerySecurityResponse, ClientDriveQueryVolumeInformationResponse,
+        ClientDriveSetInformationResponse, ClientDriveSetSecurityResponse, DeviceCloseResponse,
+        DeviceControlResponse, DeviceCreateResponse, DeviceFlushBuffersResponse, DeviceIoResponse,
+        DeviceReadResponse, DeviceWriteResponse, Information, NtStatus, ServerDriveIoRequest,
+    };
+    let status = NtStatus::from(STATUS_NO_SUCH_DEVICE_CODE);
+    let reply = |header| DeviceIoResponse::new(header, status);
+    let pdu = match req {
+        ServerDriveIoRequest::ServerCreateDriveRequest(r) => {
+            RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
+                device_io_reply: reply(r.device_io_request),
+                file_id: 0,
+                information: Information::empty(),
+            })
+        }
+        ServerDriveIoRequest::DeviceCloseRequest(r) => {
+            RdpdrPdu::DeviceCloseResponse(DeviceCloseResponse {
+                device_io_response: reply(r.device_io_request),
+            })
+        }
+        ServerDriveIoRequest::DeviceReadRequest(r) => {
+            RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
+                device_io_reply: reply(r.device_io_request),
+                read_data: Vec::new(),
+            })
+        }
+        ServerDriveIoRequest::DeviceWriteRequest(r) => {
+            RdpdrPdu::DeviceWriteResponse(DeviceWriteResponse {
+                device_io_reply: reply(r.device_io_request),
+                length: 0,
+            })
+        }
+        ServerDriveIoRequest::DeviceFlushBuffersRequest(r) => {
+            RdpdrPdu::DeviceFlushBuffersResponse(DeviceFlushBuffersResponse {
+                device_io_response: reply(r.device_io_request),
+            })
+        }
+        ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(r) => {
+            RdpdrPdu::ClientDriveQueryDirectoryResponse(ClientDriveQueryDirectoryResponse {
+                device_io_reply: reply(r.device_io_request),
+                buffer: None,
+            })
+        }
+        ServerDriveIoRequest::ServerDriveQueryInformationRequest(r) => {
+            RdpdrPdu::ClientDriveQueryInformationResponse(ClientDriveQueryInformationResponse {
+                device_io_response: reply(r.device_io_request),
+                buffer: None,
+            })
+        }
+        ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(r) => {
+            RdpdrPdu::ClientDriveQueryVolumeInformationResponse(
+                ClientDriveQueryVolumeInformationResponse {
+                    device_io_reply: reply(r.device_io_request),
+                    buffer: None,
+                },
+            )
+        }
+        ServerDriveIoRequest::ServerDriveSetInformationRequest(r) => {
+            RdpdrPdu::ClientDriveSetInformationResponse(
+                ClientDriveSetInformationResponse::new(&r, status).map_err(|e| encode_err!(e))?,
+            )
+        }
+        ServerDriveIoRequest::DeviceControlRequest(r) => {
+            RdpdrPdu::DeviceControlResponse(DeviceControlResponse::new(r, status, None))
+        }
+        ServerDriveIoRequest::ServerDriveLockControlRequest(r) => {
+            RdpdrPdu::ClientDriveLockControlResponse(ClientDriveLockControlResponse {
+                device_io_reply: reply(r.device_io_request),
+            })
+        }
+        ServerDriveIoRequest::ServerDriveQuerySecurityRequest(r) => {
+            RdpdrPdu::ClientDriveQuerySecurityResponse(ClientDriveQuerySecurityResponse {
+                device_io_response: reply(r.device_io_request),
+                security_descriptor: None,
+            })
+        }
+        ServerDriveIoRequest::ServerDriveSetSecurityRequest(r) => {
+            RdpdrPdu::ClientDriveSetSecurityResponse(
+                ClientDriveSetSecurityResponse::new(&r, status).map_err(|e| encode_err!(e))?,
+            )
+        }
+        ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(r) => {
+            RdpdrPdu::ClientDriveNotifyChangeDirectoryResponse(
+                ClientDriveNotifyChangeDirectoryResponse {
+                    device_io_reply: reply(r.device_io_request),
+                    buffer: Vec::new(),
+                },
+            )
+        }
+    };
+    Ok(pdu)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn restrict_maximum_allowed(access: &mut DesiredAccess) {
+    if access.contains(DesiredAccess::MAXIMUM_ALLOWED) {
+        access.remove(DesiredAccess::MAXIMUM_ALLOWED);
+        access.insert(DesiredAccess::GENERIC_READ);
     }
 }
 
@@ -510,6 +602,12 @@ fn request_implies_write(
     desired_access.intersects(
         DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
             | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY
+            | DesiredAccess::FILE_WRITE_EA
+            | DesiredAccess::FILE_WRITE_ATTRIBUTES
+            | DesiredAccess::FILE_DELETE_CHILD
+            | DesiredAccess::WRITE_DAC
+            | DesiredAccess::WRITE_OWNER
+            | DesiredAccess::ACCESS_SYSTEM_SECURITY
             | DesiredAccess::DELETE
             | DesiredAccess::GENERIC_WRITE
             | DesiredAccess::GENERIC_ALL,
@@ -527,6 +625,58 @@ fn request_implies_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_windows_share_does_not_disable_valid_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid = ValidatedSharedFolder {
+            device_id: 100,
+            display_name: "valid".into(),
+            canonical_path: std::fs::canonicalize(directory.path()).unwrap(),
+            read_only: true,
+            is_root_path: false,
+        };
+        let invalid = ValidatedSharedFolder {
+            device_id: 101,
+            display_name: "invalid".into(),
+            canonical_path: PathBuf::from("relative-path"),
+            read_only: true,
+            is_root_path: false,
+        };
+        let mut warnings = Vec::new();
+        assert!(build_rdpdr_channel(&[invalid, valid], "fixture", &mut warnings).is_ok());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("invalid"));
+    }
+
+    #[test]
+    fn missing_device_read_completes_with_read_response_and_restricts_maximum_allowed() {
+        use ironrdp_rdpdr::pdu::RdpdrPdu;
+        use ironrdp_rdpdr::pdu::efs::{
+            DeviceIoRequest, DeviceReadRequest, MajorFunction, MinorFunction, ServerDriveIoRequest,
+        };
+        let request = DeviceIoRequest {
+            device_id: 999,
+            file_id: 1,
+            completion_id: 42,
+            major_function: MajorFunction::Read,
+            minor_function: MinorFunction::from(0),
+        };
+        let response =
+            missing_device_response(ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
+                device_io_request: request,
+                length: 16,
+                offset: 0,
+            }))
+            .unwrap();
+        assert!(
+            matches!(response, RdpdrPdu::DeviceReadResponse(reply) if reply.read_data.is_empty())
+        );
+        let mut access = DesiredAccess::MAXIMUM_ALLOWED;
+        restrict_maximum_allowed(&mut access);
+        assert_eq!(access, DesiredAccess::GENERIC_READ);
+    }
 
     #[test]
     fn validates_share_names_missing_dirs_files_and_root_paths() {

@@ -161,6 +161,9 @@ mod tests {
         );
         folders.delete(folder.id).await.unwrap();
         snippet.folder_id = None;
+        let detached = repository.get(snippet.id).await.unwrap().unwrap();
+        assert!(detached.updated_at_ms > snippet.updated_at_ms);
+        snippet.updated_at_ms = detached.updated_at_ms;
         assert_eq!(
             repository.get(snippet.id).await.unwrap(),
             Some(snippet.clone())

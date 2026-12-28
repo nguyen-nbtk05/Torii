@@ -439,6 +439,7 @@ impl SyncForm {
         &self,
         existing: &SyncSettings,
         device_id: String,
+        i18n: &I18n,
         cx: &App,
     ) -> DomainResult<BuiltSyncSettings> {
         let draft = SyncFormDraft {
@@ -457,7 +458,7 @@ impl SyncForm {
             entered_passphrase: self.passphrase.read(cx).value().to_string(),
             auto_interval_raw: self.auto_interval_mins.read(cx).value().trim().to_string(),
         };
-        resolve_sync_settings(existing, device_id, draft)
+        resolve_sync_settings(existing, device_id, draft, i18n)
     }
 }
 
@@ -576,6 +577,7 @@ fn resolve_sync_settings(
     existing: &SyncSettings,
     device_id: String,
     draft: SyncFormDraft,
+    i18n: &I18n,
 ) -> DomainResult<BuiltSyncSettings> {
     let mut staged_secrets = Vec::new();
     let mut superseded_refs = Vec::new();
@@ -652,8 +654,9 @@ fn resolve_sync_settings(
             secret_ref: backend_secret_ref,
         },
         SyncBackendKind::S3 => {
-            let secret_ref = backend_secret_ref
-                .ok_or_else(|| DomainError::Validation("S3 secret key is required".into()))?;
+            let secret_ref = backend_secret_ref.ok_or_else(|| {
+                DomainError::Validation(i18n.text("sync", "s3_secret_required").into())
+            })?;
             SyncConfig::S3 {
                 endpoint: draft.endpoint,
                 region: draft.region,
@@ -693,7 +696,7 @@ fn resolve_sync_settings(
             .ok()
             .filter(|m| *m > 0)
             .ok_or_else(|| {
-                DomainError::Validation("auto-sync interval must be positive minutes".into())
+                DomainError::Validation(i18n.text("sync", "invalid_auto_interval").into())
             })?;
         Some(mins)
     };
@@ -1223,24 +1226,31 @@ fn render_sync_card(
                 );
         }
         SyncBackendKind::Git => {
-            card = card.child(
-                h_flex()
-                    .gap(rems(0.5))
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.remote_url)),
-                    )
-                    .child(div().w(px(120.0)).child(Input::new(&form.branch)))
-                    .child(div().w(px(180.0)).child(Input::new(&form.local_directory)))
-                    .child(
-                        div()
-                            .w(px(200.0))
-                            .child(Input::new(&form.backend_secret).mask_toggle()),
-                    ),
-            );
+            card = card
+                .child(
+                    h_flex()
+                        .gap(rems(0.5))
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .flex_basis(relative(0.0))
+                                .child(Input::new(&form.remote_url)),
+                        )
+                        .child(div().w(px(120.0)).child(Input::new(&form.branch)))
+                        .child(div().w(px(180.0)).child(Input::new(&form.local_directory)))
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .child(Input::new(&form.backend_secret).mask_toggle()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(i18n.text("sync", "git_credential_hint").to_string()),
+                );
         }
     }
 
@@ -1298,10 +1308,17 @@ fn render_sync_card(
 
     if sync_ui.in_progress {
         card = card.child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(i18n.text("sync", "status_syncing").to_string()),
+            div().text_xs().text_color(theme.muted_foreground).child(
+                i18n.text(
+                    "sync",
+                    if sync_ui.testing {
+                        "status_testing"
+                    } else {
+                        "status_syncing"
+                    },
+                )
+                .to_string(),
+            ),
         );
     } else if let Some(err) = &sync_ui.last_error {
         card = card.child(div().text_xs().text_color(rgb(0xD42F1A)).child(err.clone()));
@@ -1397,7 +1414,7 @@ mod tests {
             auto_interval_raw: "15".into(),
         };
         assert!(matches!(
-            resolve_sync_settings(&existing, "dev-1".into(), switched_bucket),
+            resolve_sync_settings(&existing, "dev-1".into(), switched_bucket, &I18n::default()),
             Err(DomainError::Validation(_))
         ));
 
@@ -1418,8 +1435,8 @@ mod tests {
             entered_passphrase: "new-sync-pass".into(),
             auto_interval_raw: "30".into(),
         };
-        let built =
-            resolve_sync_settings(&existing, "dev-1".into(), replaced).expect("valid replacement");
+        let built = resolve_sync_settings(&existing, "dev-1".into(), replaced, &I18n::default())
+            .expect("valid replacement");
         assert_eq!(built.staged_secrets.len(), 2);
         assert_eq!(
             built.superseded_refs,
@@ -1448,8 +1465,9 @@ mod tests {
             entered_passphrase: String::new(),
             auto_interval_raw: String::new(),
         };
-        let switched = resolve_sync_settings(&existing, "dev-1".into(), switched_kind)
-            .expect("git without token");
+        let switched =
+            resolve_sync_settings(&existing, "dev-1".into(), switched_kind, &I18n::default())
+                .expect("git without token");
         assert_eq!(switched.superseded_refs, vec![old_backend_ref]);
         assert!(matches!(
             switched.settings.backend,

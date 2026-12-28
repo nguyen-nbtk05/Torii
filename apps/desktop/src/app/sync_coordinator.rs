@@ -6,9 +6,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::model::{SyncConfig, SyncRecord, SyncReport, SyncSettings, TrustState};
+use domain::traits::SettingsRepository;
 use domain::traits::{CancellationSignal, HostKeyRepository, SecretStore, SyncBackend};
 use domain::{DomainError, DomainResult};
-use storage::{apply_remote_sync_changes_if_unchanged, collect_local_sync_snapshot_with_baseline};
+use storage::{
+    apply_remote_sync_changes_if_unchanged, collect_local_sync_baseline,
+    collect_local_sync_snapshot_with_baseline,
+};
 use sync::{
     ApplySyncPlan, GitBackend, GitBackendConfig, S3Backend, S3BackendConfig, SyncCancellation,
     WebDavBackend,
@@ -95,7 +99,11 @@ pub async fn test_sync_connection(
     secrets: &dyn SecretStore,
     cancel: CancellationToken,
 ) -> DomainResult<()> {
-    let backend = build_sync_backend(config, secrets, None).await?;
+    let backend = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DomainError::Cancelled),
+        result = build_sync_backend(config, secrets, None) => result?,
+    };
     let signal = SyncCancellation(cancel);
     backend.test_connection(&signal).await
 }
@@ -107,7 +115,11 @@ pub async fn run_sync_cycle(
     rebootstrap: bool,
     cancel: CancellationToken,
 ) -> DomainResult<SyncReport> {
-    let _cycle_guard = services.sync_cycle_lock.lock().await;
+    let _cycle_guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DomainError::Cancelled),
+        guard = services.sync_cycle_lock.lock() => guard,
+    };
     sync_settings.validate()?;
     let device_id = sync_settings
         .device_id
@@ -126,10 +138,19 @@ pub async fn run_sync_cycle(
     let passphrase = persistent_secrets.get(passphrase_ref).await?;
     let backend = build_sync_backend(config, persistent_secrets, None).await?;
     let signal = SyncCancellation(cancel);
+    signal.check()?;
 
     if rebootstrap {
         let now_ms = current_epoch_ms()?;
+        let settings_guard = services.settings_lock.lock().await;
+        if services.settings.load().await?.sync != *sync_settings {
+            return Err(DomainError::SyncConflict(
+                "sync configuration changed before rebootstrap".into(),
+            ));
+        }
+        let baseline = collect_local_sync_baseline(&services.storage).await?;
         let host_keys = services.host_keys.list().await?;
+        drop(settings_guard);
         let revoked: Vec<SyncRecord> = host_keys
             .into_iter()
             .filter(|hk| hk.trust_state == TrustState::Revoked)
@@ -146,6 +167,7 @@ pub async fn run_sync_cycle(
             .sync_engine
             .rebootstrap_from_remote(backend.as_ref(), &revoked, &passphrase, now_ms, &signal)
             .await?;
+        let _settings_guard = services.settings_lock.lock().await;
         apply_remote_sync_changes_if_unchanged(
             &services.storage,
             persistent_secrets,
@@ -154,7 +176,8 @@ pub async fn run_sync_cycle(
             &plan.local_deletes,
             plan.prune_tombstones_before_ms,
             plan.is_rebootstrap,
-            None,
+            Some(&baseline),
+            Some(&plan.surviving_tombstones),
         )
         .await?;
         return Ok(plan.report);
@@ -163,12 +186,19 @@ pub async fn run_sync_cycle(
     let mut retried = false;
     loop {
         let now_ms = current_epoch_ms()?;
+        let settings_guard = services.settings_lock.lock().await;
+        if services.settings.load().await?.sync != *sync_settings {
+            return Err(DomainError::SyncConflict(
+                "sync configuration changed during the cycle".into(),
+            ));
+        }
         let (local_snapshot, baseline) = collect_local_sync_snapshot_with_baseline(
             &services.storage,
             persistent_secrets,
             device_id,
         )
         .await?;
+        drop(settings_guard);
         let plan: ApplySyncPlan = services
             .sync_engine
             .sync_once(
@@ -180,6 +210,7 @@ pub async fn run_sync_cycle(
             )
             .await?;
 
+        let _settings_guard = services.settings_lock.lock().await;
         match apply_remote_sync_changes_if_unchanged(
             &services.storage,
             persistent_secrets,
@@ -189,6 +220,7 @@ pub async fn run_sync_cycle(
             plan.prune_tombstones_before_ms,
             plan.is_rebootstrap,
             Some(&baseline),
+            Some(&plan.surviving_tombstones),
         )
         .await
         {

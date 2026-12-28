@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::{
-    Folder, HostKeyRecord, Identity, PortForwardRule, PortableAppSettings, RemoteDesktopProfile,
-    SecretKeyRef, SecretKind, ServerProfile, Snippet, SyncVaultId,
+    CloudflareAuthMode, Folder, HostKeyRecord, Identity, PortForwardRule, PortableAppSettings,
+    RemoteDesktopProfile, SecretKeyRef, SecretKind, ServerProfile, Snippet, SyncVaultId,
+    TransportKind,
 };
 use crate::{DomainError, DomainResult, SecretString};
 
@@ -73,11 +74,13 @@ impl SyncConfig {
                 endpoint,
                 region,
                 bucket,
+                prefix,
                 access_key_id,
                 secret_ref,
                 ..
             } => {
                 validate_http_endpoint(endpoint)?;
+                validate_s3_prefix(prefix.as_deref().unwrap_or(""))?;
                 for value in [region, bucket, access_key_id] {
                     if !valid_text(value) {
                         return Err(DomainError::Validation(
@@ -93,30 +96,14 @@ impl SyncConfig {
                 local_directory,
                 secret_ref,
             } => {
-                if !valid_text(remote_url)
-                    || !valid_text(branch)
-                    || local_directory
-                        .as_ref()
-                        .is_some_and(|directory| !valid_text(directory))
+                validate_git_remote(remote_url, branch)?;
+                if local_directory
+                    .as_ref()
+                    .is_some_and(|directory| !valid_text(directory))
                 {
                     return Err(DomainError::Validation(
                         "invalid Git sync configuration".into(),
                     ));
-                }
-                if let Some((scheme, rest)) = remote_url.split_once("://") {
-                    let authority = rest.split('/').next().unwrap_or_default();
-                    if let Some((userinfo, _)) = authority.rsplit_once('@')
-                        && (scheme != "ssh" || userinfo.contains(':'))
-                    {
-                        return Err(DomainError::Validation(
-                            "Git remote URL must not contain credentials".into(),
-                        ));
-                    }
-                    if remote_url.contains(['?', '#']) {
-                        return Err(DomainError::Validation(
-                            "Git remote URL must not contain query or fragment data".into(),
-                        ));
-                    }
                 }
                 secret_ref.as_ref()
             }
@@ -134,6 +121,76 @@ impl SyncConfig {
 
 fn valid_text(value: &str) -> bool {
     !value.trim().is_empty() && !value.contains('\0')
+}
+
+/// Accept local bare repositories, SSH and HTTP(S) Git URLs without inline credentials or
+/// executable remote helpers.
+pub fn validate_git_remote(remote_url: &str, branch: &str) -> DomainResult<()> {
+    let remote_url = remote_url.trim();
+    if !valid_text(remote_url)
+        || remote_url.starts_with('-')
+        || remote_url.contains(['\r', '\n'])
+        || !valid_text(branch)
+        || branch.starts_with('-')
+        || branch.contains(char::is_whitespace)
+    {
+        return Err(DomainError::Validation(
+            "invalid Git sync configuration".into(),
+        ));
+    }
+    if let Some((scheme, rest)) = remote_url.split_once("://") {
+        if !["https", "http", "ssh", "git", "file"]
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+            || remote_url.contains(['?', '#'])
+        {
+            return Err(DomainError::Validation("unsupported Git remote URL".into()));
+        }
+        let authority = rest.split('/').next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && (!scheme.eq_ignore_ascii_case("ssh") || userinfo.contains(':'))
+        {
+            return Err(DomainError::Validation(
+                "Git remote URL must not contain credentials".into(),
+            ));
+        }
+    } else {
+        if remote_url.split_once("::").is_some_and(|(helper, _)| {
+            !helper.is_empty()
+                && helper
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        }) {
+            return Err(DomainError::Validation(
+                "Git remote helpers are unsupported".into(),
+            ));
+        }
+        if let Some((userinfo, target)) = remote_url.split_once('@')
+            && target.contains(':')
+            && userinfo.contains(':')
+            && !userinfo.contains(['/', '\\'])
+        {
+            return Err(DomainError::Validation(
+                "Git SCP-style remote must not contain passwords".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject traversal segments and separators which cannot be represented safely as sync keys.
+pub fn validate_s3_prefix(prefix: &str) -> DomainResult<()> {
+    let prefix = prefix.trim_matches('/');
+    if prefix.contains('\\')
+        || prefix.contains(char::is_control)
+        || (!prefix.is_empty()
+            && prefix
+                .split('/')
+                .any(|part| part.is_empty() || matches!(part, "." | ".." | ".git")))
+    {
+        return Err(DomainError::Validation("invalid S3 prefix".into()));
+    }
+    Ok(())
 }
 
 fn validate_http_endpoint(value: &str) -> DomainResult<()> {
@@ -349,6 +406,36 @@ pub enum SyncPayload {
 }
 
 impl SyncPayload {
+    /// References that a secret bundle belonging to this live entity may contain.
+    pub fn portable_secret_refs(&self) -> Option<Vec<SecretKeyRef>> {
+        match self {
+            Self::Identity(identity) => Some(
+                [identity.secret_ref.clone(), identity.passphrase_ref.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            ),
+            Self::Server(server) => Some(
+                [
+                    server.secret_ref.clone(),
+                    server.passphrase_ref.clone(),
+                    match &server.transport {
+                        TransportKind::CloudflareAccessWs {
+                            auth: CloudflareAuthMode::ServiceToken { secret_ref, .. },
+                            ..
+                        } => Some(secret_ref.clone()),
+                        _ => None,
+                    },
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ),
+            Self::RemoteDesktop(profile) => Some(profile.secret_ref.iter().cloned().collect()),
+            _ => None,
+        }
+    }
+
     pub const fn entity_kind(&self) -> SyncEntityKind {
         match self {
             Self::Folder(_) => SyncEntityKind::Folder,
@@ -405,6 +492,19 @@ pub struct SyncReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_and_s3_configurations_reject_unsafe_paths_and_allow_ssh_usernames() {
+        assert!(validate_git_remote("SSH://alice@host.example/repo.git", "main").is_ok());
+        assert!(validate_git_remote("alice@host.example:repo.git", "main").is_ok());
+        assert!(validate_git_remote("alice:password@host.example:repo.git", "main").is_err());
+        assert!(validate_git_remote("-malicious", "main").is_err());
+        assert!(validate_git_remote("/repo", "-branch").is_err());
+        assert!(validate_s3_prefix("/folder with space/đ/next/").is_ok());
+        for prefix in ["a/../b", "a//b", "a\\b", "a/.git/b"] {
+            assert!(validate_s3_prefix(prefix).is_err());
+        }
+    }
     use crate::model::{HostKeyId, HostPatternKind, TrustState};
 
     #[test]

@@ -156,7 +156,7 @@ pub(crate) fn derive_argon2id_key_blocking(
 ) -> DomainResult<Zeroizing<[u8; KEY_LEN]>> {
     let params = Params::new(m_cost_kib, t_cost, p_cost, Some(KEY_LEN))
         .map_err(|err| DomainError::Storage(format!("invalid Argon2id parameters: {err}")))?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::default(), params);
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut derived = Zeroizing::new([0u8; KEY_LEN]);
     argon
         .hash_password_into(passphrase.expose_secret().as_bytes(), salt, &mut *derived)
@@ -206,7 +206,14 @@ pub(crate) fn open_xchacha20_poly1305(
 
 /// Write `bytes` to `path` via a uniquely named sibling temp file (`0o600` on Unix),
 /// flushing data to disk before atomic rename.
-pub(crate) fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> DomainResult<()> {
+pub(crate) struct AtomicWriteCommit {
+    pub durability: DomainResult<()>,
+}
+
+pub(crate) fn atomic_write_private_file(
+    path: &Path,
+    bytes: &[u8],
+) -> DomainResult<AtomicWriteCommit> {
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -214,6 +221,13 @@ pub(crate) fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> DomainResu
     fs::create_dir_all(parent).map_err(|err| {
         DomainError::Storage(format!(
             "failed to create directory '{}': {err}",
+            parent.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    let parent_directory = File::open(parent).map_err(|err| {
+        DomainError::Storage(format!(
+            "failed to open parent directory '{}': {err}",
             parent.display()
         ))
     })?;
@@ -233,22 +247,24 @@ pub(crate) fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> DomainResu
                 temp_path.display()
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    DomainError::Storage(format!(
+                        "failed to apply 0600 permissions to '{}': {err}",
+                        temp_path.display()
+                    ))
+                })?;
+        }
         temp_file.sync_all().map_err(|err| {
             DomainError::Storage(format!(
                 "failed to sync temporary file '{}': {err}",
                 temp_path.display()
             ))
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-                DomainError::Storage(format!(
-                    "failed to apply 0600 permissions to '{}': {err}",
-                    temp_path.display()
-                ))
-            })?;
-        }
         Ok(())
     })();
 
@@ -270,7 +286,18 @@ pub(crate) fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> DomainResu
         )));
     }
 
-    Ok(())
+    // The rename already committed. Callers must update their in-memory copy even if
+    // directory fsync fails, then surface the durability error separately.
+    #[cfg(unix)]
+    let durability = parent_directory.sync_all().map_err(|err| {
+        DomainError::Storage(format!(
+            "failed to sync parent directory '{}': {err}",
+            parent.display()
+        ))
+    });
+    #[cfg(not(unix))]
+    let durability = Ok(());
+    Ok(AtomicWriteCommit { durability })
 }
 
 fn create_unique_private_temp_file(

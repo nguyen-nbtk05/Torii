@@ -246,6 +246,10 @@ mod tests {
         assert_eq!(profiles.get(linked.id).await.unwrap(), Some(linked.clone()));
         servers.delete(server_id).await.unwrap();
         linked.server_id = None;
+        linked.options.shared_folders.clear();
+        let detached = profiles.get(linked.id).await.unwrap().unwrap();
+        assert!(detached.updated_at_ms > linked.updated_at_ms);
+        linked.updated_at_ms = detached.updated_at_ms;
         assert_eq!(profiles.get(linked.id).await.unwrap(), Some(linked.clone()));
         assert!(profiles.list_by_server(server_id).await.unwrap().is_empty());
         profiles.delete(linked.id).await.unwrap();

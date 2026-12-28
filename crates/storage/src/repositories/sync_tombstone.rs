@@ -52,7 +52,7 @@ pub(super) fn read_host_key_tombstone(
         .optional().map_err(|err| map_sql_err("read host-key tombstone", err))
 }
 
-fn save_tombstone(conn: &Connection, tombstone: &SyncTombstone) -> DomainResult<()> {
+pub(crate) fn save_tombstone(conn: &Connection, tombstone: &SyncTombstone) -> DomainResult<()> {
     tombstone.validate()?;
     conn.execute("INSERT INTO sync_tombstones (entity_kind, entity_id, deleted_at_ms, device_id)
         SELECT ?1, ?2, ?3, ?4 WHERE ?1 <> 'host_key' OR NOT EXISTS (

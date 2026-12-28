@@ -60,6 +60,7 @@ use terminal::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use self::remote_desktop_registry::RemoteDesktopRegistry;
 use self::sync_coordinator::AutoSyncScheduler;
@@ -334,6 +335,8 @@ pub struct AppServices {
     pub remote_desktops: SqliteRemoteDesktopRepository,
     pub sync_engine: Arc<SyncEngine>,
     pub sync_scheduler: AutoSyncScheduler,
+    pub manual_sync_cancel: CancellationToken,
+    pub manual_sync_tasks: TaskTracker,
     pub sync_cycle_lock: Arc<tokio::sync::Mutex<()>>,
     pub settings_lock: Arc<tokio::sync::Mutex<()>>,
     pub forward_manager: ForwardManager,
@@ -429,6 +432,8 @@ impl AppServices {
                 remote_desktops,
                 sync_engine,
                 sync_scheduler,
+                manual_sync_cancel: CancellationToken::new(),
+                manual_sync_tasks: TaskTracker::new(),
                 sync_cycle_lock,
                 settings_lock,
                 forward_manager,
@@ -686,6 +691,32 @@ impl ToriiApp {
             ..AppState::default()
         };
 
+        let vault_store = services.persistent_store.clone();
+        let vault_updates = services.ui_tx.clone();
+        let vault_cancel = services.manual_sync_cancel.clone();
+        services.runtime.spawn(async move {
+            let mut previous = None;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = vault_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if !vault_store.uses_local_vault() { previous = None; continue; }
+                        match vault_store.local_vault_flags().await {
+                            Ok(flags @ (initialized, unlocked)) => {
+                                if previous != Some(flags) {
+                                    previous = Some(flags);
+                                    let status = if !initialized { VaultUiStatus::Uninitialized } else if unlocked { VaultUiStatus::Unlocked } else { VaultUiStatus::Locked };
+                                    if vault_updates.send(UiEvent::VaultStatusChanged { status, initialized, unlocked, toast: None }).is_err() { break; }
+                                }
+                            }
+                            Err(err) => tracing::debug!(error = %err, "could not refresh local vault status"),
+                        }
+                    }
+                }
+            }
+        });
+
         // Probe OS keyring availability and local shells off the UI thread.
         let probe_tx = services.ui_tx.clone();
         services.runtime.spawn(async move {
@@ -847,9 +878,17 @@ impl ToriiApp {
                 let shell_changed = self.state.settings.terminal.local_shell_program
                     != settings.terminal.local_shell_program;
                 let local_shell = settings.terminal.local_shell_program.clone();
-                let sync_changed = self.state.settings.sync.backend != settings.sync.backend
-                    || self.state.settings.sync.auto_sync_interval_mins
-                        != settings.sync.auto_sync_interval_mins;
+                let sync_changed = self.state.settings.sync != settings.sync;
+                let settings_changed = self.state.settings.terminal != settings.terminal
+                    || self.state.settings.monitor != settings.monitor
+                    || self.state.settings.ui_locale != settings.ui_locale
+                    || self.state.settings.ui_theme != settings.ui_theme
+                    || self.state.settings.local_vault_auto_lock_mins
+                        != settings.local_vault_auto_lock_mins;
+                let monitor_changed = self.state.settings.monitor != settings.monitor;
+                if settings_changed {
+                    self.state.settings_refresh_form = true;
+                }
                 {
                     let _rt_guard = self.services.runtime.handle().enter();
                     self.services
@@ -869,6 +908,15 @@ impl ToriiApp {
                 self.state.settings = settings;
                 self.i18n.set_locale(self.state.settings.ui_locale);
                 self.refresh_workflow_context(cx);
+                if monitor_changed {
+                    let interval_secs = self.state.settings.monitor.interval_secs;
+                    for view in self.monitor_views.values() {
+                        view.update(cx, |view, cx| view.set_interval(interval_secs, cx));
+                    }
+                    for handle in self.monitor_handles.values() {
+                        handle.set_interval(interval_secs);
+                    }
+                }
                 if sync_changed {
                     self.state.sync_refresh_form = true;
                     self.services.sync_scheduler.reconfigure(
@@ -1202,6 +1250,7 @@ impl ToriiApp {
             }
             UiEvent::SyncTestFinished(result) => {
                 self.state.sync_ui.in_progress = false;
+                self.state.sync_ui.testing = false;
                 match result {
                     Ok(()) => {
                         self.state.sync_ui.last_error = None;
@@ -1243,7 +1292,10 @@ impl ToriiApp {
                 self.refresh_workflow_context(cx);
             }
             UiEvent::SyncCompleted { report, silent } => {
-                self.state.sync_ui.in_progress = false;
+                if !silent {
+                    self.state.sync_ui.in_progress = false;
+                    self.state.sync_ui.testing = false;
+                }
                 self.state.sync_ui.last_error = None;
                 let up = report.uploaded.to_string();
                 let down = report.downloaded.to_string();
@@ -1267,7 +1319,10 @@ impl ToriiApp {
                 Self::spawn_reload_data(self.services.clone());
             }
             UiEvent::SyncFailed { error, silent } => {
-                self.state.sync_ui.in_progress = false;
+                if !silent {
+                    self.state.sync_ui.in_progress = false;
+                    self.state.sync_ui.testing = false;
+                }
                 if matches!(error, DomainError::VaultLocked) {
                     self.state.vault_status = VaultUiStatus::Locked;
                     self.state.local_vault_unlocked = false;
@@ -1279,8 +1334,7 @@ impl ToriiApp {
                     } = error
                 {
                     self.state.pending_rebootstrap_sync = Some(PendingRebootstrapSyncDialog {
-                        last_sync_at_ms,
-                        tombstone_horizon_ms,
+                        stale_history: Some((last_sync_at_ms, tombstone_horizon_ms)),
                     });
                 }
                 let msg = error.to_string();
@@ -1541,6 +1595,11 @@ impl ToriiApp {
                 }
             }
         });
+        self.apply_live_terminal_settings(cx);
+        cx.notify();
+    }
+
+    fn apply_live_terminal_settings(&self, cx: &mut Context<Self>) {
         // Update live terminal engines with new theme and OSC 52 policy.
         let scheme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
         let osc52 = self.state.settings.terminal.osc52_policy;
@@ -1559,7 +1618,6 @@ impl ToriiApp {
                 });
             }
         }
-        cx.notify();
     }
 
     fn open_saved_server(
@@ -2988,6 +3046,41 @@ impl Render for ToriiApp {
                 }));
             });
         }
+        if self.state.settings_refresh_form {
+            self.state.settings_refresh_form = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    let settings = app.state.settings.clone();
+                    let terminal = settings.terminal;
+                    for (input, value) in [
+                        (&app.settings_form.font_family, terminal.font_family),
+                        (
+                            &app.settings_form.font_size,
+                            format!("{:.1}", terminal.font_size),
+                        ),
+                        (
+                            &app.settings_form.scrollback_lines,
+                            terminal.scrollback_lines.to_string(),
+                        ),
+                        (
+                            &app.settings_form.local_shell_program,
+                            terminal.local_shell_program.unwrap_or_default(),
+                        ),
+                        (
+                            &app.settings_form.vault.auto_lock_mins,
+                            settings.local_vault_auto_lock_mins.to_string(),
+                        ),
+                    ] {
+                        input.update(app_cx, |input, cx| input.set_value(value, window, cx));
+                    }
+                    apply_ui_theme(settings.ui_theme, window, app_cx);
+                    app.refresh_input_placeholders(window, app_cx);
+                    app.apply_live_terminal_settings(app_cx);
+                    app_cx.notify();
+                }));
+            });
+        }
         if self.state.sync_refresh_form {
             self.state.sync_refresh_form = false;
             let weak = cx.entity().downgrade();
@@ -3723,6 +3816,16 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_clear_certificate: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.remote_desktop_form.preserved_tls_fingerprint = None;
+                                app.remote_desktop_form.shared_folders.clear();
+                                app_cx.notify();
+                            }));
+                        })
+                    },
                     on_toggle_share_read_only: {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
@@ -4291,19 +4394,37 @@ impl Render for ToriiApp {
         }
 
         if let Some(rebootstrap_dialog) = self.state.pending_rebootstrap_sync {
-            let horizon = rebootstrap_dialog.tombstone_horizon_ms.to_string();
-            let local = rebootstrap_dialog.last_sync_at_ms.to_string();
+            let message = if let Some((local, horizon)) = rebootstrap_dialog.stale_history {
+                self.i18n.format(
+                    "sync",
+                    "rebootstrap_message",
+                    &[
+                        ("horizon", &horizon.to_string()),
+                        ("local", &local.to_string()),
+                    ],
+                )
+            } else {
+                self.i18n
+                    .text("sync", "rebootstrap_manual_message")
+                    .to_string()
+            };
             let confirm_weak = app_weak.clone();
             let cancel_weak = app_weak.clone();
             shell = shell.child(render_confirm_dialog(
                 ConfirmDialogProps {
                     id_prefix: "sync-rebootstrap",
-                    title: self.i18n.text("sync", "rebootstrap_title").to_string(),
-                    message: self.i18n.format(
-                        "sync",
-                        "rebootstrap_message",
-                        &[("horizon", &horizon), ("local", &local)],
-                    ),
+                    title: self
+                        .i18n
+                        .text(
+                            "sync",
+                            if rebootstrap_dialog.stale_history.is_some() {
+                                "rebootstrap_title"
+                            } else {
+                                "rebootstrap_manual_title"
+                            },
+                        )
+                        .to_string(),
+                    message,
                     confirm_label: self.i18n.text("sync", "rebootstrap_confirm").to_string(),
                     cancel_label: self.i18n.text("common", "cancel").to_string(),
                     danger: true,

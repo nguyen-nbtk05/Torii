@@ -348,7 +348,7 @@ pub async fn derive_vault_key(
     tokio::task::spawn_blocking(move || {
         let params = Params::new(m_cost_kib, t_cost, p_cost, Some(KEY_LEN))
             .map_err(|err| DomainError::SyncCrypto(format!("invalid Argon2id params: {err}")))?;
-        let argon = Argon2::new(Algorithm::Argon2id, Version::default(), params);
+        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut derived = Zeroizing::new([0u8; KEY_LEN]);
         argon
             .hash_password_into(passphrase.expose_secret().as_bytes(), &salt, &mut *derived)
@@ -698,7 +698,7 @@ fn to_wire_payload(payload: &SyncPayload) -> WireSyncPayload {
     match payload {
         SyncPayload::Folder(folder) => WireSyncPayload::Folder(folder.clone()),
         SyncPayload::Identity(identity) => WireSyncPayload::Identity(identity.clone()),
-        SyncPayload::Server(server) => WireSyncPayload::Server(server.clone()),
+        SyncPayload::Server(server) => WireSyncPayload::Server(server.portable()),
         SyncPayload::HostKey(record) => WireSyncPayload::HostKey(record.clone()),
         SyncPayload::Snippet(snippet) => WireSyncPayload::Snippet(snippet.clone()),
         SyncPayload::PortForward(rule) => WireSyncPayload::PortForward(rule.clone()),
@@ -720,7 +720,7 @@ fn from_wire_payload(wire: WireSyncPayload) -> DomainResult<SyncPayload> {
     Ok(match wire {
         WireSyncPayload::Folder(folder) => SyncPayload::Folder(folder),
         WireSyncPayload::Identity(identity) => SyncPayload::Identity(identity),
-        WireSyncPayload::Server(server) => SyncPayload::Server(server),
+        WireSyncPayload::Server(server) => SyncPayload::Server(server.portable()),
         WireSyncPayload::HostKey(record) => SyncPayload::HostKey(record),
         WireSyncPayload::Snippet(snippet) => SyncPayload::Snippet(snippet),
         WireSyncPayload::PortForward(rule) => SyncPayload::PortForward(rule),
@@ -761,13 +761,21 @@ pub(crate) fn validate_sync_record(record: &SyncRecord) -> DomainResult<()> {
         SyncPayload::RemoteDesktop(profile) => profile.validate(),
         SyncPayload::Settings(portable) => {
             let default_settings = domain::model::AppSettings::default();
-            let _ = default_settings.with_portable(portable)?;
+            default_settings.with_portable(portable)?;
             Ok(())
         }
-        SyncPayload::SecretBundle { id, .. } => {
+        SyncPayload::SecretBundle { id, entries } => {
             if id.is_nil() {
                 return Err(DomainError::Validation(
                     "secret bundle ID must not be nil".into(),
+                ));
+            }
+            if entries
+                .keys()
+                .any(|reference| !reference.kind().is_sync_portable())
+            {
+                return Err(DomainError::Validation(
+                    "secret bundle contains a device-local credential kind".into(),
                 ));
             }
             Ok(())
@@ -783,6 +791,31 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn rejects_device_local_secret_kinds_inside_sync_records() {
+        for kind in [
+            SecretKind::CloudflareJwt,
+            SecretKind::SyncPassphrase,
+            SecretKind::SyncBackendSecret,
+        ] {
+            let record = SyncRecord {
+                payload: SyncPayload::SecretBundle {
+                    id: FolderId::generate().as_uuid(),
+                    entries: BTreeMap::from([(
+                        SecretKeyRef::generate(kind),
+                        SecretString::new("fixture"),
+                    )]),
+                },
+                updated_at_ms: 1,
+                device_id: "peer".into(),
+            };
+            assert!(matches!(
+                validate_sync_record(&record),
+                Err(DomainError::Validation(_))
+            ));
+        }
+    }
 
     fn sample_folder_record(id: FolderId, name: &str) -> SyncRecord {
         SyncRecord {

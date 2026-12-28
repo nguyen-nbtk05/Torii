@@ -276,7 +276,12 @@ impl RemoteDesktopForm {
 
     /// Build a validated [`RemoteDesktopProfile`], optional freshly entered password, and any
     /// superseded secret reference to clean up only after persistence succeeds.
-    pub fn build_profile(&self, now_ms: i64, cx: &App) -> DomainResult<BuiltRemoteDesktopProfile> {
+    pub fn build_profile(
+        &self,
+        now_ms: i64,
+        i18n: &I18n,
+        cx: &App,
+    ) -> DomainResult<BuiltRemoteDesktopProfile> {
         let raw_password = self.password.read(cx).value().to_string();
         let draft = RemoteDesktopFormDraft {
             editing_id: self.editing_id,
@@ -297,7 +302,7 @@ impl RemoteDesktopForm {
             preserved_secret_ref: self.preserved_secret_ref.clone(),
             preserved_created_at_ms: self.preserved_created_at_ms,
         };
-        build_profile_from_draft(self.baseline_profile.as_ref(), draft, now_ms)
+        build_profile_from_draft(self.baseline_profile.as_ref(), draft, now_ms, i18n)
     }
 }
 
@@ -305,19 +310,24 @@ fn build_profile_from_draft(
     baseline: Option<&RemoteDesktopProfile>,
     draft: RemoteDesktopFormDraft,
     now_ms: i64,
+    i18n: &I18n,
 ) -> DomainResult<BuiltRemoteDesktopProfile> {
     if draft.name.is_empty() || draft.host.is_empty() {
         return Err(DomainError::Validation(
-            "profile name and host are required".into(),
+            i18n.text("remote_desktop", "validation_required").into(),
         ));
     }
     let port: u16 = draft
         .port_raw
-        .parse()
-        .map_err(|_| DomainError::Validation("invalid port number".into()))?;
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| {
+            DomainError::Validation(i18n.text("remote_desktop", "invalid_port").into())
+        })?;
     let transport = if draft.use_ssh_tunnel {
         let server_id = draft.selected_server_id.ok_or_else(|| {
-            DomainError::Validation("SSH tunnel requires selecting a bastion server".into())
+            DomainError::Validation(i18n.text("remote_desktop", "tunnel_missing_server").into())
         })?;
         RemoteDesktopTransport::SshTunnel { server_id }
     } else {
@@ -373,7 +383,9 @@ fn build_profile_from_draft(
         },
         tls_fingerprint_sha256,
         created_at_ms,
-        updated_at_ms: now_ms,
+        updated_at_ms: baseline.map_or(now_ms, |profile| {
+            now_ms.max(profile.updated_at_ms.saturating_add(1))
+        }),
     };
 
     if let Some(orig) = baseline {
@@ -404,6 +416,7 @@ pub struct RemoteDesktopEditorCallbacks {
     pub on_toggle_audio: ActionCallback,
     pub on_toggle_dynamic_resize: ActionCallback,
     pub on_toggle_share_read_only: ActionCallback,
+    pub on_clear_certificate: ActionCallback,
     pub on_add_share: ActionCallback,
     pub on_remove_share: ValueCallback<usize>,
     pub on_toggle_session_only: ActionCallback,
@@ -619,6 +632,41 @@ pub fn render_remote_desktop_manager(
         .child(options_row);
 
     if form.protocol == RemoteDesktopProtocol::Rdp {
+        if let Some(fingerprint) = &form.preserved_tls_fingerprint {
+            let clear = callbacks.on_clear_certificate.clone();
+            form_card = form_card.child(
+                v_flex()
+                    .gap(rems(0.25))
+                    .child(
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            i18n.text("remote_desktop", "tls_expected_fingerprint")
+                                .to_string(),
+                        ),
+                    )
+                    .child(div().text_xs().child(fingerprint.clone()))
+                    .child(
+                        Button::new("rd-clear-certificate")
+                            .ghost()
+                            .label(i18n.text("remote_desktop", "tls_clear_certificate"))
+                            .on_click(move |_, window, cx| clear(window, cx)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(i18n.text("remote_desktop", "tls_clear_warning").to_string()),
+                    ),
+            );
+        } else if form
+            .baseline_profile
+            .as_ref()
+            .is_some_and(|profile| profile.tls_fingerprint_sha256.is_some())
+        {
+            form_card = form_card.child(
+                div()
+                    .text_xs()
+                    .child(i18n.text("remote_desktop", "tls_clear_pending").to_string()),
+            );
+        }
         let mut shares_list = v_flex().gap(rems(0.35));
         if form.shared_folders.is_empty() {
             shares_list = shares_list.child(
@@ -927,6 +975,7 @@ mod tests {
                 preserved_created_at_ms: baseline.created_at_ms,
             },
             200,
+            &I18n::default(),
         )
         .expect("valid rename");
         assert_eq!(
@@ -963,10 +1012,40 @@ mod tests {
                 preserved_created_at_ms: baseline.created_at_ms,
             },
             200,
+            &I18n::default(),
         )
         .expect("valid host edit");
         assert_eq!(changed_host.profile.tls_fingerprint_sha256, None);
         assert!(changed_host.profile.options.shared_folders.is_empty());
+
+        // An explicit certificate reset on the same endpoint revokes folder sharing.
+        let cleared = build_profile_from_draft(
+            Some(&baseline),
+            RemoteDesktopFormDraft {
+                editing_id: Some(baseline.id),
+                name: baseline.name.clone(),
+                protocol: baseline.protocol,
+                host: baseline.host.clone(),
+                port_raw: baseline.port.to_string(),
+                username: baseline.username.clone(),
+                domain: baseline.domain.clone(),
+                entered_password: None,
+                use_ssh_tunnel: false,
+                selected_server_id: None,
+                enable_clipboard: true,
+                enable_audio: true,
+                enable_dynamic_resize: true,
+                shared_folders: baseline.options.shared_folders.clone(),
+                preserved_tls_fingerprint: None,
+                preserved_secret_ref: baseline.secret_ref.clone(),
+                preserved_created_at_ms: baseline.created_at_ms,
+            },
+            200,
+            &I18n::default(),
+        )
+        .unwrap();
+        assert!(cleared.profile.tls_fingerprint_sha256.is_none());
+        assert!(cleared.profile.options.shared_folders.is_empty());
 
         // Changing username keeps TLS fingerprint (same endpoint) but clears shared folders.
         let changed_user = build_profile_from_draft(
@@ -991,6 +1070,7 @@ mod tests {
                 preserved_created_at_ms: baseline.created_at_ms,
             },
             200,
+            &I18n::default(),
         )
         .expect("valid user edit");
         assert_eq!(

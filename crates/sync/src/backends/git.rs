@@ -1,22 +1,27 @@
 //! Git CLI sync backend (`GIT_TERMINAL_PROMPT=0`, zero libgit2, never force-pushes).
 
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use domain::model::sync::validate_git_remote;
 use domain::model::{PutPrecondition, SyncObject, SyncObjectMeta};
 use domain::traits::{BoxFuture, CancellationSignal, SyncBackend};
 use domain::{DomainError, DomainResult, SecretString};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use super::{is_loopback_http_url, run_cancellable, validate_remote_key};
 use crate::crypto::VAULT_META_KEY;
 
 const MAX_GIT_SYNC_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GIT_PIPE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Configuration for the Git CLI sync backend.
 pub struct GitBackendConfig {
@@ -38,7 +43,7 @@ pub struct GitBackend {
     remote_url: String,
     branch: String,
     local_directory: PathBuf,
-    auth_header: Option<SecretString>,
+    auth_header: Option<(String, SecretString)>,
     state: Mutex<GitWorkingState>,
 }
 
@@ -46,39 +51,36 @@ impl GitBackend {
     /// Construct and validate a Git CLI sync backend instance.
     pub fn new(config: GitBackendConfig) -> DomainResult<Self> {
         let trimmed_url = config.remote_url.trim();
-        if trimmed_url.is_empty()
-            || trimmed_url.starts_with('-')
-            || config.remote_url.contains('\0')
-        {
-            return Err(DomainError::Validation("Git remote URL is invalid".into()));
-        }
-        if config.branch.trim().is_empty()
-            || config.branch.contains('\0')
-            || config.branch.starts_with('-')
-            || config.branch.contains(char::is_whitespace)
-        {
-            return Err(DomainError::Validation("Git branch name is invalid".into()));
-        }
+        validate_git_remote(trimmed_url, &config.branch)?;
         if config.local_directory.as_os_str().is_empty() {
             return Err(DomainError::Validation(
                 "Git local sync directory must not be empty".into(),
             ));
         }
-        if config.credential.is_some()
-            && let Ok(parsed_url) = url::Url::parse(trimmed_url)
-            && parsed_url.scheme() == "http"
-            && !is_loopback_http_url(&parsed_url)
-        {
-            return Err(DomainError::Validation(
-                "Git HTTP credentials require https:// (cleartext http:// is allowed only for loopback addresses)"
-                    .into(),
-            ));
-        }
-
-        let auth_header = config.credential.map(|cred| {
-            let encoded = STANDARD.encode(format!("x-access-token:{}", cred.expose_secret()));
-            SecretString::new(format!("Authorization: Basic {encoded}"))
-        });
+        let auth_header = if let Some(credential) = config.credential {
+            let parsed = url::Url::parse(trimmed_url).map_err(|_| {
+                DomainError::Validation("Git HTTP credentials require an HTTP(S) remote URL".into())
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || (parsed.scheme() == "http" && !is_loopback_http_url(&parsed))
+            {
+                return Err(DomainError::Validation(
+                    "Git credentials require HTTPS (HTTP is allowed on loopback only)".into(),
+                ));
+            }
+            let value = credential.expose_secret();
+            let plain = Zeroizing::new(if value.contains(':') {
+                value.to_string()
+            } else {
+                format!("x-access-token:{value}")
+            });
+            let encoded = Zeroizing::new(STANDARD.encode(plain.as_bytes()));
+            let header = SecretString::new(format!("Authorization: Basic {}", encoded.as_str()));
+            Some((parsed.origin().ascii_serialization(), header))
+        } else {
+            None
+        };
 
         Ok(Self {
             remote_url: trimmed_url.to_string(),
@@ -98,51 +100,82 @@ impl GitBackend {
     ) -> DomainResult<(i32, String, String)> {
         cancel.check()?;
         let mut cmd = Command::new("git");
-        cmd.args(args)
-            .current_dir(cwd)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "http.followRedirects=false",
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-        if with_auth && let Some(header) = &self.auth_header {
-            // Pass HTTP credentials exclusively via environment configuration so nothing enters
-            // `git` CLI arguments or logs.
-            cmd.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.extraheader")
-                .env("GIT_CONFIG_VALUE_0", header.expose_secret());
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("GIT_TRACE")
+                || matches!(
+                    upper.as_str(),
+                    "GIT_CURL_VERBOSE"
+                        | "GIT_CONFIG_COUNT"
+                        | "GIT_CONFIG_PARAMETERS"
+                        | "GIT_DIR"
+                        | "GIT_WORK_TREE"
+                        | "GIT_COMMON_DIR"
+                        | "GIT_INDEX_FILE"
+                )
+            {
+                cmd.env_remove(name);
+            }
+        }
+        if with_auth && let Some((origin, header)) = &self.auth_header {
+            cmd.env("GIT_CONFIG_COUNT", "4")
+                .env("GIT_CONFIG_KEY_0", "credential.helper")
+                .env("GIT_CONFIG_VALUE_0", "")
+                .env("GIT_CONFIG_KEY_1", format!("http.{origin}/.extraHeader"))
+                .env("GIT_CONFIG_VALUE_1", header.expose_secret())
+                .env(
+                    "GIT_CONFIG_KEY_2",
+                    format!("http.{origin}/.followRedirects"),
+                )
+                .env("GIT_CONFIG_VALUE_2", "false")
+                .env("GIT_CONFIG_KEY_3", format!("credential.{origin}/.helper"))
+                .env("GIT_CONFIG_VALUE_3", "");
         }
 
         let mut child = cmd
             .spawn()
             .map_err(|err| DomainError::SyncBackend(format!("failed to execute git CLI: {err}")))?;
 
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-
-        let read_stdout = async move {
-            let mut out = Vec::new();
-            if let Some(ref mut pipe) = stdout_pipe {
-                let _read_res = tokio::io::AsyncReadExt::read_to_end(pipe, &mut out).await;
-            }
-            out
-        };
-        let read_stderr = async move {
-            let mut err = Vec::new();
-            if let Some(ref mut pipe) = stderr_pipe {
-                let _read_res = tokio::io::AsyncReadExt::read_to_end(pipe, &mut err).await;
-            }
-            err
-        };
-
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| DomainError::SyncBackend("git stdout pipe missing".into()))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| DomainError::SyncBackend("git stderr pipe missing".into()))?;
         let wait_fut = async {
-            let (status_res, out_bytes, err_bytes) =
-                tokio::join!(child.wait(), read_stdout, read_stderr);
-            (status_res, out_bytes, err_bytes)
+            tokio::try_join!(
+                child.wait(),
+                read_git_pipe(stdout_pipe),
+                read_git_pipe(stderr_pipe)
+            )
         };
-
-        let (status_res, out_bytes, err_bytes) = tokio::select! {
+        let (status, out_bytes, err_bytes) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 if let Err(kill_err) = child.kill().await {
@@ -150,14 +183,23 @@ impl GitBackend {
                 }
                 return Err(DomainError::Cancelled);
             }
-            res = wait_fut => res,
+            result = wait_fut => result.map_err(|err| DomainError::SyncBackend(format!("git process or pipe failed: {err}")))?,
         };
-
-        let status = status_res
-            .map_err(|err| DomainError::SyncBackend(format!("git process wait failed: {err}")))?;
         let code = status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
-        let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+        let stdout = String::from_utf8(out_bytes)
+            .map_err(|_| DomainError::SyncBackend("git stdout is not UTF-8".into()))?;
+        let err_bytes = Zeroizing::new(err_bytes);
+        let raw_stderr = Zeroizing::new(String::from_utf8_lossy(&err_bytes).into_owned());
+        let mut stderr = raw_stderr
+            .lines()
+            .filter(|line| !line.to_ascii_lowercase().contains("authorization:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some((_, header)) = &self.auth_header
+            && let Some(encoded) = header.expose_secret().strip_prefix("Authorization: Basic ")
+        {
+            stderr = stderr.replace(encoded, "[redacted]");
+        }
         Ok((code, stdout, stderr))
     }
 
@@ -190,7 +232,48 @@ impl GitBackend {
             })?;
 
         let git_dir = self.local_directory.join(".git");
-        if !git_dir.exists() {
+        let root_meta = tokio::fs::symlink_metadata(&self.local_directory)
+            .await
+            .map_err(|err| {
+                DomainError::SyncBackend(format!("inspect Git sync directory: {err}"))
+            })?;
+        if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+            return Err(DomainError::Validation(
+                "Git sync directory must be a real directory".into(),
+            ));
+        }
+        let initialized = match tokio::fs::symlink_metadata(&git_dir).await {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => true,
+            Ok(_) => {
+                return Err(DomainError::Validation(
+                    "Git sync repository must have a real .git directory".into(),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(DomainError::SyncBackend(format!(
+                    "inspect Git directory: {err}"
+                )));
+            }
+        };
+        if !initialized {
+            let mut entries = tokio::fs::read_dir(&self.local_directory)
+                .await
+                .map_err(|err| {
+                    DomainError::SyncBackend(format!("inspect new Git sync directory: {err}"))
+                })?;
+            if entries
+                .next_entry()
+                .await
+                .map_err(|err| {
+                    DomainError::SyncBackend(format!("inspect new Git sync directory: {err}"))
+                })?
+                .is_some()
+            {
+                return Err(DomainError::Validation(
+                    "new Git sync directory must be empty".into(),
+                ));
+            }
             self.run_git_checked(&self.local_directory, &["init"], false, cancel)
                 .await?;
             let head_ref = format!("refs/heads/{}", self.branch);
@@ -209,6 +292,7 @@ impl GitBackend {
             )
             .await?;
         } else {
+            self.verify_sync_repository(cancel).await?;
             let (code, _, _) = self
                 .run_git(
                     &self.local_directory,
@@ -228,7 +312,78 @@ impl GitBackend {
             }
         }
         self.ensure_git_identity_configured(cancel).await?;
+        self.run_git_checked(
+            &self.local_directory,
+            &["config", "--local", "sync.workspace", "true"],
+            false,
+            cancel,
+        )
+        .await?;
         Ok(())
+    }
+
+    async fn verify_sync_repository(&self, cancel: &dyn CancellationSignal) -> DomainResult<()> {
+        let (code, marker, _) = self
+            .run_git(
+                &self.local_directory,
+                &["config", "--local", "--get", "sync.workspace"],
+                false,
+                cancel,
+            )
+            .await?;
+        if code == 0 && marker.trim() == "true" {
+            return Ok(());
+        }
+        // Existing sync directories created by earlier builds have this local identity.
+        let (name_code, name, _) = self
+            .run_git(
+                &self.local_directory,
+                &["config", "--local", "--get", "user.name"],
+                false,
+                cancel,
+            )
+            .await?;
+        let (email_code, email, _) = self
+            .run_git(
+                &self.local_directory,
+                &["config", "--local", "--get", "user.email"],
+                false,
+                cancel,
+            )
+            .await?;
+        if name_code == 0
+            && email_code == 0
+            && name.trim() == "Torii Sync"
+            && email.trim() == "sync@torii.local"
+        {
+            return Ok(());
+        }
+        // An initialization interrupted before recording identity/ownership can be retried if
+        // it has no working-tree data or refs to overwrite.
+        let (refs_code, refs, _) = self
+            .run_git(&self.local_directory, &["for-each-ref"], false, cancel)
+            .await?;
+        if refs_code == 0 && refs.trim().is_empty() {
+            let mut entries = tokio::fs::read_dir(&self.local_directory)
+                .await
+                .map_err(|err| {
+                    DomainError::SyncBackend(format!(
+                        "inspect incomplete Git sync directory: {err}"
+                    ))
+                })?;
+            let mut empty = true;
+            while let Some(entry) = entries.next_entry().await.map_err(|err| {
+                DomainError::SyncBackend(format!("inspect incomplete Git sync directory: {err}"))
+            })? {
+                empty &= entry.file_name() == ".git";
+            }
+            if empty {
+                return Ok(());
+            }
+        }
+        Err(DomainError::Validation(
+            "Git sync requires an isolated sync repository or empty directory".into(),
+        ))
     }
 
     async fn ensure_git_identity_configured(
@@ -277,6 +432,7 @@ impl GitBackend {
         state: &mut GitWorkingState,
         cancel: &dyn CancellationSignal,
     ) -> DomainResult<()> {
+        *state = GitWorkingState::default();
         self.ensure_repo_initialized(cancel).await?;
         self.run_git_checked(
             &self.local_directory,
@@ -339,7 +495,7 @@ impl GitBackend {
             )
             .await?;
         }
-        self.run_git_checked(&self.local_directory, &["clean", "-fd"], false, cancel)
+        self.run_git_checked(&self.local_directory, &["clean", "-fdx"], false, cancel)
             .await?;
         state.tree_synced = true;
         state.dirty_batch = false;
@@ -367,16 +523,19 @@ impl GitBackend {
         self.sync_working_tree_from_remote(state, cancel).await
     }
 
-    fn resolve_safe_path(&self, key: &str) -> DomainResult<(String, PathBuf)> {
+    async fn resolve_safe_path(&self, key: &str) -> DomainResult<(String, PathBuf)> {
         let clean = validate_remote_key(key)?;
-        let allowed =
-            clean == VAULT_META_KEY || (clean.starts_with("objects/") && clean.ends_with(".enc"));
+        let allowed = is_encrypted_path(clean);
         if !allowed {
             return Err(DomainError::Validation(format!(
                 "Git backend refuses unencrypted path '{key}'"
             )));
         }
-        let path = verify_git_sync_path_safe(&self.local_directory, clean)?;
+        let root = self.local_directory.clone();
+        let owned = clean.to_string();
+        let path = tokio::task::spawn_blocking(move || verify_git_sync_path_safe(&root, &owned))
+            .await
+            .map_err(|err| DomainError::SyncBackend(format!("inspect Git path task: {err}")))??;
         Ok((clean.to_string(), path))
     }
 
@@ -409,6 +568,22 @@ impl GitBackend {
 }
 
 impl SyncBackend for GitBackend {
+    fn begin_batch<'a>(
+        &'a self,
+        cancel: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(async move {
+            *self.state.lock().await = GitWorkingState::default();
+            cancel.check()
+        })
+    }
+
+    fn abort_batch(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            *self.state.lock().await = GitWorkingState::default();
+        })
+    }
+
     fn test_connection<'a>(
         &'a self,
         cancel: &'a dyn CancellationSignal,
@@ -460,7 +635,7 @@ impl SyncBackend for GitBackend {
         Box::pin(async move {
             let mut state = self.state.lock().await;
             self.ensure_ready_for_read(&mut state, cancel).await?;
-            let (clean_key, path) = self.resolve_safe_path(key)?;
+            let (clean_key, path) = self.resolve_safe_path(key).await?;
             let contents = match read_verified_git_object(&path, &clean_key).await? {
                 Some(bytes) => bytes,
                 None => return Ok(None),
@@ -494,7 +669,7 @@ impl SyncBackend for GitBackend {
             }
             let mut state = self.state.lock().await;
             self.ensure_ready_for_read(&mut state, cancel).await?;
-            let (clean_key, path) = self.resolve_safe_path(key)?;
+            let (clean_key, path) = self.resolve_safe_path(key).await?;
 
             let existing_bytes = read_verified_git_object(&path, &clean_key).await?;
 
@@ -545,17 +720,21 @@ impl SyncBackend for GitBackend {
         cancel: &'a dyn CancellationSignal,
     ) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(async move {
+            if etag.trim().is_empty() {
+                return Err(DomainError::SyncBackend(
+                    "Git conditional DELETE requires an ETag".into(),
+                ));
+            }
             let mut state = self.state.lock().await;
             self.ensure_ready_for_read(&mut state, cancel).await?;
-            let (clean_key, path) = self.resolve_safe_path(key)?;
+            let (clean_key, path) = self.resolve_safe_path(key).await?;
             let existing = read_verified_git_object(&path, &clean_key).await?;
             if existing.is_none() {
                 return Ok(());
             }
-            if !etag.is_empty()
-                && existing
-                    .as_deref()
-                    .is_some_and(|bytes| sha256_etag(bytes) != etag)
+            if existing
+                .as_deref()
+                .is_some_and(|bytes| sha256_etag(bytes) != etag)
             {
                 self.discard_uncommitted_batch(&mut state, cancel).await?;
                 return Err(DomainError::SyncConflict(format!(
@@ -575,8 +754,9 @@ impl SyncBackend for GitBackend {
         cancel: &'a dyn CancellationSignal,
     ) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(async move {
-            cancel.check()?;
             let mut state = self.state.lock().await;
+            let result = async {
+            cancel.check()?;
             if !state.dirty_batch && !state.unpublished_commit {
                 state.tree_synced = false;
                 return Ok(());
@@ -586,25 +766,14 @@ impl SyncBackend for GitBackend {
                 let status_out = self
                     .run_git_checked(
                         &self.local_directory,
-                        &["status", "--porcelain=v1", "-uall"],
+                        &["status", "--porcelain=v1", "-z", "-uall"],
                         false,
                         cancel,
                     )
                     .await?;
-                for line in status_out.lines() {
-                    let raw_path = line.get(3..).unwrap_or("").trim().trim_matches('"');
-                    if raw_path.is_empty() {
-                        continue;
-                    }
-                    let path_part = raw_path.split(" -> ").last().unwrap_or(raw_path);
-                    let allowed = path_part == VAULT_META_KEY
-                        || (path_part.starts_with("objects/") && path_part.ends_with(".enc"));
-                    if !allowed {
-                        self.discard_uncommitted_batch(&mut state, cancel).await?;
-                        return Err(DomainError::SyncBackend(format!(
-                            "refusing to commit unencrypted path '{path_part}' in sync Git repo"
-                        )));
-                    }
+                if let Err(err) = validate_git_status(&status_out) {
+                    self.discard_uncommitted_batch(&mut state, cancel).await?;
+                    return Err(err);
                 }
 
                 self.run_git_checked(
@@ -636,7 +805,7 @@ impl SyncBackend for GitBackend {
                     1 => {
                         self.run_git_checked(
                             &self.local_directory,
-                            &["commit", "-m", "torii: encrypted sync update"],
+                            &["commit", "--no-verify", "--no-gpg-sign", "-m", "torii: encrypted sync update"],
                             false,
                             cancel,
                         )
@@ -684,18 +853,71 @@ impl SyncBackend for GitBackend {
                 )));
             }
 
-            state.dirty_batch = false;
-            state.unpublished_commit = false;
-            state.tree_synced = false;
             Ok(())
+            }.await;
+            *state = GitWorkingState::default();
+            result
         })
     }
 }
 
+async fn read_git_pipe(pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.take(MAX_GIT_PIPE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > MAX_GIT_PIPE_BYTES {
+        return Err(io::Error::other("git process output exceeded 16 MiB"));
+    }
+    Ok(bytes)
+}
+
+fn is_encrypted_path(path: &str) -> bool {
+    validate_remote_key(path).ok() == Some(path)
+        && !path.contains(':')
+        && !path
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(".git") || part.ends_with(['.', ' ']))
+        && (path == VAULT_META_KEY || (path.starts_with("objects/") && path.ends_with(".enc")))
+}
+
+fn validate_git_status(status: &str) -> DomainResult<()> {
+    if !status.is_empty() && !status.ends_with('\0') {
+        return Err(DomainError::SyncBackend(
+            "incomplete git status output".into(),
+        ));
+    }
+    let mut entries = status.split_terminator('\0');
+    let validate = |path: &str| -> DomainResult<()> {
+        if !is_encrypted_path(path) {
+            return Err(DomainError::SyncBackend(format!(
+                "refusing to commit unencrypted path '{path}' in sync Git repo"
+            )));
+        }
+        Ok(())
+    };
+    while let Some(entry) = entries.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' || !entry.is_char_boundary(3) {
+            return Err(DomainError::SyncBackend(
+                "malformed git status entry".into(),
+            ));
+        }
+        validate(&entry[3..])?;
+        if bytes[..2].iter().any(|byte| matches!(byte, b'R' | b'C')) {
+            let source = entries
+                .next()
+                .ok_or_else(|| DomainError::SyncBackend("missing git rename source".into()))?;
+            validate(source)?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_git_sync_path_safe(root: &Path, clean_key: &str) -> DomainResult<PathBuf> {
-    if let Ok(root_meta) = std::fs::symlink_metadata(root)
-        && (root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir())
-    {
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|err| DomainError::SyncBackend(format!("inspect Git sync root: {err}")))?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
         return Err(DomainError::SyncBackend(
             "Git sync directory must be a non-symlink directory".into(),
         ));
@@ -770,11 +992,20 @@ async fn read_verified_git_object(path: &Path, clean_key: &str) -> DomainResult<
             MAX_GIT_SYNC_OBJECT_BYTES
         )));
     }
-    let bytes = tokio::fs::read(path).await.map_err(|err| {
-        DomainError::SyncBackend(format!(
-            "failed to read Git sync object '{clean_key}': {err}"
-        ))
-    })?;
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await
+        .map_err(|err| {
+            DomainError::SyncBackend(format!("open Git sync object '{clean_key}': {err}"))
+        })?
+        .take(MAX_GIT_SYNC_OBJECT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| {
+            DomainError::SyncBackend(format!(
+                "failed to read Git sync object '{clean_key}': {err}"
+            ))
+        })?;
     if bytes.len() as u64 > MAX_GIT_SYNC_OBJECT_BYTES {
         return Err(DomainError::SyncBackend(format!(
             "Git sync object '{clean_key}' grew past maximum read size"
@@ -855,17 +1086,29 @@ fn collect_files_recursive(
                 .map(|part| part.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            let allowed = rel_str == VAULT_META_KEY
-                || (rel_str.starts_with("objects/") && rel_str.ends_with(".enc"));
+            let allowed = is_encrypted_path(&rel_str);
             if !allowed {
                 continue;
             }
             if !prefix.is_empty() && !rel_str.starts_with(prefix) {
                 continue;
             }
-            let bytes = std::fs::read(&path).map_err(|err| {
-                DomainError::SyncBackend(format!("read sync file '{rel_str}': {err}"))
-            })?;
+            let mut bytes = Vec::new();
+            use std::io::Read as _;
+            std::fs::File::open(&path)
+                .map_err(|err| {
+                    DomainError::SyncBackend(format!("open sync file '{rel_str}': {err}"))
+                })?
+                .take(MAX_GIT_SYNC_OBJECT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    DomainError::SyncBackend(format!("read sync file '{rel_str}': {err}"))
+                })?;
+            if bytes.len() as u64 > MAX_GIT_SYNC_OBJECT_BYTES {
+                return Err(DomainError::SyncBackend(
+                    "Git sync object grew past maximum size".into(),
+                ));
+            }
             out.push(SyncObjectMeta {
                 key: rel_str,
                 etag: sha256_etag(&bytes),
@@ -906,16 +1149,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn porcelain_status_rejects_plaintext_and_both_rename_paths() {
+        assert!(validate_git_status("?? objects/folder/key.enc\0").is_ok());
+        assert!(validate_git_status("R  objects/folder/new.enc\0objects/folder/old.enc\0").is_ok());
+        for status in [
+            "?? plaintext -> objects/folder/key.enc\0",
+            "R  objects/folder/new.enc\0password.txt\0",
+            "R  objects/folder/new.enc\0",
+            "?? objects/folder/key.enc",
+        ] {
+            assert!(validate_git_status(status).is_err());
+        }
+    }
+
+    #[test]
+    fn http_credentials_are_origin_scoped_and_custom_username_is_supported() {
+        let backend = GitBackend::new(GitBackendConfig {
+            remote_url: "https://git.example.invalid:8443/repo.git".into(),
+            branch: "main".into(),
+            local_directory: PathBuf::from("sync"),
+            credential: Some(SecretString::new("alice:fixture")),
+        })
+        .unwrap();
+        let (origin, header) = backend.auth_header.unwrap();
+        assert_eq!(origin, "https://git.example.invalid:8443");
+        assert_eq!(
+            STANDARD
+                .decode(
+                    header
+                        .expose_secret()
+                        .strip_prefix("Authorization: Basic ")
+                        .unwrap()
+                )
+                .unwrap(),
+            b"alice:fixture"
+        );
+        for remote in [
+            "https://alice:secret@example.invalid/repo.git",
+            "ext::command",
+            "alice:secret@host:repo.git",
+        ] {
+            assert!(
+                GitBackend::new(GitBackendConfig {
+                    remote_url: remote.into(),
+                    branch: "main".into(),
+                    local_directory: PathBuf::from("sync"),
+                    credential: None
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_batch_is_discarded_before_the_next_attempt() {
+        let bare = tempdir().unwrap();
+        init_bare_repo(bare.path());
+        let dir = tempdir().unwrap();
+        let url = url::Url::from_file_path(bare.path()).unwrap().to_string();
+        let backend = GitBackend::new(GitBackendConfig {
+            remote_url: url,
+            branch: "main".into(),
+            local_directory: dir.path().to_path_buf(),
+            credential: None,
+        })
+        .unwrap();
+        let cancel = SyncCancellation(CancellationToken::new());
+        let object = "objects/folder/fixture.enc";
+        backend.begin_batch(&cancel).await.unwrap();
+        backend
+            .put_object(object, b"abandoned", PutPrecondition::CreateOnly, &cancel)
+            .await
+            .unwrap();
+        backend.abort_batch().await;
+        backend.begin_batch(&cancel).await.unwrap();
+        assert!(backend.get_object(object, &cancel).await.unwrap().is_none());
+        assert!(matches!(
+            backend.delete_object(object, "", &cancel).await,
+            Err(DomainError::SyncBackend(_))
+        ));
+    }
+
     #[tokio::test]
     async fn git_bare_repo_multi_device_converges_handles_non_ff_and_leaks_zero_plaintext() {
         let bare = tempdir().unwrap();
         init_bare_repo(bare.path());
-        let bare_slash = bare.path().to_string_lossy().replace('\\', "/");
-        let remote_url = if bare_slash.starts_with('/') {
-            format!("file://{bare_slash}")
-        } else {
-            format!("file:///{bare_slash}")
-        };
+        let remote_url = url::Url::from_file_path(bare.path()).unwrap().to_string();
 
         let alpha_dir = tempdir().unwrap();
         let bravo_dir = tempdir().unwrap();
@@ -1169,12 +1489,7 @@ mod tests {
 
         let bare = tempdir().unwrap();
         init_bare_repo(bare.path());
-        let bare_slash = bare.path().to_string_lossy().replace('\\', "/");
-        let remote_url = if bare_slash.starts_with('/') {
-            format!("file://{bare_slash}")
-        } else {
-            format!("file:///{bare_slash}")
-        };
+        let remote_url = url::Url::from_file_path(bare.path()).unwrap().to_string();
 
         let work = tempdir().unwrap();
         let backend = GitBackend::new(GitBackendConfig {

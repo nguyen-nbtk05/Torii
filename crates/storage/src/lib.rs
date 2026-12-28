@@ -26,7 +26,8 @@ pub use repositories::{
 };
 pub use sync_store::{
     LocalSyncBaseline, apply_remote_sync_changes, apply_remote_sync_changes_if_unchanged,
-    collect_local_sync_snapshot, collect_local_sync_snapshot_with_baseline,
+    collect_local_sync_baseline, collect_local_sync_snapshot,
+    collect_local_sync_snapshot_with_baseline,
 };
 
 #[cfg(test)]
@@ -581,6 +582,20 @@ mod tests {
             .delete(&reference)
             .await
             .expect("deleting session-only secret succeeds without keyring");
+
+        let directory = tempdir().unwrap();
+        let locked_vault = CompositeSecretStore::new(
+            Arc::new(LocalVaultSecretStore::in_data_dir(directory.path())),
+            SessionSecretCache::new(),
+        );
+        locked_vault
+            .set_session_only(&reference, SecretString::new("session-only"))
+            .unwrap();
+        assert!(locked_vault.delete(&reference).await.is_ok());
+        assert!(matches!(
+            locked_vault.delete(&reference).await,
+            Err(DomainError::VaultLocked)
+        ));
     }
 
     #[test]

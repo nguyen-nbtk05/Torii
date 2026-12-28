@@ -221,6 +221,17 @@ impl MonitorView {
         cx.notify();
     }
 
+    pub fn set_interval(&mut self, interval_secs: u16, cx: &mut Context<Self>) {
+        let clamped = interval_secs.clamp(1, 60);
+        if self.state.interval_secs != clamped {
+            self.state.interval_secs = clamped;
+            if let Some(handle) = &self.handle {
+                handle.set_interval(clamped);
+            }
+            cx.notify();
+        }
+    }
+
     pub fn apply_event(&mut self, event: MonitorEvent, cx: &mut Context<Self>) {
         self.state.apply_event(event);
         cx.notify();

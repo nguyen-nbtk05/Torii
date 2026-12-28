@@ -126,6 +126,18 @@ pub enum SecretKind {
 }
 
 impl SecretKind {
+    /// Credential kinds permitted in per-entity E2EE secret bundles.
+    pub const fn is_sync_portable(self) -> bool {
+        matches!(
+            self,
+            Self::Password
+                | Self::PrivateKeyPem
+                | Self::KeyPassphrase
+                | Self::CloudflareServiceTokenSecret
+                | Self::RemoteDesktopPassword
+        )
+    }
+
     /// Return the canonical storage prefix used in `<secret_kind>:<uuid>` keys.
     pub const fn as_str(self) -> &'static str {
         match self {
