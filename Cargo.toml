@@ -43,6 +43,21 @@ gpui-kit = { version = "1", features = ["syntect"] }
 hkdf = "0.13"
 hmac = "0.13"
 http = "1"
+ironrdp-cliprdr = "0.10"
+ironrdp-connector = "0.14"
+ironrdp-core = "0.3"
+ironrdp-displaycontrol = "0.12"
+ironrdp-dvc = "0.11"
+ironrdp-graphics = "0.12"
+ironrdp-pdu = "0.12"
+ironrdp-rdpdr = "0.10"
+ironrdp-rdpdr-native = "0.10"
+ironrdp-rdpsnd = "0.12"
+ironrdp-rdpsnd-native = { version = "0.10", default-features = false }
+ironrdp-session = "0.15"
+ironrdp-svc = "0.11"
+ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
+ironrdp-tokio = "0.14"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 keyring = "4"
 open = "5"

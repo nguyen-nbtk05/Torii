@@ -109,7 +109,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 6 — `crates/remote/src/rdp`: Native IronRDP (NLA, CLIPRDR, Resize, RDPSND, RDPDR)
 
-- [ ] **6.1 Integrate IronRDP stack and add `libasound2-dev` to Linux CI workflow**
+- [x] **6.1 Integrate IronRDP stack and add `libasound2-dev` to Linux CI workflow**
   - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `.github/workflows/test.yml`, `crates/remote/src/rdp/{mod.rs,tls.rs,clipboard.rs,audio.rs,drives.rs}`.
   - **Invariants:**
     - Add `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio`, `ironrdp-tls` (`default-features = false, features = ["rustls-ring"]`), `ironrdp-graphics`, `ironrdp-cliprdr`, `ironrdp-displaycontrol`, `ironrdp-rdpsnd`, `ironrdp-rdpsnd-native` (`default-features = false` — pure-Rust PCM/ADPCM over `cpal`, zero C `cmake`/`libopus`), `ironrdp-rdpdr`, and `ironrdp-rdpdr-native`. Add `libasound2-dev` to Linux native apt steps in `.github/workflows/test.yml`.
