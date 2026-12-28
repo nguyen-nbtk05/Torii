@@ -246,6 +246,7 @@ mod tests {
         assert_eq!(profiles.get(linked.id).await.unwrap(), Some(linked.clone()));
         servers.delete(server_id).await.unwrap();
         linked.server_id = None;
+        linked.transport = RemoteDesktopTransport::DirectTcp;
         linked.options.shared_folders.clear();
         let detached = profiles.get(linked.id).await.unwrap().unwrap();
         assert!(detached.updated_at_ms > linked.updated_at_ms);
@@ -254,6 +255,70 @@ mod tests {
         assert!(profiles.list_by_server(server_id).await.unwrap().is_empty());
         profiles.delete(linked.id).await.unwrap();
         assert_eq!(profiles.list().await.unwrap(), vec![standalone]);
+    }
+
+    #[tokio::test]
+    async fn server_delete_normalizes_tunnel_and_proxy_jump_transports() {
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let servers = SqliteServerRepository::new(handle.clone());
+        let profiles = SqliteRemoteDesktopRepository::new(handle);
+        let bastion_id = ServerId::generate();
+        let make_server = |id: ServerId, name: &str, transport: TransportKind| ServerProfile {
+            id,
+            folder_id: None,
+            name: name.into(),
+            host: "localhost".into(),
+            port: 22,
+            username: None,
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        servers
+            .save(&make_server(
+                bastion_id,
+                "Bastion",
+                TransportKind::DirectTcp,
+            ))
+            .await
+            .unwrap();
+        let jump_id = ServerId::generate();
+        servers
+            .save(&make_server(
+                jump_id,
+                "Via bastion",
+                TransportKind::ProxyJump {
+                    jump_server_id: bastion_id,
+                },
+            ))
+            .await
+            .unwrap();
+        let tunneled = fixture(Some(bastion_id));
+        profiles.save(&tunneled).await.unwrap();
+
+        servers.delete(bastion_id).await.unwrap();
+
+        let detached = profiles.get(tunneled.id).await.unwrap().unwrap();
+        assert_eq!(detached.server_id, None);
+        assert_eq!(
+            detached.transport,
+            RemoteDesktopTransport::DirectTcp,
+            "dangling SSH tunnel must normalize to direct TCP"
+        );
+        assert!(detached.options.shared_folders.is_empty());
+        assert!(detached.updated_at_ms > tunneled.updated_at_ms);
+        let survivor = servers.get(jump_id).await.unwrap().unwrap();
+        assert_eq!(
+            survivor.transport,
+            TransportKind::DirectTcp,
+            "dangling ProxyJump must normalize to direct TCP"
+        );
+        assert!(survivor.updated_at_ms > 2);
     }
 
     #[tokio::test]

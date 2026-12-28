@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 
 use super::{
     http_client_builder, is_loopback_http_url, normalize_strong_etag, parse_http_endpoint,
-    read_response_bytes, read_response_text, run_cancellable, validate_remote_key,
+    read_response_bytes, read_response_text, run_cancellable, validate_put_contents,
+    validate_remote_key,
 };
 
 const HEADER_AMZ_DATE: &str = "x-amz-date";
@@ -414,6 +415,7 @@ impl SyncBackend for S3Backend {
         cancel: &'a dyn CancellationSignal,
     ) -> BoxFuture<'a, DomainResult<SyncObjectMeta>> {
         Box::pin(async move {
+            validate_put_contents(contents)?;
             let clean_key = validate_remote_key(key)?;
             let s3_key = self.full_s3_key(clean_key);
             let strong_etag;
@@ -806,6 +808,23 @@ mod tests {
         assert_eq!(host, "test-bucket.example.invalid");
         assert_eq!(url.path(), canonical);
         assert_eq!(canonical, "/base/a%20b");
+    }
+
+    #[tokio::test]
+    async fn put_object_rejects_oversized_contents_before_network() {
+        let backend = S3Backend::new(config("https://s3.example.invalid", true)).unwrap();
+        let oversized = vec![0u8; 64 * 1024 * 1024 + 1];
+        let cancel = SyncCancellation(CancellationToken::new());
+        let err = backend
+            .put_object(
+                "objects/oversized.enc",
+                &oversized,
+                PutPrecondition::CreateOnly,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::SyncBackend(_)));
     }
 
     #[test]

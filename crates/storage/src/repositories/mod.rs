@@ -78,6 +78,15 @@ fn delete_with_detached_children(
         tx.execute(&format!("UPDATE {child} SET {foreign_key} = NULL, updated_at_ms = MAX(updated_at_ms + (updated_at_ms < 9223372036854775807), CAST(unixepoch('subsec') * 1000 AS INTEGER)){reset_shares} WHERE {foreign_key} = ?1"), [id])
             .map_err(|err| map_sql_err("detach synced child", err))?;
     }
+    if table == "servers" {
+        // JSON transports are invisible to the column detach above; normalize any
+        // SSH tunnel or ProxyJump referencing the deleted server to direct TCP so
+        // no dangling transport is left for backup export or later sync to trip on.
+        tx.execute("UPDATE remote_desktops SET transport_json = '{\"kind\":\"direct_tcp\"}', options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = MAX(updated_at_ms + (updated_at_ms < 9223372036854775807), CAST(unixepoch('subsec') * 1000 AS INTEGER)) WHERE json_extract(transport_json, '$.kind') = 'ssh_tunnel' AND json_extract(transport_json, '$.server_id') = ?1", [id])
+            .map_err(|err| map_sql_err("normalize tunneled remote desktops before server delete", err))?;
+        tx.execute("UPDATE servers SET transport_kind = 'direct_tcp', transport_config_json = '{\"kind\":\"direct_tcp\"}', updated_at_ms = MAX(updated_at_ms + (updated_at_ms < 9223372036854775807), CAST(unixepoch('subsec') * 1000 AS INTEGER)) WHERE transport_kind = 'proxy_jump' AND json_extract(transport_config_json, '$.jump_server_id') = ?1", [id])
+            .map_err(|err| map_sql_err("normalize proxy-jump servers before server delete", err))?;
+    }
     tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
         .map_err(|err| map_sql_err("delete synced parent", err))?;
     tx.commit()

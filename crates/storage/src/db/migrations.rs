@@ -218,8 +218,24 @@ fn create_sync_tracking_triggers(transaction: &Transaction<'_>) -> DomainResult<
         } else {
             ("OLD.id", "NEW.id", clear_older)
         };
+        // A revived owner supersedes any SecretBundle tombstone left from when its
+        // secret was cleared, so clear that kind alongside the owner's own tombstone.
+        let secret_clear = if matches!(
+            kind,
+            SyncEntityKind::Identity | SyncEntityKind::Server | SyncEntityKind::RemoteDesktop
+        ) {
+            format!(
+                "\n                DELETE FROM sync_tombstones WHERE entity_kind = 'secret_bundle' AND entity_id = {new_id} AND {clear_condition};"
+            )
+        } else {
+            String::new()
+        };
         let kind = kind.as_str();
         transaction.execute_batch(&format!(r#"
+            DROP TRIGGER IF EXISTS sync_{table}_delete;
+            DROP TRIGGER IF EXISTS sync_{table}_insert;
+            DROP TRIGGER IF EXISTS sync_{table}_update;
+
             CREATE TRIGGER sync_{table}_delete AFTER DELETE ON {table} BEGIN
                 INSERT INTO sync_tombstones (entity_kind, entity_id, deleted_at_ms, device_id)
                 SELECT '{kind}', {old_id}, MAX(CAST(unixepoch('subsec') * 1000 AS INTEGER), OLD.{updated_at}), device_id
@@ -233,12 +249,12 @@ fn create_sync_tracking_triggers(transaction: &Transaction<'_>) -> DomainResult<
 
             CREATE TRIGGER sync_{table}_insert AFTER INSERT ON {table} BEGIN
                 DELETE FROM sync_tombstones WHERE entity_kind = '{kind}' AND entity_id = {new_id}
-                    AND {clear_condition};
+                    AND {clear_condition};{secret_clear}
             END;
 
             CREATE TRIGGER sync_{table}_update AFTER UPDATE ON {table} BEGIN
                 DELETE FROM sync_tombstones WHERE entity_kind = '{kind}' AND entity_id = {new_id}
-                    AND {clear_condition};
+                    AND {clear_condition};{secret_clear}
             END;
         "#)).map_err(|err| DomainError::Storage(format!("create sync tracking triggers for {table}: {err}")))?;
     }
@@ -295,6 +311,10 @@ pub fn run_migrations(connection: &mut Connection) -> DomainResult<()> {
             .map_err(|err| {
                 DomainError::Storage(format!("failed to update PRAGMA user_version: {err}"))
             })?;
+    } else {
+        // Already-migrated databases keep the trigger definitions from the code that
+        // migrated them; refresh them so trigger fixes apply without a version bump.
+        create_sync_tracking_triggers(&transaction)?;
     }
 
     transaction.commit().map_err(|err| {
@@ -487,6 +507,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retained, current);
+    }
+
+    #[test]
+    fn revived_owner_insert_and_update_clear_secret_bundle_tombstone() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        run_migrations(&mut connection).unwrap();
+        let tombstone_count = |deleted_at_ms: i64| {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sync_tombstones WHERE entity_kind = 'secret_bundle' AND entity_id = 'server1' AND deleted_at_ms = ?1",
+                    [deleted_at_ms],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        connection
+            .execute_batch(
+                "INSERT INTO sync_tombstones VALUES ('secret_bundle', 'server1', 100, 'dev-a');
+                 INSERT INTO sync_tombstones VALUES ('server', 'server1', 100, 'dev-a');
+                 INSERT INTO servers (id, name, host, transport_kind, transport_config_json, created_at_ms, updated_at_ms) VALUES ('server1', 'New', 'localhost', 'direct_tcp', '{\"kind\":\"direct_tcp\"}', 1, 200);",
+            )
+            .unwrap();
+        assert_eq!(
+            tombstone_count(100),
+            0,
+            "insert must clear stale tombstones"
+        );
+
+        connection
+            .execute_batch(
+                "INSERT INTO sync_tombstones VALUES ('secret_bundle', 'server1', 300, 'dev-a');
+                 UPDATE servers SET updated_at_ms = 250 WHERE id = 'server1';",
+            )
+            .unwrap();
+        assert_eq!(
+            tombstone_count(300),
+            1,
+            "a tombstone newer than the owner revision must survive"
+        );
+        connection
+            .execute(
+                "UPDATE servers SET updated_at_ms = 400 WHERE id = 'server1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            tombstone_count(300),
+            0,
+            "update must clear superseded tombstone"
+        );
     }
 
     #[test]

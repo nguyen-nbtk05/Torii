@@ -14,6 +14,17 @@ use std::time::Duration;
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Reject objects larger than the download cap before any network I/O so an oversized
+/// upload cannot create a remote object that every later download would refuse.
+pub(crate) fn validate_put_contents(contents: &[u8]) -> DomainResult<()> {
+    if contents.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(DomainError::SyncBackend(
+            "sync object exceeds 64 MiB maximum upload size".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_http_endpoint(raw: &str, backend: &str) -> DomainResult<url::Url> {
     let endpoint = url::Url::parse(raw)
         .map_err(|err| DomainError::Validation(format!("invalid {backend} endpoint URL: {err}")))?;

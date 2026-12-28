@@ -350,6 +350,21 @@ mod tests {
     }
 
     #[test]
+    fn first_remote_desktop_tool_survives_closing_the_first_pane() {
+        let mut standalone = WorkspaceLayout::new_with_tool(PaneTool::RemoteDesktop, false);
+        let sibling = standalone
+            .split(1, SplitAxis::Horizontal, PaneTool::RemoteDesktop)
+            .unwrap();
+        assert_eq!(standalone.root.first_tool(PaneTool::RemoteDesktop), Some(1));
+        assert!(standalone.close(1).is_some());
+        assert_eq!(
+            standalone.root.first_tool(PaneTool::RemoteDesktop),
+            Some(sibling),
+            "reopening must reuse the surviving pane instead of recreating pane 1"
+        );
+    }
+
+    #[test]
     fn local_panes_hide_remote_only_tools_and_inherit_local_kind_on_split() {
         let mut layout = WorkspaceLayout::new_with_kind(21, true);
         assert!(layout.root.pane(1).unwrap().is_local);

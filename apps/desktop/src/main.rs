@@ -63,6 +63,8 @@ fn main() {
     let shutdown_manual_sync = services.manual_sync_cancel.clone();
     let shutdown_manual_tasks = services.manual_sync_tasks.clone();
     let shutdown_vault = services.persistent_store.local_vault().clone();
+    let shutdown_cycle_lock = services.sync_cycle_lock.clone();
+    let shutdown_settings_lock = services.settings_lock.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -108,7 +110,14 @@ fn main() {
         {
             tracing::warn!("manual sync tasks exceeded the graceful shutdown window");
         }
-        shutdown_vault.lock().await;
+        // Locking the vault mid-apply would fail secret writes and leave SQLite and
+        // the secret store diverged, so wait out any in-flight apply/rollback first.
+        // Lock order matches run_sync_cycle (cycle lock, then settings lock).
+        {
+            let _cycle_guard = shutdown_cycle_lock.lock().await;
+            let _settings_guard = shutdown_settings_lock.lock().await;
+            shutdown_vault.lock().await;
+        }
         shutdown_remote_desktops
             .shutdown(std::time::Duration::from_secs(3))
             .await;

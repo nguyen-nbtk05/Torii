@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use domain::model::{
     HostKeyRecord, RemoteDesktopProfile, RemoteDesktopTransport, SyncEntityKind, SyncPayload,
-    SyncRecord, SyncSnapshot, SyncTombstone, TOMBSTONE_RETENTION_MS, TrustState,
+    SyncRecord, SyncSnapshot, SyncTombstone, TOMBSTONE_RETENTION_MS, TransportKind, TrustState,
 };
 use domain::{DomainError, DomainResult};
 
@@ -200,7 +200,12 @@ pub fn merge_snapshots(
         }
     }
 
-    let repairs = sanitize_relations(&mut merged_records, false);
+    let deleted: BTreeSet<EntityKey> = local_tombstones
+        .keys()
+        .chain(remote_tombstones.keys())
+        .cloned()
+        .collect();
+    let repairs = sanitize_relations(&mut merged_records, false, &deleted);
     for revised in repairs.revised {
         let key = (revised.payload.entity_kind(), revised.payload.entity_id());
         local_upserts
@@ -230,6 +235,15 @@ pub fn merge_snapshots(
             remote_puts.push(RemotePutAction::Tombstone(tombstone.clone()));
         }
         candidate_tombstones.push((tombstone, remote_tombstones.contains_key(&key)));
+    }
+    // Records whose parent is merely not listed yet (a peer may still be uploading it)
+    // stay in the merged view but are neither applied locally nor published this cycle.
+    for key in &repairs.deferred {
+        local_upserts
+            .retain(|record| (record.payload.entity_kind(), record.payload.entity_id()) != *key);
+        remote_puts.retain(|action| {
+            !matches!(action, RemotePutAction::Record(record) if (record.payload.entity_kind(), record.payload.entity_id()) == *key)
+        });
     }
 
     let cutoff_ms = now_ms.saturating_sub(TOMBSTONE_RETENTION_MS);
@@ -332,8 +346,14 @@ pub fn rebootstrap_snapshot(
         }
     }
 
-    sanitize_relations(&mut merged_records, true);
+    let deleted: BTreeSet<EntityKey> = remote_tombstones.keys().cloned().collect();
+    let repairs = sanitize_relations(&mut merged_records, true, &deleted);
     local_upserts.clone_from(&merged_records);
+    local_upserts.retain(|record| {
+        !repairs
+            .deferred
+            .contains(&(record.payload.entity_kind(), record.payload.entity_id()))
+    });
 
     Ok(MergeOutcome {
         merged_records,
@@ -354,6 +374,63 @@ pub fn rebootstrap_snapshot(
 struct RelationRepairs {
     revised: Vec<SyncRecord>,
     removed: Vec<SyncTombstone>,
+    deferred: Vec<EntityKey>,
+}
+
+/// Entity keys a record references and needs present (or tombstoned) to be applied safely.
+fn record_references(record: &SyncRecord) -> Vec<EntityKey> {
+    match &record.payload {
+        SyncPayload::Folder(folder) => folder
+            .parent_id
+            .map(|parent| (SyncEntityKind::Folder, parent.as_canonical_string()))
+            .into_iter()
+            .collect(),
+        SyncPayload::Server(server) => {
+            let mut refs = Vec::new();
+            if let Some(folder_id) = server.folder_id {
+                refs.push((SyncEntityKind::Folder, folder_id.as_canonical_string()));
+            }
+            if let Some(identity_id) = server.identity_id {
+                refs.push((SyncEntityKind::Identity, identity_id.as_canonical_string()));
+            }
+            if let TransportKind::ProxyJump { jump_server_id } = server.transport {
+                refs.push((SyncEntityKind::Server, jump_server_id.as_canonical_string()));
+            }
+            refs
+        }
+        SyncPayload::Snippet(snippet) => snippet
+            .folder_id
+            .map(|folder_id| (SyncEntityKind::Folder, folder_id.as_canonical_string()))
+            .into_iter()
+            .collect(),
+        SyncPayload::PortForward(rule) => {
+            vec![(SyncEntityKind::Server, rule.server_id.as_canonical_string())]
+        }
+        SyncPayload::RemoteDesktop(profile) => {
+            let mut refs = Vec::new();
+            if let Some(server_id) = profile.server_id {
+                refs.push((SyncEntityKind::Server, server_id.as_canonical_string()));
+            }
+            if let RemoteDesktopTransport::SshTunnel { server_id } = profile.transport
+                && !refs.contains(&(SyncEntityKind::Server, server_id.as_canonical_string()))
+            {
+                refs.push((SyncEntityKind::Server, server_id.as_canonical_string()));
+            }
+            refs
+        }
+        SyncPayload::SecretBundle { id, .. } => {
+            let owner_id = id.hyphenated().to_string();
+            [
+                SyncEntityKind::Identity,
+                SyncEntityKind::Server,
+                SyncEntityKind::RemoteDesktop,
+            ]
+            .into_iter()
+            .map(|kind| (kind, owner_id.clone()))
+            .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn deletion_for(record: &SyncRecord) -> SyncTombstone {
@@ -366,7 +443,17 @@ fn deletion_for(record: &SyncRecord) -> SyncTombstone {
 }
 
 /// Repair the complete merged graph and restrict secret bundles to the winning owner's refs.
-fn sanitize_relations(records: &mut Vec<SyncRecord>, rebootstrap: bool) -> RelationRepairs {
+///
+/// A referenced parent that is absent from `records` without a tombstone in `deleted` may
+/// simply not have been listed yet (a peer uploads objects non-atomically, possibly in
+/// UUID order). Such records — and anything depending on them — are deferred untouched
+/// instead of being detached, removed, or republished with a bumped timestamp. Repairs
+/// are only published for parents confirmed deleted by a tombstone or for folder cycles.
+fn sanitize_relations(
+    records: &mut Vec<SyncRecord>,
+    rebootstrap: bool,
+    deleted: &BTreeSet<EntityKey>,
+) -> RelationRepairs {
     let mut parents: BTreeMap<_, _> = records
         .iter()
         .filter_map(|record| match &record.payload {
@@ -389,8 +476,53 @@ fn sanitize_relations(records: &mut Vec<SyncRecord>, rebootstrap: bool) -> Relat
             _ => None,
         })
         .collect();
+    let present: BTreeSet<EntityKey> = records
+        .iter()
+        .map(|record| (record.payload.entity_kind(), record.payload.entity_id()))
+        .collect();
+    let mut deferred: BTreeSet<EntityKey> = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for record in records.iter() {
+            let key = (record.payload.entity_kind(), record.payload.entity_id());
+            if deferred.contains(&key) {
+                continue;
+            }
+            let should_defer = match &record.payload {
+                SyncPayload::SecretBundle { id, .. } => {
+                    let owner_candidates = [
+                        SyncEntityKind::Identity,
+                        SyncEntityKind::Server,
+                        SyncEntityKind::RemoteDesktop,
+                    ]
+                    .into_iter()
+                    .map(|kind| (kind, id.hyphenated().to_string()))
+                    .collect::<Vec<_>>();
+                    match owner_candidates.iter().find(|c| present.contains(c)) {
+                        Some(owner) => deferred.contains(owner),
+                        None => !owner_candidates.iter().any(|c| deleted.contains(c)),
+                    }
+                }
+                _ => record_references(record).iter().any(|reference| {
+                    deferred.contains(reference)
+                        || (!present.contains(reference) && !deleted.contains(reference))
+                }),
+            };
+            if should_defer {
+                deferred.insert(key);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let mut repairs = RelationRepairs::default();
     records.retain_mut(|record| {
+        let key = (record.payload.entity_kind(), record.payload.entity_id());
+        if deferred.contains(&key) {
+            return true;
+        }
         let changed = match &mut record.payload {
             SyncPayload::Folder(folder) => {
                 let parent = parents.get(&folder.id).copied().flatten();
@@ -399,10 +531,28 @@ fn sanitize_relations(records: &mut Vec<SyncRecord>, rebootstrap: bool) -> Relat
                 changed
             }
             SyncPayload::Server(server) => {
-                let old = (server.folder_id, server.identity_id);
-                server.folder_id = server.folder_id.filter(|id| parents.contains_key(id));
-                server.identity_id = server.identity_id.filter(|id| identities.contains(id));
-                old != (server.folder_id, server.identity_id)
+                // Missing-but-tombstoned parents reach here (deferred records returned
+                // above); detach them and fall back from a deleted jump server to direct.
+                let mut changed = false;
+                if let Some(folder_id) = server.folder_id
+                    && !parents.contains_key(&folder_id)
+                {
+                    server.folder_id = None;
+                    changed = true;
+                }
+                if let Some(identity_id) = server.identity_id
+                    && !identities.contains(&identity_id)
+                {
+                    server.identity_id = None;
+                    changed = true;
+                }
+                if let TransportKind::ProxyJump { jump_server_id } = server.transport
+                    && !servers.contains(&jump_server_id)
+                {
+                    server.transport = TransportKind::DirectTcp;
+                    changed = true;
+                }
+                changed
             }
             SyncPayload::Snippet(snippet) => {
                 let old = snippet.folder_id;
@@ -418,9 +568,23 @@ fn sanitize_relations(records: &mut Vec<SyncRecord>, rebootstrap: bool) -> Relat
                     repairs.removed.push(deletion_for(record));
                     return false;
                 }
-                let old = profile.server_id;
-                profile.server_id = old.filter(|id| servers.contains(id));
-                old != profile.server_id
+                let mut changed = false;
+                if let Some(server_id) = profile.server_id
+                    && !servers.contains(&server_id)
+                {
+                    profile.server_id = None;
+                    changed = true;
+                }
+                if let RemoteDesktopTransport::SshTunnel { server_id } = profile.transport
+                    && !servers.contains(&server_id)
+                {
+                    // The tunnel server was deleted; keep the profile directly reachable
+                    // instead of publishing a dangling tunnel transport.
+                    profile.transport = RemoteDesktopTransport::DirectTcp;
+                    profile.options.shared_folders.clear();
+                    changed = true;
+                }
+                changed
             }
             _ => false,
         };
@@ -449,6 +613,9 @@ fn sanitize_relations(records: &mut Vec<SyncRecord>, rebootstrap: bool) -> Relat
         })
         .collect();
     records.retain_mut(|record| {
+        if deferred.contains(&(record.payload.entity_kind(), record.payload.entity_id())) {
+            return true;
+        }
         let SyncPayload::SecretBundle { id, entries } = &mut record.payload else {
             return true;
         };
@@ -459,14 +626,10 @@ fn sanitize_relations(records: &mut Vec<SyncRecord>, rebootstrap: bool) -> Relat
                 && reference.kind().is_sync_portable()
         });
         if entries.is_empty() {
-            let mut tombstone = deletion_for(record);
-            if let Some((_, time, device)) = owner
-                && (*time, device.as_str()) > tomb_identity_key(&tombstone)
-            {
-                tombstone.deleted_at_ms = *time;
-                tombstone.device_id.clone_from(device);
-            }
-            repairs.removed.push(tombstone);
+            // Borrow no timestamp from the owner: a peer may legitimately upload a
+            // fresh bundle at the owner's newer timestamp, and an owner-stamped
+            // tombstone would win that tie and delete the new secret permanently.
+            repairs.removed.push(deletion_for(record));
             return false;
         }
         if previous_len != entries.len() {
@@ -480,6 +643,7 @@ fn sanitize_relations(records: &mut Vec<SyncRecord>, rebootstrap: bool) -> Relat
         }
         true
     });
+    repairs.deferred = deferred.into_iter().collect();
     repairs
 }
 
@@ -1345,5 +1509,179 @@ mod tests {
             &rec.payload,
             SyncPayload::SecretBundle { id, .. } if *id == tunneled_rdp_id.as_uuid()
         )));
+    }
+
+    #[tokio::test]
+    async fn missing_parent_without_tombstone_defers_child_instead_of_detaching() {
+        let (vault, _) = test_vault(0).await;
+        let parent_id = FolderId::generate();
+        let child_id = FolderId::generate();
+        let mut child = folder_record(child_id, "child", 100, "dev-a");
+        if let SyncPayload::Folder(folder) = &mut child.payload {
+            folder.parent_id = Some(parent_id);
+        }
+        let local = SyncSnapshot {
+            records: vec![child.clone()],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &SyncSnapshot::default(), &vault, 2_000).unwrap();
+        let merged_child = outcome
+            .merged_records
+            .iter()
+            .find(|rec| rec.payload.entity_id() == child_id.as_canonical_string())
+            .expect("deferred child stays in merged view");
+        match &merged_child.payload {
+            SyncPayload::Folder(folder) => {
+                assert_eq!(folder.parent_id, Some(parent_id));
+                assert_eq!(folder.updated_at_ms, 100);
+            }
+            other => panic!("expected folder, got {other:?}"),
+        }
+        assert!(
+            !outcome
+                .local_upserts
+                .iter()
+                .any(|rec| rec.payload.entity_id() == child_id.as_canonical_string())
+        );
+        assert!(!outcome.remote_puts.iter().any(|action| matches!(
+            action,
+            RemotePutAction::Record(rec) if rec.payload.entity_id() == child_id.as_canonical_string()
+        )));
+        assert!(outcome.pruned_tombstones.is_empty());
+        assert_eq!(outcome.next_tombstone_horizon_ms, 0);
+
+        // A tombstone for the parent confirms deletion, so detaching is a real repair.
+        let local = SyncSnapshot {
+            records: vec![child],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::Folder,
+                entity_id: parent_id.as_canonical_string(),
+                deleted_at_ms: 50,
+                device_id: "dev-b".into(),
+            }],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &SyncSnapshot::default(), &vault, 2_000).unwrap();
+        let merged_child = outcome
+            .merged_records
+            .iter()
+            .find(|rec| rec.payload.entity_id() == child_id.as_canonical_string())
+            .unwrap();
+        match &merged_child.payload {
+            SyncPayload::Folder(folder) => {
+                assert_eq!(folder.parent_id, None);
+                assert_eq!(folder.updated_at_ms, 101);
+            }
+            other => panic!("expected folder, got {other:?}"),
+        }
+        assert!(
+            outcome
+                .local_upserts
+                .iter()
+                .any(|rec| rec.payload.entity_id() == child_id.as_canonical_string())
+        );
+        assert!(outcome.remote_puts.iter().any(|action| matches!(
+            action,
+            RemotePutAction::Record(rec) if rec.payload.entity_id() == child_id.as_canonical_string()
+        )));
+    }
+
+    #[tokio::test]
+    async fn stale_bundle_tombstone_keeps_bundle_timestamp_not_owner() {
+        let (vault, _) = test_vault(0).await;
+        let owner_id = RemoteDesktopId::generate();
+        let old_ref = SecretKeyRef::generate(SecretKind::RemoteDesktopPassword);
+        let new_ref = SecretKeyRef::generate(SecretKind::RemoteDesktopPassword);
+        let mut profile = rdp_record(owner_id, "host", vec![], 200, "dev-a");
+        if let SyncPayload::RemoteDesktop(p) = &mut profile.payload {
+            p.secret_ref = Some(new_ref.clone());
+        }
+        let old_bundle = SyncRecord {
+            payload: SyncPayload::SecretBundle {
+                id: owner_id.as_uuid(),
+                entries: BTreeMap::from([(old_ref, SecretString::new("old"))]),
+            },
+            updated_at_ms: 100,
+            device_id: "dev-b".into(),
+        };
+        let local = SyncSnapshot {
+            records: vec![profile.clone()],
+            ..Default::default()
+        };
+        let remote = SyncSnapshot {
+            records: vec![old_bundle],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &remote, &vault, 1_000).unwrap();
+        assert!(
+            !outcome
+                .merged_records
+                .iter()
+                .any(|rec| rec.payload.entity_kind() == SyncEntityKind::SecretBundle)
+        );
+        assert_eq!(outcome.surviving_tombstones.len(), 1);
+        assert_eq!(
+            outcome.surviving_tombstones[0].deleted_at_ms, 100,
+            "tombstone must use the stale bundle timestamp, not the owner timestamp"
+        );
+        let tombstone = outcome.surviving_tombstones[0].clone();
+
+        // The owner's fresh bundle at its own timestamp 200 now beats the tombstone.
+        let fresh_bundle = SyncRecord {
+            payload: SyncPayload::SecretBundle {
+                id: owner_id.as_uuid(),
+                entries: BTreeMap::from([(new_ref.clone(), SecretString::new("new"))]),
+            },
+            updated_at_ms: 200,
+            device_id: "dev-a".into(),
+        };
+        let remote = SyncSnapshot {
+            records: vec![fresh_bundle],
+            tombstones: vec![tombstone],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &remote, &vault, 1_000).unwrap();
+        assert!(outcome.merged_records.iter().any(|rec| matches!(
+            &rec.payload,
+            SyncPayload::SecretBundle { entries, .. } if entries.contains_key(&new_ref)
+        )));
+        assert!(outcome.surviving_tombstones.is_empty());
+    }
+
+    #[tokio::test]
+    async fn old_agent_server_without_secret_never_advances_tombstone_horizon() {
+        use domain::model::{AuthMethod, ServerProfile};
+
+        let (vault, _) = test_vault(0).await;
+        let updated_at_ms = 1_000_000;
+        let now_ms = updated_at_ms + TOMBSTONE_RETENTION_MS + 86_400_000;
+        let server = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "agent-host".into(),
+            host: "localhost".into(),
+            port: 22,
+            username: Some("alice".into()),
+            identity_id: None,
+            auth_method: Some(AuthMethod::SshAgent),
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::DirectTcp,
+            keepalive: Default::default(),
+            created_at_ms: 1,
+            updated_at_ms,
+        };
+        let local = SyncSnapshot {
+            records: vec![SyncRecord {
+                payload: SyncPayload::Server(server),
+                updated_at_ms,
+                device_id: "dev-a".into(),
+            }],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &SyncSnapshot::default(), &vault, now_ms).unwrap();
+        assert!(outcome.pruned_tombstones.is_empty());
+        assert_eq!(outcome.next_tombstone_horizon_ms, 0);
+        assert_eq!(outcome.prune_cutoff_ms, None);
     }
 }

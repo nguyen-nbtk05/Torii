@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use domain::model::{
     BackupExportOptions, BackupRestoreMode, CloudflareAuthMode, RemoteDesktopId,
-    RemoteDesktopProtocol, RemoteDesktopTransport, SecretKeyRef, SharedFolderRule, SyncConfig,
-    SyncSettings, TransportKind,
+    RemoteDesktopProfile, RemoteDesktopProtocol, RemoteDesktopTransport, SecretKeyRef,
+    SharedFolderRule, SyncConfig, SyncSettings, TransportKind,
 };
 use domain::traits::{
     IdentityRepository, RemoteDesktopRepository, SecretStore, ServerRepository, SettingsRepository,
@@ -61,11 +61,27 @@ impl ToriiApp {
                 .open_remote_desktop_tab(profile_id, profile.name.clone())
         };
 
-        self.ensure_pane(workspace_id, 1, PaneTool::RemoteDesktop, window, cx);
+        // The first pane may have been closed while sibling panes remain; reuse an
+        // existing Remote Desktop pane instead of recreating a hidden view at pane 1.
+        let pane_id = self
+            .state
+            .workspace_layouts
+            .get(&workspace_id)
+            .map(|layout| {
+                layout
+                    .root
+                    .first_tool(PaneTool::RemoteDesktop)
+                    .unwrap_or(layout.active)
+            })
+            .unwrap_or(1);
+        self.ensure_pane(workspace_id, pane_id, PaneTool::RemoteDesktop, window, cx);
         self.sync_monitor_visibility(cx);
 
         if auto_connect
-            && let Some(view) = self.remote_desktop_views.get(&(workspace_id, 1)).cloned()
+            && let Some(view) = self
+                .remote_desktop_views
+                .get(&(workspace_id, pane_id))
+                .cloned()
         {
             view.update(cx, |v, view_cx| v.connect_profile(profile_id, view_cx));
         }
@@ -155,6 +171,7 @@ impl ToriiApp {
 
         let services = self.services.clone();
         let session_only = self.remote_desktop_form.session_only_password;
+        let baseline_profile = self.remote_desktop_form.baseline_profile.clone();
         let saved_msg = self.i18n.text("remote_desktop", "saved_toast").to_string();
         let keyring_notice = self
             .i18n
@@ -163,6 +180,28 @@ impl ToriiApp {
 
         self.services.runtime.spawn(async move {
             let _settings_guard = services.settings_lock.lock().await;
+            // Reject stale form saves before touching secrets: a second save from the
+            // same draft must not resurrect a superseded secret ref over a newer profile.
+            let current_profile = match services.remote_desktops.get(profile.id).await {
+                Ok(current) => current,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
+            if !remote_desktop_baseline_matches(
+                baseline_profile.as_ref(),
+                current_profile.as_ref(),
+            ) {
+                drop(services.ui_tx.send(UiEvent::Toast(
+                    DomainError::SyncConflict(
+                        "remote desktop profile changed since editing started; reopen it before saving"
+                            .into(),
+                    )
+                    .to_string(),
+                )));
+                return;
+            }
             let mut staged_new_ref: Option<SecretKeyRef> = None;
             if let (Some(secret_ref), Some(raw_pw)) = (&profile.secret_ref, entered_password) {
                 let secret = SecretString::new(raw_pw);
@@ -999,6 +1038,7 @@ impl ToriiApp {
             let persistent = services.secrets.persistent().as_ref();
             let mut written_staged = Vec::with_capacity(built.staged_secrets.len());
             for (secret_ref, raw_val) in built.staged_secrets {
+                written_staged.push(secret_ref.clone());
                 if let Err(err) = persistent
                     .set(&secret_ref, SecretString::new(raw_val))
                     .await
@@ -1007,7 +1047,6 @@ impl ToriiApp {
                     drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
                     return;
                 }
-                written_staged.push(secret_ref);
             }
 
             if let Err(err) = services.settings.save(&latest).await {
@@ -1202,6 +1241,19 @@ fn is_sync_draft_fresh(latest: &SyncSettings, expected_base: &SyncSettings) -> b
     latest == expected_base
 }
 
+/// A create-save is fresh only when no profile with the new ID exists yet; an
+/// edit-save is fresh only when the stored profile still equals the loaded baseline.
+fn remote_desktop_baseline_matches(
+    baseline: Option<&RemoteDesktopProfile>,
+    current: Option<&RemoteDesktopProfile>,
+) -> bool {
+    match (baseline, current) {
+        (Some(expected), Some(actual)) => expected == actual,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
 async fn migrate_active_secrets(
     source: &dyn SecretStore,
     destination: &dyn SecretStore,
@@ -1230,11 +1282,13 @@ async fn migrate_active_secrets(
                 return Err(err);
             }
         };
+        // Record before writing so a durability failure after the destination
+        // persisted the value still rolls this key back.
+        migrated.push((secret_ref.clone(), previous_dest));
         if let Err(err) = destination.set(secret_ref, source_secret).await {
             rollback_migrated_secrets(destination, &migrated).await;
             return Err(err);
         }
-        migrated.push((secret_ref.clone(), previous_dest));
     }
     Ok((migrated.len(), migrated))
 }
@@ -1336,6 +1390,41 @@ mod tests {
         fn is_persistent(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn baseline_match_rejects_stale_form_saves() {
+        let make = |updated_at_ms| RemoteDesktopProfile {
+            id: RemoteDesktopId::generate(),
+            server_id: None,
+            name: "lab".into(),
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "localhost".into(),
+            port: 3389,
+            username: None,
+            domain: None,
+            secret_ref: Some(SecretKeyRef::generate(SecretKind::RemoteDesktopPassword)),
+            transport: RemoteDesktopTransport::DirectTcp,
+            options: Default::default(),
+            tls_fingerprint_sha256: None,
+            created_at_ms: 1,
+            updated_at_ms,
+        };
+        let baseline = make(10);
+        let unchanged = baseline.clone();
+        let mut changed = baseline.clone();
+        changed.updated_at_ms = 20;
+        assert!(remote_desktop_baseline_matches(
+            Some(&baseline),
+            Some(&unchanged)
+        ));
+        assert!(!remote_desktop_baseline_matches(
+            Some(&baseline),
+            Some(&changed)
+        ));
+        assert!(!remote_desktop_baseline_matches(Some(&baseline), None));
+        assert!(remote_desktop_baseline_matches(None, None));
+        assert!(!remote_desktop_baseline_matches(None, Some(&baseline)));
     }
 
     #[tokio::test]

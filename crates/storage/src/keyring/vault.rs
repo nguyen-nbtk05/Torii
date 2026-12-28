@@ -557,8 +557,25 @@ fn validate_non_empty_password(password: &SecretString, label: &str) -> DomainRe
     Ok(())
 }
 
+/// Open `path` without blocking on a FIFO/device on Unix, so callers can check
+/// `metadata().is_file()` before reading instead of hanging on a mistaken path.
+fn open_without_blocking(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path)
+    }
+}
+
 fn read_vault_file(path: &Path) -> DomainResult<Vec<u8>> {
-    let file = fs::File::open(path).map_err(|err| {
+    let file = open_without_blocking(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DomainError::NotFound(format!("local vault '{}' does not exist", path.display()))
         } else {
@@ -934,6 +951,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("shortened timeout must immediately zeroize the expired vault outside Tokio");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_vault_file_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("vault.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = read_vault_file(&fifo_path).unwrap_err();
+        assert!(matches!(err, DomainError::Storage(_)));
     }
 
     #[cfg(unix)]

@@ -172,13 +172,11 @@ pub async fn collect_local_sync_snapshot_with_baseline(
 
     for (bundle_id, updated_at_ms, refs) in bundle_targets {
         if refs.is_empty() {
-            let tombstone = SyncTombstone {
-                entity_kind: SyncEntityKind::SecretBundle,
-                entity_id: bundle_id.to_string(),
-                deleted_at_ms: updated_at_ms,
-                device_id: device_id.to_owned(),
-            };
-            insert_snapshot_tombstone(&mut tombstones, tombstone);
+            // Never synthesize a SecretBundle tombstone for a live entity without
+            // refs: entities that never had a secret (for example SSH Agent servers)
+            // would regenerate an aged tombstone every cycle and keep advancing the
+            // pruned horizon. Merge instead emits a bundle tombstone only when a
+            // stale remote bundle actually exists to delete.
             continue;
         }
         let mut entries = BTreeMap::new();
@@ -363,11 +361,13 @@ pub async fn apply_remote_sync_changes_if_unchanged(
         {
             continue;
         }
-        if let Err(err) = secret_store.set(&secret_ref, secret.clone()).await {
+        // Record rollback before writing: a durability failure after the secret
+        // store already persisted the value must still roll this key back.
+        applied_rollbacks.push((secret_ref.clone(), secret.clone(), prev));
+        if let Err(err) = secret_store.set(&secret_ref, secret).await {
             rollback_sync_secrets(secret_store, applied_rollbacks).await;
             return Err(err);
         }
-        applied_rollbacks.push((secret_ref, secret, prev));
     }
 
     let state = state.clone();
@@ -1115,6 +1115,10 @@ fn apply_sync_deletes(
                 SyncEntityKind::Server => {
                     tx.execute("UPDATE remote_desktops SET server_id = NULL, options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE server_id = ?1", [entity_id])
                         .map_err(|err| map_sql_err("detach remote desktops before synced server delete", err))?;
+                    tx.execute("UPDATE remote_desktops SET transport_json = '{\"kind\":\"direct_tcp\"}', options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE json_extract(transport_json, '$.kind') = 'ssh_tunnel' AND json_extract(transport_json, '$.server_id') = ?1", [entity_id])
+                        .map_err(|err| map_sql_err("normalize tunneled remote desktops before synced server delete", err))?;
+                    tx.execute("UPDATE servers SET transport_kind = 'direct_tcp', transport_config_json = '{\"kind\":\"direct_tcp\"}', updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE transport_kind = 'proxy_jump' AND json_extract(transport_config_json, '$.jump_server_id') = ?1", [entity_id])
+                        .map_err(|err| map_sql_err("normalize proxy-jump servers before synced server delete", err))?;
                     tx.execute("DELETE FROM servers WHERE id = ?1", [entity_id])
                 }
                 SyncEntityKind::Identity => {
@@ -1184,6 +1188,13 @@ fn normalize_sync_relations(tx: &Transaction<'_>) -> DomainResult<()> {
         tx.execute("UPDATE remote_desktops SET server_id = NULL, options_json = ?1, updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE id = ?2", params![options, profile.id.as_canonical_string()])
             .map_err(|err| map_sql_err("repair synced remote desktop link", err))?;
     }
+    // Transports encode server references in JSON, so the nullable-column repairs
+    // above cannot see them; normalize dangling ProxyJump / SSH tunnel targets to
+    // direct TCP instead of persisting a graph that backup export must reject.
+    tx.execute("UPDATE servers SET transport_kind = 'direct_tcp', transport_config_json = '{\"kind\":\"direct_tcp\"}', updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE transport_kind = 'proxy_jump' AND NOT EXISTS(SELECT 1 FROM servers AS jump_parent WHERE jump_parent.id = json_extract(servers.transport_config_json, '$.jump_server_id'))", [])
+        .map_err(|err| map_sql_err("repair dangling proxy-jump transport", err))?;
+    tx.execute("UPDATE remote_desktops SET transport_json = '{\"kind\":\"direct_tcp\"}', options_json = json_set(options_json, '$.shared_folders', json('[]')), updated_at_ms = updated_at_ms + (updated_at_ms < 9223372036854775807) WHERE json_extract(transport_json, '$.kind') = 'ssh_tunnel' AND NOT EXISTS(SELECT 1 FROM servers WHERE servers.id = json_extract(remote_desktops.transport_json, '$.server_id'))", [])
+        .map_err(|err| map_sql_err("repair dangling ssh tunnel transport", err))?;
     let orphan_forwards = query_vec(
         tx,
         "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port, auto_start_on_connect, created_at_ms, updated_at_ms FROM port_forwards WHERE NOT EXISTS(SELECT 1 FROM servers WHERE id = port_forwards.server_id)",
@@ -1814,13 +1825,15 @@ mod tests {
         let snapshot = collect_local_sync_snapshot(&handle, &secrets, "device")
             .await
             .unwrap();
+        // A live owner without refs synthesizes no tombstone at collect time; merge
+        // creates one only when a stale remote bundle actually exists. This device
+        // never uploaded a bundle, so there is nothing to tombstone.
         assert!(
-            snapshot
+            !snapshot
                 .tombstones
                 .iter()
                 .any(|t| t.entity_kind == SyncEntityKind::SecretBundle
-                    && t.entity_id == server.id.as_canonical_string()
-                    && t.deleted_at_ms == 20)
+                    && t.entity_id == server.id.as_canonical_string())
         );
         assert!(matches!(
             secrets.get(&reference).await,
@@ -1863,6 +1876,58 @@ mod tests {
                 .unwrap()
                 .tombstones
                 .contains(&tomb)
+        );
+    }
+
+    #[tokio::test]
+    async fn old_agent_server_without_secret_collects_no_secret_bundle_tombstone() {
+        use crate::SqliteServerRepository;
+        use domain::model::{AuthMethod, KeepalivePolicy};
+        use domain::traits::ServerRepository;
+
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let secrets = SessionSecretCache::new();
+        let repo = SqliteServerRepository::new(handle.clone());
+        let server = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "agent-host".into(),
+            host: "localhost".into(),
+            port: 22,
+            username: Some("user".into()),
+            identity_id: None,
+            auth_method: Some(AuthMethod::SshAgent),
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::DirectTcp,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 1,
+            // Far older than the 90-day tombstone retention window.
+            updated_at_ms: 1_000_000,
+        };
+        repo.save(&server).await.unwrap();
+        let snapshot = collect_local_sync_snapshot(&handle, &secrets, "device")
+            .await
+            .unwrap();
+        assert!(
+            snapshot
+                .records
+                .iter()
+                .any(|rec| rec.payload.entity_id() == server.id.as_canonical_string())
+        );
+        assert!(
+            !snapshot
+                .records
+                .iter()
+                .any(|rec| matches!(rec.payload, SyncPayload::SecretBundle { .. })),
+            "an entity that never had a secret must not upload a bundle"
+        );
+        assert!(
+            !snapshot
+                .tombstones
+                .iter()
+                .any(|t| t.entity_kind == SyncEntityKind::SecretBundle),
+            "collecting an old secret-less entity must not synthesize a tombstone"
         );
     }
 

@@ -16,7 +16,8 @@ use zeroize::Zeroizing;
 
 use super::{
     http_client_builder, is_loopback_http_url, normalize_strong_etag, parse_http_endpoint,
-    read_response_bytes, read_response_text, run_cancellable, validate_remote_key,
+    read_response_bytes, read_response_text, run_cancellable, validate_put_contents,
+    validate_remote_key,
 };
 
 const MAX_COLLECTION_DEPTH: usize = 4;
@@ -368,6 +369,7 @@ impl SyncBackend for WebDavBackend {
         cancel: &'a dyn CancellationSignal,
     ) -> BoxFuture<'a, DomainResult<SyncObjectMeta>> {
         Box::pin(async move {
+            validate_put_contents(contents)?;
             let clean_key = validate_remote_key(key)?;
             let strong_etag = match &precondition {
                 PutPrecondition::CreateOnly => None,
@@ -665,6 +667,23 @@ mod tests {
         assert!(WebDavBackend::new("https://user:pass@example.invalid/dav", None, None).is_err());
     }
     use crate::SyncCancellation;
+
+    #[tokio::test]
+    async fn put_object_rejects_oversized_contents_before_network() {
+        let backend = WebDavBackend::new("https://dav.example.invalid/torii", None, None).unwrap();
+        let oversized = vec![0u8; 64 * 1024 * 1024 + 1];
+        let cancel = SyncCancellation(CancellationToken::new());
+        let err = backend
+            .put_object(
+                "objects/oversized.enc",
+                &oversized,
+                PutPrecondition::CreateOnly,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::SyncBackend(_)));
+    }
 
     #[derive(Default)]
     struct MockDavState {

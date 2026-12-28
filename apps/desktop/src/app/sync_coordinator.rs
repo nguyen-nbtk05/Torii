@@ -167,6 +167,7 @@ pub async fn run_sync_cycle(
             .sync_engine
             .rebootstrap_from_remote(backend.as_ref(), &revoked, &passphrase, now_ms, &signal)
             .await?;
+        signal.check()?;
         let _settings_guard = services.settings_lock.lock().await;
         apply_remote_sync_changes_if_unchanged(
             &services.storage,
@@ -210,6 +211,7 @@ pub async fn run_sync_cycle(
             )
             .await?;
 
+        signal.check()?;
         let _settings_guard = services.settings_lock.lock().await;
         match apply_remote_sync_changes_if_unchanged(
             &services.storage,
@@ -239,6 +241,22 @@ pub async fn run_sync_cycle(
 struct SchedulerSlot {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
+    sync_cycle_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Abort a scheduler task only after its in-flight sync cycle (including the
+/// secret/SQLite apply and rollback phases) has released the cycle lock, so a
+/// shutdown timeout can never cut an apply in half and diverge the two stores.
+async fn abort_after_cycle_drain(slot: &mut SchedulerSlot, grace: Duration) {
+    match tokio::time::timeout(grace, slot.sync_cycle_lock.lock()).await {
+        Ok(_guard) => slot.handle.abort(),
+        Err(_) => {
+            tracing::warn!(
+                "sync cycle did not release the apply lock within the grace window; aborting scheduler task"
+            );
+            slot.handle.abort();
+        }
+    }
 }
 
 /// Manages optional background periodic E2EE sync timers and cancels cleanly on exit.
@@ -283,6 +301,7 @@ impl AutoSyncScheduler {
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
         let shutting_down = self.shutting_down.clone();
+        let cycle_lock = services.sync_cycle_lock.clone();
 
         let handle = runtime.spawn(async move {
             if let Some(mut prev) = previous {
@@ -294,14 +313,14 @@ impl AutoSyncScheduler {
                             .await
                             .is_err()
                         {
-                            prev.handle.abort();
+                            abort_after_cycle_drain(&mut prev, Duration::from_secs(5)).await;
                         }
                         return;
                     }
                     res = tokio::time::timeout(Duration::from_secs(5), &mut prev.handle) => {
                         if res.is_err() {
                             tracing::warn!("superseded sync scheduler task exceeded graceful drain window");
-                            prev.handle.abort();
+                            abort_after_cycle_drain(&mut prev, Duration::from_secs(5)).await;
                         }
                     }
                 }
@@ -357,7 +376,11 @@ impl AutoSyncScheduler {
             }
         });
 
-        *guard = Some(SchedulerSlot { cancel, handle });
+        *guard = Some(SchedulerSlot {
+            cancel,
+            handle,
+            sync_cycle_lock: cycle_lock,
+        });
     }
 
     /// Cancel any running background sync loop and wait up to `timeout` for cleanup.
@@ -378,8 +401,10 @@ impl AutoSyncScheduler {
             .await
             .is_err()
         {
-            tracing::warn!("sync scheduler task exceeded shutdown timeout; aborting");
-            slot.handle.abort();
+            tracing::warn!(
+                "sync scheduler task exceeded shutdown timeout; waiting for apply drain"
+            );
+            abort_after_cycle_drain(&mut slot, timeout).await;
         }
     }
 }

@@ -865,6 +865,11 @@ impl RemoteDesktopView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // While an IME composition is active, let the OS input handler commit the
+        // marked text instead of leaking control keys to the remote host.
+        if self.marked_text.is_some() {
+            return;
+        }
         if self.phase != RemoteDesktopPhase::Connected {
             return;
         }

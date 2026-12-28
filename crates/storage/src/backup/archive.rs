@@ -105,6 +105,8 @@ pub async fn export_backup(
     }
 
     let mut payload = handle.with_connection(read_backup_snapshot).await?;
+    // Refuse to seal an archive that restore would reject for dangling transports.
+    validate_backup_transports(&payload.servers, &payload.remote_desktops)?;
 
     let mut warnings = Vec::new();
     if options.include_secrets {
@@ -225,8 +227,25 @@ fn current_epoch_ms() -> DomainResult<i64> {
         .map_err(|err| DomainError::Storage(format!("timestamp out of i64 range: {err}")))
 }
 
+/// Open `path` without blocking on a FIFO/device on Unix, so callers can check
+/// `metadata().is_file()` before reading instead of hanging on a mistaken path.
+fn open_without_blocking(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 fn read_archive_file(path: &Path) -> DomainResult<Vec<u8>> {
-    let file = std::fs::File::open(path).map_err(|err| {
+    let file = open_without_blocking(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DomainError::NotFound(format!("backup file '{}' does not exist", path.display()))
         } else {
@@ -951,6 +970,9 @@ async fn stage_secrets(
             continue;
         };
         let new_ref = SecretKeyRef::generate(old_ref.kind());
+        // Track the ref before writing so a post-persist durability failure still
+        // rolls back the staged secret instead of orphaning it in the store.
+        staged_refs.push(new_ref.clone());
         if let Err(err) = secret_store
             .set(&new_ref, secret_text.to_secret_string())
             .await
@@ -958,7 +980,6 @@ async fn stage_secrets(
             rollback_secret_refs(secret_store, &staged_refs).await;
             return Err(err);
         }
-        staged_refs.push(new_ref.clone());
         staged_map.insert(old_ref.clone(), new_ref);
     }
     Ok(staged_map)
@@ -1949,6 +1970,17 @@ mod tests {
         SqliteServerRepository, SqliteSettingsRepository, SqliteSnippetRepository,
         compute_sha256_fingerprint,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn read_archive_file_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("backup.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = read_archive_file(&fifo_path).unwrap_err();
+        assert!(matches!(err, DomainError::BackupFormatInvalid(_)));
+    }
 
     struct FaultySecretStore {
         entries: Mutex<HashMap<String, String>>,
