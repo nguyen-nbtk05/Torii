@@ -24,7 +24,8 @@ colors:
   ink-tertiary-dark: "#8C909E"
   accent-light: "#4B49C8"
   accent-dark: "#8583FF"
-  on-accent: "#FFFFFF"
+  on-accent-light: "#FFFFFF"
+  on-accent-dark: "#121318"
   accent-fill-light: "rgba(75, 73, 200, 0.14)"
   accent-fill-dark: "rgba(133, 131, 255, 0.18)"
   series-secondary-light: "#3B94D6"
@@ -114,7 +115,7 @@ spacing:
 components:
   button-primary:
     backgroundColor: "{colors.accent-light}"
-    textColor: "{colors.on-accent}"
+    textColor: "{colors.on-accent-light}"
     typography: "{typography.body}"
     rounded: "{rounded.md}"
     height: "28px"
@@ -192,7 +193,7 @@ The initial baseline palette pairs cool-slate neutrals with a crisp Indigo prima
 ### Primary
 
 - **Baseline Indigo (`accent`)** — Light `#4B49C8` / Dark `#8583FF`: Primary interactive accent for primary buttons, active sidebar icons, links, keyboard focus rings, primary chart series (CPU User, RAM Used, Network TX, GPU Utilization), and active workspace tool indicators.
-- **On Accent (`on-accent`)** — `#FFFFFF`: High-contrast label and icon ink placed on solid `accent` fills.
+- **On Accent (`on-accent`)** — Light `#FFFFFF` (6.80:1 on `#4B49C8`) / Dark `#121318` (5.91:1 on `#8583FF`): High-contrast label and icon ink placed on solid `accent` fills (and any bright solid status fill such as Dark `warning` `#FFB340` or `danger` `#FF6961`), guaranteeing WCAG AA (`>= 4.5:1`) readability for `13px` button and badge labels in both Light and Dark modes.
 - **Accent Wash (`accent-fill`)** — Light `rgba(75, 73, 200, 0.14)` / Dark `rgba(133, 131, 255, 0.18)`: Soft translucent wash for sparkline area fills, accented tags, icon tiles, and drag-and-drop split targets.
 
 ### Secondary
@@ -324,7 +325,7 @@ The sidebar has three anchored zones: (1) a top quick bar (`Ctrl+K` Command Pale
 
 ### Monitor dashboard cards
 
-- Each card uses `CardHead` (`CapsLabel` + at most one segmented picker or peak hint) -> one `MetricView.xl` -> visual bar/chart (`6px` `UsageBar`, `20px` `SplitBar`, `CoreTile` 8/16-column grid flipping label text to white above `70%`, or `Sparkline`/`AreaChart` filling `42%` of `200px` `Receive`/`Transmit` cards with `15%` peak headroom) -> `SubMetricRow` or `LegendItem` footer.
+- Each card uses `CardHead` (`CapsLabel` + at most one segmented picker or peak hint) -> one `MetricView.xl` -> visual bar/chart (`6px` `UsageBar`, `20px` `SplitBar`, `CoreTile` 8/16-column grid selecting WCAG AA contrasting label ink `#FFFFFF` or `#121318` from the active `accent`/`warning`/`danger` fill luminance above `70%`, or `Sparkline`/`AreaChart` filling `42%` of `200px` `Receive`/`Transmit` cards with `15%` peak headroom) -> `SubMetricRow` or `LegendItem` footer.
 - `ProcessesCard` aligns `CPU` (`52px`) and `Memory` (`72px`) columns right, bolds the sorted column in `ink-primary`, hides `user · PID` gracefully on narrow widths, and shows `—` for absent BusyBox fields.
 - `GraphicsCard` renders per-GPU `GPU` (`accent`) and `VRAM` (`series-secondary`) thresholded bars (`75%` warning / `90%` danger), fan/temp/driver metadata, and surfaces unavailable or failed GPU probes explicitly per `docs/contracts/monitor-contract.md`.
 
