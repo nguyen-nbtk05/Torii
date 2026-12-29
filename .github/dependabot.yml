@@ -1,0 +1,89 @@
+version: 2
+
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Ho_Chi_Minh"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      ironrdp:
+        patterns:
+          - "ironrdp-*"
+      rust-crypto-and-ssh:
+        patterns:
+          - "argon2"
+          - "chacha20poly1305"
+          - "crypto_box"
+          - "getrandom"
+          - "hkdf"
+          - "hmac"
+          - "jsonwebtoken"
+          - "russh"
+          - "russh-sftp"
+          - "rustls"
+          - "sha1"
+          - "sha2"
+          - "subtle"
+          - "zeroize"
+        update-types:
+          - "minor"
+          - "patch"
+      rust-minor-and-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "ironrdp-*"
+          - "argon2"
+          - "chacha20poly1305"
+          - "crypto_box"
+          - "getrandom"
+          - "hkdf"
+          - "hmac"
+          - "jsonwebtoken"
+          - "russh"
+          - "russh-sftp"
+          - "rustls"
+          - "sha1"
+          - "sha2"
+          - "subtle"
+          - "zeroize"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Ho_Chi_Minh"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/tests/docker/*"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Ho_Chi_Minh"
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: "chore(docker)"
+    groups:
+      docker-test-labs:
+        patterns:
+          - "*"
