@@ -1,4 +1,9 @@
-//! Pure OpenSSH-style Quick Connect input parser shared by Home and Command Palette.
+//! Pure OpenSSH-style Quick Connect input parser and prefix suggestion engine shared by Home
+//! and Command Palette.
+
+use std::collections::VecDeque;
+
+use domain::model::ServerProfile;
 
 /// Parsed SSH Quick Connect target extracted from a command or endpoint string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +124,57 @@ pub fn looks_like_quick_connect_query(input: &str) -> bool {
         return parse_quick_connect_input(trimmed).is_some();
     }
     false
+}
+
+/// Suggest a full Quick Connect command when the user types a partial prefix (`"ssh r"` →
+/// `"ssh root@192.168.5.1 -p 233"`), prioritizing recent Quick Connect history before saved
+/// server profiles.
+pub fn suggest_quick_connect(
+    query: &str,
+    recent: &VecDeque<String>,
+    servers: &[ServerProfile],
+) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let needle = trimmed.to_ascii_lowercase();
+
+    for cmd in recent {
+        let candidate = cmd.trim();
+        let lower = candidate.to_ascii_lowercase();
+        if lower.starts_with(&needle) && lower != needle {
+            return Some(candidate.to_string());
+        }
+    }
+
+    for server in servers {
+        let candidate = format_server_ssh_command(server);
+        let lower = candidate.to_ascii_lowercase();
+        let name_lower = server.name.to_ascii_lowercase();
+        let without_ssh = lower.strip_prefix("ssh ").unwrap_or(&lower);
+        if (lower.starts_with(&needle)
+            || without_ssh.starts_with(&needle)
+            || name_lower.starts_with(&needle))
+            && lower != needle
+        {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+fn format_server_ssh_command(server: &ServerProfile) -> String {
+    let target = match &server.username {
+        Some(user) if !user.is_empty() => format!("{user}@{}", server.host),
+        _ => server.host.clone(),
+    };
+    if server.port == 22 {
+        format!("ssh {target}")
+    } else {
+        format!("ssh {target} -p {}", server.port)
+    }
 }
 
 /// Deterministically compute responsive card grid columns from container width (`DESIGN.md`).
@@ -266,5 +322,48 @@ mod tests {
         assert_eq!(compute_grid_columns(600.0, 290.0, 12.0), 2);
         assert_eq!(compute_grid_columns(940.0, 290.0, 12.0), 3);
         assert_eq!(compute_grid_columns(1600.0, 290.0, 12.0), 5);
+    }
+
+    #[test]
+    fn suggests_recent_commands_and_saved_servers_from_partial_prefixes() {
+        use domain::model::{KeepalivePolicy, ServerId, TransportKind};
+
+        let mut recent = VecDeque::new();
+        recent.push_back("ssh root@192.168.5.1 -p 233".to_string());
+
+        let servers = vec![ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "prod-api".into(),
+            host: "203.0.113.10".into(),
+            port: 2222,
+            username: Some("deploy".into()),
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::DirectTcp,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }];
+
+        assert_eq!(suggest_quick_connect("s", &recent, &servers), None);
+        assert_eq!(
+            suggest_quick_connect("ssh r", &recent, &servers).as_deref(),
+            Some("ssh root@192.168.5.1 -p 233")
+        );
+        assert_eq!(
+            suggest_quick_connect("ssh root@192.168.5.1 -p 233", &recent, &servers),
+            None
+        );
+        assert_eq!(
+            suggest_quick_connect("prod", &recent, &servers).as_deref(),
+            Some("ssh deploy@203.0.113.10 -p 2222")
+        );
+        assert_eq!(
+            suggest_quick_connect("deploy@", &recent, &servers).as_deref(),
+            Some("ssh deploy@203.0.113.10 -p 2222")
+        );
     }
 }

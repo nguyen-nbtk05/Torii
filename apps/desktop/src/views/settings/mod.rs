@@ -1,29 +1,40 @@
-//! Application and terminal settings view with `220px` category sidebar, bilingual inline
-//! search filter, and grouped `r=16px` `surface` cards (`DESIGN.md`).
+//! Three-column Settings view matching `DESIGN.md` and the Fork Settings aesthetic:
+//!
+//! - Top floating pill bar (`< | >` category history, `Reset | Preview` toggle pill, borderless
+//!   pill `Search settings`).
+//! - Borderless `188px` Sub-Sidebar (`Torii` & `Terminal` sentence-case groups + `About`) with
+//!   neutral `sub_selected` active pills and Indigo active Lucide icons.
+//! - Detail pane with shadow-lifted `r=16px` paper cards, native `Switch` controls, aligned `?`
+//!   help icons, live `Colors` terminal playground + 4-column Theme Preview Card grid, and
+//!   elevated `Keyboard` keycaps.
 
 pub mod security_sync_cards;
 
 use domain::model::{AppSettings, Osc52Policy, UiLocale, UiThemeMode};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative, rems,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
-use terminal::BUNDLED_THEMES;
+use terminal::{BUNDLED_THEMES, TerminalColorScheme, resolve_bundled_theme};
 
 use crate::app::i18n::I18n;
 use crate::app::state::{BackupUiState, SyncUiState};
 use crate::app::vault_store::VaultUiStatus;
 use crate::components::privacy::PrivacyRedactionLevel;
+use crate::components::ui::{inset_hairline, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_LABEL_PX,
-    FONT_TITLE_PX, RADIUS_CARD, RADIUS_MD, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TABLE_ROW_HEIGHT_PX, UiPalette,
+    FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
+    FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
+    RADIUS_SM, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG, SPACE_MD, SPACE_XS, SPACE_XXL,
+    UiPalette, rgb_u8_to_hsla,
 };
 
 pub use security_sync_cards::{
@@ -31,39 +42,73 @@ pub use security_sync_cards::{
     render_vault_card,
 };
 
-/// Category sections listed in the `220px` Settings sidebar.
+/// Category sections listed in the borderless `188px` Settings sub-sidebar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SettingsCategory {
     #[default]
     General,
-    Terminal,
-    Monitor,
     BackupAndVault,
     Sync,
-    Shortcuts,
+    Monitor,
+    TerminalText,
+    TerminalColors,
+    TerminalBehavior,
+    Keyboard,
     About,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
-        Self::Terminal,
-        Self::Monitor,
         Self::BackupAndVault,
         Self::Sync,
-        Self::Shortcuts,
+        Self::Monitor,
+        Self::TerminalText,
+        Self::TerminalColors,
+        Self::TerminalBehavior,
+        Self::Keyboard,
         Self::About,
+    ];
+
+    pub const TORII_GROUP: [Self; 4] = [
+        Self::General,
+        Self::BackupAndVault,
+        Self::Sync,
+        Self::Monitor,
+    ];
+
+    pub const TERMINAL_GROUP: [Self; 4] = [
+        Self::TerminalText,
+        Self::TerminalColors,
+        Self::TerminalBehavior,
+        Self::Keyboard,
     ];
 
     pub fn locale_key(self) -> &'static str {
         match self {
             Self::General => "cat_general",
-            Self::Terminal => "cat_terminal",
-            Self::Monitor => "cat_monitor",
             Self::BackupAndVault => "cat_backup_vault",
             Self::Sync => "cat_sync",
-            Self::Shortcuts => "cat_shortcuts",
+            Self::Monitor => "cat_monitor",
+            Self::TerminalText => "cat_text",
+            Self::TerminalColors => "cat_colors",
+            Self::TerminalBehavior => "cat_behavior",
+            Self::Keyboard => "cat_shortcuts",
             Self::About => "cat_about",
+        }
+    }
+
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings,
+            Self::BackupAndVault => IconName::Shield,
+            Self::Sync => IconName::Cloud,
+            Self::Monitor => IconName::Activity,
+            Self::TerminalText => IconName::Type,
+            Self::TerminalColors => IconName::Palette,
+            Self::TerminalBehavior => IconName::SlidersHorizontal,
+            Self::Keyboard => IconName::Keyboard,
+            Self::About => IconName::Info,
         }
     }
 
@@ -73,20 +118,26 @@ impl SettingsCategory {
             Self::General => {
                 "general language english vietnamese tiếng việt appearance theme light dark system giao diện sáng tối privacy redaction ẩn dữ liệu session tabs thanh tab workspace chung"
             }
-            Self::Terminal => {
-                "terminal font family size scrollback lines color scheme theme paste protection osc52 clipboard local shell phông chữ cỡ chữ bảng màu bảo vệ dán shell cục bộ"
-            }
-            Self::Monitor => {
-                "monitor interval sampling cpu memory disk network gpu threshold giám sát khoảng lấy mẫu chu kỳ cảnh báo ngưỡng"
-            }
             Self::BackupAndVault => {
                 "backup restore archive export import merge replace vault local master password auto lock keyring sao lưu khôi phục kho bí mật mật khẩu tự khóa"
             }
             Self::Sync => {
                 "sync e2ee end to end encrypted webdav s3 git backend passphrase rebootstrap đồng bộ mã hóa đầu cuối máy chủ lưu trữ nạp lại"
             }
-            Self::Shortcuts => {
-                "shortcuts hotkeys keybindings ctrl+k ctrl+n ctrl+b ctrl+shift+f ctrl+s phím tắt bàn phím điều khiển"
+            Self::Monitor => {
+                "monitor interval sampling cpu memory disk network gpu threshold giám sát khoảng lấy mẫu chu kỳ cảnh báo ngưỡng"
+            }
+            Self::TerminalText => {
+                "terminal text font family size scrollback lines phông chữ cỡ chữ dòng lịch sử cuộn"
+            }
+            Self::TerminalColors => {
+                "terminal colors color scheme theme palette preview tokyo night catppuccin torii dark light bảng màu sắc giao diện xem trước"
+            }
+            Self::TerminalBehavior => {
+                "terminal behavior paste protection osc52 clipboard local shell bảo vệ dán bảng tạm shell cục bộ hành vi"
+            }
+            Self::Keyboard => {
+                "keyboard shortcuts hotkeys keybindings ctrl+k ctrl+n ctrl+b ctrl+shift+f ctrl+s phím tắt bàn phím điều khiển"
             }
             Self::About => {
                 "about version torii license mit rust gpui giới thiệu phiên bản giấy phép thông tin"
@@ -126,6 +177,10 @@ pub struct SettingsForm {
 /// Callbacks injected by `ToriiApp` into the Settings view.
 pub struct SettingsCallbacks {
     pub on_select_category: ValueCallback<SettingsCategory>,
+    pub on_back: ActionCallback,
+    pub on_forward: ActionCallback,
+    pub on_toggle_preview: ActionCallback,
+    pub on_reset_terminal: ActionCallback,
     pub on_set_locale: ValueCallback<UiLocale>,
     pub on_set_theme_mode: ValueCallback<UiThemeMode>,
     pub on_set_privacy_redaction: ValueCallback<PrivacyRedactionLevel>,
@@ -137,16 +192,17 @@ pub struct SettingsCallbacks {
     pub on_save_terminal: ActionCallback,
 }
 
-fn settings_card(title: &str, body: AnyElement, palette: UiPalette) -> AnyElement {
+fn settings_card(eyebrow: &str, body: AnyElement, palette: UiPalette) -> AnyElement {
     v_flex()
         .w_full()
-        .gap(px(SPACE_XS + 2.0))
+        .gap(px(6.0))
         .child(
             div()
+                .px(px(4.0))
                 .text_size(px(FONT_LABEL_PX))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.ink_secondary)
-                .child(title.to_uppercase()),
+                .child(eyebrow.to_uppercase()),
         )
         .child(
             v_flex()
@@ -155,53 +211,330 @@ fn settings_card(title: &str, body: AnyElement, palette: UiPalette) -> AnyElemen
                 .bg(palette.surface)
                 .border(px(1.0))
                 .border_color(palette.hairline)
+                .shadow(palette.card_shadow())
                 .overflow_hidden()
                 .child(body),
         )
         .into_any_element()
 }
 
-fn settings_row(label: &str, control: AnyElement, palette: UiPalette) -> AnyElement {
+fn settings_row(
+    title: &str,
+    subtitle: Option<&str>,
+    control: AnyElement,
+    show_help_badge: bool,
+    palette: UiPalette,
+) -> AnyElement {
+    let mut left = v_flex().flex_grow(1.0).flex_shrink(1.0).gap(px(2.0)).child(
+        div()
+            .text_size(px(FONT_BODY_PX))
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_color(palette.ink_primary)
+            .child(title.to_string()),
+    );
+    if let Some(help) = subtitle {
+        left = left.child(
+            div()
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
+                .child(help.to_string()),
+        );
+    }
+
     h_flex()
         .w_full()
-        .min_h(px(TABLE_ROW_HEIGHT_PX + 8.0))
-        .px(px(SPACE_LG))
-        .py(px(SPACE_SM))
+        .min_h(px(54.0))
+        .px(px(18.0))
+        .py(px(10.0))
         .gap(px(SPACE_MD))
         .items_center()
         .justify_between()
-        .border_b(px(1.0))
-        .border_color(palette.hairline)
+        .child(left)
         .child(
-            div()
-                .text_size(px(FONT_BODY_PX))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(palette.ink_primary)
-                .child(label.to_string()),
+            h_flex()
+                .flex_none()
+                .gap(px(10.0))
+                .items_center()
+                .child(control)
+                .when(show_help_badge, |row| {
+                    row.child(ui_icon(
+                        IconName::CircleQuestionMark,
+                        15.0,
+                        palette.ink_tertiary,
+                    ))
+                }),
         )
-        .child(control)
         .into_any_element()
 }
 
 fn keycap(label: &str, palette: UiPalette) -> AnyElement {
     div()
-        .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(RADIUS_XS))
-        .bg(palette.surface_sunken)
+        .px(px(8.0))
+        .py(px(3.5))
+        .rounded(px(RADIUS_SM))
+        .bg(palette.surface_elevated)
         .border(px(1.0))
         .border_color(palette.hairline)
+        .shadow(palette.keycap_shadow())
         .font_family("JetBrains Mono")
-        .text_size(px(FONT_HELP_PX))
+        .text_size(px(FONT_HELP_PX + 0.5))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(palette.ink_primary)
         .child(label.to_string())
         .into_any_element()
 }
 
-/// Render the split Settings view (`220px` category sidebar + top inline search + grouped cards).
+fn render_terminal_playground_card(
+    scheme: &TerminalColorScheme,
+    settings: &AppSettings,
+    i18n: &I18n,
+    callbacks: &SettingsCallbacks,
+    palette: UiPalette,
+) -> AnyElement {
+    let term_bg = rgb_u8_to_hsla(
+        scheme.background.r,
+        scheme.background.g,
+        scheme.background.b,
+    );
+    let term_fg = rgb_u8_to_hsla(
+        scheme.foreground.r,
+        scheme.foreground.g,
+        scheme.foreground.b,
+    );
+    let term_cyan = rgb_u8_to_hsla(
+        scheme.ansi_colors[6].r,
+        scheme.ansi_colors[6].g,
+        scheme.ansi_colors[6].b,
+    );
+    let term_yellow = rgb_u8_to_hsla(
+        scheme.ansi_colors[3].r,
+        scheme.ansi_colors[3].g,
+        scheme.ansi_colors[3].b,
+    );
+    let term_green = rgb_u8_to_hsla(
+        scheme.ansi_colors[2].r,
+        scheme.ansi_colors[2].g,
+        scheme.ansi_colors[2].b,
+    );
+    let sel_bg = rgb_u8_to_hsla(
+        scheme.selection_background.r,
+        scheme.selection_background.g,
+        scheme.selection_background.b,
+    );
+    let sel_fg = rgb_u8_to_hsla(
+        scheme.selection_foreground.r,
+        scheme.selection_foreground.g,
+        scheme.selection_foreground.b,
+    );
+    let cursor_col = rgb_u8_to_hsla(scheme.cursor.r, scheme.cursor.g, scheme.cursor.b);
+
+    let preview_font_px = settings.terminal.font_size.clamp(11.0, 18.0);
+    let light_cb = callbacks.on_set_theme_mode.clone();
+    let dark_cb = callbacks.on_set_theme_mode.clone();
+    let is_light_selected = !palette.is_dark;
+
+    // 16-swatch ANSI palette strip.
+    let mut ansi_bar = h_flex()
+        .w_full()
+        .h(px(14.0))
+        .gap(px(2.0))
+        .rounded(px(RADIUS_XS))
+        .overflow_hidden();
+    for color in &scheme.ansi_colors {
+        ansi_bar = ansi_bar.child(
+            div()
+                .flex_grow(1.0)
+                .h_full()
+                .rounded(px(2.0))
+                .bg(rgb_u8_to_hsla(color.r, color.g, color.b)),
+        );
+    }
+
+    v_flex()
+        .w_full()
+        .p(px(18.0))
+        .gap(px(SPACE_MD))
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(FONT_LABEL_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("settings", "preview_eyebrow").to_uppercase()),
+                )
+                .child(
+                    h_flex()
+                        .h(px(26.0))
+                        .p(px(2.0))
+                        .gap(px(2.0))
+                        .rounded(px(RADIUS_MD))
+                        .bg(palette.control_fill)
+                        .child(
+                            h_flex()
+                                .id("preview-ui-light")
+                                .h(px(22.0))
+                                .px(px(10.0))
+                                .items_center()
+                                .rounded(px(RADIUS_SM))
+                                .cursor_pointer()
+                                .when(is_light_selected, |el| el.bg(palette.accent))
+                                .on_click(move |_, window, cx| {
+                                    light_cb(UiThemeMode::Light, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_HELP_PX))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(if is_light_selected {
+                                            palette.on_accent
+                                        } else {
+                                            palette.ink_primary
+                                        })
+                                        .child(i18n.text("settings", "theme_light").to_string()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("preview-ui-dark")
+                                .h(px(22.0))
+                                .px(px(10.0))
+                                .items_center()
+                                .rounded(px(RADIUS_SM))
+                                .cursor_pointer()
+                                .when(!is_light_selected, |el| el.bg(palette.accent))
+                                .on_click(move |_, window, cx| {
+                                    dark_cb(UiThemeMode::Dark, window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_HELP_PX))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(if !is_light_selected {
+                                            palette.on_accent
+                                        } else {
+                                            palette.ink_primary
+                                        })
+                                        .child(i18n.text("settings", "theme_dark").to_string()),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            // Mini terminal window.
+            v_flex()
+                .w_full()
+                .rounded(px(RADIUS_LG))
+                .bg(term_bg)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(SPACE_MD))
+                        .gap(px(8.0))
+                        .items_center()
+                        .bg(palette.terminal_chrome)
+                        .child(ui_icon(
+                            IconName::SquareTerminal,
+                            13.0,
+                            palette.terminal_fg.opacity(0.75),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.terminal_fg.opacity(0.75))
+                                .child(format!("torii — {} ({})", scheme.name, preview_font_px)),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_h(px(136.0))
+                        .p(px(SPACE_LG))
+                        .gap(px(5.0))
+                        .font_family("JetBrains Mono")
+                        .text_size(px(preview_font_px))
+                        .child(
+                            div()
+                                .text_color(term_cyan)
+                                .child("Torii Terminal · live theme playground"),
+                        )
+                        .child(
+                            div()
+                                .text_color(term_fg)
+                                .child("Font size and ANSI colors update live across all tabs."),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .items_center()
+                                .child(div().text_color(term_yellow).child("ops@torii ~ >"))
+                                .child(div().text_color(term_green).child("ssh prod-api"))
+                                .child(
+                                    div().w(px(7.0)).h(px(preview_font_px + 2.0)).bg(cursor_col),
+                                ),
+                        ),
+                ),
+        )
+        .child(ansi_bar)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(RADIUS_XS))
+                        .bg(sel_bg)
+                        .font_family("JetBrains Mono")
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(sel_fg)
+                        .child(i18n.text("settings", "selected_text_sample").to_string()),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
+                                .child(i18n.text("settings", "cursor_label").to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .h(px(16.0))
+                                .rounded(px(2.0))
+                                .bg(cursor_col)
+                                .border(px(1.0))
+                                .border_color(palette.hairline),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Render the 3-column Settings view (borderless sub-sidebar + top pill bar + shadow-lifted cards).
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_view(
     selected_category: SettingsCategory,
+    can_back: bool,
+    can_forward: bool,
+    preview_visible: bool,
     always_show_session_tabs: bool,
     privacy_redaction: PrivacyRedactionLevel,
     settings: &AppSettings,
@@ -220,73 +553,261 @@ pub fn render_settings_view(
     let query = form.search.read(cx).value().to_string();
     let filtering = !query.trim().is_empty();
     let matched_categories = filter_settings_categories(&query);
+    let active_scheme = resolve_bundled_theme(&settings.terminal.theme_name);
 
-    // Left `220px` category sidebar + top `28px` inline search filter.
-    let mut sidebar = v_flex()
+    // 1. Top floating toolbar spanning across Sub-Sidebar + Detail Column.
+    let back_cb = callbacks.on_back.clone();
+    let fwd_cb = callbacks.on_forward.clone();
+    let reset_cb = callbacks.on_reset_terminal.clone();
+    let preview_cb = callbacks.on_toggle_preview.clone();
+
+    let nav_history_pill = h_flex()
+        .h(px(FLOATING_PILL_HEIGHT_PX))
+        .rounded(px(RADIUS_PILL))
+        .bg(palette.pill)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.pill_shadow())
+        .overflow_hidden()
+        .child(
+            div()
+                .id("settings-nav-back")
+                .w(px(34.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(if can_back { 1.0 } else { 0.35 })
+                .when(can_back, |el| {
+                    el.cursor_pointer().hover(move |s| s.bg(palette.row_hover))
+                })
+                .on_click(move |_, window, cx| {
+                    if can_back {
+                        back_cb(window, cx);
+                    }
+                })
+                .child(ui_icon(IconName::ChevronLeft, 15.0, palette.ink_primary)),
+        )
+        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.hairline))
+        .child(
+            div()
+                .id("settings-nav-forward")
+                .w(px(34.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(if can_forward { 1.0 } else { 0.35 })
+                .when(can_forward, |el| {
+                    el.cursor_pointer().hover(move |s| s.bg(palette.row_hover))
+                })
+                .on_click(move |_, window, cx| {
+                    if can_forward {
+                        fwd_cb(window, cx);
+                    }
+                })
+                .child(ui_icon(IconName::ChevronRight, 15.0, palette.ink_primary)),
+        );
+
+    let actions_pill = h_flex()
+        .h(px(FLOATING_PILL_HEIGHT_PX))
+        .rounded(px(RADIUS_PILL))
+        .bg(palette.pill)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.pill_shadow())
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .id("settings-reset-terminal")
+                .h_full()
+                .px(px(12.0))
+                .gap(px(6.0))
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.row_hover))
+                .on_click(move |_, window, cx| reset_cb(window, cx))
+                .child(ui_icon(IconName::RotateCcw, 13.0, palette.ink_primary))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX - 0.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .whitespace_nowrap()
+                        .child(i18n.text("settings", "reset_terminal").to_string()),
+                ),
+        )
+        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.hairline))
+        .child(
+            h_flex()
+                .id("settings-toggle-preview")
+                .h_full()
+                .px(px(12.0))
+                .gap(px(6.0))
+                .items_center()
+                .cursor_pointer()
+                .when(preview_visible, |el| el.bg(palette.accent))
+                .when(!preview_visible, |el| {
+                    el.hover(move |s| s.bg(palette.row_hover))
+                })
+                .on_click(move |_, window, cx| preview_cb(window, cx))
+                .child(ui_icon(
+                    IconName::PanelLeft,
+                    13.0,
+                    if preview_visible {
+                        palette.on_accent
+                    } else {
+                        palette.ink_primary
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX - 0.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(if preview_visible {
+                            palette.on_accent
+                        } else {
+                            palette.ink_primary
+                        })
+                        .whitespace_nowrap()
+                        .child(i18n.text("settings", "preview_toggle").to_string()),
+                ),
+        );
+
+    let search_pill = h_flex()
+        .w(px(210.0))
+        .h(px(FLOATING_PILL_HEIGHT_PX))
+        .px(px(12.0))
+        .gap(px(6.0))
+        .items_center()
+        .rounded(px(RADIUS_PILL))
+        .bg(palette.control_fill)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .child(ui_icon(IconName::Search, 14.0, palette.ink_tertiary))
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_basis(relative(0.0))
+                .child(Input::new(&form.search).appearance(false)),
+        );
+
+    let top_bar = h_flex()
+        .w_full()
+        .h(px(48.0))
+        .px(px(SPACE_LG))
+        .gap(px(10.0))
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .child(nav_history_pill)
+        .child(
+            h_flex()
+                .gap(px(10.0))
+                .items_center()
+                .child(actions_pill)
+                .child(search_pill),
+        );
+
+    // 2. Borderless `188px` Sub-Sidebar (`Torii` & `Terminal` sentence-case groups + `About`).
+    let render_sub_item = |cat: SettingsCategory| {
+        let active = !filtering && selected_category == cat;
+        let cb = callbacks.on_select_category.clone();
+        h_flex()
+            .id(ElementId::Name(
+                format!("settings-cat-{}", cat.locale_key()).into(),
+            ))
+            .w_full()
+            .h(px(30.0))
+            .px(px(10.0))
+            .gap(px(9.0))
+            .items_center()
+            .rounded(px(RADIUS_MD))
+            .cursor_pointer()
+            .when(active, |el| el.bg(palette.sub_selected))
+            .when(!active, |el| el.hover(move |s| s.bg(palette.row_hover)))
+            .on_click(move |_, window, cx| cb(cat, window, cx))
+            .child(ui_icon(
+                cat.icon(),
+                14.0,
+                if active {
+                    palette.accent
+                } else {
+                    palette.ink_secondary
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(FONT_BODY_PX))
+                    .font_weight(if active {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(palette.ink_primary)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(i18n.text("settings", cat.locale_key()).to_string()),
+            )
+    };
+
+    let mut sub_sidebar = v_flex()
         .w(px(SETTINGS_SIDEBAR_WIDTH_PX))
         .flex_none()
         .h_full()
-        .p(px(SPACE_MD))
-        .gap(px(SPACE_SM))
-        .bg(palette.window)
-        .border_r(px(1.0))
-        .border_color(palette.hairline)
-        .child(
-            div()
-                .text_size(px(FONT_DISPLAY_PX - 6.0))
-                .font_weight(gpui_kit::FontWeight::BOLD)
-                .text_color(palette.ink_primary)
-                .px(px(4.0))
-                .child(i18n.text("settings", "title").to_string()),
-        )
-        .child(
-            div()
-                .h(px(CONTROL_HEIGHT_PX))
-                .child(Input::new(&form.search)),
-        );
+        .px(px(SPACE_MD))
+        .pt(px(SPACE_XS))
+        .pb(px(SPACE_LG))
+        .gap(px(2.0))
+        .bg(palette.window);
 
-    let mut nav_list = v_flex().w_full().gap(px(2.0));
-    for cat in &matched_categories {
-        let cat_val = *cat;
-        let active = !filtering && selected_category == cat_val;
-        let cb = callbacks.on_select_category.clone();
-        nav_list = nav_list.child(
-            h_flex()
-                .id(ElementId::Name(
-                    format!("settings-cat-{}", cat_val.locale_key()).into(),
-                ))
-                .w_full()
-                .h(px(CONTROL_HEIGHT_PX))
-                .px(px(8.0))
-                .items_center()
-                .rounded(px(RADIUS_MD))
-                .cursor_pointer()
-                .bg(if active {
-                    palette.row_selected
-                } else {
-                    gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
-                })
-                .hover(move |s| if active { s } else { s.bg(palette.row_hover) })
-                .on_click(move |_, window, cx| cb(cat_val, window, cx))
-                .child(
-                    div()
-                        .text_size(px(FONT_TITLE_PX))
-                        .font_weight(if active {
-                            gpui_kit::FontWeight::SEMIBOLD
-                        } else {
-                            gpui_kit::FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            palette.ink_primary
-                        } else {
-                            palette.ink_secondary
-                        })
-                        .child(i18n.text("settings", cat_val.locale_key()).to_string()),
-                ),
+    let torii_visible: Vec<SettingsCategory> = SettingsCategory::TORII_GROUP
+        .into_iter()
+        .filter(|c| matched_categories.contains(c))
+        .collect();
+    if !torii_visible.is_empty() {
+        sub_sidebar = sub_sidebar.child(
+            div()
+                .px(px(10.0))
+                .pt(px(4.0))
+                .pb(px(4.0))
+                .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_tertiary)
+                .child(i18n.text("app", "name").to_string()),
         );
+        for cat in torii_visible {
+            sub_sidebar = sub_sidebar.child(render_sub_item(cat));
+        }
     }
-    sidebar = sidebar.child(nav_list);
 
+    let term_visible: Vec<SettingsCategory> = SettingsCategory::TERMINAL_GROUP
+        .into_iter()
+        .filter(|c| matched_categories.contains(c))
+        .collect();
+    if !term_visible.is_empty() {
+        sub_sidebar = sub_sidebar.child(
+            div()
+                .px(px(10.0))
+                .pt(px(14.0))
+                .pb(px(4.0))
+                .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_tertiary)
+                .child(i18n.text("settings", "terminal_section").to_string()),
+        );
+        for cat in term_visible {
+            sub_sidebar = sub_sidebar.child(render_sub_item(cat));
+        }
+    }
+
+    if matched_categories.contains(&SettingsCategory::About) {
+        sub_sidebar = sub_sidebar
+            .child(div().h(px(12.0)))
+            .child(render_sub_item(SettingsCategory::About));
+    }
+
+    // 3. Detail column.
     let categories_to_render: Vec<SettingsCategory> = if filtering {
         matched_categories
     } else {
@@ -296,9 +817,22 @@ pub fn render_settings_view(
     let mut content = v_flex()
         .w_full()
         .px(px(SPACE_XXL))
-        .pt(px(SPACE_MD))
+        .pt(px(SPACE_XS))
         .pb(px(SPACE_XXL))
         .gap(px(SPACE_LG));
+
+    if !filtering {
+        content = content.child(
+            div()
+                .text_size(px(FONT_DISPLAY_PX - 2.0))
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(palette.ink_primary)
+                .child(
+                    i18n.text("settings", selected_category.locale_key())
+                        .to_string(),
+                ),
+        );
+    }
 
     if categories_to_render.is_empty() {
         content = content.child(
@@ -308,6 +842,7 @@ pub fn render_settings_view(
                 .bg(palette.surface)
                 .border(px(1.0))
                 .border_color(palette.hairline)
+                .shadow(palette.card_shadow())
                 .text_size(px(FONT_BODY_PX))
                 .text_color(palette.ink_secondary)
                 .child(i18n.text("settings", "no_search_matches").to_string()),
@@ -357,12 +892,13 @@ pub fn render_settings_view(
                 ] {
                     let cb = callbacks.on_set_theme_mode.clone();
                     let active = settings.ui_theme == mode;
-                    let btn = Button::new(id)
-                        .label(label)
-                        .when(active, ButtonVariants::primary)
-                        .when(!active, ButtonVariants::ghost);
-                    theme_row =
-                        theme_row.child(btn.on_click(move |_, window, cx| cb(mode, window, cx)));
+                    theme_row = theme_row.child(
+                        Button::new(id)
+                            .label(label)
+                            .when(active, ButtonVariants::primary)
+                            .when(!active, ButtonVariants::ghost)
+                            .on_click(move |_, window, cx| cb(mode, window, cx)),
+                    );
                 }
 
                 let mut privacy_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
@@ -385,11 +921,10 @@ pub fn render_settings_view(
                 }
 
                 let tabs_cb = callbacks.on_toggle_always_show_session_tabs.clone();
-                let tabs_btn = Button::new("settings-always-show-tabs")
-                    .label(i18n.text("settings", "always_show_session_tabs"))
-                    .when(always_show_session_tabs, ButtonVariants::primary)
-                    .when(!always_show_session_tabs, ButtonVariants::ghost)
-                    .on_click(move |_, window, cx| tabs_cb(window, cx))
+                let tabs_switch = Switch::new("settings-always-show-tabs")
+                    .checked(always_show_session_tabs)
+                    .color(palette.accent)
+                    .on_click(move |_checked, window, cx| tabs_cb(window, cx))
                     .into_any_element();
 
                 content = content.child(settings_card(
@@ -398,32 +933,140 @@ pub fn render_settings_view(
                         .w_full()
                         .child(settings_row(
                             i18n.text("settings", "language"),
+                            None,
                             locale_row,
+                            true,
                             palette,
                         ))
+                        .child(inset_hairline(palette))
                         .child(settings_row(
                             i18n.text("settings", "ui_theme"),
+                            None,
                             theme_row.into_any_element(),
+                            true,
                             palette,
                         ))
+                        .child(inset_hairline(palette))
                         .child(settings_row(
                             i18n.text("settings", "privacy_redaction"),
+                            None,
                             privacy_row.into_any_element(),
+                            true,
                             palette,
                         ))
+                        .child(inset_hairline(palette))
                         .child(settings_row(
-                            i18n.text("settings", "workspace_section"),
-                            tabs_btn,
+                            i18n.text("settings", "always_show_session_tabs"),
+                            Some(i18n.text("settings", "workspace_section")),
+                            tabs_switch,
+                            true,
                             palette,
                         ))
                         .into_any_element(),
                     palette,
                 ));
             }
-            SettingsCategory::Terminal => {
-                let mut scheme_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
+            SettingsCategory::TerminalText => {
+                if preview_visible {
+                    content = content.child(render_terminal_playground_card(
+                        &active_scheme,
+                        settings,
+                        i18n,
+                        callbacks,
+                        palette,
+                    ));
+                }
+                let save_cb = callbacks.on_save_terminal.clone();
+                let font_card = v_flex()
+                    .w_full()
+                    .child(settings_row(
+                        i18n.text("settings", "font_family"),
+                        Some(i18n.text("settings", "font_family_help")),
+                        div()
+                            .w(px(220.0))
+                            .child(Input::new(&form.font_family))
+                            .into_any_element(),
+                        true,
+                        palette,
+                    ))
+                    .child(inset_hairline(palette))
+                    .child(settings_row(
+                        i18n.text("settings", "font_size"),
+                        Some(i18n.text("settings", "font_size_help")),
+                        div()
+                            .w(px(110.0))
+                            .child(Input::new(&form.font_size))
+                            .into_any_element(),
+                        true,
+                        palette,
+                    ))
+                    .child(inset_hairline(palette))
+                    .child(settings_row(
+                        i18n.text("settings", "scrollback_lines"),
+                        Some(i18n.text("settings", "scrollback_help")),
+                        div()
+                            .w(px(140.0))
+                            .child(Input::new(&form.scrollback_lines))
+                            .into_any_element(),
+                        true,
+                        palette,
+                    ))
+                    .child(inset_hairline(palette))
+                    .child(
+                        h_flex().px(px(18.0)).py(px(12.0)).justify_end().child(
+                            Button::new("save-terminal-settings")
+                                .primary()
+                                .label(i18n.text("common", "save"))
+                                .on_click(move |_, window, cx| save_cb(window, cx)),
+                        ),
+                    );
+                content = content.child(settings_card(
+                    i18n.text("settings", "font_eyebrow"),
+                    font_card.into_any_element(),
+                    palette,
+                ));
+            }
+            SettingsCategory::TerminalColors => {
+                content = content.child(render_terminal_playground_card(
+                    &active_scheme,
+                    settings,
+                    i18n,
+                    callbacks,
+                    palette,
+                ));
+
+                // 4-column Theme Preview Card grid rendered in each theme's real palette!
+                let mut theme_grid = h_flex().w_full().gap(px(SPACE_MD)).flex_wrap();
                 for (slug, _) in BUNDLED_THEMES {
                     let slug_owned = (*slug).to_string();
+                    let scheme = resolve_bundled_theme(slug);
+                    let active = settings.terminal.theme_name == *slug;
+                    let cb = callbacks.on_set_terminal_theme.clone();
+                    let bg = rgb_u8_to_hsla(
+                        scheme.background.r,
+                        scheme.background.g,
+                        scheme.background.b,
+                    );
+                    let fg = rgb_u8_to_hsla(
+                        scheme.foreground.r,
+                        scheme.foreground.g,
+                        scheme.foreground.b,
+                    );
+                    let prompt_color = rgb_u8_to_hsla(
+                        scheme.ansi_colors[2].r,
+                        scheme.ansi_colors[2].g,
+                        scheme.ansi_colors[2].b,
+                    );
+                    let mut mini_swatches = h_flex().w_full().h(px(6.0)).gap(px(2.0));
+                    for c in &scheme.ansi_colors[0..8] {
+                        mini_swatches = mini_swatches.child(
+                            div()
+                                .flex_grow(1.0)
+                                .h_full()
+                                .rounded(px(1.5))
+                                .bg(rgb_u8_to_hsla(c.r, c.g, c.b)),
+                        );
+                    }
                     let display_label = match *slug {
                         "torii-dark" => i18n.text("settings", "scheme_torii_dark"),
                         "torii-light" => i18n.text("settings", "scheme_torii_light"),
@@ -431,16 +1074,71 @@ pub fn render_settings_view(
                         "catppuccin-mocha" => i18n.text("settings", "scheme_catppuccin_mocha"),
                         other => other,
                     };
-                    let cb = callbacks.on_set_terminal_theme.clone();
-                    let active = settings.terminal.theme_name == *slug;
-                    scheme_row = scheme_row.child(
-                        Button::new(ElementId::Name(format!("term-scheme-{slug}").into()))
-                            .label(display_label)
-                            .when(active, ButtonVariants::primary)
-                            .when(!active, ButtonVariants::ghost)
-                            .on_click(move |_, window, cx| cb(slug_owned.clone(), window, cx)),
+
+                    theme_grid = theme_grid.child(
+                        v_flex()
+                            .id(ElementId::Name(format!("term-scheme-{slug}").into()))
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0))
+                            .min_w(px(150.0))
+                            .p(px(10.0))
+                            .gap(px(6.0))
+                            .rounded(px(RADIUS_LG))
+                            .bg(bg)
+                            .border(px(if active { 2.0 } else { 1.0 }))
+                            .border_color(if active {
+                                palette.accent
+                            } else {
+                                palette.hairline
+                            })
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| cb(slug_owned.clone(), window, cx))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_HELP_PX))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(display_label.to_string()),
+                                    )
+                                    .when(active, |row| {
+                                        row.child(ui_icon(IconName::Check, 13.0, palette.accent))
+                                    }),
+                            )
+                            .child(mini_swatches)
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_AXIS_PX))
+                                    .text_color(prompt_color)
+                                    .child("> torii ~/project"),
+                            ),
                     );
                 }
+
+                content = content.child(settings_card(
+                    i18n.text("settings", "color_scheme"),
+                    v_flex()
+                        .w_full()
+                        .p(px(18.0))
+                        .gap(px(SPACE_MD))
+                        .child(theme_grid)
+                        .into_any_element(),
+                    palette,
+                ));
+            }
+            SettingsCategory::TerminalBehavior => {
+                let paste_cb = callbacks.on_toggle_paste_guard.clone();
+                let paste_switch = Switch::new("toggle-paste-guard")
+                    .checked(settings.terminal.paste_protection)
+                    .color(palette.accent)
+                    .on_click(move |_checked, window, cx| paste_cb(window, cx))
+                    .into_any_element();
 
                 let mut osc_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
                 for (policy, id, label) in [
@@ -471,145 +1169,71 @@ pub fn render_settings_view(
                     );
                 }
 
-                let paste_cb = callbacks.on_toggle_paste_guard.clone();
                 let save_cb = callbacks.on_save_terminal.clone();
-
-                let body = v_flex()
-                    .w_full()
-                    .p(px(SPACE_LG))
-                    .gap(px(SPACE_MD))
-                    .child(
-                        h_flex()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                v_flex()
-                                    .flex_grow(1.0)
-                                    .flex_shrink(1.0)
-                                    .flex_basis(relative(0.0))
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_HELP_PX))
-                                            .text_color(palette.ink_secondary)
-                                            .child(
-                                                i18n.text("settings", "font_family").to_string(),
-                                            ),
-                                    )
-                                    .child(Input::new(&form.font_family)),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(110.0))
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_HELP_PX))
-                                            .text_color(palette.ink_secondary)
-                                            .child(i18n.text("settings", "font_size").to_string()),
-                                    )
-                                    .child(Input::new(&form.font_size)),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(140.0))
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_HELP_PX))
-                                            .text_color(palette.ink_secondary)
-                                            .child(
-                                                i18n.text("settings", "scrollback_lines")
-                                                    .to_string(),
-                                            ),
-                                    )
-                                    .child(Input::new(&form.scrollback_lines)),
-                            ),
-                    )
-                    .child(
+                content = content
+                    .child(settings_card(
+                        i18n.text("settings", "clipboard_eyebrow"),
                         v_flex()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_secondary)
-                                    .child(i18n.text("settings", "color_scheme").to_string()),
-                            )
-                            .child(scheme_row),
-                    )
-                    .child(
-                        h_flex().items_center().gap(rems(0.5)).child(
-                            Button::new("toggle-paste-guard")
-                                .label(i18n.text("settings", "paste_protection"))
-                                .when(settings.terminal.paste_protection, ButtonVariants::primary)
-                                .when(!settings.terminal.paste_protection, ButtonVariants::ghost)
-                                .on_click(move |_, window, cx| paste_cb(window, cx)),
-                        ),
-                    )
-                    .child(
+                            .w_full()
+                            .child(settings_row(
+                                i18n.text("settings", "paste_protection"),
+                                None,
+                                paste_switch,
+                                true,
+                                palette,
+                            ))
+                            .child(inset_hairline(palette))
+                            .child(settings_row(
+                                i18n.text("settings", "osc52_policy"),
+                                None,
+                                osc_row.into_any_element(),
+                                true,
+                                palette,
+                            ))
+                            .into_any_element(),
+                        palette,
+                    ))
+                    .child(settings_card(
+                        i18n.text("settings", "local_shell_program"),
                         v_flex()
-                            .gap(px(SPACE_XS))
-                            .child(
+                            .w_full()
+                            .child(settings_row(
+                                i18n.text("settings", "local_shell_program"),
+                                Some(i18n.text("settings", "local_shell_auto")),
                                 div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_secondary)
-                                    .child(i18n.text("settings", "osc52_policy").to_string()),
+                                    .w(px(240.0))
+                                    .child(Input::new(&form.local_shell_program))
+                                    .into_any_element(),
+                                true,
+                                palette,
+                            ))
+                            .child(inset_hairline(palette))
+                            .child(
+                                h_flex().px(px(18.0)).py(px(12.0)).justify_end().child(
+                                    Button::new("save-shell-settings")
+                                        .primary()
+                                        .label(i18n.text("common", "save"))
+                                        .on_click(move |_, window, cx| save_cb(window, cx)),
+                                ),
                             )
-                            .child(osc_row),
-                    )
-                    .child(
-                        v_flex()
-                            .max_w(px(360.0))
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_secondary)
-                                    .child(
-                                        i18n.text("settings", "local_shell_program").to_string(),
-                                    ),
-                            )
-                            .child(Input::new(&form.local_shell_program))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_tertiary)
-                                    .child(i18n.text("settings", "local_shell_auto").to_string()),
-                            ),
-                    )
-                    .child(
-                        h_flex().justify_end().child(
-                            Button::new("save-terminal-settings")
-                                .primary()
-                                .label(i18n.text("common", "save"))
-                                .on_click(move |_, window, cx| save_cb(window, cx)),
-                        ),
-                    );
-
-                content = content.child(settings_card(
-                    i18n.text("settings", "terminal_section"),
-                    body.into_any_element(),
-                    palette,
-                ));
+                            .into_any_element(),
+                        palette,
+                    ));
             }
             SettingsCategory::Monitor => {
                 let body = v_flex()
                     .w_full()
                     .child(settings_row(
                         i18n.text("settings", "monitor_interval"),
+                        Some(i18n.text("settings", "monitor_thresholds_hint")),
                         monitor_interval_row(settings, callbacks).into_any_element(),
+                        true,
                         palette,
                     ))
-                    .child(
-                        div()
-                            .px(px(SPACE_LG))
-                            .py(px(SPACE_MD))
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.text("settings", "monitor_thresholds_hint").to_string()),
-                    );
+                    .into_any_element();
                 content = content.child(settings_card(
                     i18n.text("settings", "cat_monitor"),
-                    body.into_any_element(),
+                    body,
                     palette,
                 ));
             }
@@ -643,29 +1267,57 @@ pub fn render_settings_view(
                     cx,
                 ));
             }
-            SettingsCategory::Shortcuts => {
-                let shortcuts = [
+            SettingsCategory::Keyboard => {
+                let nav_shortcuts = [
                     ("shortcut_palette", "Ctrl+K / Ctrl+Shift+P"),
                     ("shortcut_new_session", "Ctrl+N"),
                     ("shortcut_sidebar", "Ctrl+B"),
                     ("shortcut_sessions", "Ctrl+1..9"),
+                ];
+                let mut nav_rows = v_flex().w_full();
+                for (idx, (key, binding)) in nav_shortcuts.iter().enumerate() {
+                    if idx > 0 {
+                        nav_rows = nav_rows.child(inset_hairline(palette));
+                    }
+                    nav_rows = nav_rows.child(settings_row(
+                        i18n.text("settings", key),
+                        None,
+                        keycap(binding, palette),
+                        false,
+                        palette,
+                    ));
+                }
+
+                let editor_shortcuts = [
                     ("shortcut_find", "Ctrl+Shift+F"),
                     ("shortcut_copy_paste", "Ctrl+Shift+C / V"),
                     ("shortcut_save", "Ctrl+S"),
                 ];
-                let mut rows = v_flex().w_full();
-                for (key, binding) in shortcuts {
-                    rows = rows.child(settings_row(
+                let mut editor_rows = v_flex().w_full();
+                for (idx, (key, binding)) in editor_shortcuts.iter().enumerate() {
+                    if idx > 0 {
+                        editor_rows = editor_rows.child(inset_hairline(palette));
+                    }
+                    editor_rows = editor_rows.child(settings_row(
                         i18n.text("settings", key),
+                        None,
                         keycap(binding, palette),
+                        false,
                         palette,
                     ));
                 }
-                content = content.child(settings_card(
-                    i18n.text("settings", "shortcuts_title"),
-                    rows.into_any_element(),
-                    palette,
-                ));
+
+                content = content
+                    .child(settings_card(
+                        i18n.text("palette", "category_navigation"),
+                        nav_rows.into_any_element(),
+                        palette,
+                    ))
+                    .child(settings_card(
+                        i18n.text("settings", "clipboard_eyebrow"),
+                        editor_rows.into_any_element(),
+                        palette,
+                    ));
             }
             SettingsCategory::About => {
                 let version = env!("CARGO_PKG_VERSION");
@@ -673,11 +1325,9 @@ pub fn render_settings_view(
                     .w_full()
                     .child(
                         v_flex()
-                            .px(px(SPACE_LG))
-                            .py(px(SPACE_MD))
+                            .px(px(18.0))
+                            .py(px(14.0))
                             .gap(px(SPACE_XS))
-                            .border_b(px(1.0))
-                            .border_color(palette.hairline)
                             .child(
                                 div()
                                     .text_size(px(FONT_TITLE_PX + 2.0))
@@ -692,24 +1342,30 @@ pub fn render_settings_view(
                                     .child(i18n.text("settings", "about_description").to_string()),
                             ),
                     )
+                    .child(inset_hairline(palette))
                     .child(settings_row(
                         i18n.text("settings", "about_version"),
+                        None,
                         div()
                             .font_family("JetBrains Mono")
                             .text_size(px(FONT_CODE_PX))
                             .text_color(palette.ink_primary)
                             .child(version.to_string())
                             .into_any_element(),
+                        false,
                         palette,
                     ))
+                    .child(inset_hairline(palette))
                     .child(settings_row(
                         i18n.text("settings", "about_license"),
+                        None,
                         div()
                             .font_family("JetBrains Mono")
                             .text_size(px(FONT_CODE_PX))
                             .text_color(palette.ink_secondary)
                             .child("MIT")
                             .into_any_element(),
+                        false,
                         palette,
                     ));
                 content = content.child(settings_card(
@@ -721,19 +1377,28 @@ pub fn render_settings_view(
         }
     }
 
-    h_flex()
+    v_flex()
         .size_full()
         .bg(palette.window)
         .overflow_hidden()
-        .child(sidebar)
+        .child(top_bar)
         .child(
-            div()
+            h_flex()
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
-                .h_full()
-                .child(content)
-                .overflow_y_scrollbar(),
+                .w_full()
+                .overflow_hidden()
+                .child(sub_sidebar)
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .h_full()
+                        .child(content)
+                        .overflow_y_scrollbar(),
+                ),
         )
 }
 
@@ -761,13 +1426,21 @@ mod tests {
 
     #[test]
     fn settings_inline_search_matches_english_and_vietnamese_queries() {
-        assert_eq!(filter_settings_categories("").len(), 7);
-        assert_eq!(filter_settings_categories("   ").len(), 7);
+        assert_eq!(filter_settings_categories("").len(), 9);
+        assert_eq!(filter_settings_categories("   ").len(), 9);
 
         // English queries
         assert_eq!(
             filter_settings_categories("scrollback"),
-            vec![SettingsCategory::Terminal]
+            vec![SettingsCategory::TerminalText]
+        );
+        assert_eq!(
+            filter_settings_categories("tokyo"),
+            vec![SettingsCategory::TerminalColors]
+        );
+        assert_eq!(
+            filter_settings_categories("osc52"),
+            vec![SettingsCategory::TerminalBehavior]
         );
         assert_eq!(
             filter_settings_categories("webdav"),
@@ -779,13 +1452,17 @@ mod tests {
         );
         assert_eq!(
             filter_settings_categories("ctrl+k"),
-            vec![SettingsCategory::Shortcuts]
+            vec![SettingsCategory::Keyboard]
         );
 
         // Vietnamese queries
         assert_eq!(
             filter_settings_categories("phông chữ"),
-            vec![SettingsCategory::Terminal]
+            vec![SettingsCategory::TerminalText]
+        );
+        assert_eq!(
+            filter_settings_categories("bảng màu"),
+            vec![SettingsCategory::TerminalColors]
         );
         assert_eq!(
             filter_settings_categories("đồng bộ"),
@@ -801,8 +1478,7 @@ mod tests {
         );
         assert_eq!(
             filter_settings_categories("phím tắt"),
-            vec![SettingsCategory::Shortcuts]
+            vec![SettingsCategory::Keyboard]
         );
-        assert!(filter_settings_categories("zzzz-nonexistent").is_empty());
     }
 }

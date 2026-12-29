@@ -1,33 +1,43 @@
 ---
 name: Torii
-description: Native GPU-accelerated SSH and server operations workspace for Windows and Linux built with Rust, GPUI, and gpui-kit.
+description: Native GPU-accelerated SSH and server operations workspace for Windows and Linux built with Rust, GPUI, gpui-kit, and Lucide icons.
 colors:
-  window-light: "#ECEFF6"
-  window-dark: "#16171C"
-  surface-light: "#FBFCFE"
-  surface-dark: "#23252C"
+  window-light: "#E3E4E6"
+  window-dark: "#16171B"
+  sidebar-light: "#E2E6E9"
+  sidebar-dark: "#191B20"
+  surface-light: "#F3F3F5"
+  surface-dark: "#22242B"
   surface-elevated-light: "#FFFFFF"
-  surface-elevated-dark: "#2C2E37"
-  surface-sunken-light: "#E0E4EE"
-  surface-sunken-dark: "#101116"
-  pill-light: "#F8F9FC"
-  pill-dark: "#2A2C35"
-  hairline-light: "rgba(18, 22, 38, 0.11)"
-  hairline-dark: "rgba(255, 255, 255, 0.12)"
-  control-border-light: "rgba(18, 22, 38, 0.24)"
+  surface-elevated-dark: "#2A2D36"
+  surface-sunken-light: "#E4E5E9"
+  surface-sunken-dark: "#121318"
+  pill-light: "#EFF0F2"
+  pill-dark: "#272932"
+  control-fill-light: "#E4E5E9"
+  control-fill-dark: "#2D303A"
+  sub-selected-light: "#D2D3D5"
+  sub-selected-dark: "rgba(255, 255, 255, 0.11)"
+  hairline-light: "rgba(20, 22, 30, 0.08)"
+  hairline-dark: "rgba(255, 255, 255, 0.09)"
+  control-border-light: "rgba(20, 22, 30, 0.22)"
   control-border-dark: "rgba(255, 255, 255, 0.22)"
-  ink-primary-light: "#16171D"
-  ink-primary-dark: "#F5F6FA"
-  ink-secondary-light: "#50535E"
-  ink-secondary-dark: "#ACAFBA"
-  ink-tertiary-light: "#686C7A"
-  ink-tertiary-dark: "#8C909E"
-  accent-light: "#4B49C8"
-  accent-dark: "#8583FF"
+  ink-primary-light: "#18191D"
+  ink-primary-dark: "#F4F5F8"
+  ink-secondary-light: "#5A5D66"
+  ink-secondary-dark: "#A6AAB5"
+  ink-tertiary-light: "#8A8D96"
+  ink-tertiary-dark: "#747884"
+  accent-light: "#4A49C1"
+  accent-hover-light: "#3A38B3"
+  accent-dark: "#7C7BFF"
+  accent-hover-dark: "#6C6AF5"
   on-accent-light: "#FFFFFF"
   on-accent-dark: "#121318"
-  accent-fill-light: "rgba(75, 73, 200, 0.14)"
-  accent-fill-dark: "rgba(133, 131, 255, 0.18)"
+  accent-muted-light: "#CFCFE8"
+  accent-muted-dark: "rgba(124, 123, 255, 0.26)"
+  accent-fill-light: "rgba(74, 73, 193, 0.13)"
+  accent-fill-dark: "rgba(124, 123, 255, 0.18)"
   series-secondary-light: "#3B94D6"
   series-secondary-dark: "#6CBCF2"
   series-secondary-fill-light: "rgba(59, 148, 214, 0.18)"
@@ -40,12 +50,14 @@ colors:
   warning-dark: "#FFB340"
   danger-light: "#D93025"
   danger-dark: "#FF6961"
-  row-selected-light: "rgba(75, 73, 200, 0.14)"
-  row-selected-dark: "rgba(133, 131, 255, 0.20)"
-  row-hover-light: "rgba(18, 22, 38, 0.055)"
-  row-hover-dark: "rgba(255, 255, 255, 0.07)"
-  terminal-bg-light: "#16171A"
-  terminal-bg-dark: "#121316"
+  row-selected-light: "rgba(74, 73, 193, 0.13)"
+  row-selected-dark: "rgba(124, 123, 255, 0.20)"
+  row-hover-light: "rgba(20, 22, 30, 0.05)"
+  row-hover-dark: "rgba(255, 255, 255, 0.06)"
+  terminal-bg-light: "#292C33"
+  terminal-chrome-light: "#16171B"
+  terminal-bg-dark: "#16171B"
+  terminal-chrome-dark: "#111216"
   terminal-fg: "#E6E7EA"
 typography:
   display:
@@ -53,7 +65,7 @@ typography:
     fontSize: "26px"
     fontWeight: 700
     lineHeight: 1.2
-    letterSpacing: "-0.26px"
+    letterSpacing: "-0.30px"
   metric-xl:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
     fontSize: "26px"
@@ -66,6 +78,11 @@ typography:
     fontWeight: 600
     lineHeight: 1.25
     fontFeature: "tnum"
+  nav:
+    fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
+    fontSize: "13.5px"
+    fontWeight: 500
+    lineHeight: 1.3
   title:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
     fontSize: "13px"
@@ -83,10 +100,10 @@ typography:
     lineHeight: 1.35
   label:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
-    fontSize: "11px"
+    fontSize: "10.5px"
     fontWeight: 500
     lineHeight: 1.2
-    letterSpacing: "0.44px"
+    letterSpacing: "0.48px"
   axis:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
     fontSize: "10px"
@@ -100,9 +117,9 @@ typography:
     lineHeight: 1.45
 rounded:
   xs: "4px"
-  sm: "5px"
-  md: "7px"
-  lg: "10px"
+  sm: "6px"
+  md: "9px"
+  lg: "12px"
   panel: "14px"
   card: "16px"
 spacing:
@@ -111,53 +128,58 @@ spacing:
   md: "12px"
   lg: "16px"
   xl: "20px"
-  xxl: "24px"
+  xxl: "28px"
 components:
-  button-primary:
+  sidebar-row-active:
+    backgroundColor: "{colors.accent-light}"
+    textColor: "{colors.on-accent-light}"
+    typography: "{typography.nav}"
+    rounded: "{rounded.md}"
+    height: "34px"
+    padding: "0 10px"
+  floating-pill:
+    backgroundColor: "{colors.pill-light}"
+    textColor: "{colors.ink-primary-light}"
+    typography: "{typography.body}"
+    rounded: "9999px"
+    height: "32px"
+    padding: "0 12px"
+  button-primary-pill:
     backgroundColor: "{colors.accent-light}"
     textColor: "{colors.on-accent-light}"
     typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    height: "28px"
-    padding: "0 12px"
-  button-secondary:
-    backgroundColor: "{colors.surface-light}"
-    textColor: "{colors.ink-primary-light}"
-    typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    height: "28px"
-    padding: "0 10px"
-  card-metric:
+    rounded: "9999px"
+    height: "32px"
+    padding: "0 14px"
+  card-surface:
     backgroundColor: "{colors.surface-light}"
     textColor: "{colors.ink-primary-light}"
     rounded: "{rounded.card}"
     padding: "{spacing.lg}"
-  card-server:
+  card-server-home:
     backgroundColor: "{colors.surface-light}"
     textColor: "{colors.ink-primary-light}"
-    rounded: "{rounded.lg}"
-    height: "96px"
-    padding: "12px 14px 8px 14px"
-  sidebar-row-selected:
-    backgroundColor: "{colors.row-selected-light}"
-    textColor: "{colors.ink-primary-light}"
-    typography: "{typography.title}"
-    rounded: "{rounded.md}"
-    height: "28px"
-    padding: "0 8px"
-  input-field:
+    rounded: "{rounded.card}"
+    height: "144px"
+    padding: "16px"
+  card-dashed-new:
+    backgroundColor: "transparent"
+    textColor: "{colors.ink-secondary-light}"
+    rounded: "{rounded.card}"
+    height: "144px"
+  quick-connect-pill:
     backgroundColor: "{colors.surface-light}"
     textColor: "{colors.ink-primary-light}"
-    typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    height: "28px"
-    padding: "0 8px"
-  code-block:
-    backgroundColor: "{colors.terminal-bg-light}"
-    textColor: "{colors.terminal-fg}"
     typography: "{typography.code}"
-    rounded: "{rounded.md}"
-    padding: "8px 10px"
+    rounded: "9999px"
+    height: "54px"
+    width: "556px"
+  keycap:
+    backgroundColor: "{colors.surface-elevated-light}"
+    textColor: "{colors.ink-primary-light}"
+    typography: "{typography.code}"
+    rounded: "{rounded.sm}"
+    padding: "3px 8px"
   launcher-panel:
     backgroundColor: "{colors.surface-elevated-light}"
     textColor: "{colors.ink-primary-light}"
@@ -168,196 +190,118 @@ components:
 # Design system: Torii
 
 > [!NOTE]
-> **Two-phase palette strategy:** During Milestone M5 layout stabilization, Torii adopts a cool-slate + Indigo/Sky baseline palette behind brand-agnostic semantic tokens in `apps/desktop/src/theme/mod.rs` so layout, spacing, density, and interaction craft stabilize cleanly first. After layout stabilization, Torii can swap to a custom brand palette harmonizing with `assets/icons/logo-mark.svg` (or user-selectable UI palettes) by updating one palette definition in `apps/desktop/src/theme/mod.rs` without changing view code.
+> **Two-phase palette strategy:** During Milestone M5 layout stabilization, Torii adopts a soft cool-mist paper palette (`#E3E4E6` canvas, `#E2E6E9` sidebar, `#F3F3F5` elevated paper cards, `#4A49C1` Indigo single-focus accent, and `#3B94D6` Telemetry Sky secondary series) isolated behind brand-agnostic semantic tokens in `apps/desktop/src/theme/mod.rs`. After layout stabilization, swapping to a custom brand palette harmonizing with `assets/icons/logo-mark.svg` requires editing only `UiPalette::light()` and `UiPalette::dark()`.
 
 ## Overview
 
-**Creative North Star: "The Precision Operations Deck"**
+**Creative North Star: "Soft Elevated Paper on Cool Mist"**
 
-Torii is an Operate-mode native desktop workbench for engineers managing SSH hosts, SFTP transfers, remote code edits, agentless server telemetry, local shells, and VNC/RDP sessions for hours every day on Windows and Linux. Clarity, scan speed, keyboard ergonomics, and zero visual jitter outrank decorative flair. Every view separates structure cleanly across three calm tonal layers—window canvas (`window`), elevated content containers (`surface`), and recessed control tracks (`surface-sunken`)—so live metrics, terminal output, and file trees remain easy to read at a glance.
+Torii is a native GPU-accelerated SSH and server operations workbench for Windows and Linux built with Rust, GPUI, `gpui-kit`, and curated Lucide icons. Rather than boxing every element inside heavy gray borders, Torii separates visual hierarchy through gentle luminance steps between the cool-mist window canvas (`window`), quiet sidebar (`sidebar`), floating pill toolbars (`pill`), and soft elevated paper cards (`surface`) lifted by diffuse ambient shadows.
 
-Unlike macOS-only translucency apps that rely on system blur materials, Torii renders natively via GPUI and `gpui-kit` with solid, opaque-composited tonal surfaces that stay crisp across Windows Direct3D/Vulkan and Linux Wayland/X11 at any DPI scaling factor. Bilingual English and Vietnamese text (`assets/locales/en.toml` and `assets/locales/vi.toml`) are first-class citizens, so every control reserves balanced horizontal breathing room for Vietnamese diacritics and slightly longer localized strings without awkward truncation.
+Every screen honors single-focus accent discipline: only one or two primary interactive elements per viewport carry solid Indigo (`accent`), while secondary navigation (`Settings` sub-sidebar), inline table actions, and recessed controls stay calm and neutral. Bilingual English and Vietnamese copy (`assets/locales/en.toml` and `assets/locales/vi.toml`) are first-class citizens across all views at the `940 × 600px` minimum window size and `1040 × 660px` default unmaximized window size.
 
 Key characteristics:
 
-- Strict `4px` spatial rhythm (`4, 8, 12, 16, 20, 24px`) and uniform `28px` height across toolbars, inputs, segmented controls, sidebar rows, and session tabs.
-- Brand-agnostic semantic theme tokens (`UiPalette` in `apps/desktop/src/theme/mod.rs`) isolating color values from view components so future palette swaps or multi-palette preferences touch one module.
-- Zero-reflow live data discipline: tabular digits (`tnum`), fixed-width numeric columns, opacity-toggled close buttons, and pre-reserved toolbar telemetry slots prevent layout twitching during live ticks.
-- Quiet-by-default chrome: active sessions show status indicators only when attention is needed (connecting, reconnecting, unread alert, active transfer/progress, or disconnect).
-- KeepAlive page navigation: switching between Workspace and Library views hides or swaps detail views in memory while keeping active SSH, PTY, SFTP, monitor, and remote desktop sessions alive until explicitly closed.
+- Shadow-lifted paper cards (`#F3F3F5` Light / `#22242B` Dark, `r=16px`) over a calm cool-mist canvas (`#E3E4E6` Light / `#16171B` Dark) with `1px` inset hairline dividers (`rgba(20, 22, 30, 0.08)` Light / `rgba(255, 255, 255, 0.09)` Dark) and zero zebra striping.
+- Top-to-bottom Main Sidebar (`196px` default, collapsible to `56px`) with solid Indigo active pills (`#4A49C1`, white icon/label/count), Indigo-tinted Lucide icons for inactive items, sentence-case `Manage` and `Sessions` headers (`Sessions` hidden when empty), and `Settings` anchored at the bottom.
+- Floating `32px` pill top toolbars per page (`+ New Server`, `Privacy`, `Open Terminals...`, seamless `appearance(false)` pill search fields with zero double-border boxes).
+- Modal-first CRUD editors: `+ New Server`, `+ Add Identity`, `+ Add Snippet`, `+ Add Rule`, and `+ New Remote Desktop` open clean floating `surface-elevated` overlays so list views remain calm and uncluttered.
+- KeepAlive session navigation and zero-reflow live updates (`tnum` tabular digits, fixed numeric widths, opacity-toggled close controls, and zero chart appear-animation replay).
 
 ## Colors
 
-The initial baseline palette pairs cool-slate neutrals with a crisp Indigo primary accent and Sky secondary data series, plus three high-contrast semantic status colors tuned separately for Light and Dark modes.
+All colors flow exclusively through `UiPalette` in `apps/desktop/src/theme/mod.rs`, which also synchronizes `gpui-kit`'s global `ThemeColor` tokens so native buttons, switches, focus rings, and scrollbars match Torii automatically.
 
-### Primary
+### Primary and secondary
 
-- **Baseline Indigo (`accent`)** — Light `#4B49C8` / Dark `#8583FF`: Primary interactive accent for primary buttons, active sidebar icons, links, keyboard focus rings, primary chart series (CPU User, RAM Used, Network TX, GPU Utilization), and active workspace tool indicators.
-- **On Accent (`on-accent`)** — Light `#FFFFFF` (6.80:1 on `#4B49C8`) / Dark `#121318` (5.91:1 on `#8583FF`): High-contrast label and icon ink placed on solid `accent` fills (and any bright solid status fill such as Dark `warning` `#FFB340` or `danger` `#FF6961`), guaranteeing WCAG AA (`>= 4.5:1`) readability for `13px` button and badge labels in both Light and Dark modes.
-- **Accent Wash (`accent-fill`)** — Light `rgba(75, 73, 200, 0.14)` / Dark `rgba(133, 131, 255, 0.18)`: Soft translucent wash for sparkline area fills, accented tags, icon tiles, and drag-and-drop split targets.
-
-### Secondary
-
-- **Telemetry Sky (`series-secondary`)** — Light `#3B94D6` / Dark `#6CBCF2`: Secondary chart series engineered for immediate separation from `accent` (CPU System, RAM Cache, Network RX, GPU VRAM, and Quick Connect `Host` tokens).
-- **Telemetry Sky Wash (`series-secondary-fill`)** — Light `rgba(59, 148, 214, 0.18)` / Dark `rgba(108, 188, 242, 0.16)`: Area fill under secondary sparklines and area charts.
+- **Indigo Primary (`accent`)** — Light `#4A49C1` (hover `#3A38B3`) / Dark `#7C7BFF` (hover `#6C6AF5`): Solid fill for the active Main Sidebar row, top-bar primary pill (`+ New Server`), `ServerCard` `Connect` pill, enabled switches and sliders, active preview pill, and primary Monitor chart series.
+- **On Accent (`on-accent`)** — Light `#FFFFFF` / Dark `#121318`: High-contrast foreground on solid `accent` fills (`>= 4.5:1` WCAG AA), backed by dynamic `ink_on_fill(fill)` contrast selection for every status and threshold fill.
+- **Muted Accent (`accent-muted`)** — Light `#CFCFE8` / Dark `rgba(124, 123, 255, 0.26)`: Resting circle tint for the Quick Connect submit arrow before a valid target is typed.
+- **Accent Wash (`accent-fill`)** — Light `rgba(74, 73, 193, 0.13)` / Dark `rgba(124, 123, 255, 0.18)`: Soft tint for sparkline fills, badges, and split drag-and-drop snap zones.
+- **Telemetry Sky (`series-secondary`)** — Light `#3B94D6` / Dark `#6CBCF2`: Secondary Monitor series (Network RX, RAM Cache, GPU VRAM, and Quick Connect `Host` tokens).
 
 ### Semantic status
 
-- **Connected Emerald (`success`)** — Light `#24A148` / Dark `#34D158` (with `success-halo` `rgba(36, 161, 72, 0.15)` / `rgba(52, 209, 88, 0.20)`): Live SSH/PTY/RDP/VNC connection dot, completed transfer, synced vault state.
-- **Load Amber (`warning`)** — Light `#A86400` / Dark `#FFB340`: Resource threshold `>= 75%` (Disks, VRAM, Core tiles), CPU IO wait, reconnecting/checking states, missing identity warning, exposed port-forward bind (`0.0.0.0`) warning.
-- **Fault Coral (`danger`)** — Light `#D93025` / Dark `#FF6961`: Resource threshold `>= 90%`, host-key/TLS mismatch errors, connection failures, revoked keys, and destructive actions (`Replace` backup restore, Delete).
+- **Connected Emerald (`success`)** — Light `#24A148` / Dark `#34D158`: Live session dots, synced indicators, and completed transfers.
+- **Load Amber (`warning`)** — Light `#A86400` / Dark `#FFB340`: Threshold `>= 75%`, reconnecting/checking states, missing identity warnings, and exposed non-loopback port forwards.
+- **Fault Coral (`danger`)** — Light `#D93025` / Dark `#FF6961`: Threshold `>= 90%`, host-key/TLS mismatch errors, connection faults, and destructive actions (`Delete`, `Replace`).
 
-### Neutral and surfaces
+### Neutral surfaces and inks
 
-- **Window Canvas (`window`)** — Light `#ECEFF6` / Dark `#16171C`: Outer shell backdrop behind the sidebar and detail pages.
-- **Card Surface (`surface`)** — Light `#FBFCFE` / Dark `#23252C`: Opaque-composited container fill for Monitor cards, Server cards, SFTP/Servers tables, and Editor frames (preserving the soft step above `window` without relying on OS translucency).
-- **Elevated Surface (`surface-elevated`)** — Light `#FFFFFF` / Dark `#2C2E37`: Floating overlays such as Command Palette (`Ctrl+K`), New Session launcher (`Ctrl+N`), modals, menus, and dropdown popovers.
-- **Sunken Track (`surface-sunken`)** — Light `#E0E4EE` / Dark `#101116`: Recessed tracks for `UsageBar`, RAM Free segment in `SplitBar`, unfilled `CoreTile` wells, `KeyHint` caps, and inline filter bars.
-- **Status Pill (`pill`)** — Light `#F8F9FC` / Dark `#2A2C35`: Toolbar status pills (Privacy Redaction banner, sync status badges).
-- **Hairline (`hairline`)** — Light `rgba(18, 22, 38, 0.11)` / Dark `rgba(255, 255, 255, 0.12)`: Crisp `1px` dividers, card borders, table separators, and tab cluster outlines.
-- **Control Border (`control-border`)** — Light `rgba(18, 22, 38, 0.24)` / Dark `rgba(255, 255, 255, 0.22)`: Visible `1px` strokes for bordered inputs, secondary buttons, outlined legend swatches (RAM Free), and CPU Nice bar segments.
-- **Ink Hierarchy:** `ink-primary` (`#16171D` / `#F5F6FA`) for titles, primary values, and active rows; `ink-secondary` (`#50535E` / `#ACAFBA`) for `CapsLabel`, subtitles, help text, and secondary metadata; `ink-tertiary` (`#686C7A` / `#8C909E`) for chart axes, timestamps, offline states, and shortcut hints.
-- **Selection and Hover:** `row-selected` (`rgba(75, 73, 200, 0.14)` / `rgba(133, 131, 255, 0.20)`) keeps active sidebar rows and tabs clearly legible even when keyboard focus lives inside a terminal canvas; `row-hover` (`rgba(18, 22, 38, 0.055)` / `rgba(255, 255, 255, 0.07)`) signals pointer affordance without visual heaviness.
-- **Terminal Surface (`terminal-bg` / `terminal-fg`)** — Light `#16171A` / Dark `#121316`, foreground `#E6E7EA`: Always dark in both Light and Dark app modes for terminal viewports and snippet `CodeBlock` previews.
+- **Window Canvas (`window`)** — Light `#E3E4E6` / Dark `#16171B`: Calm cool-mist backdrop behind cards and Settings sub-sidebar.
+- **Main Sidebar (`sidebar`)** — Light `#E2E6E9` / Dark `#191B20`: Subtle cool tint separating the left navigation rail without heavy vertical rules.
+- **Paper Card Surface (`surface`)** — Light `#F3F3F5` / Dark `#22242B`: Elevated fill for `ServerCard`, the single-card `Servers` table, `Snippets` cards, Monitor cards, and Settings section cards.
+- **Elevated Overlay (`surface-elevated`)** — Light `#FFFFFF` / Dark `#2A2D36`: Floating Command Palette, CRUD editor modals, Batch Execution modal, security dialogs, and elevated keycaps (`#FEFFFF` Light).
+- **Floating Pill (`pill`) & Control Fill (`control-fill`)** — Light `#EFF0F2` / `#E4E5E9`, Dark `#272932` / `#2D303A`: Top-bar floating capsules, recessed pill search inputs, dropdown pills, and secondary action pills (`Files`, `Monitor`, table `Connect`).
+- **Sub-Sidebar Selected (`sub-selected`)** — Light `#D2D3D5` / Dark `rgba(255, 255, 255, 0.11)`: Neutral active pill in the Settings secondary sidebar paired with an `accent`-tinted `14px` icon so it never competes with the solid Indigo `Settings` button in the Main Sidebar.
+- **Hairline (`hairline`)** — Light `rgba(20, 22, 30, 0.08)` / Dark `rgba(255, 255, 255, 0.09)`: Crisp `1px` inset row separators inside cards.
+- **Ink Hierarchy:** `ink-primary` (`#18191D` / `#F4F5F8`), `ink-secondary` (`#5A5D66` / `#A6AAB5`), and `ink-tertiary` (`#8A8D96` / `#747884`).
+- **Terminal Surface (`terminal-bg` / `terminal-chrome` / `terminal-fg`)** — Always dark (`#292C33` / `#16171B` Light, `#16171B` / `#111216` Dark, foreground `#E6E7EA`) for terminal viewports, Find bars, Settings terminal preview, and snippet code blocks.
 
 ### Named color rules
 
-- **The Palette Portability Rule.** Every color read in `apps/desktop/src/views/` and `apps/desktop/src/components/` MUST come from `UiPalette` semantic methods in `apps/desktop/src/theme/mod.rs`—never raw `rgb(...)` or `rgba(...)` literals—so swapping to a custom brand palette touches one module.
-- **The Two-Series Chart Rule.** Any monitor chart uses at most two primary data hues (`accent` + `series-secondary`), reserving `warning` (`>= 75%` / IO wait) and `danger` (`>= 90%`) strictly for threshold and health signals.
-- **The Always-Dark Terminal Rule.** Terminal canvases, terminal Find bars, and snippet `CodeBlock` containers remain dark regardless of Light/Dark app theme so ANSI color contrast never breaks.
+- **The Palette Portability Rule.** Every color read in `apps/desktop/src/views/`, `apps/desktop/src/components/`, and `apps/desktop/src/app/` MUST come from `UiPalette` in `apps/desktop/src/theme/mod.rs`—never raw `rgb(...)` or `rgba(...)` literals.
+- **The Single-Focus Accent Rule.** Solid Indigo `accent` is reserved for primary navigation selection in the Main Sidebar, primary call-to-action pills (`+ New Server`, card `Connect`), active toggles/sliders, and primary chart series.
+- **The Always-Dark Terminal Rule.** Terminal canvases, terminal Find bars, Settings live terminal previews, and snippet code previews stay dark in both Light and Dark modes.
 
 ## Typography
 
-UI font: `Segoe UI` (Windows) or `Inter, Noto Sans` (Linux) for crisp hinting and full precomposed Vietnamese diacritic coverage. Monospace font: `JetBrains Mono` (falling back to `Cascadia Mono`, `Consolas`, or system monospace) for terminals, built-in code editor, `user@host:port`, mount points, network interfaces, process commands, and snippets.
+UI font: `Segoe UI` (Windows) or `Inter, Noto Sans` (Linux). Monospace font: `JetBrains Mono` (falling back to `Cascadia Mono`, `Consolas`, or system monospace) for endpoints, Quick Connect, terminal output, editor buffers, keycaps, and tabular metrics.
 
-Hierarchy relies on weight contrast, uppercase tracked `CapsLabel` eyebrows, and tabular numerals rather than oversized decorative headings.
-
-### Scale
-
-- **Display / Page Title** (Bold `700`, `26px`, line-height `1.2`, letter-spacing `-0.26px`): One per non-session page (`Home`, `Servers`, `Identities`, `Snippets`, `Port Forward`, `Remote Desktop`, `Settings`), single line with middle truncation.
-- **Headline Metric (`metric-xl`)** (Semibold `600`, `26px`, line-height `1.15`, `tnum`): The single hero figure inside a Monitor card, baseline-aligned with a `13px` Medium unit beside it.
-- **Sub-Metric and Fact (`metric-md`)** (Semibold `600`, `15px`, line-height `1.25`, `tnum`): Secondary card metrics in `SubMetricRow` and summary facts (`Hostname`, `OS`, `Uptime`, `Address`) under the Monitor title.
-- **Title / Strong Body** (Semibold `600`, `13px`, line-height `1.35`): Section headings, `ServerCard` titles, active sidebar items, GPU model headers.
-- **Body** (Regular `400`, `13px`, line-height `1.4`): Default UI copy, form labels, table cells, dialog paragraphs, and breadcrumb segments.
-- **Help / Secondary Detail** (Regular `400`, `11px`, line-height `1.35`): One-sentence explanations, table secondary captions, and inline validation errors (tinted `danger`).
-- **Label (`CapsLabel`)** (Medium `500`, `11px`, UPPERCASE, letter-spacing `+0.44px`): Card headers (`LOAD`, `PROCESSOR`, `MEMORY`), column headers, Quick Connect token tags, and metric eyebrows.
-- **Axis / Micro** (Regular `400`, `10px`, line-height `1.2`, `tnum`): Chart peak hints (`peak 14.2 MiB/s`), process `user · PID`, and mini bar readouts.
-- **Code** (Regular `400`, `12px`, line-height `1.45`, monospace): Host endpoints, file paths, command previews, and fingerprints.
-
-### Named typography rules
-
-- **The Tabular Digits Rule.** Every dynamic percentage, transfer rate, byte size, row count, and uptime uses monospace digits (`tnum`) and fixed right-aligned column widths so live refreshes never shift text horizontally.
-- **The One-XL-Per-Card Rule.** Each Monitor card answers one question with one `26px` headline metric; all breakdown metrics step down to `15px` (`metric-md`) separated by `20px` vertical breathing room.
+- **Display / Page Title** (Bold `700`, `26px`, tracking `-0.3px`): Used once per management/settings page (`Servers`, `Identities`, `Snippets`, `Port Forwards`, `Remote Desktop`, Settings detail titles); omitted on `Home` where the Quick Connect hero leads directly.
+- **Quick Connect Hero** (Monospace `16px`): Large borderless input text (`user@host:22`) centered inside the `54px` pill.
+- **Headline Metric (`metric-xl`)** (Semibold `600`, `26px`, `tnum`): One primary figure per Monitor card.
+- **Sidebar Nav** (Medium `500` / Semibold `600` active, `13.5px`): Left navigation labels paired with `16px` Lucide icons.
+- **Title / Row Primary** (Semibold `600`, `13px`): Card titles, server names, and Settings row titles.
+- **Body / Controls** (Regular `400` / Medium `500`, `12.5–13px`): Table cells, pill buttons, and Settings controls.
+- **Help / Subtitle** (Regular `400`, `11px`, `ink-secondary`): One-line Settings descriptions and secondary server notes.
+- **Eyebrow / Table Header (`CapsLabel`)** (Medium `500`, `10.5px`, UPPERCASE, tracking `+0.48px`): Placed outside above Settings cards (`FONT`, `CLIPBOARD`), on `Servers` column headers (`NAME`, `ADDRESS`), and on `ServerCard` metadata labels (`LAST USED`, `IDENTITY`).
+- **Group Label** (Medium `500`, `11px`, sentence case, `ink-tertiary`): Used for sidebar groups (`Manage`, `Sessions`, `Torii`, `Terminal`) and inline folder group headers inside the `Servers` table (`CI`, `Home Lab`, `Production`).
 
 ## Layout
 
-Torii uses a persistent two-column desktop shell (collapsible Sidebar plus flexible Detail Stage) built on a strict `4px` spatial grid (`4, 8, 12, 16, 20, 24px`).
+Torii uses a persistent collapsible Main Sidebar plus flexible Detail Stage with generous breathing room (`28px` horizontal page padding) and soft floating `32px` top pill bars.
 
-### Shell and breakpoint geometry
-
-- **Minimum main window:** `940 × 600px` (prevents toolbar clipping and split-pane cramping).
-- **Sidebar column:** `min 216px / default 224px / max 280px`, collapsible via `Ctrl+B` or the sidebar toggle button.
-- **Uniform control height:** `28px` across buttons, inputs, segmented controls, sidebar rows, card headers, and standalone session tabs.
-- **Table row height:** `40px` standard (`minHeight 32px` for two-line server name cells).
-- **PageCanvas margins:** `24px` horizontal padding, `12px` top padding, `24px` bottom padding, and `24px` vertical gap between `PageTitle` and page body.
-- **Responsive card grids:** Compute column counts deterministically from measured container width (`floor((width + gap) / (min_card_width + gap))`), with `ServerCard` `minWidth = 290px`, `height = 96px`, `gap = 12px`.
-- **Monitor Dashboard breakpoint:** `>= 760px` renders 2 columns (`16px` gap: Left = `Load -> Processor -> Memory -> Disks`; Right = `[Receive | Transmit] -> Network -> Top Processes -> Graphics`); `< 760px` stacks into 1 column.
-- **Settings layout:** Dedicated in-app split layout (`min 720 × 480px` content area) with a `220px` category sidebar (`General`, `Terminal`, `Monitor`, `Backup & Vault`, `E2EE Sync`, `Shortcuts`, `About`) plus top inline search filter.
+- **Window dimensions:** Minimum `940 × 600px`; default unmaximized `1040 × 660px` centered so the full workbench fits comfortably on 1080p high-DPI (`125%`–`150%`) displays.
+- **Main Sidebar:** `196px` default (`56px` collapsed via `PanelLeft` button or `Ctrl+B`), `34px` rows (`r=9px`, `px=10px`).
+- **Top Floating Pill Bar:** `44px` band sharing the `window` backdrop, holding `32px` rounded-pill clusters (`Privacy | Open Terminals...`, `+ New Server`, `Search` pill, Settings `< >` / `Reset` / `Preview`).
+- **Home view:** Two clean states—when no servers are saved, centers a white `68×68px` rounded-`16px` Torii emblem card, `54px` Quick Connect pill (`maxWidth 556px`), smart `"Did you mean ...?"` suggestion slot, single `Open Local Terminal` pill, and subtle version footer; when servers exist, anchors the Quick Connect pill near the top above a responsive `3`-column `ServerCard` grid (`minWidth 260px`, `h=144px`, `gap=16px`, `r=16px`) finishing with a dashed-border `+ New Server` ghost card.
+- **Servers view:** Single elevated `r=16px` paper table card grouping servers under inline folder headers (`CI`, `Home Lab`, `Production`) with right-aligned folder counts, `52px` two-line rows, flat `Files` / `Monitor` text actions, and a soft pill `Connect` button (accented on hover); Local Shell launches cleanly from `Open Terminals...` in the top pill bar.
+- **Snippets view:** Top title + `+ Add Snippet` / `Search` pill bar above a `3`-column `r=16px` card grid previewing `3–4` lines of monospace code per snippet, plus a centered **Parallel Batch Execution Modal** displaying an Indigo progress bar and side-by-side server output columns.
+- **Settings view:** Three-column shell keeping the Main Sidebar (`Settings` solid Indigo at bottom), a borderless `188px` Sub-Sidebar (`Torii`: General, Backup & Vault, E2EE Sync, Monitor; `Terminal`: Text, Colors, Behavior & Shell, Keyboard; `About`) with neutral `#D2D3D5` active pills and Indigo-tinted active icons, and a scrollable Detail column of `r=16px` paper cards with inset `1px` hairlines, live `Colors` terminal playground + theme preview grid, and elevated `Keycap` shortcut rows.
+- **Monitor Dashboard breakpoint:** `>= 760px` renders 2 columns (`16px` gap) with `CoreTile` 8/16 grids (`75%`/`90%` thresholds, WCAG AA ink above `70%`), `15%` peak headroom two-series charts, compact 3-line Multi-GPU blocks, and right-aligned tabular process columns.
 
 ## Elevation and depth
 
-Torii uses crisp tonal layering plus `1px` hairline borders rather than OS-dependent window blur, keeping identical visual clarity across Windows 10/11, Ubuntu GNOME/Wayland, KDE, and X11.
+Torii achieves depth natively in GPUI across Windows and Linux using multi-layer opaque `BoxShadow` stacks without depending on OS translucency or blur APIs:
 
-### Surface and shadow vocabulary
+- **Paper cards (`card_shadow`):** Subtle dual ambient + contact shadow (`0 6px 18px rgba(18, 22, 38, 0.06)` + `0 1px 3px rgba(18, 22, 38, 0.04)` Light; deeper `0.26`/`0.16` Dark).
+- **Floating top pills (`pill_shadow`):** Crisp low-lift shadow (`0 2px 8px rgba(18, 22, 38, 0.06)` Light; `0.22` Dark).
+- **Quick Connect hero (`hero_shadow`):** Elevated focus shadow (`0 10px 26px rgba(18, 22, 38, 0.09)` + `0 2px 6px rgba(18, 22, 38, 0.05)` Light; `0.32` Dark).
+- **Floating modals and Command Palette (`modal_shadow`):** Deep separation shadow (`0 18px 42px rgba(0, 0, 0, 0.24)` Light / `0.48` Dark) over a soft `modal_scrim`.
+- **Keycaps (`keycap_shadow`):** Tight `1px` tactile edge shadow (`0 1px 2px rgba(18, 22, 38, 0.12)`).
 
-- **Window canvas (`window`):** Flat cool-slate canvas (`#ECEFF6` / `#16171C`) anchoring the shell.
-- **Card and table containers (`surface`):** Solid lifted surface (`#FBFCFE` / `#23252C`) framed by a `1px` `hairline` border plus a subtle `1px` inner top edge (`rgba(255, 255, 255, 0.65)` Light / `rgba(255, 255, 255, 0.06)` Dark) and soft ambient shadow (`0 4px 12px rgba(0, 0, 0, 0.05)` Light / `0 4px 12px rgba(0, 0, 0, 0.22)` Dark).
-- **Interactive card hover:** Border shifts to `accent` at `42%` opacity with a subtle `0 6px 14px rgba(75, 73, 200, 0.10)` halo without shifting sibling layout frames.
-- **Floating overlays (`surface-elevated`):** Command Palette (`Ctrl+K`), New Session (`Ctrl+N`), modals, and context menus use `#FFFFFF` / `#2C2E37`, `1px` `hairline` border, and deep ambient shadow (`0 12px 28px rgba(0, 0, 0, 0.26)`).
-- **Recessed tracks (`surface-sunken`):** Inset tracks (`UsageBar`, `CoreTile`, filter inputs, `KeyHint`) sit flat with zero shadow.
-- **Motion discipline:** `160ms` snappy transitions for hover, focus, and tab highlights; `240–280ms` ease-out for bar updates and drawer slides; live monitor charts disable appear-animation replay on ticks so charts never flicker.
+## Interaction and iconography
 
-### Named elevation rules
-
-- **The Flat-By-Default Rule.** Rows, inputs, and tracks stay flat without shadows; only floating cards, interactive hover states, toasts, and modal panels carry shadow depth.
-- **The No-OS-Blur Dependency Rule.** Never rely on Acrylic, Mica, or Vibrancy for contrast; every foreground/background pair must meet WCAG AA readability on solid GPUI surfaces alone.
-
-## Shapes
-
-Consistent progressive corner radii communicate containment hierarchy—outer frames round softly while nested controls tighten proportionally:
-
-- **Micro (`2px` / `4px`):** `8×8px` chart legend swatches (`2px`), `KeyHint` keycaps (`4px`), `RedactableText` privacy pills (`4px`).
-- **Small (`5px`):** Tags/chips (`h=20px`), `SplitBar` segments, hover plate on icon buttons.
-- **Medium (`7px`):** Sidebar selected rows, Launcher rows, inputs, primary/secondary buttons, `CodeBlock`, Remote Desktop stage frame.
-- **Large (`10px`):** `ServerCard`, table containers (`Servers`, `SFTP`, `Port Forward`, `Snippets`), empty-state cards, `Undo` toast notices, split drag-and-drop snap overlays.
-- **Panel (`14px`):** Floating Command Palette (`580px`) and New Session (`480px`) overlays.
-- **Card (`16px`):** Large Monitor dashboard cards and Settings grouped sections.
-- **Pill (`9999px`):** Quick Connect hero input (`h=48px`), Session Tabs (`h=28px`), grouped toolbar capsules (`h=30px`), toolbar search field (`h=28px`), `UsageBar` (`h=6px`), and Privacy Redaction status banner.
-
-## Components
-
-### Sidebar and session tree
-
-The sidebar has three anchored zones: (1) a top quick bar (`Ctrl+K` Command Palette + `+` New Session), (2) scrollable **Open Sessions** grouped by Host with **Local Machine always pinned first**, split-pane siblings visually joined by a `1.5px` left `SplitBracket`, and quiet status slots (empty when healthy; spinner, orange alert, progress indicator, or disconnect mark only when notable; `×` on hover; `Ctrl+1..9` shortcut badge when holding `Ctrl`), and (3) a fixed bottom **Library** (`Home`, `Servers`, `Identities`, `Snippets`, `Port Forward`, `Remote Desktop`—header click toggles between full rows with counts and a compact icon strip) above a **Footer** showing live E2EE Sync status, Local Vault lock status, and the Settings gear button. A floating **Closed Tab Undo** notice anchors cleanly above the Library (or bottom-left of the detail stage when the sidebar is collapsed).
-
-### Workspace tabs, KeepAlive navigation, and 5-tool toolbar
-
-- **KeepAlive page switching:** Navigating from `Workspace` to `Home`, `Servers`, `Identities`, `Snippets`, `Port Forward`, `Remote Desktop`, or `Settings` swaps the active detail view without tearing down open SSH channels, local PTYs, SFTP views, monitor controllers, or remote desktop sessions. Session teardown occurs only on explicit close (`×`, `Ctrl+W`, disconnect, or application shutdown).
-- **Session tab strip:** When the sidebar is collapsed (or when always-show session tabs is enabled), a horizontal `SessionTabStrip` renders capsule tabs (`h=28px`) for open workspaces; split-group tabs nest inside one bordered capsule with a compact split-orientation switcher pill. Tab `×` buttons stay mounted with opacity toggling so tabs never shift width on hover.
-- **5-tool toolbar capsules:** Remote workspace panes expose all five tools (**Terminal · SFTP · Editor · Monitor · Remote Desktop**) via compact `30px` grouped toolbar capsules (`[Tool Switcher]`, `[Split Right | Split Down]`, `[Snippets | Find]`, `[More]`), while Local Machine panes hide SSH-only tools (`SFTP`, `Editor`, `Monitor`).
-- **Inline load strip:** When Monitor is active for the focused host, the Terminal toolbar shows a pre-measured zero-jitter inline load strip (`CPU 12%  Mem 45%  ↓ 1.2 MiB/s`).
-- **Drag-and-drop split snap overlay:** Dragging a session tab or pane edge onto the workspace stage previews left/right/top/bottom split targets using `accent-fill` and `10px` radius before committing the split.
-
-### Command Palette (`Ctrl+K`) and New Session (`Ctrl+N`)
-
-- Floating centered panel (`580px` wide for Command Palette, `480px` for New Session) anchored near the top of the window (`8px` top inset) with a `46px` borderless search input, `Hairline`, grouped scrollable results (`maxHeight 400px`) covering Open Sessions, Saved Servers, Remote Desktop profiles, Quick Connect commands, Snippets, and App Commands, `Hairline`, and a `32px` keyboard-hint footer (`Enter Run`, `Ctrl+Enter SFTP`, `Alt+Enter Monitor`, `Esc Close`).
-- Hovering or selecting a server row replaces its trailing address with instant tool icon buttons (`SFTP`, `Monitor`, `Remote Desktop`).
-
-### Home and Quick Connect hero
-
-- Centered vertical stack: Torii mark (`72px`) -> Capsule Quick Connect bar (`maxWidth 560px`, `h=48px`, `1.5px` `accent` border when focused, `32px` circular connect button on trailing edge) -> Fixed `28px` feedback row showing live parsed `User` (`accent`), `Host` (`series-secondary`), and `Port` (`ink-secondary`) token pills (or `Open Local Shell` button when empty) -> Recent command chips (`maxWidth 640px`) -> Attention section -> Deterministic `ServerCard` grid.
-- The Quick Connect bar accepts both full OpenSSH-style commands (`ssh user@host -p 2222`, `ssh -p 2222 user@host`), shorthand endpoints (`user@host:2222`, `host`), and expanded transport options (ProxyJump and Cloudflare Access WebSocket TLS) with live parsing feedback before connect.
-
-### Server card and Servers view
-
-- `ServerCard` (`minWidth 290px`, `h=96px`, `r=10px`): Name plus small green `StatusDot` when connected, monospace `user@host:port`, and a bottom row pairing quick tool buttons (`28×24px` each, primary tool in `accent`) with either live mini `CPU`/`Mem` bars (`4px` height, `maxWidth 160px`) when monitored, folder badge, missing-identity warning, or relative last-used timestamp.
-- `ServersView` pairs a `28px` view bar (`All / SSH / Remote Desktop` filter + Privacy Redaction pill + `List / Cards` toggle), pinned `Local Machine` row, and a clean stripe-free table or card grid with folder organization.
-
-### Monitor dashboard cards
-
-- Each card uses `CardHead` (`CapsLabel` + at most one segmented picker or peak hint) -> one `MetricView.xl` -> visual bar/chart (`6px` `UsageBar`, `20px` `SplitBar`, `CoreTile` 8/16-column grid selecting WCAG AA contrasting label ink `#FFFFFF` or `#121318` from the active `accent`/`warning`/`danger` fill luminance above `70%`, or `Sparkline`/`AreaChart` filling `42%` of `200px` `Receive`/`Transmit` cards with `15%` peak headroom) -> `SubMetricRow` or `LegendItem` footer.
-- `ProcessesCard` aligns `CPU` (`52px`) and `Memory` (`72px`) columns right, bolds the sorted column in `ink-primary`, hides `user · PID` gracefully on narrow widths, and shows `—` for absent BusyBox fields.
-- `GraphicsCard` renders per-GPU `GPU` (`accent`) and `VRAM` (`series-secondary`) thresholded bars (`75%` warning / `90%` danger), fan/temp/driver metadata, and surfaces unavailable or failed GPU probes explicitly per `docs/contracts/monitor-contract.md`.
-
-### SFTP, built-in Editor, and Remote Desktop views
-
-- **SFTP (`FileTransferView`):** `FolderBreadcrumb` (`h=24px` segments, collapsing middle folders to `…` past 5 levels, bold current folder) + stripe-free file table + `TransferCard` drawer (`CapsLabel`, middle-truncated filename, `"3 of 12 · 4.2 MiB/s"`, `Cancel` button, `4px` `accent` bar).
-- **Built-in Editor (`RemoteEditorView`):** Single `surface` card container with a `36px` file tab strip (`h=26px` tabs, `maxWidth 180px`, `7px` dirty dot morphing into `×` on hover), `Hairline`, syntax-highlighted code area, `Hairline`, and bottom status line (language, line/col, line ending, dirty state). Opening Editor directly on a server automatically initializes or reuses the pooled SFTP context for that host so browsing or opening files works without first visiting the SFTP tab.
-- **Remote Desktop (`RemoteDesktopView`):** Full-height stage framed with `7px` radius and `1px` `hairline` border, topped by a single compact `28px` session control strip (`Fit / 1:1`, `Ctrl+Alt+Del`, Clipboard, Dynamic Resize, Audio Mute, Shared Folders status badge, Fullscreen, Disconnect/Reconnect).
-
-### Privacy Redaction and security modals
-
-- Three-level toggle (`Show Everything`, `Hide Addresses`, `Hide Names & Addresses`) masking sensitive hostnames, IPs, and server names in place with `11px`-tall `r=4px` neutral pills without reflowing rows, paired with a dismissible `RedactionBanner` pill.
-- Host-key mismatch, RDP TLS fingerprint TOFU/mismatch, exposed port-forward bind, RDPDR root-folder share, stale-device sync rebootstrap, and destructive Backup `Replace` prompts render as focused `surface-elevated` modals with clear monospace fingerprints and explicit non-default destructive confirmations.
-
-### Settings, backup, local vault, and E2EE sync forms
-
-- Grouped card sections (`CapsLabel` above `surface` card with `Hairline`-separated `40px` rows), inline `28px` inputs, masked secret fields cleared immediately after save, category sidebar + top inline search filter, and explicit inline status badges for Backup export/restore (`Merge` vs `Replace`), Headless Local Vault lock/unlock state, and E2EE Sync (`WebDAV` / `S3` / `Git`, Test Connection, Sync Now, last-sync report).
+- **Curated Lucide icons:** Embedded selectively via `gpui_kit::assets::icon_assets!` composed with `gpui_kit::assets::Assets` plus Torii's native `logo-mark.svg`, keeping binary overhead minimal while giving every sidebar item, pill button, card action, and Settings sub-category a crisp `14–16px` vector icon.
+- **Borderless pill inputs:** Every search field and Quick Connect bar uses `Input::appearance(false)` inside a single pill container so nested rectangular input boxes never appear.
+- **KeepAlive & modals:** Switching pages never tears down active SSH, PTY, SFTP, Monitor, or Remote Desktop handles; CRUD forms open as dismissible floating modals (`Esc` or backdrop click closes cleanly).
+- **Drag and drop:** Supports external file/folder drop onto SFTP panes, interactive 4-edge (`Left`/`Right`/`Top`/`Bottom`) split snap overlays in Workspace, and folder reassignment on Servers.
 
 ## Do's and don'ts
 
 ### Do
 
-- Route every UI color through `apps/desktop/src/theme/mod.rs` semantic tokens so future custom palettes swap cleanly in one module.
-- Enforce `28px` control height, `4px` spacing multiples, and `tnum` tabular numerals across all toolbars, forms, tables, and live metrics.
-- Keep tab close buttons, server tool slots, and toolbar telemetry strips width-stable so hover and live updates never shift adjacent controls.
-- Keep open sessions alive during page switches (`KeepAlive`) and return keyboard focus immediately to the active terminal pane after sidebar selection, command palette execution, or snippet insertion.
-- Verify every view in both Light and Dark modes and both English (`en.toml`) and Vietnamese (`vi.toml`) at the `940 × 600px` minimum window size.
+- Route every UI color through `UiPalette` in `apps/desktop/src/theme/mod.rs` and synchronize `gpui-kit` global theme colors on mode switches.
+- Use `Input::appearance(false)` whenever embedding an input inside a rounded pill or custom container.
+- Lift cards with `card_shadow` on the cool-mist `window` canvas and keep internal dividers inset from card corners.
+- Keep `Sessions` hidden in the sidebar until at least one workspace tab is open, and render `+ New Server` as both a top-right Indigo pill and a dashed ghost card at the end of the Home grid.
+- Verify Light and Dark modes plus English and Vietnamese localization at `940 × 600px` and `1040 × 660px`.
 
 ### Don't
 
-- Hardcode hex/RGBA color literals or OS-specific blur assumptions (`NSVisualEffectView`, Acrylic/Mica contrast dependencies) inside `apps/desktop/src/views/` or `apps/desktop/src/components/`.
-- Add green status dots to healthy idle rows in the sidebar—reserve row-end status indicators strictly for active transitions or attention states.
-- Enable zebra-striping on `Servers`, `SFTP`, `Snippets`, or `Port Forward` tables; rely on clean spacing, `hairline` dividers, and `row-hover`.
-- Replay chart entrance animations on live 1s–10s monitor ticks or re-trigger card stagger animations when scrolling lists.
-- Put raw passwords, private keys, or sync passphrases into unmasked inputs, logs, or non-zeroized state buffers.
+- Render rectangular bordered inputs inside pill containers (double-border boxes).
+- Put heavy dark borders around every button or use zebra striping on `Servers`, `SFTP`, `Port Forward`, or `Snippets` tables.
+- Leave empty placeholder text in the sidebar when no sessions are open or clutter `Home` with multiple unrequested local-shell buttons.
+- Hardcode raw `rgb(...)` or `rgba(...)` literals outside `apps/desktop/src/theme/mod.rs`.
+- Put raw secrets in unmasked fields, logs, or non-zeroized buffers.

@@ -1,18 +1,20 @@
-//! Three-zone collapsible desktop sidebar aligned with `DESIGN.md`:
+//! Fork-faithful top-to-bottom collapsible left navigation rail aligned with `DESIGN.md`:
 //!
-//! 1. Top brand + quick action bar (`Ctrl+K` Command Palette + `+` New Session + `Ctrl+B` collapse).
-//! 2. Scrollable **Open Sessions** grouped by Host (`Local Machine` pinned first, `1.5px`
-//!    `SplitBracket` for split panes, quiet-by-default status indicators, width-stable `×` close,
-//!    and `Ctrl+1..9` shortcut badges when holding `Ctrl`).
-//! 3. Floating **Closed Tab Undo** notice + collapsible bottom **Library** (full rows with counts
-//!    toggling to compact icon strip) + Sync/Vault/Settings **Footer**.
+//! 1. Top brand mark + floating circular `PanelLeft` collapse pill (`Ctrl+B`).
+//! 2. Primary `Home` row + `Manage` group (`Servers`, `Identities`, `Snippets`, `Port Forwards`,
+//!    `Remote Desktop`) with solid Indigo active pills, Lucide icons, and right-aligned counts.
+//! 3. Scrollable `Sessions` group (hidden when empty) grouped by Host (`Local Machine` first,
+//!    `1.5px` `SplitBracket`, quiet status indicators, width-stable `×`, `Ctrl+1..9` badges).
+//! 4. Bottom anchor: floating **Closed Tab Undo** notice, conditional Vault/Sync status chip,
+//!    and full-width `Settings` row.
 
 use std::collections::HashMap;
 
 use domain::model::{RemoteDesktopProfile, ServerProfile};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement,
@@ -26,14 +28,15 @@ use crate::app::state::{
 use crate::app::vault_store::VaultUiStatus;
 use crate::app::workspace::{PaneId, PaneTool, WorkspaceLayout};
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::ui::{torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, RADIUS_LG,
-    RADIUS_MD, RADIUS_PILL, RADIUS_XS, SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SPACE_SM,
-    SPACE_XS, UiPalette,
+    FONT_BODY_PX, FONT_HELP_PX, FONT_NAV_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_XS,
+    SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SIDEBAR_ROW_HEIGHT_PX, SPACE_MD, SPACE_SM, SPACE_XS,
+    UiPalette,
 };
 
-/// Live item counts shown beside Library rows when expanded.
+/// Live item counts shown right-aligned beside `Manage` rows when non-zero.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LibraryCounts {
     pub servers: usize,
@@ -178,11 +181,10 @@ pub fn group_open_sessions(
     groups
 }
 
-/// Inputs required to render the three-zone collapsible left sidebar.
+/// Inputs required to render the collapsible left sidebar.
 pub struct SidebarProps<'a> {
     pub active: NavSection,
     pub collapsed: bool,
-    pub library_compact: bool,
     pub ctrl_held: bool,
     pub redaction: PrivacyRedactionLevel,
     pub workspace_tabs: &'a [WorkspaceTabEntry],
@@ -203,14 +205,11 @@ pub struct SidebarProps<'a> {
     pub on_reopen_closed_tab: ActionCallback,
     pub on_dismiss_closed_tab: ActionCallback,
     pub on_toggle_collapse: ActionCallback,
-    pub on_toggle_library_compact: ActionCallback,
-    pub on_open_command_palette: ActionCallback,
-    pub on_open_new_session: ActionCallback,
     pub on_vault_action: ActionCallback,
     pub on_sync_action: ActionCallback,
 }
 
-/// Render the floating Closed Tab Undo notice (used above Library or bottom-left when collapsed).
+/// Render the floating Closed Tab Undo notice (above Settings or bottom-left when collapsed).
 pub fn render_closed_tab_undo(
     entry: &ClosedWorkspaceEntry,
     redaction: PrivacyRedactionLevel,
@@ -233,6 +232,7 @@ pub fn render_closed_tab_undo(
         .bg(palette.surface_elevated)
         .border(px(1.0))
         .border_color(palette.hairline)
+        .shadow(palette.pill_shadow())
         .child(
             h_flex()
                 .flex_grow(1.0)
@@ -268,21 +268,105 @@ pub fn render_closed_tab_undo(
                         .on_click(move |_ev, window, cx| on_reopen(window, cx)),
                 )
                 .child(
-                    Button::new("undo-dismiss-tab")
-                        .ghost()
-                        .label("×")
-                        .on_click(move |_ev, window, cx| on_dismiss(window, cx)),
+                    div()
+                        .id("undo-dismiss-tab")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.row_hover))
+                        .on_click(move |_ev, window, cx| on_dismiss(window, cx))
+                        .child(ui_icon(IconName::X, 12.0, palette.ink_secondary)),
                 ),
         )
         .into_any_element()
 }
 
-/// Render the three-zone collapsible left sidebar.
+/// Render a primary navigation row (`Home`, `Manage` items, or `Settings`) with solid Indigo
+/// active fill and Indigo-tinted Lucide icon when inactive.
+#[allow(clippy::too_many_arguments)]
+fn nav_row(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    label: &str,
+    count: Option<usize>,
+    is_active: bool,
+    collapsed: bool,
+    palette: UiPalette,
+    on_click: impl Fn(&mut gpui_kit::Window, &mut App) + 'static,
+) -> AnyElement {
+    let icon_color = if is_active {
+        palette.on_accent
+    } else {
+        palette.accent
+    };
+    let text_color = if is_active {
+        palette.on_accent
+    } else {
+        palette.ink_primary
+    };
+    let count_color = if is_active {
+        palette.on_accent.opacity(0.85)
+    } else {
+        palette.ink_tertiary
+    };
+
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(SIDEBAR_ROW_HEIGHT_PX))
+        .px(px(if collapsed { 0.0 } else { 10.0 }))
+        .gap(px(10.0))
+        .items_center()
+        .when(collapsed, |el| el.justify_center())
+        .rounded(px(RADIUS_MD))
+        .cursor_pointer()
+        .when(is_active, |el| el.bg(palette.accent))
+        .when(!is_active, |el| el.hover(move |s| s.bg(palette.row_hover)))
+        .on_click(move |_ev, window, cx| on_click(window, cx))
+        .child(ui_icon(icon, 16.0, icon_color))
+        .when(!collapsed, |el| {
+            el.child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(FONT_NAV_PX))
+                    .font_weight(if is_active {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(text_color)
+                    .child(label.to_string()),
+            )
+            .when_some(count.filter(|n| *n > 0), |row, n| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(FONT_HELP_PX))
+                        .font_weight(if is_active {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(count_color)
+                        .child(n.to_string()),
+                )
+            })
+        })
+        .into_any_element()
+}
+
+/// Render the Fork-faithful top-to-bottom left sidebar.
 pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + use<> {
     let SidebarProps {
         active,
         collapsed,
-        library_compact,
         ctrl_held,
         redaction,
         workspace_tabs,
@@ -303,9 +387,6 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         on_reopen_closed_tab,
         on_dismiss_closed_tab,
         on_toggle_collapse,
-        on_toggle_library_compact,
-        on_open_command_palette,
-        on_open_new_session,
         on_vault_action,
         on_sync_action,
     } = props;
@@ -317,146 +398,126 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         px(SIDEBAR_DEFAULT_PX)
     };
 
-    // Zone 1: Brand header + top quick bar (Ctrl+K Command Palette & + New Session).
-    let brand_row = h_flex()
+    // 1. Top bar: subtle Torii SVG brand mark + floating circular PanelLeft collapse button.
+    let top_bar = h_flex()
         .w_full()
-        .h(px(CONTROL_HEIGHT_PX))
+        .h(px(40.0))
+        .px(px(if collapsed { 0.0 } else { 4.0 }))
         .items_center()
         .justify_between()
-        .child(
-            h_flex()
-                .gap(px(SPACE_SM))
-                .items_center()
-                .child(render_torii_mark(palette.accent, 18.0))
-                .when(!collapsed, |el| {
-                    el.child(
+        .when(collapsed, |row| row.justify_center())
+        .when(!collapsed, |row| {
+            row.child(
+                h_flex()
+                    .gap(px(SPACE_SM))
+                    .items_center()
+                    .child(torii_svg_mark(18.0, palette.accent))
+                    .child(
                         div()
                             .text_size(px(14.0))
                             .font_weight(gpui_kit::FontWeight::BOLD)
                             .text_color(palette.ink_primary)
                             .child(i18n.text("app", "name").to_string()),
-                    )
-                }),
-        )
+                    ),
+            )
+        })
         .child(
-            Button::new("toggle-sidebar")
-                .ghost()
-                .label(if collapsed { "»" } else { "«" })
-                .on_click(move |_ev, window, cx| on_toggle_collapse(window, cx)),
+            div()
+                .id("toggle-sidebar")
+                .w(px(30.0))
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_PILL))
+                .bg(palette.pill)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .shadow(palette.pill_shadow())
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.surface_elevated))
+                .on_click(move |_ev, window, cx| on_toggle_collapse(window, cx))
+                .child(ui_icon(IconName::PanelLeft, 15.0, palette.ink_primary)),
         );
 
-    let quick_bar = if collapsed {
-        v_flex()
-            .w_full()
-            .gap(px(SPACE_XS))
-            .items_center()
-            .child(
-                h_flex()
-                    .id("sidebar-quick-cmd-collapsed")
-                    .w(px(32.0))
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.surface)
-                    .border(px(1.0))
-                    .border_color(palette.hairline)
-                    .cursor_pointer()
-                    .on_click(move |_ev, window, cx| on_open_command_palette(window, cx))
-                    .child(
-                        Icon::empty()
-                            .path("icons/search.svg")
-                            .size(px(14.0))
-                            .text_color(palette.ink_secondary),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .id("sidebar-quick-new-collapsed")
-                    .w(px(32.0))
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.accent)
-                    .cursor_pointer()
-                    .on_click(move |_ev, window, cx| on_open_new_session(window, cx))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(palette.on_accent)
-                            .child("+"),
-                    ),
-            )
-            .into_any_element()
-    } else {
-        h_flex()
-            .w_full()
-            .h(px(CONTROL_HEIGHT_PX))
-            .gap(px(SPACE_XS))
-            .items_center()
-            .child(
-                h_flex()
-                    .id("sidebar-quick-cmd")
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .px(px(SPACE_SM))
-                    .gap(px(SPACE_XS))
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.surface)
-                    .border(px(1.0))
-                    .border_color(palette.hairline)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .on_click(move |_ev, window, cx| on_open_command_palette(window, cx))
-                    .child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.text("sidebar", "quick_jump").to_string()),
-                    )
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(RADIUS_XS))
-                            .bg(palette.surface_sunken)
-                            .text_size(px(10.0))
-                            .text_color(palette.ink_tertiary)
-                            .child("Ctrl+K"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .id("sidebar-quick-new")
-                    .w(px(CONTROL_HEIGHT_PX))
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.surface)
-                    .border(px(1.0))
-                    .border_color(palette.hairline)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .on_click(move |_ev, window, cx| on_open_new_session(window, cx))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(palette.ink_primary)
-                            .child("+"),
-                    ),
-            )
-            .into_any_element()
-    };
+    // 2. Primary `Home` row + `Manage` group (top-to-bottom natural hierarchy).
+    let select_home = on_select.clone();
+    let home_row = nav_row(
+        "nav-item-home",
+        IconName::House,
+        i18n.text("nav", "home"),
+        None,
+        active == NavSection::Home,
+        collapsed,
+        palette,
+        move |window, cx| select_home(NavSection::Home, window, cx),
+    );
 
-    // Zone 2: Scrollable Open Sessions grouped by Host.
+    let manage_items = [
+        (
+            NavSection::Servers,
+            IconName::Server,
+            "servers",
+            i18n.text("nav", "servers"),
+            Some(library_counts.servers),
+        ),
+        (
+            NavSection::Identities,
+            IconName::UserRoundKey,
+            "identities",
+            i18n.text("nav", "identities"),
+            Some(library_counts.identities),
+        ),
+        (
+            NavSection::Snippets,
+            IconName::CodeXml,
+            "snippets",
+            i18n.text("nav", "snippets"),
+            Some(library_counts.snippets),
+        ),
+        (
+            NavSection::PortForwards,
+            IconName::ArrowLeftRight,
+            "port-forwards",
+            i18n.text("nav", "port_forwards"),
+            Some(library_counts.port_forwards),
+        ),
+        (
+            NavSection::RemoteDesktop,
+            IconName::Monitor,
+            "remote-desktop",
+            i18n.text("nav", "remote_desktop"),
+            Some(library_counts.remote_desktops),
+        ),
+    ];
+
+    let mut manage_group = v_flex().w_full().pt(px(SPACE_MD)).gap(px(2.0));
+    if !collapsed {
+        manage_group = manage_group.child(
+            div()
+                .px(px(10.0))
+                .pb(px(SPACE_XS))
+                .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_tertiary)
+                .child(i18n.text("sidebar", "manage").to_string()),
+        );
+    }
+    for (section, icon, slug, label, count) in manage_items {
+        let select_cb = on_select.clone();
+        manage_group = manage_group.child(nav_row(
+            ElementId::Name(format!("nav-item-{slug}").into()),
+            icon,
+            label,
+            count,
+            section == active,
+            collapsed,
+            palette,
+            move |window, cx| select_cb(section, window, cx),
+        ));
+    }
+
+    // 3. Scrollable `Sessions` section — omitted completely when no sessions are open.
     let session_groups = group_open_sessions(
         workspace_tabs,
         workspace_layouts,
@@ -465,62 +526,53 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         i18n.text("local", "title"),
     );
 
-    let mut sessions_section = v_flex()
+    let mut middle_scroll = v_flex()
         .w_full()
         .flex_grow(1.0)
         .flex_shrink(1.0)
         .flex_basis(relative(0.0))
-        .gap(px(SPACE_XS))
-        .overflow_hidden();
+        .gap(px(2.0))
+        .child(home_row)
+        .child(manage_group);
 
-    if !collapsed {
-        sessions_section = sessions_section.child(
-            div()
-                .px(px(SPACE_SM))
-                .pt(px(2.0))
-                .text_size(px(FONT_LABEL_PX))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(palette.ink_secondary)
-                .child(i18n.text("sidebar", "open_sessions").to_uppercase()),
-        );
-    }
+    if !session_groups.is_empty() {
+        let mut sessions_col = v_flex().w_full().pt(px(SPACE_MD)).gap(px(2.0));
+        if !collapsed {
+            sessions_col = sessions_col.child(
+                div()
+                    .px(px(10.0))
+                    .pb(px(SPACE_XS))
+                    .text_size(px(FONT_HELP_PX))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.ink_tertiary)
+                    .child(i18n.text("sidebar", "sessions").to_string()),
+            );
+        }
 
-    let mut sessions_list = v_flex().w_full().gap(px(SPACE_XS));
-    if session_groups.is_empty() && !collapsed {
-        sessions_list = sessions_list.child(
-            div()
-                .px(px(SPACE_SM))
-                .py(px(6.0))
-                .text_size(px(FONT_HELP_PX))
-                .text_color(palette.ink_tertiary)
-                .child(i18n.text("sidebar", "no_open_sessions").to_string()),
-        );
-    } else {
         for group in &session_groups {
-            if !collapsed {
-                sessions_list = sessions_list.child(
+            if !collapsed && group.workspaces.len() > 1 {
+                sessions_col = sessions_col.child(
                     h_flex()
                         .w_full()
-                        .px(px(SPACE_SM))
-                        .pt(px(4.0))
-                        .gap(px(SPACE_XS))
+                        .px(px(10.0))
+                        .pt(px(SPACE_XS))
+                        .gap(px(6.0))
                         .items_center()
-                        .child(
-                            Icon::empty()
-                                .path(if group.is_local {
-                                    "icons/square-terminal.svg"
-                                } else {
-                                    "icons/server.svg"
-                                })
-                                .size(px(12.0))
-                                .text_color(palette.ink_tertiary),
-                        )
+                        .child(ui_icon(
+                            if group.is_local {
+                                IconName::Laptop
+                            } else {
+                                IconName::Server
+                            },
+                            12.0,
+                            palette.ink_tertiary,
+                        ))
                         .child(render_redactable_text(
                             &group.title,
                             group.redact_title && redaction.hides_names(),
                             FONT_HELP_PX,
                             palette.ink_secondary,
-                            true,
+                            false,
                             palette,
                         )),
                 );
@@ -548,7 +600,11 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                             .justify_center()
                             .text_size(px(10.0))
                             .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(dot_color)
+                            .text_color(if is_selected {
+                                palette.on_accent
+                            } else {
+                                dot_color
+                            })
                             .child(glyph)
                             .into_any_element(),
                     )
@@ -559,15 +615,17 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                 let row = h_flex()
                     .id(ElementId::Name(format!("sidebar-ws-{ws_id}").into()))
                     .w_full()
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .px(px(SPACE_SM))
-                    .gap(px(SPACE_XS))
+                    .h(px(SIDEBAR_ROW_HEIGHT_PX - 2.0))
+                    .px(px(if collapsed { 0.0 } else { 10.0 }))
+                    .gap(px(8.0))
                     .items_center()
                     .when(collapsed, |el| el.justify_center())
                     .rounded(px(RADIUS_MD))
                     .cursor_pointer()
-                    .when(is_selected, |el| el.bg(palette.row_selected))
-                    .hover(move |s| s.bg(palette.row_hover))
+                    .when(is_selected, |el| el.bg(palette.accent))
+                    .when(!is_selected, |el| {
+                        el.hover(move |s| s.bg(palette.row_hover))
+                    })
                     .on_click(move |_ev, window, cx| select_ws(ws_id, window, cx))
                     .child(if ctrl_held && let Some(slot) = ws.shortcut_slot {
                         div()
@@ -578,26 +636,34 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                             .items_center()
                             .justify_center()
                             .rounded(px(RADIUS_XS))
-                            .bg(palette.accent)
+                            .bg(if is_selected {
+                                palette.on_accent
+                            } else {
+                                palette.accent
+                            })
                             .text_size(px(10.0))
                             .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(palette.on_accent)
-                            .child(slot.to_string())
-                            .into_any_element()
-                    } else {
-                        Icon::empty()
-                            .path(if ws.is_local {
-                                "icons/square-terminal.svg"
-                            } else {
-                                "icons/terminal.svg"
-                            })
-                            .size(px(14.0))
                             .text_color(if is_selected {
                                 palette.accent
                             } else {
-                                palette.ink_secondary
+                                palette.on_accent
                             })
+                            .child(slot.to_string())
                             .into_any_element()
+                    } else {
+                        ui_icon(
+                            if ws.is_local {
+                                IconName::SquareTerminal
+                            } else {
+                                IconName::Terminal
+                            },
+                            15.0,
+                            if is_selected {
+                                palette.on_accent
+                            } else {
+                                palette.accent
+                            },
+                        )
                     })
                     .when(!collapsed, |el| {
                         el.child(
@@ -609,7 +675,11 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                                     &ws.title,
                                     !ws.is_local && redaction.hides_names(),
                                     FONT_BODY_PX,
-                                    palette.ink_primary,
+                                    if is_selected {
+                                        palette.on_accent
+                                    } else {
+                                        palette.ink_primary
+                                    },
                                     is_selected,
                                     palette,
                                 )),
@@ -625,30 +695,36 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(RADIUS_XS))
-                                .opacity(if is_selected { 0.85 } else { 0.35 })
-                                .hover(move |s| s.opacity(1.0).bg(palette.surface_sunken))
-                                .text_size(px(12.0))
-                                .text_color(palette.ink_secondary)
+                                .opacity(if is_selected { 0.85 } else { 0.4 })
+                                .hover(move |s| s.opacity(1.0).bg(palette.row_hover))
                                 .on_click(move |_ev, window, cx| {
                                     cx.stop_propagation();
                                     close_ws(ws_id, window, cx);
                                 })
-                                .child("×"),
+                                .child(ui_icon(
+                                    IconName::X,
+                                    11.0,
+                                    if is_selected {
+                                        palette.on_accent
+                                    } else {
+                                        palette.ink_secondary
+                                    },
+                                )),
                         )
                     });
 
-                sessions_list = sessions_list.child(row);
+                sessions_col = sessions_col.child(row);
 
                 // SplitBracket joining split-pane siblings under the workspace row.
                 if !collapsed && !ws.split_panes.is_empty() {
                     let active_pane = workspace_layouts.get(&ws_id).map(|l| l.active);
                     let mut bracket = v_flex()
-                        .ml(px(14.0))
+                        .ml(px(16.0))
                         .pl(px(SPACE_SM))
                         .gap(px(2.0))
                         .border_l(px(1.5))
                         .border_color(if is_selected {
-                            palette.accent.opacity(0.6)
+                            palette.accent.opacity(0.65)
                         } else {
                             palette.hairline
                         });
@@ -682,211 +758,14 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                                 ),
                         );
                     }
-                    sessions_list = sessions_list.child(bracket);
+                    sessions_col = sessions_col.child(bracket);
                 }
             }
         }
+        middle_scroll = middle_scroll.child(sessions_col);
     }
 
-    sessions_section = sessions_section.child(sessions_list.overflow_y_scrollbar());
-
-    // Zone 3: Collapsible bottom Library + Footer.
-    let library_items = [
-        (
-            NavSection::Home,
-            "icons/house.svg",
-            "home",
-            i18n.text("nav", "home"),
-            None,
-        ),
-        (
-            NavSection::Servers,
-            "icons/server.svg",
-            "servers",
-            i18n.text("nav", "servers"),
-            Some(library_counts.servers),
-        ),
-        (
-            NavSection::Identities,
-            "icons/key-round.svg",
-            "identities",
-            i18n.text("nav", "identities"),
-            Some(library_counts.identities),
-        ),
-        (
-            NavSection::Snippets,
-            "icons/scroll-text.svg",
-            "snippets",
-            i18n.text("nav", "snippets"),
-            Some(library_counts.snippets),
-        ),
-        (
-            NavSection::PortForwards,
-            "icons/arrow-left-right.svg",
-            "port-forwards",
-            i18n.text("nav", "port_forwards"),
-            Some(library_counts.port_forwards),
-        ),
-        (
-            NavSection::RemoteDesktop,
-            "icons/monitor.svg",
-            "remote-desktop",
-            i18n.text("nav", "remote_desktop"),
-            Some(library_counts.remote_desktops),
-        ),
-    ];
-
-    let mut library_section = v_flex()
-        .w_full()
-        .flex_none()
-        .pt(px(SPACE_SM))
-        .gap(px(2.0))
-        .border_t(px(1.0))
-        .border_color(palette.hairline);
-
-    if !collapsed {
-        let toggle_lib = on_toggle_library_compact;
-        library_section = library_section.child(
-            h_flex()
-                .id("sidebar-library-header")
-                .w_full()
-                .h(px(22.0))
-                .px(px(SPACE_SM))
-                .items_center()
-                .justify_between()
-                .rounded(px(RADIUS_XS))
-                .cursor_pointer()
-                .hover(move |s| s.bg(palette.row_hover))
-                .on_click(move |_ev, window, cx| toggle_lib(window, cx))
-                .child(
-                    div()
-                        .text_size(px(FONT_LABEL_PX))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.ink_secondary)
-                        .child(i18n.text("sidebar", "library").to_uppercase()),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(palette.ink_tertiary)
-                        .child(if library_compact { "▸" } else { "▾" }),
-                ),
-        );
-    }
-
-    if !collapsed && library_compact {
-        let mut strip = h_flex()
-            .w_full()
-            .px(px(2.0))
-            .gap(px(2.0))
-            .items_center()
-            .justify_between();
-        for (section, icon_path, id_slug, _, _) in library_items {
-            let is_active = section == active;
-            let select_cb = on_select.clone();
-            strip =
-                strip.child(
-                    h_flex()
-                        .id(ElementId::Name(format!("nav-compact-{id_slug}").into()))
-                        .w(px(CONTROL_HEIGHT_PX))
-                        .h(px(CONTROL_HEIGHT_PX))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_MD))
-                        .cursor_pointer()
-                        .when(is_active, |el| el.bg(palette.row_selected))
-                        .hover(move |s| s.bg(palette.row_hover))
-                        .on_click(move |_ev, window, cx| select_cb(section, window, cx))
-                        .child(Icon::empty().path(icon_path).size(px(15.0)).text_color(
-                            if is_active {
-                                palette.accent
-                            } else {
-                                palette.ink_secondary
-                            },
-                        )),
-                );
-        }
-        library_section = library_section.child(strip);
-    } else {
-        for (section, icon_path, id_slug, label, count) in library_items {
-            let is_active = section == active;
-            let select_cb = on_select.clone();
-            library_section = library_section.child(
-                h_flex()
-                    .id(ElementId::Name(format!("nav-item-{id_slug}").into()))
-                    .w_full()
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .px(px(SPACE_SM))
-                    .gap(px(SPACE_SM))
-                    .items_center()
-                    .when(collapsed, |el| el.justify_center())
-                    .rounded(px(RADIUS_MD))
-                    .cursor_pointer()
-                    .when(is_active, |el| el.bg(palette.row_selected))
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .on_click(move |_ev, window, cx| select_cb(section, window, cx))
-                    .child(
-                        Icon::empty()
-                            .path(icon_path)
-                            .size(px(15.0))
-                            .text_color(if is_active {
-                                palette.accent
-                            } else {
-                                palette.ink_secondary
-                            }),
-                    )
-                    .when(!collapsed, |el| {
-                        el.child(
-                            div()
-                                .flex_grow(1.0)
-                                .text_size(px(FONT_TITLE_PX))
-                                .font_weight(if is_active {
-                                    gpui_kit::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    palette.ink_primary
-                                } else {
-                                    palette.ink_secondary
-                                })
-                                .child(label.to_string()),
-                        )
-                        .when_some(count.filter(|n| *n > 0), |row, n| {
-                            row.child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_tertiary)
-                                    .child(n.to_string()),
-                            )
-                        })
-                    }),
-            );
-        }
-    }
-
-    // Footer: Sync status + Vault quick lock/unlock + Settings gear.
-    let settings_active = active == NavSection::Settings;
-    let select_settings = on_select.clone();
-    let sync_dot = if sync_ui.last_error.is_some() {
-        palette.danger
-    } else if sync_ui.in_progress {
-        palette.warning
-    } else if sync_enabled {
-        palette.success
-    } else {
-        palette.ink_tertiary
-    };
-    let sync_label = if sync_ui.in_progress {
-        i18n.text("sync", "status_syncing")
-    } else if sync_ui.last_error.is_some() {
-        i18n.text("common", "status_error")
-    } else if sync_enabled {
-        i18n.text("sidebar", "sync_ready")
-    } else {
-        i18n.text("sidebar", "sync_off")
-    };
-
+    // 4. Bottom anchor: conditional Vault / Sync status strip + full-width `Settings` row.
     let vault_visible = matches!(
         vault_status,
         VaultUiStatus::Locked | VaultUiStatus::Unlocked
@@ -898,122 +777,127 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         palette.warning
     };
 
-    let footer = h_flex()
-        .w_full()
-        .pt(px(SPACE_SM))
-        .gap(px(SPACE_XS))
-        .items_center()
-        .justify_between()
-        .border_t(px(1.0))
-        .border_color(palette.hairline)
-        .when(!collapsed, |row| {
-            row.child(
-                h_flex()
-                    .id("sidebar-footer-sync")
-                    .flex_grow(1.0)
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .px(px(6.0))
-                    .gap(px(6.0))
-                    .items_center()
-                    .rounded(px(RADIUS_MD))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .on_click(move |_ev, window, cx| on_sync_action(window, cx))
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .flex_none()
-                            .rounded(px(RADIUS_PILL))
-                            .bg(sync_dot),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_secondary)
-                            .overflow_hidden()
-                            .child(sync_label.to_string()),
-                    ),
-            )
-        })
-        .when(vault_visible, |row| {
-            row.child(
-                h_flex()
-                    .id("sidebar-vault-status")
-                    .w(px(CONTROL_HEIGHT_PX))
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_MD))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .on_click(move |_ev, window, cx| on_vault_action(window, cx))
-                    .child(
-                        Icon::empty()
-                            .path(if vault_unlocked {
-                                "icons/lock-open.svg"
-                            } else {
-                                "icons/lock.svg"
-                            })
-                            .size(px(14.0))
-                            .text_color(vault_color),
-                    ),
-            )
-        })
-        .child(
+    let sync_visible = sync_enabled || sync_ui.in_progress || sync_ui.last_error.is_some();
+    let sync_dot = if sync_ui.last_error.is_some() {
+        palette.danger
+    } else if sync_ui.in_progress {
+        palette.warning
+    } else {
+        palette.success
+    };
+    let sync_label = if sync_ui.in_progress {
+        i18n.text("sync", "status_syncing")
+    } else if sync_ui.last_error.is_some() {
+        i18n.text("common", "status_error")
+    } else {
+        i18n.text("sidebar", "sync_ready")
+    };
+
+    let select_settings = on_select;
+    let settings_row = nav_row(
+        "nav-item-settings",
+        IconName::Settings,
+        i18n.text("nav", "settings"),
+        None,
+        active == NavSection::Settings,
+        collapsed,
+        palette,
+        move |window, cx| select_settings(NavSection::Settings, window, cx),
+    );
+
+    let mut bottom_anchor = v_flex().w_full().flex_none().gap(px(SPACE_XS));
+
+    if !collapsed && let Some(closed) = closed_tab_undo {
+        bottom_anchor = bottom_anchor.child(render_closed_tab_undo(
+            closed,
+            redaction,
+            i18n,
+            on_reopen_closed_tab,
+            on_dismiss_closed_tab,
+            cx,
+        ));
+    }
+
+    if sync_visible || vault_visible {
+        bottom_anchor = bottom_anchor.child(
             h_flex()
-                .id("nav-item-settings")
-                .w(px(CONTROL_HEIGHT_PX))
-                .h(px(CONTROL_HEIGHT_PX))
-                .flex_none()
+                .w_full()
+                .px(px(if collapsed { 0.0 } else { 6.0 }))
+                .gap(px(SPACE_XS))
                 .items_center()
-                .justify_center()
-                .rounded(px(RADIUS_MD))
-                .cursor_pointer()
-                .when(settings_active, |el| el.bg(palette.row_selected))
-                .hover(move |s| s.bg(palette.row_hover))
-                .on_click(move |_ev, window, cx| select_settings(NavSection::Settings, window, cx))
-                .child(
-                    Icon::empty()
-                        .path("icons/settings.svg")
-                        .size(px(15.0))
-                        .text_color(if settings_active {
-                            palette.accent
-                        } else {
-                            palette.ink_secondary
-                        }),
-                ),
+                .when(collapsed, |row| row.justify_center())
+                .when(!collapsed && sync_visible, |row| {
+                    row.child(
+                        h_flex()
+                            .id("sidebar-footer-sync")
+                            .flex_grow(1.0)
+                            .h(px(26.0))
+                            .px(px(6.0))
+                            .gap(px(6.0))
+                            .items_center()
+                            .rounded(px(RADIUS_MD))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
+                            .on_click(move |_ev, window, cx| on_sync_action(window, cx))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .flex_none()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(sync_dot),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .text_color(palette.ink_secondary)
+                                    .overflow_hidden()
+                                    .child(sync_label.to_string()),
+                            ),
+                    )
+                })
+                .when(vault_visible, |row| {
+                    row.child(
+                        div()
+                            .id("sidebar-vault-status")
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(RADIUS_MD))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
+                            .on_click(move |_ev, window, cx| on_vault_action(window, cx))
+                            .child(ui_icon(
+                                if vault_unlocked {
+                                    IconName::LockOpen
+                                } else {
+                                    IconName::Lock
+                                },
+                                14.0,
+                                vault_color,
+                            )),
+                    )
+                }),
         );
+    }
+
+    bottom_anchor = bottom_anchor.child(settings_row);
 
     v_flex()
         .w(width)
         .h_full()
         .flex_none()
-        .p(px(SPACE_SM))
+        .p(px(10.0))
         .gap(px(SPACE_SM))
-        .bg(palette.window)
+        .bg(palette.sidebar)
         .border_r(px(1.0))
         .border_color(palette.hairline)
-        .child(brand_row)
-        .child(quick_bar)
-        .child(sessions_section)
-        .when(!collapsed, |col| {
-            if let Some(closed) = closed_tab_undo {
-                col.child(render_closed_tab_undo(
-                    closed,
-                    redaction,
-                    i18n,
-                    on_reopen_closed_tab,
-                    on_dismiss_closed_tab,
-                    cx,
-                ))
-            } else {
-                col
-            }
-        })
-        .child(library_section)
-        .child(footer)
+        .child(top_bar)
+        .child(middle_scroll.overflow_y_scrollbar())
+        .child(bottom_anchor)
 }
 
 fn pane_tool_label(tool: PaneTool, i18n: &I18n) -> &str {
@@ -1024,36 +908,6 @@ fn pane_tool_label(tool: PaneTool, i18n: &I18n) -> &str {
         PaneTool::Monitor => i18n.text("workspace", "tool_monitor"),
         PaneTool::RemoteDesktop => i18n.text("workspace", "tool_remote_desktop"),
     }
-}
-
-/// Compact geometric Torii gate emblem rendered via pure GPUI boxes.
-pub fn render_torii_mark(color: gpui_kit::Hsla, size_px: f32) -> impl IntoElement {
-    let top_h = (size_px * 0.17).max(2.0);
-    let mid_h = (size_px * 0.12).max(2.0);
-    let leg_w = (size_px * 0.15).max(2.0);
-    let leg_h = (size_px * 0.60).max(6.0);
-    v_flex()
-        .w(px(size_px))
-        .h(px(size_px))
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .child(div().w(px(size_px)).h(px(top_h)).rounded(px(1.5)).bg(color))
-        .child(
-            div()
-                .w(px(size_px * 0.76))
-                .h(px(mid_h))
-                .rounded(px(1.0))
-                .bg(color),
-        )
-        .child(
-            h_flex()
-                .w(px(size_px * 0.60))
-                .h(px(leg_h))
-                .justify_between()
-                .child(div().w(px(leg_w)).h(px(leg_h)).rounded(px(1.0)).bg(color))
-                .child(div().w(px(leg_w)).h(px(leg_h)).rounded(px(1.0)).bg(color)),
-        )
 }
 
 #[cfg(test)]

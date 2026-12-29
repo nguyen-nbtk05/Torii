@@ -11,6 +11,7 @@ pub mod paste_confirm_dialog;
 pub mod privacy;
 pub mod sidebar;
 pub mod tls_verify_dialog;
+pub mod ui;
 
 /// Shared zero-argument UI action callback passed to stateless view renderers.
 pub type ActionCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;

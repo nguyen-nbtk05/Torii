@@ -9,14 +9,15 @@ use domain::model::{
 };
 use domain::traits::PortForwardRepository;
 use domain::{DomainError, DomainResult};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Window, div, px, relative, rems,
+    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
 };
 use ssh::forward::ForwardRuntimeState;
 use tokio::sync::{mpsc, watch};
@@ -24,10 +25,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::AppServices;
 use crate::app::i18n::I18n;
+use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
 use crate::theme::{
-    FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX,
-    RADIUS_CARD, RADIUS_LG, RADIUS_MD, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL,
-    TABLE_ROW_HEIGHT_PX, UiPalette,
+    FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX,
+    FONT_LABEL_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, UiPalette,
 };
 
 struct RuleForm {
@@ -478,10 +480,9 @@ impl PortForwardView {
         cx.notify();
     }
 
-    fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted_foreground = theme.muted_foreground;
-        let mut server_options = h_flex().gap(rems(0.5)).flex_wrap();
+    fn render_form_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = UiPalette::of(cx);
+        let mut server_options = h_flex().gap(px(SPACE_XS)).flex_wrap();
         for server in &self.servers {
             let id = server.id;
             let button = Button::new(ElementId::Name(format!("forward-server-{id}").into()))
@@ -500,12 +501,12 @@ impl PortForwardView {
         if self.servers.is_empty() {
             server_options = server_options.child(
                 div()
-                    .text_sm()
-                    .text_color(muted_foreground)
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
                     .child(self.i18n.text("port_forward", "no_servers").to_owned()),
             );
         }
-        let mut kinds = h_flex().gap(rems(0.5)).flex_wrap();
+        let mut kinds = h_flex().gap(px(SPACE_XS)).flex_wrap();
         for (kind, key) in [
             (ForwardKind::Local, "local"),
             (ForwardKind::Remote, "remote"),
@@ -525,48 +526,41 @@ impl PortForwardView {
                 cx.notify();
             })));
         }
-        let palette = UiPalette::of(cx);
-        let mut card = v_flex()
-            .gap(px(SPACE_MD))
-            .p(px(SPACE_LG))
-            .rounded(px(RADIUS_CARD))
-            .border(px(1.0))
-            .border_color(palette.hairline)
-            .bg(palette.surface)
-            .child(
-                div()
-                    .text_size(px(FONT_LABEL_PX))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(palette.ink_secondary)
-                    .child(
-                        self.i18n
-                            .text(
-                                "port_forward",
-                                if self.form.editing.is_some() {
-                                    "edit_rule"
-                                } else {
-                                    "add_rule"
-                                },
-                            )
-                            .to_uppercase(),
-                    ),
+        let title = self
+            .i18n
+            .text(
+                "port_forward",
+                if self.form.editing.is_some() {
+                    "edit_rule"
+                } else {
+                    "add_rule"
+                },
             )
+            .to_owned();
+        let mut body = v_flex()
+            .w_full()
+            .p(px(SPACE_LG))
+            .gap(px(SPACE_MD))
             .child(input_field(
                 self.i18n.text("port_forward", "name"),
                 &self.form.name,
                 cx,
             ))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_foreground)
-                    .child(self.i18n.text("port_forward", "server").to_owned()),
+                v_flex()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(self.i18n.text("port_forward", "server").to_owned()),
+                    )
+                    .child(server_options),
             )
-            .child(server_options)
             .child(kinds)
             .child(
                 h_flex()
-                    .gap(rems(0.75))
+                    .gap(px(SPACE_SM))
                     .child(input_field(
                         self.i18n.text("port_forward", "bind_host"),
                         &self.form.bind_host,
@@ -579,9 +573,9 @@ impl PortForwardView {
                     )),
             );
         if self.form.kind != ForwardKind::DynamicSocks5 {
-            card = card.child(
+            body = body.child(
                 h_flex()
-                    .gap(rems(0.75))
+                    .gap(px(SPACE_SM))
                     .child(input_field(
                         self.i18n.text("port_forward", "target_host"),
                         &self.form.target_host,
@@ -601,32 +595,108 @@ impl PortForwardView {
         } else {
             auto_button.ghost()
         };
-        card.child(auto_button.on_click(cx.listener(|view, _, _, cx| {
-            view.form.auto_start = !view.form.auto_start;
-            cx.notify();
-        })))
-        .child(
-            h_flex()
-                .justify_end()
-                .gap(rems(0.5))
-                .child(
-                    Button::new("forward-form-cancel")
-                        .label(self.i18n.text("common", "cancel"))
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.form_open = false;
-                            view.form.editing = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("forward-form-save")
-                        .primary()
-                        .label(self.i18n.text("common", "save"))
-                        .disabled(self.saving || self.servers.is_empty())
-                        .on_click(cx.listener(|view, _, _, cx| view.submit_form(cx))),
-                ),
-        )
+        body = body
+            .child(auto_button.on_click(cx.listener(|view, _, _, cx| {
+                view.form.auto_start = !view.form.auto_start;
+                cx.notify();
+            })))
+            .child(
+                h_flex()
+                    .pt(px(SPACE_XS))
+                    .justify_end()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        Button::new("forward-form-cancel")
+                            .ghost()
+                            .label(self.i18n.text("common", "cancel"))
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.form_open = false;
+                                view.form.editing = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("forward-form-save")
+                            .primary()
+                            .label(self.i18n.text("common", "save"))
+                            .disabled(self.saving || self.servers.is_empty())
+                            .on_click(cx.listener(|view, _, _, cx| view.submit_form(cx))),
+                    ),
+            );
+
+        div()
+            .id("forward-form-scrim")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .bg(palette.modal_scrim)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    if !view.saving {
+                        view.form_open = false;
+                        view.form.editing = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("forward-form-panel")
+                    .w_full()
+                    .max_w(px(560.0))
+                    .rounded(px(RADIUS_CARD))
+                    .bg(palette.surface_elevated)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .shadow(palette.modal_shadow())
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(48.0))
+                            .px(px(SPACE_LG))
+                            .items_center()
+                            .justify_between()
+                            .border_b(px(1.0))
+                            .border_color(palette.hairline)
+                            .child(
+                                div()
+                                    .text_size(px(FONT_TITLE_PX + 2.0))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.ink_primary)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .id("forward-form-close")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_PILL))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.row_hover))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if !view.saving {
+                                            view.form_open = false;
+                                            view.form.editing = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(ui_icon(IconName::X, 15.0, palette.ink_secondary)),
+                            ),
+                    )
+                    .child(body),
+            )
     }
 
     fn render_rule(&self, rule: &PortForwardRule, cx: &mut Context<Self>) -> impl IntoElement {
@@ -671,35 +741,53 @@ impl PortForwardView {
             _ => String::new(),
         };
         let palette = UiPalette::of(cx);
-        let mut details = v_flex()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .text_size(px(FONT_TITLE_PX))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(palette.ink_primary)
-                    .child(rule.name.clone()),
-            )
-            .child(
-                div()
-                    .font_family("JetBrains Mono")
-                    .text_size(px(FONT_CODE_PX))
-                    .text_color(palette.ink_secondary)
-                    .child(format!(
-                        "{kind} · {}:{}{destination}",
-                        rule.bind_host, rule.bind_port
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(if running {
-                        palette.success
-                    } else {
-                        palette.ink_tertiary
-                    })
-                    .child(status),
-            );
+        let mut details =
+            v_flex()
+                .gap(px(3.0))
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(RADIUS_PILL)).bg(
+                            if running {
+                                palette.success
+                            } else {
+                                palette.ink_tertiary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(FONT_TITLE_PX + 0.5))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.ink_primary)
+                                .child(rule.name.clone()),
+                        )
+                        .child(soft_badge(
+                            kind.to_string(),
+                            palette.accent,
+                            palette.accent_fill,
+                        )),
+                )
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(FONT_CODE_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(format!(
+                            "{}:{}{destination}",
+                            rule.bind_host, rule.bind_port
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(if running {
+                            palette.success
+                        } else {
+                            palette.ink_tertiary
+                        })
+                        .child(status),
+                );
         if rule.is_non_loopback_bind() {
             details = details.child(
                 div()
@@ -720,7 +808,8 @@ impl PortForwardView {
         let restart_rule = rule.clone();
         let edit_rule = rule.clone();
         let actions = h_flex()
-            .gap(rems(0.25))
+            .gap(px(6.0))
+            .items_center()
             .flex_wrap()
             .child(
                 Button::new(ElementId::Name(format!("forward-start-{id}").into()))
@@ -733,10 +822,10 @@ impl PortForwardView {
             )
             .child(
                 Button::new(ElementId::Name(format!("forward-stop-{id}").into()))
+                    .ghost()
                     .label(self.i18n.text("port_forward", "stop"))
                     .disabled(!running)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        // A start in progress can be cancelled by the explicit stop action.
                         if view.busy.contains(&id) {
                             let manager = view.services.forward_manager.clone();
                             let events = view.events.clone();
@@ -759,6 +848,7 @@ impl PortForwardView {
             )
             .child(
                 Button::new(ElementId::Name(format!("forward-restart-{id}").into()))
+                    .ghost()
                     .label(self.i18n.text("port_forward", "restart"))
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -766,74 +856,120 @@ impl PortForwardView {
                     })),
             )
             .child(
-                Button::new(ElementId::Name(format!("forward-edit-{id}").into()))
-                    .ghost()
-                    .label(self.i18n.text("common", "edit"))
-                    .disabled(busy || self.saving)
+                div()
+                    .id(ElementId::Name(format!("forward-edit-{id}").into()))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.control_fill))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_form(Some(edit_rule.clone()), window, cx)
-                    })),
+                        if !view.busy.contains(&id) && !view.saving {
+                            view.open_form(Some(edit_rule.clone()), window, cx);
+                        }
+                    }))
+                    .child(ui_icon(IconName::Pencil, 13.0, palette.ink_secondary)),
             )
             .child(
-                Button::new(ElementId::Name(format!("forward-delete-{id}").into()))
-                    .danger()
-                    .label(self.i18n.text("common", "delete"))
-                    .disabled(busy)
+                div()
+                    .id(ElementId::Name(format!("forward-delete-{id}").into()))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.control_fill))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.request(ForwardAction::Delete(id), cx)
-                    })),
+                        if !view.busy.contains(&id) {
+                            view.request(ForwardAction::Delete(id), cx);
+                        }
+                    }))
+                    .child(ui_icon(IconName::Trash, 13.0, palette.danger)),
             );
         h_flex()
             .w_full()
-            .min_h(px(TABLE_ROW_HEIGHT_PX + 16.0))
-            .px(px(SPACE_LG))
-            .py(px(SPACE_SM))
+            .min_h(px(62.0))
+            .px(px(18.0))
+            .py(px(10.0))
             .gap(px(SPACE_MD))
             .items_center()
             .justify_between()
-            .border_b(px(1.0))
-            .border_color(palette.hairline)
             .hover(move |s| s.bg(palette.row_hover))
             .child(details)
             .child(actions)
     }
 
-    fn render_warning(&self, rule: &PortForwardRule, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_warning_modal(
+        &self,
+        rule: &PortForwardRule,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = UiPalette::of(cx);
-        v_flex()
-            .p(rems(1.0))
-            .gap(rems(0.5))
-            .border(px(2.0))
-            .border_color(palette.warning)
-            .rounded(px(8.0))
-            .bg(palette.surface_elevated)
+        div()
+            .id("forward-warning-scrim")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .bg(palette.modal_scrim)
             .child(
-                div()
-                    .font_weight(gpui_kit::FontWeight::BOLD)
-                    .child(self.i18n.text("port_forward", "warning_title").to_owned()),
-            )
-            .child(div().text_sm().child(self.i18n.format(
-                "port_forward",
-                "warning_message",
-                &[("address", &format!("{}:{}", rule.bind_host, rule.bind_port))],
-            )))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap(rems(0.5))
+                v_flex()
+                    .w_full()
+                    .max_w(px(460.0))
+                    .p(px(SPACE_LG))
+                    .gap(px(SPACE_MD))
+                    .rounded(px(RADIUS_CARD))
+                    .bg(palette.surface_elevated)
+                    .border(px(1.5))
+                    .border_color(palette.warning)
+                    .shadow(palette.modal_shadow())
                     .child(
-                        Button::new("forward-warning-cancel")
-                            .label(self.i18n.text("common", "cancel"))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.pending_warning = None;
-                                cx.notify();
-                            })),
+                        div()
+                            .text_size(px(FONT_TITLE_PX + 2.0))
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_color(palette.ink_primary)
+                            .child(self.i18n.text("port_forward", "warning_title").to_owned()),
                     )
                     .child(
-                        Button::new("forward-warning-confirm")
-                            .danger()
-                            .label(self.i18n.text("port_forward", "confirm"))
-                            .on_click(cx.listener(|view, _, _, cx| view.confirm_warning(cx))),
+                        div()
+                            .text_size(px(FONT_BODY_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(self.i18n.format(
+                                "port_forward",
+                                "warning_message",
+                                &[("address", &format!("{}:{}", rule.bind_host, rule.bind_port))],
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                Button::new("forward-warning-cancel")
+                                    .ghost()
+                                    .label(self.i18n.text("common", "cancel"))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.pending_warning = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("forward-warning-confirm")
+                                    .danger()
+                                    .label(self.i18n.text("port_forward", "confirm"))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.confirm_warning(cx);
+                                    })),
+                            ),
                     ),
             )
     }
@@ -861,46 +997,87 @@ fn input_field(
 impl Render for PortForwardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = UiPalette::of(cx);
-        let mut root = v_flex()
-            .size_full()
+        let can_add = !self.servers.is_empty() && !self.saving;
+
+        // 1. Top floating pill bar: [Refresh] [+ Add Rule]
+        let top_bar = h_flex()
+            .w_full()
+            .h(px(48.0))
             .px(px(SPACE_XXL))
-            .pt(px(SPACE_MD))
-            .pb(px(SPACE_XXL))
-            .gap(px(SPACE_LG))
-            .bg(palette.window)
+            .gap(px(10.0))
+            .items_center()
+            .justify_end()
+            .flex_none()
             .child(
                 h_flex()
+                    .id("forward-refresh")
+                    .h(px(FLOATING_PILL_HEIGHT_PX))
+                    .px(px(12.0))
+                    .gap(px(6.0))
                     .items_center()
-                    .justify_between()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(palette.pill)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .shadow(palette.pill_shadow())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_elevated))
+                    .on_click(cx.listener(|view, _, _, cx| view.reload(cx)))
+                    .child(ui_icon(IconName::RefreshCw, 13.0, palette.ink_secondary))
                     .child(
                         div()
-                            .text_size(px(FONT_DISPLAY_PX))
-                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_size(px(FONT_BODY_PX - 0.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(palette.ink_primary)
-                            .child(self.i18n.text("port_forward", "title").to_owned()),
-                    )
+                            .child(self.i18n.text("port_forward", "refresh").to_owned()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("forward-add")
+                    .h(px(FLOATING_PILL_HEIGHT_PX))
+                    .px(px(14.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(if can_add {
+                        palette.accent
+                    } else {
+                        palette.accent_muted
+                    })
+                    .shadow(palette.pill_shadow())
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if !view.servers.is_empty() && !view.saving {
+                            view.open_form(None, window, cx);
+                        }
+                    }))
+                    .child(ui_icon(IconName::Plus, 14.0, palette.on_accent))
                     .child(
-                        h_flex()
-                            .gap(px(SPACE_SM))
-                            .child(
-                                Button::new("forward-refresh")
-                                    .ghost()
-                                    .label(self.i18n.text("port_forward", "refresh"))
-                                    .on_click(cx.listener(|view, _, _, cx| view.reload(cx))),
-                            )
-                            .child(
-                                Button::new("forward-add")
-                                    .primary()
-                                    .label(self.i18n.text("port_forward", "add_rule"))
-                                    .disabled(self.servers.is_empty() || self.saving)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_form(None, window, cx)
-                                    })),
-                            ),
+                        div()
+                            .text_size(px(FONT_BODY_PX - 0.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.on_accent)
+                            .child(self.i18n.text("port_forward", "add_rule").to_owned()),
                     ),
             );
+
+        let mut body = v_flex()
+            .w_full()
+            .px(px(SPACE_XXL))
+            .pt(px(SPACE_XS))
+            .pb(px(SPACE_XXL))
+            .gap(px(SPACE_MD))
+            .child(
+                div()
+                    .text_size(px(FONT_DISPLAY_PX))
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .text_color(palette.ink_primary)
+                    .child(self.i18n.text("port_forward", "title").to_owned()),
+            );
+
         if let Some(error) = &self.error {
-            root = root.child(
+            body = body.child(
                 div()
                     .border(px(1.0))
                     .border_color(palette.danger)
@@ -913,30 +1090,34 @@ impl Render for PortForwardView {
                     .child(error.clone()),
             );
         }
-        if let Some(action) = &self.pending_warning
-            && let Some(rule) = action.exposed_rule()
-        {
-            return root
-                .child(self.render_warning(rule, cx))
-                .overflow_y_scrollbar()
-                .into_any_element();
-        }
-        if self.form_open {
-            root = root.child(self.render_form(cx));
-        }
+
         if self.rules.is_empty() {
-            root = root.child(
-                div()
-                    .p(px(SPACE_LG))
-                    .rounded(px(RADIUS_LG))
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .p(px(SPACE_XXL))
+                    .gap(px(SPACE_SM))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_CARD))
                     .bg(palette.surface)
                     .border(px(1.0))
                     .border_color(palette.hairline)
-                    .text_size(px(FONT_BODY_PX))
-                    .text_color(palette.ink_secondary)
-                    .child(self.i18n.text("port_forward", "empty").to_owned()),
+                    .shadow(palette.card_shadow())
+                    .child(ui_icon(
+                        IconName::ArrowLeftRight,
+                        28.0,
+                        palette.ink_tertiary,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(FONT_BODY_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(self.i18n.text("port_forward", "empty").to_owned()),
+                    ),
             );
         }
+
         let mut server_ids: Vec<_> = self.rules.iter().map(|rule| rule.server_id).collect();
         server_ids.sort_by_key(|id| {
             self.servers
@@ -956,20 +1137,30 @@ impl Render for PortForwardView {
                 );
             let mut group_table = v_flex()
                 .w_full()
-                .rounded(px(RADIUS_LG))
+                .rounded(px(RADIUS_CARD))
                 .bg(palette.surface)
                 .border(px(1.0))
                 .border_color(palette.hairline)
+                .shadow(palette.card_shadow())
                 .overflow_hidden();
-            for rule in self.rules.iter().filter(|rule| rule.server_id == id) {
+            for (idx, rule) in self
+                .rules
+                .iter()
+                .filter(|rule| rule.server_id == id)
+                .enumerate()
+            {
+                if idx > 0 {
+                    group_table = group_table.child(inset_hairline(palette));
+                }
                 group_table = group_table.child(self.render_rule(rule, cx));
             }
-            root = root.child(
+            body = body.child(
                 v_flex()
                     .w_full()
-                    .gap(px(SPACE_XS + 2.0))
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .px(px(4.0))
                             .text_size(px(FONT_LABEL_PX))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(palette.ink_secondary)
@@ -978,7 +1169,34 @@ impl Render for PortForwardView {
                     .child(group_table),
             );
         }
-        root.overflow_y_scrollbar().into_any_element()
+
+        let mut root = v_flex()
+            .relative()
+            .size_full()
+            .bg(palette.window)
+            .overflow_hidden()
+            .child(top_bar)
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .w_full()
+                    .child(body)
+                    .overflow_y_scrollbar(),
+            );
+
+        if self.form_open {
+            root = root.child(self.render_form_modal(cx));
+        }
+
+        if let Some(action) = &self.pending_warning
+            && let Some(rule) = action.exposed_rule()
+        {
+            root = root.child(self.render_warning_modal(rule, cx));
+        }
+
+        root.into_any_element()
     }
 }
 

@@ -213,6 +213,7 @@ pub struct PendingPasteDialog {
 }
 
 /// Filter applied to the server list on the Servers view.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FolderFilter {
     #[default]
@@ -226,9 +227,9 @@ pub enum FolderFilter {
 pub struct AppState {
     pub active_section: NavSection,
     pub sidebar_collapsed: bool,
-    pub library_compact: bool,
     pub always_show_session_tabs: bool,
     pub split_overlay_pane: Option<(u64, PaneId)>,
+    pub open_terminals_menu_open: bool,
     pub ctrl_held: bool,
     pub privacy_redaction: PrivacyRedactionLevel,
     pub palette_mode: Option<PaletteMode>,
@@ -269,7 +270,13 @@ pub struct AppState {
     pub servers_protocol_filter: ServersProtocolFilter,
     pub servers_view_mode: ServersViewMode,
     pub settings_category: SettingsCategory,
+    pub settings_history: Vec<SettingsCategory>,
+    pub settings_history_index: usize,
+    pub settings_preview_visible: bool,
     pub server_editor_open: bool,
+    pub folder_modal_open: bool,
+    pub identity_editor_open: bool,
+    pub remote_desktop_editor_open: bool,
     pub editing_server_id: Option<ServerId>,
     pub editing_remote_desktop_id: Option<RemoteDesktopId>,
     pub renaming_folder_id: Option<domain::model::FolderId>,
@@ -457,9 +464,46 @@ impl AppState {
         }
     }
 
-    /// Toggle the collapsible bottom Library section between full rows and compact icon strip.
-    pub fn toggle_library_compact(&mut self) {
-        self.library_compact = !self.library_compact;
+    /// Select a Settings category while recording back/forward navigation history.
+    pub fn select_settings_category(&mut self, category: SettingsCategory) {
+        if self.settings_history.is_empty() {
+            self.settings_history.push(self.settings_category);
+            self.settings_history_index = 0;
+        }
+        if self.settings_category == category {
+            return;
+        }
+        self.settings_history
+            .truncate(self.settings_history_index + 1);
+        self.settings_history.push(category);
+        self.settings_history_index = self.settings_history.len() - 1;
+        self.settings_category = category;
+    }
+
+    pub fn can_settings_back(&self) -> bool {
+        self.settings_history_index > 0
+    }
+
+    pub fn can_settings_forward(&self) -> bool {
+        self.settings_history_index + 1 < self.settings_history.len()
+    }
+
+    pub fn settings_back(&mut self) {
+        if self.can_settings_back() {
+            self.settings_history_index -= 1;
+            if let Some(&cat) = self.settings_history.get(self.settings_history_index) {
+                self.settings_category = cat;
+            }
+        }
+    }
+
+    pub fn settings_forward(&mut self) {
+        if self.can_settings_forward() {
+            self.settings_history_index += 1;
+            if let Some(&cat) = self.settings_history.get(self.settings_history_index) {
+                self.settings_category = cat;
+            }
+        }
     }
 
     /// Update the status badge for a specific tab.
@@ -855,11 +899,18 @@ mod tests {
     }
 
     #[test]
-    fn closed_tab_undo_is_bounded_and_toggles_library_compact() {
+    fn closed_tab_undo_is_bounded_and_settings_history_navigates_cleanly() {
         let mut state = AppState::default();
-        assert!(!state.library_compact);
-        state.toggle_library_compact();
-        assert!(state.library_compact);
+        assert!(!state.can_settings_back());
+        assert!(!state.can_settings_forward());
+        state.select_settings_category(SettingsCategory::Monitor);
+        assert!(state.can_settings_back());
+        assert!(!state.can_settings_forward());
+        state.settings_back();
+        assert_eq!(state.settings_category, SettingsCategory::General);
+        assert!(state.can_settings_forward());
+        state.settings_forward();
+        assert_eq!(state.settings_category, SettingsCategory::Monitor);
 
         for i in 0..(MAX_CLOSED_TAB_UNDO + 3) {
             state.push_closed_tab_undo(ClosedWorkspaceEntry {

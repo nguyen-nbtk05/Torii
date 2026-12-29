@@ -4,6 +4,7 @@ use domain::model::{
     LocalShellProfile, RemoteDesktopId, RemoteDesktopProfile, ServerId, ServerProfile, Snippet,
     SnippetId,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -18,6 +19,7 @@ use crate::app::i18n::I18n;
 use crate::app::state::{NavSection, WorkspaceTabEntry};
 use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::ui::ui_icon;
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
     FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_MD, RADIUS_PANEL, RADIUS_XS,
@@ -664,6 +666,7 @@ pub fn render_command_palette(
                 .bg(palette.surface_elevated)
                 .border(px(1.0))
                 .border_color(palette.hairline)
+                .shadow(palette.modal_shadow())
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
                     cx.stop_propagation();
@@ -671,12 +674,18 @@ pub fn render_command_palette(
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(46.0))
-                        .px(px(SPACE_MD))
+                        .h(px(48.0))
+                        .px(px(14.0))
+                        .gap(px(SPACE_SM))
                         .items_center()
                         .border_b(px(1.0))
                         .border_color(palette.hairline)
-                        .child(div().w_full().child(Input::new(input))),
+                        .child(ui_icon(IconName::Search, 16.0, palette.ink_tertiary))
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .child(Input::new(input).appearance(false)),
+                        ),
                 )
                 .child(list.overflow_y_scrollbar())
                 .child(footer),
@@ -689,13 +698,15 @@ fn key_hint(keys: &str, label: &str, palette: UiPalette) -> impl IntoElement {
         .items_center()
         .child(
             div()
-                .px(px(5.0))
-                .py(px(1.0))
+                .px(px(6.0))
+                .py(px(1.5))
                 .rounded(px(RADIUS_XS))
-                .bg(palette.surface_sunken)
+                .bg(palette.surface)
                 .border(px(1.0))
                 .border_color(palette.hairline)
+                .shadow(palette.keycap_shadow())
                 .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.ink_secondary)
                 .child(keys.to_string()),
         )

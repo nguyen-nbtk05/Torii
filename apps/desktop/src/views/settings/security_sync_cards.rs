@@ -768,6 +768,7 @@ pub fn render_backup_card(
         .bg(palette.surface)
         .border(px(1.0))
         .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
         .child(
             div()
                 .text_size(px(FONT_LABEL_PX))
@@ -947,6 +948,7 @@ pub fn render_vault_card(
         .bg(palette.surface)
         .border(px(1.0))
         .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
         .child(
             h_flex()
                 .justify_between()
@@ -1129,6 +1131,7 @@ pub fn render_sync_card(
         .bg(palette.surface)
         .border(px(1.0))
         .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
         .child(
             h_flex()
                 .justify_between()

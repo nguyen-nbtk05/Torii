@@ -396,8 +396,49 @@ fn monitor_card(
         .bg(palette.surface)
         .border(px(1.0))
         .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
         .child(head)
         .child(body)
+        .into_any_element()
+}
+
+fn compact_gpu_meter_row(
+    label: &str,
+    percent: f64,
+    bar_color: Hsla,
+    palette: UiPalette,
+) -> AnyElement {
+    let pct = percent.clamp(0.0, 100.0);
+    h_flex()
+        .w_full()
+        .gap(px(SPACE_SM))
+        .items_center()
+        .child(
+            div()
+                .w(px(88.0))
+                .flex_none()
+                .font_family("JetBrains Mono")
+                .text_size(px(FONT_HELP_PX))
+                .text_color(bar_color)
+                .child(format!("{label}: {pct:5.1}%")),
+        )
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .h(px(7.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(palette.surface_sunken)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative((pct / 100.0) as f32))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(bar_color),
+                ),
+        )
         .into_any_element()
 }
 
@@ -1292,7 +1333,69 @@ impl Render for MonitorView {
                             ))
                             .into_any_element(),
                     );
+                    let multi_gpu = devices.len() > 1;
                     for (device_index, device) in devices.iter().enumerate() {
+                        if multi_gpu && device_index > 0 {
+                            body = body.child(div().w_full().h(px(1.0)).bg(palette.hairline));
+                        }
+                        if multi_gpu {
+                            let mut compact = v_flex().w_full().gap(px(5.0)).child(
+                                div()
+                                    .text_size(px(FONT_TITLE_PX))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.ink_primary)
+                                    .child(format!("→ {}", device.name)),
+                            );
+                            if let Some(util) = device.gpu_utilization_percent {
+                                let util_f = f64::from(util);
+                                compact = compact.child(compact_gpu_meter_row(
+                                    "GPU",
+                                    util_f,
+                                    palette.threshold_color(util_f),
+                                    palette,
+                                ));
+                            }
+                            if let (Some(used), Some(total)) =
+                                (device.memory_used_mib, device.memory_total_mib)
+                            {
+                                let vram_pct = if total > 0 {
+                                    (used as f64 / total as f64) * 100.0
+                                } else {
+                                    0.0
+                                };
+                                let vram_color = if vram_pct >= 75.0 {
+                                    palette.threshold_color(vram_pct)
+                                } else {
+                                    palette.series_secondary
+                                };
+                                compact = compact.child(compact_gpu_meter_row(
+                                    "VRAM", vram_pct, vram_color, palette,
+                                ));
+                            }
+                            let mut meta_parts: Vec<String> = Vec::new();
+                            if let Some(temp) = device.temperature_celsius {
+                                meta_parts.push(format!("{temp}°C"));
+                            }
+                            if let Some(fan) = device.fan_speed_percent {
+                                meta_parts.push(format!("{}: {fan}%", i18n.text("monitor", "fan")));
+                            }
+                            if let (Some(used), Some(total)) =
+                                (device.memory_used_mib, device.memory_total_mib)
+                            {
+                                meta_parts.push(format!("{used} / {total} MiB"));
+                            }
+                            if !meta_parts.is_empty() {
+                                compact = compact.child(
+                                    div()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(FONT_AXIS_PX))
+                                        .text_color(palette.ink_tertiary)
+                                        .child(meta_parts.join("  ·  ")),
+                                );
+                            }
+                            body = body.child(compact);
+                            continue;
+                        }
                         let mut dev_box = v_flex().gap(px(SPACE_SM)).child(
                             div()
                                 .text_size(px(FONT_TITLE_PX))

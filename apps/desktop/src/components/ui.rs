@@ -1,0 +1,258 @@
+//! Curated Lucide icon helpers, Torii brand SVG asset source, floating pill primitives,
+//! and reusable modal shells aligned with `DESIGN.md`.
+
+use std::borrow::Cow;
+
+use gpui_kit::assets::{Assets, IconName, icon_assets};
+use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, AssetSource, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Result as GpuiResult, SharedString, StatefulInteractiveElement, Styled, div, px, svg,
+};
+
+use crate::components::ActionCallback;
+use crate::theme::{
+    FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_PILL, SPACE_LG,
+    SPACE_MD, SPACE_SM, UiPalette,
+};
+
+/// Asset path registered for Torii's geometric gate SVG mark.
+pub const TORII_LOGO_ASSET_PATH: &str = "torii/logo-mark.svg";
+const TORII_LOGO_SVG_BYTES: &[u8] = include_bytes!("../../../../assets/icons/logo-mark.svg");
+
+icon_assets!(
+    ToriiLucideIcons,
+    [
+        Activity,
+        ArrowLeftRight,
+        ArrowRight,
+        Check,
+        ChevronLeft,
+        ChevronRight,
+        CircleQuestionMark,
+        Cloud,
+        CodeXml,
+        Cpu,
+        Ellipsis,
+        Eye,
+        EyeOff,
+        FileCode,
+        Folder,
+        Gauge,
+        Globe,
+        HardDrive,
+        House,
+        Info,
+        KeyRound,
+        Keyboard,
+        Laptop,
+        LayoutGrid,
+        LayoutList,
+        Lock,
+        LockOpen,
+        Monitor,
+        Palette,
+        PanelLeft,
+        Pencil,
+        Play,
+        Plus,
+        Redo,
+        RefreshCw,
+        RotateCcw,
+        Search,
+        Server,
+        Settings,
+        Shield,
+        SlidersHorizontal,
+        Split,
+        SquareTerminal,
+        Terminal,
+        Trash,
+        Type,
+        Undo,
+        UserRoundKey,
+        X,
+    ]
+);
+
+/// Combined desktop asset source serving curated Lucide SVGs, Torii's gate mark, and `gpui-kit`
+/// default component icons without embedding the full 1,830-icon catalog.
+pub struct ToriiAssets;
+
+impl AssetSource for ToriiAssets {
+    fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
+        if path == TORII_LOGO_ASSET_PATH {
+            return Ok(Some(Cow::Borrowed(TORII_LOGO_SVG_BYTES)));
+        }
+        if let Some(bytes) = ToriiLucideIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
+        let mut paths = Assets.list(path)?;
+        paths.extend(ToriiLucideIcons.list(path)?);
+        if TORII_LOGO_ASSET_PATH.starts_with(path) {
+            paths.push(TORII_LOGO_ASSET_PATH.into());
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+/// Render a crisp Lucide icon sized in logical pixels with an explicit semantic color.
+pub fn ui_icon(name: IconName, size_px: f32, color: Hsla) -> AnyElement {
+    Icon::new(name)
+        .size(px(size_px))
+        .text_color(color)
+        .into_any_element()
+}
+
+/// Render Torii's native SVG gate emblem tinted cleanly to `color`.
+pub fn torii_svg_mark(size_px: f32, color: Hsla) -> AnyElement {
+    svg()
+        .path(TORII_LOGO_ASSET_PATH)
+        .size(px(size_px))
+        .flex_none()
+        .text_color(color)
+        .into_any_element()
+}
+
+/// Render a floating primary Indigo pill CTA button (`+ New Server`, `+ Add Snippet`, ...).
+pub fn primary_pill_button(
+    id: impl Into<gpui_kit::ElementId>,
+    icon: IconName,
+    label: String,
+    palette: UiPalette,
+    on_click: ActionCallback,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .h(px(FLOATING_PILL_HEIGHT_PX))
+        .px(px(14.0))
+        .gap(px(6.0))
+        .items_center()
+        .rounded(px(RADIUS_PILL))
+        .bg(palette.accent)
+        .shadow(palette.pill_shadow())
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.accent_hover))
+        .on_click(move |_ev, window, cx| on_click(window, cx))
+        .child(ui_icon(icon, 14.0, palette.on_accent))
+        .child(
+            div()
+                .text_size(px(FONT_BODY_PX - 0.5))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette.on_accent)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .into_any_element()
+}
+
+/// Render a centered floating CRUD modal dialog with scrim backdrop and `×` dismiss header.
+pub fn render_modal_overlay(
+    id_prefix: &str,
+    title: String,
+    max_width_px: f32,
+    body: AnyElement,
+    palette: UiPalette,
+    on_close: ActionCallback,
+) -> AnyElement {
+    let backdrop_close = on_close.clone();
+    let header_close = on_close;
+    div()
+        .id(gpui_kit::ElementId::Name(
+            format!("{id_prefix}-scrim").into(),
+        ))
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .bg(palette.modal_scrim)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            backdrop_close(window, cx);
+        })
+        .child(
+            v_flex()
+                .id(gpui_kit::ElementId::Name(
+                    format!("{id_prefix}-panel").into(),
+                ))
+                .w_full()
+                .max_w(px(max_width_px))
+                .max_h(px(620.0))
+                .rounded(px(RADIUS_CARD))
+                .bg(palette.surface_elevated)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .shadow(palette.modal_shadow())
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(48.0))
+                        .px(px(SPACE_LG))
+                        .items_center()
+                        .justify_between()
+                        .border_b(px(1.0))
+                        .border_color(palette.hairline)
+                        .child(
+                            div()
+                                .text_size(px(FONT_TITLE_PX + 2.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.ink_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .id(gpui_kit::ElementId::Name(
+                                    format!("{id_prefix}-close").into(),
+                                ))
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RADIUS_PILL))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(palette.row_hover))
+                                .on_click(move |_, window, cx| header_close(window, cx))
+                                .child(ui_icon(IconName::X, 15.0, palette.ink_secondary)),
+                        ),
+                )
+                .child(div().w_full().p(px(SPACE_LG)).gap(px(SPACE_MD)).child(body)),
+        )
+        .into_any_element()
+}
+
+/// Render an inset `1px` horizontal divider (`mx=16px`) inside elevated paper cards.
+pub fn inset_hairline(palette: UiPalette) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(SPACE_LG))
+        .child(div().w_full().h(px(1.0)).bg(palette.hairline))
+        .into_any_element()
+}
+
+/// Render a reusable subtle pill tag or badge (`h=22px`, `px=8px`).
+pub fn soft_badge(label: String, text_color: Hsla, bg: Hsla) -> AnyElement {
+    div()
+        .h(px(22.0))
+        .px(px(SPACE_SM))
+        .flex()
+        .items_center()
+        .rounded(px(RADIUS_PILL))
+        .bg(bg)
+        .text_size(px(FONT_BODY_PX - 1.5))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(text_color)
+        .child(label)
+        .into_any_element()
+}

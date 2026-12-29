@@ -34,7 +34,6 @@ use domain::traits::{
 use domain::{DomainError, DomainResult, SecretString};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -96,7 +95,8 @@ use crate::views::remote_desktop::{
     render_remote_desktop_manager,
 };
 use crate::views::servers::{
-    ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
+    ServerEditorForm, ServerEditorModalCallbacks, ServerTransportChoice, ServersViewCallbacks,
+    render_folder_modal, render_server_editor_modal, render_servers_view,
 };
 use crate::views::settings::{
     BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsCategory, SettingsForm, SyncForm,
@@ -617,6 +617,7 @@ impl ToriiApp {
                     .masked(true)
                     .placeholder(i18n.text("servers", "cf_client_secret").to_string())
             }),
+            selected_folder_id: None,
             selected_identity_id: None,
             auth_method: AuthMethod::Password,
             transport_choice: ServerTransportChoice::DirectTcp,
@@ -1047,6 +1048,8 @@ impl ToriiApp {
                     self.i18n.set_locale(self.state.settings.ui_locale);
                 }
                 self.state.clear_server_form = true;
+                self.state.server_editor_open = false;
+                self.state.editing_server_id = None;
                 self.refresh_workflow_context(cx);
             }
             UiEvent::IdentitySaved {
@@ -1063,6 +1066,7 @@ impl ToriiApp {
                     self.i18n.set_locale(self.state.settings.ui_locale);
                 }
                 self.state.clear_identity_form = true;
+                self.state.identity_editor_open = false;
                 self.refresh_workflow_context(cx);
             }
             UiEvent::FolderSaved {
@@ -1079,6 +1083,7 @@ impl ToriiApp {
                     self.i18n.set_locale(self.state.settings.ui_locale);
                 }
                 self.state.renaming_folder_id = None;
+                self.state.folder_modal_open = false;
                 self.state.clear_folder_form = true;
                 self.refresh_workflow_context(cx);
             }
@@ -2108,14 +2113,44 @@ impl ToriiApp {
         let mods = event.keystroke.modifiers;
         let primary = mods.control || mods.platform;
 
-        if key == "escape"
-            && self.state.palette_mode.is_none()
-            && self.state.split_overlay_pane.is_some()
-        {
-            self.state.split_overlay_pane = None;
-            cx.notify();
-            cx.stop_propagation();
-            return;
+        if key == "escape" && self.state.palette_mode.is_none() {
+            if self.state.open_terminals_menu_open {
+                self.state.open_terminals_menu_open = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.server_editor_open || self.state.editing_server_id.is_some() {
+                self.cancel_edit_server(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.folder_modal_open {
+                self.state.folder_modal_open = false;
+                self.state.renaming_folder_id = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.identity_editor_open {
+                self.state.identity_editor_open = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.remote_desktop_editor_open {
+                self.state.remote_desktop_editor_open = false;
+                self.state.editing_remote_desktop_id = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.split_overlay_pane.is_some() {
+                self.state.split_overlay_pane = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if let Some(mode) = self.state.palette_mode {
@@ -3023,6 +3058,8 @@ impl ToriiApp {
             return;
         };
         self.state.editing_server_id = Some(server_id);
+        self.state.server_editor_open = true;
+        self.server_form.selected_folder_id = server.folder_id;
         self.server_form
             .name
             .update(cx, |i, cx| i.set_value(server.name, window, cx));
@@ -3107,7 +3144,9 @@ impl ToriiApp {
     }
 
     fn cancel_edit_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.server_editor_open = false;
         self.state.editing_server_id = None;
+        self.server_form.selected_folder_id = None;
         self.server_form
             .name
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -3386,11 +3425,7 @@ impl ToriiApp {
             .collect();
 
         let now_ms = current_epoch_ms();
-        let folder_id = match self.state.folder_filter {
-            FolderFilter::Folder(id) => Some(id),
-            FolderFilter::Ungrouped => None,
-            FolderFilter::All => existing.as_ref().and_then(|item| item.folder_id),
-        };
+        let folder_id = self.server_form.selected_folder_id;
         let profile = ServerProfile {
             id: existing
                 .as_ref()
@@ -3763,7 +3798,6 @@ impl Render for ToriiApp {
             SidebarProps {
                 active: self.state.active_section,
                 collapsed: self.state.sidebar_collapsed,
-                library_compact: self.state.library_compact,
                 ctrl_held: self.state.ctrl_held,
                 redaction: self.state.privacy_redaction,
                 workspace_tabs: &self.state.workspace_tabs,
@@ -3823,31 +3857,6 @@ impl Render for ToriiApp {
                 on_reopen_closed_tab: on_reopen_closed_tab.clone(),
                 on_dismiss_closed_tab: on_dismiss_closed_tab.clone(),
                 on_toggle_collapse,
-                on_toggle_library_compact: {
-                    let weak = app_weak.clone();
-                    Rc::new(move |_window, cx| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.state.toggle_library_compact();
-                            app_cx.notify();
-                        }));
-                    })
-                },
-                on_open_command_palette: {
-                    let weak = app_weak.clone();
-                    Rc::new(move |window, cx| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.open_palette(PaletteMode::CommandPalette, window, app_cx);
-                        }));
-                    })
-                },
-                on_open_new_session: {
-                    let weak = app_weak.clone();
-                    Rc::new(move |window, cx| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.open_palette(PaletteMode::NewSession, window, app_cx);
-                        }));
-                    })
-                },
                 on_vault_action: {
                     let weak = app_weak.clone();
                     Rc::new(move |window, cx| {
@@ -3952,6 +3961,45 @@ impl Render for ToriiApp {
                         },
                     )
                 };
+                let on_apply_suggestion = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |suggested: String, window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.quick_connect.command.update(app_cx, |input, cx| {
+                                input.set_value(suggested, window, cx);
+                            });
+                            app_cx.notify();
+                        }));
+                    })
+                };
+                let on_edit_server = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |server_id: ServerId, window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.begin_edit_server(server_id, window, app_cx);
+                        }));
+                    })
+                };
+                let on_new_server = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.cancel_edit_server(window, app_cx);
+                            app.state.server_editor_open = true;
+                            app_cx.notify();
+                        }));
+                    })
+                };
+                let on_show_all_servers = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.navigate_to(NavSection::Servers);
+                            app.sync_monitor_visibility(app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                };
                 let on_open_local = {
                     let weak = app_weak.clone();
                     Rc::new(move |index: usize, window: &mut Window, cx: &mut App| {
@@ -3979,8 +4027,12 @@ impl Render for ToriiApp {
                         on_select_jump,
                         on_toggle_options,
                         on_quick_connect,
+                        on_apply_suggestion,
                         on_run_recent_command,
                         on_connect_server_tool,
+                        on_edit_server,
+                        on_new_server,
+                        on_show_all_servers,
                         on_open_local,
                     },
                     cx,
@@ -3989,15 +4041,6 @@ impl Render for ToriiApp {
             }
             NavSection::Servers => {
                 let callbacks = ServersViewCallbacks {
-                    on_select_filter: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |filter, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.state.folder_filter = filter;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
                     on_select_protocol: {
                         let weak = app_weak.clone();
                         Rc::new(move |proto, _window, cx| {
@@ -4026,20 +4069,57 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
-                    on_toggle_editor: {
+                    on_toggle_open_terminals_menu: {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.state.server_editor_open = !app.state.server_editor_open;
+                                app.state.open_terminals_menu_open =
+                                    !app.state.open_terminals_menu_open;
                                 app_cx.notify();
                             }));
                         })
                     },
-                    on_add_folder: {
+                    on_close_open_terminals_menu: {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.handle_save_folder(app_cx);
+                                app.state.open_terminals_menu_open = false;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_focus_workspace: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |ws_id: u64, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.active_tab_id = Some(ws_id);
+                                app.state.active_section = NavSection::Workspace;
+                                app.sync_monitor_visibility(app_cx);
+                                app.focus_active_terminal_if_workspace(window, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_open_new_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.cancel_edit_server(window, app_cx);
+                                app.state.server_editor_open = true;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_open_new_folder: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.renaming_folder_id = None;
+                                app.server_form.folder_name.update(app_cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
+                                app.state.folder_modal_open = true;
+                                app_cx.notify();
                             }));
                         })
                     },
@@ -4055,20 +4135,9 @@ impl Render for ToriiApp {
                                     app.server_form.folder_name.update(app_cx, |input, cx| {
                                         input.set_value(existing_name, window, cx);
                                     });
+                                    app.state.folder_modal_open = true;
                                     app_cx.notify();
                                 }
-                            }));
-                        })
-                    },
-                    on_cancel_rename_folder: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.state.renaming_folder_id = None;
-                                app.server_form.folder_name.update(app_cx, |input, cx| {
-                                    input.set_value("", window, cx);
-                                });
-                                app_cx.notify();
                             }));
                         })
                     },
@@ -4078,6 +4147,7 @@ impl Render for ToriiApp {
                             drop(weak.update(cx, |app, _app_cx| {
                                 if app.state.renaming_folder_id == Some(folder_id) {
                                     app.state.renaming_folder_id = None;
+                                    app.state.folder_modal_open = false;
                                     app.state.clear_folder_form = true;
                                 }
                                 if app.state.folder_filter == FolderFilter::Folder(folder_id) {
@@ -4091,76 +4161,6 @@ impl Render for ToriiApp {
                                     }
                                     Self::spawn_reload_data(services);
                                 });
-                            }));
-                        })
-                    },
-                    on_set_identity: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |identity_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.selected_identity_id = identity_id;
-                                if let Some(id) = identity_id
-                                    && let Some(identity) =
-                                        app.state.identities.iter().find(|item| item.id == id)
-                                {
-                                    app.server_form.auth_method = identity.auth_method;
-                                }
-                                app.refresh_input_placeholders(window, app_cx);
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_set_auth: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |method, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.auth_method = method;
-                                app.refresh_input_placeholders(window, app_cx);
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_set_transport: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |choice, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.transport_choice = choice;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_set_jump_server: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |jump_id, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.jump_server_id = jump_id;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_session_only: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.session_only_secret =
-                                    !app.server_form.session_only_secret;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_save_server: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.handle_save_server(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_cancel_edit: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.cancel_edit_server(window, app_cx);
                             }));
                         })
                     },
@@ -4284,18 +4284,14 @@ impl Render for ToriiApp {
                     &self.state.identities,
                     &connected_servers,
                     &self.state.latest_monitor_samples,
+                    &self.state.workspace_tabs,
                     self.state.folder_filter,
                     self.state.servers_protocol_filter,
                     self.state.servers_view_mode,
                     self.state.privacy_redaction,
                     &self.servers_search_input,
-                    self.state.server_editor_open,
-                    self.state.editing_server_id,
-                    self.state.renaming_folder_id,
-                    &self.server_form,
-                    self.state.keyring_unavailable_notice,
+                    self.state.open_terminals_menu_open,
                     &self.local_shells,
-                    self.state.has_local_tab(),
                     detail_width_px,
                     &self.i18n,
                     &callbacks,
@@ -4306,8 +4302,27 @@ impl Render for ToriiApp {
             NavSection::Identities => render_identities_view(
                 &self.state.identities,
                 &self.identity_form,
+                self.state.identity_editor_open,
                 self.state.last_import_summary.as_ref(),
                 &self.i18n,
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.identity_editor_open = true;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.identity_editor_open = false;
+                            app_cx.notify();
+                        }));
+                    })
+                },
                 {
                     let weak = app_weak.clone();
                     Rc::new(move |method, window, cx| {
@@ -4586,6 +4601,16 @@ impl Render for ToriiApp {
             NavSection::Snippets => self.snippets_view.clone().into_any_element(),
             NavSection::RemoteDesktop => {
                 let callbacks = RemoteDesktopEditorCallbacks {
+                    on_open_new: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.cancel_edit_remote_desktop(window, app_cx);
+                                app.state.remote_desktop_editor_open = true;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
                     on_set_protocol: {
                         let weak = app_weak.clone();
                         Rc::new(move |protocol, window, cx| {
@@ -4732,20 +4757,18 @@ impl Render for ToriiApp {
                         })
                     },
                 };
-                v_flex()
-                    .size_full()
-                    .child(render_remote_desktop_manager(
-                        &self.state.remote_desktops,
-                        &self.state.servers,
-                        &self.remote_desktop_form,
-                        self.state.keyring_unavailable_notice,
-                        self.state.privacy_redaction,
-                        &self.i18n,
-                        &callbacks,
-                        cx,
-                    ))
-                    .overflow_y_scrollbar()
-                    .into_any_element()
+                render_remote_desktop_manager(
+                    &self.state.remote_desktops,
+                    &self.state.servers,
+                    &self.remote_desktop_form,
+                    self.state.remote_desktop_editor_open,
+                    self.state.keyring_unavailable_notice,
+                    self.state.privacy_redaction,
+                    &self.i18n,
+                    &callbacks,
+                    cx,
+                )
+                .into_any_element()
             }
             NavSection::Settings => {
                 let callbacks = SettingsCallbacks {
@@ -4753,8 +4776,47 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |category: SettingsCategory, _window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.state.settings_category = category;
+                                app.state.select_settings_category(category);
                                 app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_back: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings_back();
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_forward: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings_forward();
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_preview: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings_preview_visible =
+                                    !app.state.settings_preview_visible;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_reset_terminal: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.terminal =
+                                    domain::model::TerminalSettings::default();
+                                app.state.settings_refresh_form = true;
+                                app.save_settings(window, app_cx);
                             }));
                         })
                     },
@@ -5051,6 +5113,9 @@ impl Render for ToriiApp {
                 };
                 render_settings_view(
                     self.state.settings_category,
+                    self.state.can_settings_back(),
+                    self.state.can_settings_forward(),
+                    self.state.settings_preview_visible,
                     self.state.always_show_session_tabs,
                     self.state.privacy_redaction,
                     &self.state.settings,
@@ -5351,6 +5416,127 @@ impl Render for ToriiApp {
                 Rc::new(move |_w, cx| {
                     drop(cancel_weak.update(cx, |app, app_cx| {
                         app.confirm_rebootstrap_sync(false, app_cx);
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if self.state.server_editor_open || self.state.editing_server_id.is_some() {
+            let modal_callbacks = ServerEditorModalCallbacks {
+                on_set_folder: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |folder_id, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.selected_folder_id = folder_id;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_identity: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |identity_id, window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.selected_identity_id = identity_id;
+                            if let Some(id) = identity_id
+                                && let Some(identity) =
+                                    app.state.identities.iter().find(|item| item.id == id)
+                            {
+                                app.server_form.auth_method = identity.auth_method;
+                            }
+                            app.refresh_input_placeholders(window, app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_auth: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |method, window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.auth_method = method;
+                            app.refresh_input_placeholders(window, app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_transport: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |choice, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.transport_choice = choice;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_jump_server: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |jump_id, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.jump_server_id = jump_id;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_toggle_session_only: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.session_only_secret =
+                                !app.server_form.session_only_secret;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_save_server: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.handle_save_server(window, app_cx);
+                        }));
+                    })
+                },
+                on_cancel_edit: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.cancel_edit_server(window, app_cx);
+                        }));
+                    })
+                },
+            };
+            shell = shell.child(render_server_editor_modal(
+                &self.state.folders,
+                &self.state.servers,
+                &self.state.identities,
+                self.state.editing_server_id,
+                &self.server_form,
+                self.state.keyring_unavailable_notice,
+                &self.i18n,
+                &modal_callbacks,
+                cx,
+            ));
+        }
+
+        if self.state.folder_modal_open {
+            let save_weak = app_weak.clone();
+            let close_weak = app_weak.clone();
+            shell = shell.child(render_folder_modal(
+                &self.server_form.folder_name,
+                self.state.renaming_folder_id.is_some(),
+                &self.i18n,
+                Rc::new(move |_window, cx| {
+                    drop(save_weak.update(cx, |app, app_cx| {
+                        app.handle_save_folder(app_cx);
+                    }));
+                }),
+                Rc::new(move |window, cx| {
+                    drop(close_weak.update(cx, |app, app_cx| {
+                        app.state.folder_modal_open = false;
+                        app.state.renaming_folder_id = None;
+                        app.server_form.folder_name.update(app_cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        app_cx.notify();
                     }));
                 }),
                 cx,

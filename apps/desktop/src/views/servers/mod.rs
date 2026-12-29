@@ -1,6 +1,13 @@
-//! Servers and folder hierarchy management view aligned with `DESIGN.md`:
-//! compact `28px` toolbar (`All / SSH / Remote Desktop` filter, search, Privacy Redaction toggle,
-//! `List / Cards` layout switch), pinned Local Machine row, stripe-free table, and `ServerCard` grid.
+//! Fork-faithful Servers & Folders view aligned with `DESIGN.md`:
+//!
+//! - Top floating pill bar (`Privacy | Open Terminals...`, Indigo `+ New Server`, borderless
+//!   pill search) with an anchored `Open Terminals...` dropdown listing Local Shells and Open
+//!   Sessions.
+//! - Single elevated `#F3F3F5` `r=16px` paper table card with inline sentence-case folder group
+//!   headers + right-aligned counts, `54px` two-line server rows with inset hairlines, live tabular
+//!   CPU percentages, flat `Files`/`Monitor` links, and soft `Connect` pill buttons turning Indigo
+//!   on hover.
+//! - Floating `ServerEditor` and `Folder` modal overlays reusable from both Home and Servers.
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,31 +15,33 @@ use domain::model::{
     AuthMethod, Folder, FolderId, Identity, IdentityId, LocalShellProfile, MonitorSample,
     RemoteDesktopId, RemoteDesktopProfile, ServerId, ServerProfile, TransportKind,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative, rems,
+    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, px, relative,
 };
 
 use crate::app::i18n::I18n;
-use crate::app::state::FolderFilter;
+use crate::app::state::{FolderFilter, WorkspaceTabEntry};
 use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::ui::{inset_hairline, primary_pill_button, render_modal_overlay, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_LABEL_PX,
-    FONT_TITLE_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
-    SERVER_CARD_MIN_WIDTH_PX, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL,
-    TABLE_ROW_HEIGHT_PX, UiPalette,
+    FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
+    FONT_HELP_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PANEL, RADIUS_PILL, RADIUS_SM,
+    SERVER_CARD_GAP_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    SPACE_XXL, UiPalette,
 };
 use crate::views::home::quick_connect::compute_grid_columns;
 use crate::views::home::render_server_card;
 
-/// Protocol filter in the Servers view toolbar.
+/// Protocol filter in the Servers view header.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ServersProtocolFilter {
     #[default]
@@ -41,7 +50,7 @@ pub enum ServersProtocolFilter {
     RemoteDesktop,
 }
 
-/// Presentation layout mode in the Servers view toolbar.
+/// Presentation layout mode in the Servers view header.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ServersViewMode {
     #[default]
@@ -94,7 +103,7 @@ pub fn filter_servers_and_remote_desktops<'a>(
     (filtered_servers, filtered_rd)
 }
 
-/// Transport selector inside the Add Server form.
+/// Transport selector inside the Add/Edit Server modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerTransportChoice {
     DirectTcp,
@@ -103,7 +112,7 @@ pub enum ServerTransportChoice {
     CloudflareInteractiveSso,
 }
 
-/// Form input entities owned by the Servers view.
+/// Form input entities owned by the Servers modal editor.
 pub struct ServerEditorForm {
     pub folder_name: Entity<InputState>,
     pub name: Entity<InputState>,
@@ -116,6 +125,7 @@ pub struct ServerEditorForm {
     pub cf_hostname: Entity<InputState>,
     pub cf_client_id: Entity<InputState>,
     pub cf_client_secret: Entity<InputState>,
+    pub selected_folder_id: Option<FolderId>,
     pub selected_identity_id: Option<IdentityId>,
     pub auth_method: AuthMethod,
     pub transport_choice: ServerTransportChoice,
@@ -125,22 +135,16 @@ pub struct ServerEditorForm {
 
 /// Callbacks injected by `ToriiApp` into the Servers view.
 pub struct ServersViewCallbacks {
-    pub on_select_filter: ValueCallback<FolderFilter>,
     pub on_select_protocol: ValueCallback<ServersProtocolFilter>,
     pub on_select_view_mode: ValueCallback<ServersViewMode>,
     pub on_cycle_privacy: ActionCallback,
-    pub on_toggle_editor: ActionCallback,
-    pub on_add_folder: ActionCallback,
+    pub on_toggle_open_terminals_menu: ActionCallback,
+    pub on_close_open_terminals_menu: ActionCallback,
+    pub on_focus_workspace: ValueCallback<u64>,
+    pub on_open_new_server: ActionCallback,
+    pub on_open_new_folder: ActionCallback,
     pub on_rename_folder: ValueCallback<FolderId>,
-    pub on_cancel_rename_folder: ActionCallback,
     pub on_delete_folder: ValueCallback<FolderId>,
-    pub on_set_identity: ValueCallback<Option<IdentityId>>,
-    pub on_set_auth: ValueCallback<AuthMethod>,
-    pub on_set_transport: ValueCallback<ServerTransportChoice>,
-    pub on_set_jump_server: ValueCallback<Option<ServerId>>,
-    pub on_toggle_session_only: ActionCallback,
-    pub on_save_server: ActionCallback,
-    pub on_cancel_edit: ActionCallback,
     pub on_edit_server: ValueCallback<ServerId>,
     pub on_connect_server: ValueCallback<ServerId>,
     pub on_connect_server_tool: ValueCallback<(ServerId, PaneTool)>,
@@ -149,7 +153,20 @@ pub struct ServersViewCallbacks {
     pub on_open_local_shell: ValueCallback<usize>,
 }
 
-/// Render the Folders tree, `28px` toolbar, stripe-free table or `ServerCard` grid, and editor.
+/// Callbacks for the floating Add/Edit Server modal dialog.
+pub struct ServerEditorModalCallbacks {
+    pub on_set_folder: ValueCallback<Option<FolderId>>,
+    pub on_set_identity: ValueCallback<Option<IdentityId>>,
+    pub on_set_auth: ValueCallback<AuthMethod>,
+    pub on_set_transport: ValueCallback<ServerTransportChoice>,
+    pub on_set_jump_server: ValueCallback<Option<ServerId>>,
+    pub on_toggle_session_only: ActionCallback,
+    pub on_save_server: ActionCallback,
+    pub on_cancel_edit: ActionCallback,
+}
+
+/// Render the clean Fork-faithful Servers view with floating pill bar, single elevated paper
+/// table card (inline folder groups), optional `Cards` layout, and `Open Terminals...` popover.
 #[allow(clippy::too_many_arguments)]
 pub fn render_servers_view(
     folders: &[Folder],
@@ -158,132 +175,21 @@ pub fn render_servers_view(
     identities: &[Identity],
     connected_servers: &HashSet<ServerId>,
     latest_samples: &HashMap<ServerId, MonitorSample>,
+    workspace_tabs: &[WorkspaceTabEntry],
     folder_filter: FolderFilter,
     protocol_filter: ServersProtocolFilter,
     view_mode: ServersViewMode,
     redaction: PrivacyRedactionLevel,
     search_input: &Entity<InputState>,
-    editor_open: bool,
-    editing_server_id: Option<ServerId>,
-    renaming_folder_id: Option<FolderId>,
-    form: &ServerEditorForm,
-    keyring_unavailable: bool,
+    open_terminals_menu_open: bool,
     local_shells: &[LocalShellProfile],
-    has_local_tab: bool,
     container_width_px: f32,
     i18n: &I18n,
     callbacks: &ServersViewCallbacks,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
     let palette = UiPalette::of(cx);
     let search_query = search_input.read(cx).value().to_string();
-
-    let all_cb = callbacks.on_select_filter.clone();
-    let ungrouped_cb = callbacks.on_select_filter.clone();
-    let mut folder_list = v_flex()
-        .w(px(236.0))
-        .flex_none()
-        .gap(rems(0.5))
-        .p(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
-        .border(px(1.0))
-        .border_color(theme.border)
-        .child(
-            Button::new("folder-all")
-                .label(i18n.text("servers", "all_servers"))
-                .when(folder_filter == FolderFilter::All, ButtonVariants::primary)
-                .when(folder_filter != FolderFilter::All, ButtonVariants::ghost)
-                .on_click(move |_event, window, cx| all_cb(FolderFilter::All, window, cx)),
-        )
-        .child(
-            Button::new("folder-ungrouped")
-                .label(i18n.text("servers", "ungrouped"))
-                .when(
-                    folder_filter == FolderFilter::Ungrouped,
-                    ButtonVariants::primary,
-                )
-                .when(
-                    folder_filter != FolderFilter::Ungrouped,
-                    ButtonVariants::ghost,
-                )
-                .on_click(move |_event, window, cx| {
-                    ungrouped_cb(FolderFilter::Ungrouped, window, cx)
-                }),
-        );
-
-    for folder in folders {
-        let folder_id = folder.id;
-        let cb = callbacks.on_select_filter.clone();
-        let rename_cb = callbacks.on_rename_folder.clone();
-        let del_cb = callbacks.on_delete_folder.clone();
-        let active = folder_filter == FolderFilter::Folder(folder_id);
-        let btn = Button::new(gpui_kit::ElementId::Name(
-            format!("folder-{folder_id}").into(),
-        ))
-        .label(folder.name.clone());
-        let btn = if active { btn.primary() } else { btn.ghost() };
-        folder_list = folder_list.child(
-            h_flex()
-                .gap(rems(0.25))
-                .items_center()
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .child(btn.on_click(move |_event, window, cx| {
-                            cb(FolderFilter::Folder(folder_id), window, cx)
-                        })),
-                )
-                .child(
-                    Button::new(gpui_kit::ElementId::Name(
-                        format!("folder-ren-{folder_id}").into(),
-                    ))
-                    .ghost()
-                    .label(i18n.text("servers", "rename_folder"))
-                    .on_click(move |_event, window, cx| rename_cb(folder_id, window, cx)),
-                )
-                .child(
-                    Button::new(gpui_kit::ElementId::Name(
-                        format!("folder-del-{folder_id}").into(),
-                    ))
-                    .ghost()
-                    .label("×")
-                    .on_click(move |_event, window, cx| del_cb(folder_id, window, cx)),
-                ),
-        );
-    }
-
-    let add_folder_cb = callbacks.on_add_folder.clone();
-    let cancel_rename_cb = callbacks.on_cancel_rename_folder.clone();
-    let is_renaming = renaming_folder_id.is_some();
-    let mut folder_actions = h_flex().gap(rems(0.25)).items_center().child(
-        Button::new("add-folder-btn")
-            .when(is_renaming, ButtonVariants::primary)
-            .label(i18n.text(
-                "servers",
-                if is_renaming {
-                    "rename_folder"
-                } else {
-                    "add_folder"
-                },
-            ))
-            .on_click(move |_event, window, cx| add_folder_cb(window, cx)),
-    );
-    if is_renaming {
-        folder_actions = folder_actions.child(
-            Button::new("cancel-rename-folder-btn")
-                .ghost()
-                .label(i18n.text("common", "cancel"))
-                .on_click(move |_event, window, cx| cancel_rename_cb(window, cx)),
-        );
-    }
-    folder_list = folder_list
-        .child(Input::new(&form.folder_name))
-        .child(folder_actions);
-
     let (filtered_servers, filtered_rd) = filter_servers_and_remote_desktops(
         servers,
         remote_desktops,
@@ -292,377 +198,1242 @@ pub fn render_servers_view(
         &search_query,
     );
 
-    let mut server_list = v_flex()
-        .gap(px(SPACE_SM))
-        .flex_grow(1.0)
-        .flex_shrink(1.0)
-        .flex_basis(relative(0.0));
+    let folder_map: HashMap<_, _> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();
+    let identity_map: HashMap<_, _> = identities.iter().map(|i| (i.id, i.name.as_str())).collect();
 
-    // Local Machine row pinned cleanly above saved servers.
-    {
-        let mut local_row = h_flex()
-            .w_full()
-            .min_h(px(TABLE_ROW_HEIGHT_PX))
-            .flex_wrap()
-            .px(px(SPACE_MD))
-            .py(px(6.0))
-            .gap(px(SPACE_SM))
-            .items_center()
-            .rounded(px(RADIUS_LG))
-            .bg(palette.surface)
-            .border(px(1.0))
-            .border_color(palette.hairline)
-            .child(
-                div()
-                    .w(px(7.0))
-                    .h(px(7.0))
-                    .rounded(px(RADIUS_PILL))
-                    .bg(if has_local_tab {
-                        palette.success
+    // 1. Top floating pill bar: [Privacy | Open Terminals...]  [+ New Server]  [Search servers]
+    let cycle_privacy_cb = callbacks.on_cycle_privacy.clone();
+    let toggle_terms_cb = callbacks.on_toggle_open_terminals_menu.clone();
+    let new_server_cb = callbacks.on_open_new_server.clone();
+
+    let grouped_pill = h_flex()
+        .h(px(FLOATING_PILL_HEIGHT_PX))
+        .rounded(px(RADIUS_PILL))
+        .bg(palette.pill)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.pill_shadow())
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .id("srv-privacy-toggle")
+                .h_full()
+                .px(px(12.0))
+                .gap(px(6.0))
+                .items_center()
+                .cursor_pointer()
+                .when(redaction.is_active(), |el| el.bg(palette.accent_fill))
+                .hover(move |s| s.bg(palette.row_hover))
+                .on_click(move |_ev, window, cx| cycle_privacy_cb(window, cx))
+                .child(ui_icon(
+                    if redaction.is_active() {
+                        IconName::EyeOff
                     } else {
-                        palette.ink_tertiary
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(px(FONT_TITLE_PX))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(palette.ink_primary)
-                    .child(i18n.text("local", "title").to_string()),
-            );
-        for (index, profile) in local_shells.iter().enumerate() {
-            let cb = callbacks.on_open_local_shell.clone();
-            local_row = local_row.child(
-                Button::new(ElementId::Name(format!("srv-local-shell-{index}").into()))
-                    .ghost()
-                    .label(profile.display_name.clone())
-                    .on_click(move |_event, window, cx| cb(index, window, cx)),
+                        IconName::Eye
+                    },
+                    14.0,
+                    if redaction.is_active() {
+                        palette.accent
+                    } else {
+                        palette.ink_primary
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX - 0.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(if redaction.is_active() {
+                            palette.accent
+                        } else {
+                            palette.ink_primary
+                        })
+                        .whitespace_nowrap()
+                        .child(i18n.text("privacy", "toggle_label").to_string()),
+                ),
+        )
+        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.hairline))
+        .child(
+            h_flex()
+                .id("srv-open-terminals-btn")
+                .h_full()
+                .px(px(12.0))
+                .gap(px(6.0))
+                .items_center()
+                .cursor_pointer()
+                .when(open_terminals_menu_open, |el| el.bg(palette.row_selected))
+                .hover(move |s| s.bg(palette.row_hover))
+                .on_click(move |_ev, window, cx| toggle_terms_cb(window, cx))
+                .child(ui_icon(IconName::SquareTerminal, 14.0, palette.ink_primary))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX - 0.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .whitespace_nowrap()
+                        .child(i18n.text("servers", "open_terminals").to_string()),
+                ),
+        );
+
+    let search_pill = h_flex()
+        .w(px(220.0))
+        .h(px(FLOATING_PILL_HEIGHT_PX))
+        .px(px(12.0))
+        .gap(px(6.0))
+        .items_center()
+        .rounded(px(RADIUS_PILL))
+        .bg(palette.control_fill)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .child(ui_icon(IconName::Search, 14.0, palette.ink_tertiary))
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .child(Input::new(search_input).appearance(false)),
+        );
+
+    let top_bar = h_flex()
+        .w_full()
+        .h(px(48.0))
+        .px(px(SPACE_XXL))
+        .gap(px(10.0))
+        .items_center()
+        .justify_end()
+        .flex_none()
+        .child(grouped_pill)
+        .child(primary_pill_button(
+            "srv-toggle-add",
+            IconName::Plus,
+            i18n.text("home", "new_server").to_string(),
+            palette,
+            new_server_cb.clone(),
+        ))
+        .child(search_pill);
+
+    // 2. Page title row (`Servers`) + compact subtle controls (`+ Folder`, optional protocol filter, `List/Cards`).
+    let new_folder_cb = callbacks.on_open_new_folder.clone();
+    let list_cb = callbacks.on_select_view_mode.clone();
+    let cards_cb = callbacks.on_select_view_mode.clone();
+
+    let mut header_right = h_flex().gap(px(SPACE_SM)).items_center();
+
+    if !remote_desktops.is_empty() || protocol_filter != ServersProtocolFilter::All {
+        let mut proto_bar = h_flex()
+            .h(px(28.0))
+            .p(px(2.0))
+            .gap(px(2.0))
+            .items_center()
+            .rounded(px(RADIUS_PILL))
+            .bg(palette.control_fill);
+        for (filter, id, label) in [
+            (
+                ServersProtocolFilter::All,
+                "srv-proto-all",
+                i18n.text("servers", "filter_all"),
+            ),
+            (
+                ServersProtocolFilter::Ssh,
+                "srv-proto-ssh",
+                i18n.text("servers", "filter_ssh"),
+            ),
+            (
+                ServersProtocolFilter::RemoteDesktop,
+                "srv-proto-rd",
+                i18n.text("servers", "filter_remote_desktop"),
+            ),
+        ] {
+            let cb = callbacks.on_select_protocol.clone();
+            let active = protocol_filter == filter;
+            proto_bar = proto_bar.child(
+                h_flex()
+                    .id(id)
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .items_center()
+                    .rounded(px(RADIUS_PILL))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(palette.surface_elevated))
+                    .on_click(move |_ev, window, cx| cb(filter, window, cx))
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(if active {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                palette.ink_primary
+                            } else {
+                                palette.ink_secondary
+                            })
+                            .child(label.to_string()),
+                    ),
             );
         }
-        server_list = server_list.child(local_row);
+        header_right = header_right.child(proto_bar);
     }
 
-    let folder_map: HashMap<_, _> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();
-    let identity_ids: HashSet<_> = identities.iter().map(|i| i.id).collect();
+    header_right = header_right
+        .child(
+            h_flex()
+                .id("srv-new-folder-btn")
+                .h(px(28.0))
+                .px(px(10.0))
+                .gap(px(5.0))
+                .items_center()
+                .rounded(px(RADIUS_PILL))
+                .bg(palette.pill)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.surface_elevated))
+                .on_click(move |_ev, window, cx| new_folder_cb(window, cx))
+                .child(ui_icon(IconName::Folder, 13.0, palette.ink_secondary))
+                .child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("servers", "new_folder").to_string()),
+                ),
+        )
+        .child(
+            h_flex()
+                .h(px(28.0))
+                .p(px(2.0))
+                .gap(px(2.0))
+                .items_center()
+                .rounded(px(RADIUS_PILL))
+                .bg(palette.control_fill)
+                .child(
+                    div()
+                        .id("srv-view-list")
+                        .w(px(26.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .cursor_pointer()
+                        .when(view_mode == ServersViewMode::List, |el| {
+                            el.bg(palette.surface_elevated)
+                        })
+                        .on_click(move |_ev, window, cx| list_cb(ServersViewMode::List, window, cx))
+                        .child(ui_icon(
+                            IconName::LayoutList,
+                            13.0,
+                            if view_mode == ServersViewMode::List {
+                                palette.accent
+                            } else {
+                                palette.ink_secondary
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id("srv-view-cards")
+                        .w(px(26.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .cursor_pointer()
+                        .when(view_mode == ServersViewMode::Cards, |el| {
+                            el.bg(palette.surface_elevated)
+                        })
+                        .on_click(move |_ev, window, cx| {
+                            cards_cb(ServersViewMode::Cards, window, cx)
+                        })
+                        .child(ui_icon(
+                            IconName::LayoutGrid,
+                            13.0,
+                            if view_mode == ServersViewMode::Cards {
+                                palette.accent
+                            } else {
+                                palette.ink_secondary
+                            },
+                        )),
+                ),
+        );
 
-    if filtered_servers.is_empty() && filtered_rd.is_empty() {
-        server_list = server_list.child(
+    let title_row = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
             div()
-                .p(px(SPACE_LG))
-                .rounded(px(RADIUS_LG))
+                .text_size(px(FONT_DISPLAY_PX))
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(palette.ink_primary)
+                .child(i18n.text("nav", "servers").to_string()),
+        )
+        .child(header_right);
+
+    // 3. Body: Single elevated paper table card (grouped inline by folder) OR `Cards` grid.
+    let body_el: AnyElement =
+        if filtered_servers.is_empty() && filtered_rd.is_empty() && folders.is_empty() {
+            v_flex()
+                .w_full()
+                .p(px(SPACE_XXL))
+                .gap(px(SPACE_MD))
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_CARD))
                 .bg(palette.surface)
                 .border(px(1.0))
                 .border_color(palette.hairline)
-                .text_size(px(FONT_BODY_PX))
-                .text_color(palette.ink_secondary)
-                .child(i18n.text("servers", "empty_state").to_string()),
-        );
-    } else if view_mode == ServersViewMode::Cards {
-        let cols = compute_grid_columns(
-            (container_width_px - 280.0).max(SERVER_CARD_MIN_WIDTH_PX),
-            SERVER_CARD_MIN_WIDTH_PX,
-            SERVER_CARD_GAP_PX,
-        );
-        for chunk in filtered_servers.chunks(cols) {
-            let mut row = h_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
-            for server in chunk {
-                let folder_name = server.folder_id.and_then(|id| folder_map.get(&id).copied());
-                let missing_id = server
-                    .identity_id
-                    .is_some_and(|id| !identity_ids.contains(&id));
-                row = row.child(render_server_card(
-                    "srv",
-                    server,
-                    folder_name,
-                    missing_id,
-                    connected_servers.contains(&server.id),
-                    latest_samples.get(&server.id),
-                    redaction,
-                    i18n,
-                    callbacks.on_connect_server_tool.clone(),
-                    cx,
-                ));
-            }
-            for _ in chunk.len()..cols {
-                row = row.child(
+                .shadow(palette.card_shadow())
+                .child(ui_icon(IconName::Server, 28.0, palette.ink_tertiary))
+                .child(
                     div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0)),
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("servers", "empty_state").to_string()),
+                )
+                .child(primary_pill_button(
+                    "srv-empty-new-server",
+                    IconName::Plus,
+                    i18n.text("home", "new_server").to_string(),
+                    palette,
+                    new_server_cb,
+                ))
+                .into_any_element()
+        } else if view_mode == ServersViewMode::Cards {
+            let cols = compute_grid_columns(
+                (container_width_px - 2.0 * SPACE_XXL).max(SERVER_CARD_MIN_WIDTH_PX),
+                SERVER_CARD_MIN_WIDTH_PX,
+                SERVER_CARD_GAP_PX,
+            );
+            let mut grid = v_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
+            for chunk in filtered_servers.chunks(cols) {
+                let mut row = h_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
+                for server in chunk {
+                    let folder_name = server.folder_id.and_then(|id| folder_map.get(&id).copied());
+                    let missing_id = server
+                        .identity_id
+                        .is_some_and(|id| !identity_map.contains_key(&id));
+                    let identity_label = server
+                        .identity_id
+                        .and_then(|id| identity_map.get(&id).copied())
+                        .unwrap_or_else(|| i18n.text("servers", "identity_automatic"));
+                    row = row.child(render_server_card(
+                        "srv",
+                        server,
+                        folder_name,
+                        identity_label,
+                        missing_id,
+                        connected_servers.contains(&server.id),
+                        latest_samples.get(&server.id),
+                        redaction,
+                        i18n,
+                        callbacks.on_connect_server_tool.clone(),
+                        callbacks.on_edit_server.clone(),
+                        cx,
+                    ));
+                }
+                for _ in chunk.len()..cols {
+                    row = row.child(
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0)),
+                    );
+                }
+                grid = grid.child(row);
+            }
+            for rd in filtered_rd {
+                let rdid = rd.id;
+                let connect_rd = callbacks.on_connect_remote_desktop.clone();
+                let proto = rd.protocol.as_str().to_ascii_uppercase();
+                grid = grid.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_MD))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(RADIUS_CARD))
+                        .bg(palette.surface)
+                        .border(px(1.0))
+                        .border_color(palette.hairline)
+                        .shadow(palette.card_shadow())
+                        .child(
+                            v_flex()
+                                .gap(px(2.0))
+                                .child(render_redactable_text(
+                                    &rd.name,
+                                    redaction.hides_names(),
+                                    FONT_TITLE_PX,
+                                    palette.ink_primary,
+                                    true,
+                                    palette,
+                                ))
+                                .child(render_redactable_text(
+                                    &format!("{proto} · {}:{}", rd.host, rd.port),
+                                    redaction.hides_addresses(),
+                                    FONT_CODE_PX,
+                                    palette.ink_secondary,
+                                    false,
+                                    palette,
+                                )),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(format!("srv-rd-card-{rdid}").into()))
+                                .primary()
+                                .label(i18n.text("common", "connect"))
+                                .on_click(move |_ev, window, cx| connect_rd(rdid, window, cx)),
+                        ),
                 );
             }
-            server_list = server_list.child(row);
-        }
-        for rd in filtered_rd {
-            let rdid = rd.id;
-            let connect_rd = callbacks.on_connect_remote_desktop.clone();
-            let proto = rd.protocol.as_str().to_ascii_uppercase();
-            server_list = server_list.child(
-                h_flex()
-                    .w_full()
-                    .min_h(px(TABLE_ROW_HEIGHT_PX))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(RADIUS_LG))
-                    .bg(palette.surface)
-                    .border(px(1.0))
-                    .border_color(palette.hairline)
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(render_redactable_text(
-                                &rd.name,
-                                redaction.hides_names(),
-                                FONT_TITLE_PX,
-                                palette.ink_primary,
-                                true,
-                                palette,
-                            ))
-                            .child(render_redactable_text(
-                                &format!("{proto} · {}:{}", rd.host, rd.port),
-                                redaction.hides_addresses(),
-                                FONT_CODE_PX,
-                                palette.ink_secondary,
-                                false,
-                                palette,
+            grid.into_any_element()
+        } else {
+            // Single elevated `#F3F3F5` `r=16px` paper table card matching the Fork screenshot.
+            let mut table = v_flex()
+                .w_full()
+                .rounded(px(RADIUS_CARD))
+                .bg(palette.surface)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .shadow(palette.card_shadow())
+                .overflow_hidden()
+                .child(
+                    // Table header row (`NAME | ADDRESS | IDENTITY | CPU | PROTOCOL | [actions]`).
+                    h_flex()
+                        .w_full()
+                        .h(px(38.0))
+                        .px(px(18.0))
+                        .gap(px(SPACE_SM))
+                        .items_center()
+                        .border_b(px(1.0))
+                        .border_color(palette.hairline)
+                        .child(table_col_header(
+                            i18n.text("servers", "col_name"),
+                            None,
+                            1.2,
+                            palette,
+                        ))
+                        .child(table_col_header(
+                            i18n.text("servers", "col_address"),
+                            None,
+                            1.0,
+                            palette,
+                        ))
+                        .child(table_col_header(
+                            i18n.text("servers", "col_identity"),
+                            Some(104.0),
+                            0.0,
+                            palette,
+                        ))
+                        .child(table_col_header(
+                            i18n.text("servers", "col_cpu"),
+                            Some(54.0),
+                            0.0,
+                            palette,
+                        ))
+                        .child(table_col_header(
+                            i18n.text("servers", "col_transport"),
+                            Some(98.0),
+                            0.0,
+                            palette,
+                        ))
+                        .child(div().w(px(236.0)).flex_none()),
+                );
+
+            // Organize filtered servers by folder (sorted alphabetically) + Ungrouped.
+            let mut sorted_folders: Vec<&Folder> = folders.iter().collect();
+            sorted_folders.sort_by_key(|a| a.name.to_lowercase());
+
+            let show_group_headers = !sorted_folders.is_empty();
+            let mut has_emitted_any_row = false;
+
+            for folder in sorted_folders {
+                let group_servers: Vec<&ServerProfile> = filtered_servers
+                    .iter()
+                    .copied()
+                    .filter(|s| s.folder_id == Some(folder.id))
+                    .collect();
+                if group_servers.is_empty() && !search_query.trim().is_empty() {
+                    continue;
+                }
+                if has_emitted_any_row {
+                    table = table.child(inset_hairline(palette));
+                }
+                table = table.child(render_folder_group_header(
+                    Some(folder.id),
+                    &folder.name,
+                    group_servers.len(),
+                    palette,
+                    callbacks,
+                ));
+                has_emitted_any_row = true;
+                for (idx, server) in group_servers.iter().enumerate() {
+                    if idx > 0 {
+                        table = table.child(inset_hairline(palette));
+                    }
+                    table = table.child(render_server_table_row(
+                        server,
+                        &identity_map,
+                        connected_servers,
+                        latest_samples,
+                        redaction,
+                        i18n,
+                        palette,
+                        callbacks,
+                    ));
+                }
+            }
+
+            let ungrouped_servers: Vec<&ServerProfile> = filtered_servers
+                .iter()
+                .copied()
+                .filter(|s| s.folder_id.is_none())
+                .collect();
+            if !ungrouped_servers.is_empty() {
+                if show_group_headers {
+                    if has_emitted_any_row {
+                        table = table.child(inset_hairline(palette));
+                    }
+                    table = table.child(render_folder_group_header(
+                        None,
+                        i18n.text("servers", "ungrouped"),
+                        ungrouped_servers.len(),
+                        palette,
+                        callbacks,
+                    ));
+                    has_emitted_any_row = true;
+                }
+                for (idx, server) in ungrouped_servers.iter().enumerate() {
+                    if idx > 0 {
+                        table = table.child(inset_hairline(palette));
+                    }
+                    table = table.child(render_server_table_row(
+                        server,
+                        &identity_map,
+                        connected_servers,
+                        latest_samples,
+                        redaction,
+                        i18n,
+                        palette,
+                        callbacks,
+                    ));
+                    has_emitted_any_row = true;
+                }
+            }
+
+            if !filtered_rd.is_empty() {
+                if has_emitted_any_row {
+                    table = table.child(inset_hairline(palette));
+                }
+                table = table.child(render_folder_group_header(
+                    None,
+                    i18n.text("nav", "remote_desktop"),
+                    filtered_rd.len(),
+                    palette,
+                    callbacks,
+                ));
+                for (idx, rd) in filtered_rd.iter().enumerate() {
+                    if idx > 0 {
+                        table = table.child(inset_hairline(palette));
+                    }
+                    let rdid = rd.id;
+                    let connect_rd = callbacks.on_connect_remote_desktop.clone();
+                    let proto = rd.protocol.as_str().to_ascii_uppercase();
+                    table = table.child(
+                        h_flex()
+                            .id(ElementId::Name(format!("srv-rd-row-{rdid}").into()))
+                            .w_full()
+                            .min_h(px(52.0))
+                            .px(px(18.0))
+                            .gap(px(SPACE_SM))
+                            .items_center()
+                            .hover(move |s| s.bg(palette.row_hover))
+                            .child(
+                                div()
+                                    .flex_grow(1.2)
+                                    .flex_shrink(1.0)
+                                    .flex_basis(relative(0.0))
+                                    .overflow_hidden()
+                                    .child(render_redactable_text(
+                                        &rd.name,
+                                        redaction.hides_names(),
+                                        FONT_TITLE_PX,
+                                        palette.ink_primary,
+                                        true,
+                                        palette,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .flex_basis(relative(0.0))
+                                    .font_family("JetBrains Mono")
+                                    .overflow_hidden()
+                                    .child(render_redactable_text(
+                                        &format!("{}:{}", rd.host, rd.port),
+                                        redaction.hides_addresses(),
+                                        FONT_CODE_PX,
+                                        palette.ink_secondary,
+                                        false,
+                                        palette,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(104.0))
+                                    .flex_none()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .text_color(palette.ink_tertiary)
+                                    .child("—"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(54.0))
+                                    .flex_none()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .text_color(palette.ink_tertiary)
+                                    .child("—"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(98.0))
+                                    .flex_none()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.series_secondary)
+                                    .child(proto),
+                            )
+                            .child(h_flex().w(px(236.0)).flex_none().justify_end().child(
+                                soft_connect_pill(
+                                    format!("srv-rd-conn-{rdid}"),
+                                    i18n.text("common", "connect"),
+                                    palette,
+                                    move |window, cx| connect_rd(rdid, window, cx),
+                                ),
                             )),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("srv-rd-card-{rdid}").into()))
-                            .primary()
-                            .label(i18n.text("common", "connect"))
-                            .on_click(move |_ev, window, cx| connect_rd(rdid, window, cx)),
-                    ),
-            );
-        }
-    } else {
-        // Stripe-free clean table (`r=10px`, `surface`, `1px` hairline row separators).
-        let mut table = v_flex()
-            .w_full()
-            .rounded(px(RADIUS_LG))
-            .bg(palette.surface)
+                    );
+                }
+            }
+
+            if !has_emitted_any_row && filtered_rd.is_empty() {
+                table = table.child(
+                    div()
+                        .p(px(SPACE_LG))
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("servers", "empty_state").to_string()),
+                );
+            }
+
+            table.into_any_element()
+        };
+
+    let scroll_body = v_flex()
+        .w_full()
+        .px(px(SPACE_XXL))
+        .pt(px(SPACE_XS))
+        .pb(px(SPACE_XXL))
+        .gap(px(SPACE_MD))
+        .child(title_row)
+        .child(body_el);
+
+    let mut page = v_flex()
+        .relative()
+        .size_full()
+        .bg(palette.window)
+        .overflow_hidden()
+        .child(top_bar)
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .w_full()
+                .child(scroll_body)
+                .overflow_y_scrollbar(),
+        );
+
+    // 4. Floating `Open Terminals...` Popover anchored below the top pill bar.
+    if open_terminals_menu_open {
+        let close_bg = callbacks.on_close_open_terminals_menu.clone();
+        let mut popover = v_flex()
+            .id("open-terminals-popover")
+            .w(px(280.0))
+            .p(px(SPACE_SM))
+            .gap(px(4.0))
+            .rounded(px(RADIUS_PANEL))
+            .bg(palette.surface_elevated)
             .border(px(1.0))
             .border_color(palette.hairline)
-            .overflow_hidden()
+            .shadow(palette.modal_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                h_flex()
-                    .w_full()
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .px(px(SPACE_MD))
-                    .gap(px(SPACE_SM))
-                    .items_center()
-                    .border_b(px(1.0))
-                    .border_color(palette.hairline)
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .text_size(px(FONT_LABEL_PX))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.text("servers", "col_name").to_uppercase()),
-                    )
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .text_size(px(FONT_LABEL_PX))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.text("servers", "col_address").to_uppercase()),
-                    )
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .flex_none()
-                            .text_size(px(FONT_LABEL_PX))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.text("servers", "col_transport").to_uppercase()),
-                    )
-                    .child(
-                        div()
-                            .w(px(180.0))
-                            .flex_none()
-                            .text_size(px(FONT_LABEL_PX))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.text("servers", "col_actions").to_uppercase()),
-                    ),
+                div()
+                    .px(px(SPACE_SM))
+                    .pt(px(4.0))
+                    .pb(px(2.0))
+                    .text_size(px(FONT_AXIS_PX))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.ink_tertiary)
+                    .child(i18n.text("servers", "local_shells_group").to_uppercase()),
             );
 
-        for server in filtered_servers {
-            let sid = server.id;
-            let connect_cb = callbacks.on_connect_server.clone();
-            let edit_cb = callbacks.on_edit_server.clone();
-            let delete_cb = callbacks.on_delete_server.clone();
-            let is_connected = connected_servers.contains(&sid);
-            let transport_label = match &server.transport {
+        for (idx, profile) in local_shells.iter().enumerate() {
+            let open_cb = callbacks.on_open_local_shell.clone();
+            let close_cb = callbacks.on_close_open_terminals_menu.clone();
+            popover = popover.child(
+                h_flex()
+                    .id(ElementId::Name(format!("srv-pop-local-{idx}").into()))
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(SPACE_SM))
+                    .gap(px(8.0))
+                    .items_center()
+                    .rounded(px(RADIUS_MD))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.row_hover))
+                    .on_click(move |_ev, window, cx| {
+                        close_cb(window, cx);
+                        open_cb(idx, window, cx);
+                    })
+                    .child(ui_icon(IconName::Terminal, 14.0, palette.accent))
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .text_size(px(FONT_BODY_PX))
+                            .text_color(palette.ink_primary)
+                            .child(profile.display_name.clone()),
+                    ),
+            );
+        }
+
+        popover = popover.child(div().w_full().h(px(1.0)).my(px(4.0)).bg(palette.hairline));
+        popover = popover.child(
+            div()
+                .px(px(SPACE_SM))
+                .pt(px(2.0))
+                .pb(px(2.0))
+                .text_size(px(FONT_AXIS_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_tertiary)
+                .child(i18n.text("servers", "open_workspaces_group").to_uppercase()),
+        );
+
+        if workspace_tabs.is_empty() {
+            popover = popover.child(
+                div()
+                    .px(px(SPACE_SM))
+                    .py(px(6.0))
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_tertiary)
+                    .child(i18n.text("servers", "no_open_terminals").to_string()),
+            );
+        } else {
+            for tab in workspace_tabs {
+                let ws_id = tab.id;
+                let focus_cb = callbacks.on_focus_workspace.clone();
+                let close_cb = callbacks.on_close_open_terminals_menu.clone();
+                popover = popover.child(
+                    h_flex()
+                        .id(ElementId::Name(format!("srv-pop-ws-{ws_id}").into()))
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(SPACE_SM))
+                        .gap(px(8.0))
+                        .items_center()
+                        .rounded(px(RADIUS_MD))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.row_hover))
+                        .on_click(move |_ev, window, cx| {
+                            close_cb(window, cx);
+                            focus_cb(ws_id, window, cx);
+                        })
+                        .child(ui_icon(IconName::SquareTerminal, 13.0, palette.accent))
+                        .child(render_redactable_text(
+                            &tab.title,
+                            !tab.target.is_local() && redaction.hides_names(),
+                            FONT_BODY_PX,
+                            palette.ink_primary,
+                            false,
+                            palette,
+                        )),
+                );
+            }
+        }
+
+        page = page.child(
+            div()
+                .id("open-terminals-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    close_bg(window, cx);
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(46.0))
+                        .right(px(SPACE_XXL + 230.0))
+                        .child(popover),
+                ),
+        );
+    }
+
+    page
+}
+
+fn table_col_header(
+    label: &str,
+    fixed_w: Option<f32>,
+    flex_grow: f32,
+    palette: UiPalette,
+) -> AnyElement {
+    let mut el = div()
+        .text_size(px(FONT_AXIS_PX))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(palette.ink_tertiary)
+        .child(label.to_uppercase());
+    if let Some(w) = fixed_w {
+        el = el.w(px(w)).flex_none();
+    } else {
+        el = el
+            .flex_grow(flex_grow)
+            .flex_shrink(1.0)
+            .flex_basis(relative(0.0));
+    }
+    el.into_any_element()
+}
+
+fn render_folder_group_header(
+    folder_id: Option<FolderId>,
+    name: &str,
+    count: usize,
+    palette: UiPalette,
+    callbacks: &ServersViewCallbacks,
+) -> AnyElement {
+    let mut left = h_flex().gap(px(8.0)).items_center().child(
+        div()
+            .text_size(px(FONT_HELP_PX + 1.0))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(palette.ink_secondary)
+            .child(name.to_string()),
+    );
+
+    if let Some(fid) = folder_id {
+        let ren_cb = callbacks.on_rename_folder.clone();
+        let del_cb = callbacks.on_delete_folder.clone();
+        left = left
+            .child(
+                div()
+                    .id(ElementId::Name(format!("folder-ren-{fid}").into()))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .opacity(0.65)
+                    .cursor_pointer()
+                    .hover(move |s| s.opacity(1.0).bg(palette.row_hover))
+                    .on_click(move |_ev, window, cx| ren_cb(fid, window, cx))
+                    .child(ui_icon(IconName::Pencil, 11.0, palette.ink_secondary)),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("folder-del-{fid}").into()))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .opacity(0.65)
+                    .cursor_pointer()
+                    .hover(move |s| s.opacity(1.0).bg(palette.row_hover))
+                    .on_click(move |_ev, window, cx| del_cb(fid, window, cx))
+                    .child(ui_icon(IconName::Trash, 11.0, palette.danger)),
+            );
+    }
+
+    h_flex()
+        .w_full()
+        .h(px(34.0))
+        .px(px(18.0))
+        .pt(px(6.0))
+        .items_center()
+        .justify_between()
+        .child(left)
+        .child(
+            div()
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_tertiary)
+                .child(count.to_string()),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_server_table_row(
+    server: &ServerProfile,
+    identity_map: &HashMap<IdentityId, &str>,
+    connected_servers: &HashSet<ServerId>,
+    latest_samples: &HashMap<ServerId, MonitorSample>,
+    redaction: PrivacyRedactionLevel,
+    i18n: &I18n,
+    palette: UiPalette,
+    callbacks: &ServersViewCallbacks,
+) -> AnyElement {
+    let sid = server.id;
+    let is_connected = connected_servers.contains(&sid);
+    let connect_cb = callbacks.on_connect_server.clone();
+    let files_cb = callbacks.on_connect_server_tool.clone();
+    let monitor_cb = callbacks.on_connect_server_tool.clone();
+    let edit_cb = callbacks.on_edit_server.clone();
+    let delete_cb = callbacks.on_delete_server.clone();
+
+    let address = if server.port == 22 {
+        server.host.clone()
+    } else {
+        format!("{}:{}", server.host, server.port)
+    };
+    let subtitle = server
+        .username
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("{u}@{}", server.host))
+        .unwrap_or_else(|| {
+            match &server.transport {
                 TransportKind::DirectTcp => i18n.text("home", "transport_direct"),
                 TransportKind::ProxyJump { .. } => i18n.text("home", "transport_proxy_jump"),
                 TransportKind::CloudflareAccessWs { .. } => {
                     i18n.text("home", "transport_cloudflare")
                 }
-            };
-            let endpoint = match &server.username {
-                Some(user) if !user.is_empty() => format!("{user}@{}:{}", server.host, server.port),
-                _ => format!("{}:{}", server.host, server.port),
-            };
-            table = table.child(
-                h_flex()
-                    .id(ElementId::Name(format!("srv-row-{sid}").into()))
-                    .w_full()
-                    .min_h(px(TABLE_ROW_HEIGHT_PX))
-                    .px(px(SPACE_MD))
-                    .gap(px(SPACE_SM))
-                    .items_center()
-                    .border_b(px(1.0))
-                    .border_color(palette.hairline)
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .child(
-                        h_flex()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .gap(px(6.0))
-                            .items_center()
-                            .overflow_hidden()
-                            .when(is_connected, |row| {
-                                row.child(
-                                    div()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
-                                        .flex_none()
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(palette.success),
-                                )
-                            })
-                            .child(render_redactable_text(
-                                &server.name,
-                                redaction.hides_names(),
-                                FONT_TITLE_PX,
-                                palette.ink_primary,
-                                true,
-                                palette,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .overflow_hidden()
-                            .child(render_redactable_text(
-                                &endpoint,
-                                redaction.hides_addresses(),
-                                FONT_CODE_PX,
-                                palette.ink_secondary,
-                                false,
-                                palette,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .flex_none()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_secondary)
-                            .child(transport_label.to_string()),
-                    )
-                    .child(
-                        h_flex()
-                            .w(px(180.0))
-                            .flex_none()
-                            .gap(px(SPACE_XS))
-                            .justify_end()
-                            .child(
-                                Button::new(ElementId::Name(format!("srv-connect-{sid}").into()))
-                                    .primary()
-                                    .label(i18n.text("common", "connect"))
-                                    .on_click(move |_ev, window, cx| connect_cb(sid, window, cx)),
-                            )
-                            .child(
-                                Button::new(ElementId::Name(format!("srv-edit-{sid}").into()))
-                                    .ghost()
-                                    .label(i18n.text("common", "edit"))
-                                    .on_click(move |_ev, window, cx| edit_cb(sid, window, cx)),
-                            )
-                            .child(
-                                Button::new(ElementId::Name(format!("srv-delete-{sid}").into()))
-                                    .danger()
-                                    .label(i18n.text("common", "delete"))
-                                    .on_click(move |_ev, window, cx| delete_cb(sid, window, cx)),
-                            ),
-                    ),
-            );
-        }
+            }
+            .to_string()
+        });
 
-        for rd in filtered_rd {
-            let rdid = rd.id;
-            let connect_rd = callbacks.on_connect_remote_desktop.clone();
-            let proto = rd.protocol.as_str().to_ascii_uppercase();
-            table = table.child(
-                h_flex()
-                    .id(ElementId::Name(format!("srv-rd-row-{rdid}").into()))
-                    .w_full()
-                    .min_h(px(TABLE_ROW_HEIGHT_PX))
-                    .px(px(SPACE_MD))
-                    .gap(px(SPACE_SM))
-                    .items_center()
-                    .border_b(px(1.0))
-                    .border_color(palette.hairline)
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .overflow_hidden()
-                            .child(render_redactable_text(
-                                &rd.name,
-                                redaction.hides_names(),
-                                FONT_TITLE_PX,
-                                palette.ink_primary,
-                                true,
-                                palette,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .overflow_hidden()
-                            .child(render_redactable_text(
-                                &format!("{}:{}", rd.host, rd.port),
-                                redaction.hides_addresses(),
-                                FONT_CODE_PX,
-                                palette.ink_secondary,
-                                false,
-                                palette,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .flex_none()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.series_secondary)
-                            .child(proto),
-                    )
-                    .child(
-                        h_flex().w(px(180.0)).flex_none().justify_end().child(
-                            Button::new(ElementId::Name(format!("srv-rd-conn-{rdid}").into()))
-                                .primary()
-                                .label(i18n.text("common", "connect"))
-                                .on_click(move |_ev, window, cx| connect_rd(rdid, window, cx)),
-                        ),
-                    ),
-            );
-        }
+    let missing_id = server
+        .identity_id
+        .is_some_and(|id| !identity_map.contains_key(&id));
+    let identity_label = if missing_id {
+        i18n.text("home", "missing_identity_warning")
+    } else {
+        server
+            .identity_id
+            .and_then(|id| identity_map.get(&id).copied())
+            .unwrap_or_else(|| i18n.text("servers", "identity_automatic"))
+    };
 
-        server_list = server_list.child(table);
+    let transport_label = match &server.transport {
+        TransportKind::DirectTcp => i18n.text("home", "transport_direct"),
+        TransportKind::ProxyJump { .. } => i18n.text("home", "transport_proxy_jump"),
+        TransportKind::CloudflareAccessWs { .. } => i18n.text("home", "transport_cloudflare"),
+    };
+
+    let cpu_el: AnyElement = if let Some(sample) = latest_samples.get(&sid) {
+        let pct = f64::from(sample.cpu.total_percent).clamp(0.0, 100.0);
+        div()
+            .w(px(54.0))
+            .flex_none()
+            .font_family("JetBrains Mono")
+            .text_size(px(FONT_HELP_PX))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(palette.threshold_color(pct))
+            .child(format!("{pct:.0}%"))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(54.0))
+            .flex_none()
+            .text_size(px(FONT_HELP_PX))
+            .text_color(palette.ink_tertiary)
+            .child("—")
+            .into_any_element()
+    };
+
+    h_flex()
+        .id(ElementId::Name(format!("srv-row-{sid}").into()))
+        .w_full()
+        .min_h(px(54.0))
+        .px(px(18.0))
+        .py(px(8.0))
+        .gap(px(SPACE_SM))
+        .items_center()
+        .hover(move |s| s.bg(palette.row_hover))
+        .child(
+            // NAME (two-line)
+            v_flex()
+                .flex_grow(1.2)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .gap(px(1.0))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        .when(is_connected, |row| {
+                            row.child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .flex_none()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(palette.success),
+                            )
+                        })
+                        .child(render_redactable_text(
+                            &server.name,
+                            redaction.hides_names(),
+                            FONT_TITLE_PX + 0.5,
+                            palette.ink_primary,
+                            true,
+                            palette,
+                        )),
+                )
+                .child(render_redactable_text(
+                    &subtitle,
+                    redaction.hides_addresses(),
+                    FONT_HELP_PX,
+                    palette.ink_tertiary,
+                    false,
+                    palette,
+                )),
+        )
+        .child(
+            // ADDRESS (monospace)
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .font_family("JetBrains Mono")
+                .overflow_hidden()
+                .child(render_redactable_text(
+                    &address,
+                    redaction.hides_addresses(),
+                    FONT_CODE_PX,
+                    palette.ink_secondary,
+                    false,
+                    palette,
+                )),
+        )
+        .child(
+            // IDENTITY
+            div()
+                .w(px(104.0))
+                .flex_none()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(FONT_HELP_PX + 0.5))
+                .text_color(if missing_id {
+                    palette.warning
+                } else {
+                    palette.ink_secondary
+                })
+                .child(identity_label.to_string()),
+        )
+        .child(cpu_el)
+        .child(
+            // PROTOCOL
+            div()
+                .w(px(98.0))
+                .flex_none()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(FONT_HELP_PX + 0.5))
+                .text_color(palette.ink_secondary)
+                .child(transport_label.to_string()),
+        )
+        .child(
+            // Actions: flat `Files`, flat `Monitor`, soft pill `Connect` (hover → Indigo!), Edit/Delete
+            h_flex()
+                .w(px(236.0))
+                .flex_none()
+                .gap(px(8.0))
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("srv-files-{sid}").into()))
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .text_size(px(FONT_HELP_PX + 1.0))
+                        .text_color(palette.ink_secondary)
+                        .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
+                        .on_click(move |_ev, window, cx| {
+                            files_cb((sid, PaneTool::Sftp), window, cx);
+                        })
+                        .child(i18n.text("servers", "files").to_string()),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("srv-monitor-{sid}").into()))
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .text_size(px(FONT_HELP_PX + 1.0))
+                        .text_color(palette.ink_secondary)
+                        .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
+                        .on_click(move |_ev, window, cx| {
+                            monitor_cb((sid, PaneTool::Monitor), window, cx);
+                        })
+                        .child(i18n.text("servers", "monitor").to_string()),
+                )
+                .child(soft_connect_pill(
+                    format!("srv-connect-{sid}"),
+                    i18n.text("common", "connect"),
+                    palette,
+                    move |window, cx| connect_cb(sid, window, cx),
+                ))
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("srv-edit-{sid}").into()))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.control_fill))
+                        .on_click(move |_ev, window, cx| edit_cb(sid, window, cx))
+                        .child(ui_icon(IconName::Pencil, 13.0, palette.ink_secondary)),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("srv-delete-{sid}").into()))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.control_fill))
+                        .on_click(move |_ev, window, cx| delete_cb(sid, window, cx))
+                        .child(ui_icon(IconName::Trash, 13.0, palette.danger)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn soft_connect_pill(
+    id: String,
+    label: &str,
+    palette: UiPalette,
+    on_click: impl Fn(&mut gpui_kit::Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(ElementId::Name(id.into()))
+        .h(px(26.0))
+        .px(px(12.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS_PILL))
+        .bg(palette.control_fill)
+        .cursor_pointer()
+        .text_size(px(FONT_HELP_PX + 1.0))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(palette.ink_primary)
+        .hover(move |s| s.bg(palette.accent).text_color(palette.on_accent))
+        .on_click(move |_ev, window, cx| on_click(window, cx))
+        .child(label.to_string())
+}
+
+/// Floating modal dialog for creating or editing a saved [`ServerProfile`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_server_editor_modal(
+    folders: &[Folder],
+    servers: &[ServerProfile],
+    identities: &[Identity],
+    editing_server_id: Option<ServerId>,
+    form: &ServerEditorForm,
+    keyring_unavailable: bool,
+    i18n: &I18n,
+    callbacks: &ServerEditorModalCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let palette = UiPalette::of(cx);
+    let title = if editing_server_id.is_some() {
+        i18n.text("servers", "edit_server").to_string()
+    } else {
+        i18n.text("servers", "add_server").to_string()
+    };
+
+    // Folder selector row (`Ungrouped` + each saved folder).
+    let mut folder_row = h_flex()
+        .gap(px(SPACE_XS))
+        .items_center()
+        .flex_wrap()
+        .child(
+            div()
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
+                .child(i18n.text("snippets", "folder").to_string()),
+        )
+        .child({
+            let cb = callbacks.on_set_folder.clone();
+            Button::new("srv-modal-folder-none")
+                .label(i18n.text("servers", "ungrouped"))
+                .when(form.selected_folder_id.is_none(), ButtonVariants::primary)
+                .when(form.selected_folder_id.is_some(), ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| cb(None, window, cx))
+        });
+    for folder in folders {
+        let fid = folder.id;
+        let cb = callbacks.on_set_folder.clone();
+        let active = form.selected_folder_id == Some(fid);
+        folder_row = folder_row.child(
+            Button::new(ElementId::Name(format!("srv-modal-folder-{fid}").into()))
+                .label(folder.name.clone())
+                .when(active, ButtonVariants::primary)
+                .when(!active, ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| cb(Some(fid), window, cx)),
+        );
     }
 
-    let mut auth_row = h_flex().gap(rems(0.5));
+    // Identity selector row.
+    let none_identity_cb = callbacks.on_set_identity.clone();
+    let mut identity_row = h_flex()
+        .gap(px(SPACE_XS))
+        .items_center()
+        .flex_wrap()
+        .child(
+            div()
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
+                .child(i18n.text("servers", "identity").to_string()),
+        )
+        .child(
+            Button::new("srv-id-none")
+                .label(i18n.text("servers", "no_identity"))
+                .when(form.selected_identity_id.is_none(), ButtonVariants::primary)
+                .when(form.selected_identity_id.is_some(), ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| none_identity_cb(None, window, cx)),
+        );
+    for identity in identities {
+        let id = identity.id;
+        let cb = callbacks.on_set_identity.clone();
+        let active = form.selected_identity_id == Some(id);
+        identity_row = identity_row.child(
+            Button::new(ElementId::Name(format!("srv-id-{id}").into()))
+                .label(identity.name.clone())
+                .when(active, ButtonVariants::primary)
+                .when(!active, ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| cb(Some(id), window, cx)),
+        );
+    }
+
+    // Auth method row.
+    let mut auth_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
     for (method, id, label) in [
         (
             AuthMethod::Password,
@@ -682,12 +1453,17 @@ pub fn render_servers_view(
     ] {
         let cb = callbacks.on_set_auth.clone();
         let active = form.auth_method == method;
-        let btn = Button::new(id).label(label);
-        let btn = if active { btn.primary() } else { btn.ghost() };
-        auth_row = auth_row.child(btn.on_click(move |_event, window, cx| cb(method, window, cx)));
+        auth_row = auth_row.child(
+            Button::new(id)
+                .label(label)
+                .when(active, ButtonVariants::primary)
+                .when(!active, ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| cb(method, window, cx)),
+        );
     }
 
-    let mut transport_row = h_flex().gap(rems(0.5));
+    // Transport selector row.
+    let mut transport_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
     for (choice, id, label) in [
         (
             ServerTransportChoice::DirectTcp,
@@ -712,169 +1488,104 @@ pub fn render_servers_view(
     ] {
         let cb = callbacks.on_set_transport.clone();
         let active = form.transport_choice == choice;
-        let btn = Button::new(id).label(label);
-        let btn = if active { btn.primary() } else { btn.ghost() };
-        transport_row =
-            transport_row.child(btn.on_click(move |_event, window, cx| cb(choice, window, cx)));
-    }
-
-    let toggle_session_cb = callbacks.on_toggle_session_only.clone();
-    let save_cb = callbacks.on_save_server.clone();
-    let cancel_edit_cb = callbacks.on_cancel_edit.clone();
-
-    let card_title = if editing_server_id.is_some() {
-        i18n.text("servers", "edit_server").to_string()
-    } else {
-        i18n.text("servers", "add_server").to_string()
-    };
-
-    let none_identity_cb = callbacks.on_set_identity.clone();
-    let mut identity_row = h_flex()
-        .gap(rems(0.5))
-        .items_center()
-        .flex_wrap()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(i18n.text("servers", "identity").to_string()),
-        )
-        .child(
-            Button::new("srv-id-none")
-                .label(i18n.text("servers", "no_identity"))
-                .when(form.selected_identity_id.is_none(), ButtonVariants::primary)
-                .when(form.selected_identity_id.is_some(), ButtonVariants::ghost)
-                .on_click(move |_event, window, cx| none_identity_cb(None, window, cx)),
+        transport_row = transport_row.child(
+            Button::new(id)
+                .label(label)
+                .when(active, ButtonVariants::primary)
+                .when(!active, ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| cb(choice, window, cx)),
         );
-    for identity in identities {
-        let id = identity.id;
-        let cb = callbacks.on_set_identity.clone();
-        let active = form.selected_identity_id == Some(id);
-        let btn = Button::new(gpui_kit::ElementId::Name(format!("srv-id-{id}").into()))
-            .label(identity.name.clone());
-        let btn = if active { btn.primary() } else { btn.ghost() };
-        identity_row =
-            identity_row.child(btn.on_click(move |_event, window, cx| cb(Some(id), window, cx)));
     }
 
-    let mut editor_card = v_flex()
+    let mut body = v_flex()
         .w_full()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
-        .border(px(1.0))
-        .border_color(theme.border)
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(card_title),
-        )
+        .gap(px(SPACE_MD))
         .child(
             h_flex()
-                .gap(rems(0.5))
+                .gap(px(SPACE_SM))
+                .child(field_box(
+                    i18n.text("servers", "server_name"),
+                    Input::new(&form.name).into_any_element(),
+                    palette,
+                ))
+                .child(field_box(
+                    i18n.text("servers", "host"),
+                    Input::new(&form.host).into_any_element(),
+                    palette,
+                ))
                 .child(
                     v_flex()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .gap(rems(0.25))
+                        .w(px(82.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(i18n.text("servers", "server_name").to_string()),
-                        )
-                        .child(Input::new(&form.name)),
-                )
-                .child(
-                    v_flex()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .gap(rems(0.25))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(i18n.text("servers", "host").to_string()),
-                        )
-                        .child(Input::new(&form.host)),
-                )
-                .child(
-                    v_flex()
-                        .w(px(90.0))
-                        .gap(rems(0.25))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
                                 .child(i18n.text("servers", "port").to_string()),
                         )
                         .child(Input::new(&form.port)),
                 )
                 .child(
                     v_flex()
-                        .w(px(150.0))
-                        .gap(rems(0.25))
+                        .w(px(136.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
                                 .child(i18n.text("servers", "username").to_string()),
                         )
                         .child(Input::new(&form.username)),
                 ),
         )
+        .child(folder_row)
         .child(identity_row)
         .child(auth_row);
 
     if form.auth_method == AuthMethod::Password {
-        editor_card = editor_card.child(
+        body = body.child(
             v_flex()
-                .gap(rems(0.25))
+                .gap(px(4.0))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
                         .child(i18n.text("servers", "password_label").to_string()),
                 )
                 .child(Input::new(&form.secret).mask_toggle()),
         );
     } else if form.auth_method == AuthMethod::PrivateKey {
-        editor_card = editor_card
+        body = body
             .child(
                 v_flex()
-                    .gap(rems(0.25))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
                             .child(i18n.text("servers", "private_key_label").to_string()),
                     )
                     .child(Textarea::new(&form.private_key)),
             )
             .child(
                 v_flex()
-                    .gap(rems(0.25))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
                             .child(i18n.text("servers", "passphrase_label").to_string()),
                     )
                     .child(Input::new(&form.passphrase).mask_toggle()),
             );
     }
 
-    editor_card = editor_card.child(transport_row);
+    body = body.child(transport_row);
     if form.transport_choice == ServerTransportChoice::ProxyJump {
-        let mut bastion_row = h_flex().gap(rems(0.5)).items_center().flex_wrap().child(
+        let mut bastion_row = h_flex().gap(px(SPACE_XS)).items_center().flex_wrap().child(
             div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
                 .child(i18n.text("servers", "jump_server").to_string()),
         );
         for server in servers {
@@ -884,36 +1595,36 @@ pub fn render_servers_view(
             let sid = server.id;
             let cb = callbacks.on_set_jump_server.clone();
             let active = form.jump_server_id == Some(sid);
-            let btn = Button::new(gpui_kit::ElementId::Name(format!("srv-jump-{sid}").into()))
-                .label(server.name.clone());
-            let btn = if active { btn.primary() } else { btn.ghost() };
-            bastion_row = bastion_row
-                .child(btn.on_click(move |_event, window, cx| cb(Some(sid), window, cx)));
+            bastion_row = bastion_row.child(
+                Button::new(ElementId::Name(format!("srv-jump-{sid}").into()))
+                    .label(server.name.clone())
+                    .when(active, ButtonVariants::primary)
+                    .when(!active, ButtonVariants::ghost)
+                    .on_click(move |_ev, window, cx| cb(Some(sid), window, cx)),
+            );
         }
-        editor_card = editor_card.child(bastion_row);
+        body = body.child(bastion_row);
     }
     if matches!(
         form.transport_choice,
         ServerTransportChoice::CloudflareServiceToken
             | ServerTransportChoice::CloudflareInteractiveSso
     ) {
-        editor_card = editor_card.child(Input::new(&form.cf_hostname));
+        body = body.child(Input::new(&form.cf_hostname));
     }
     if form.transport_choice == ServerTransportChoice::CloudflareServiceToken {
-        editor_card = editor_card.child(
+        body = body.child(
             h_flex()
-                .gap(rems(0.5))
+                .gap(px(SPACE_SM))
                 .child(
                     div()
                         .flex_grow(1.0)
-                        .flex_shrink(1.0)
                         .flex_basis(relative(0.0))
                         .child(Input::new(&form.cf_client_id)),
                 )
                 .child(
                     div()
                         .flex_grow(1.0)
-                        .flex_shrink(1.0)
                         .flex_basis(relative(0.0))
                         .child(Input::new(&form.cf_client_secret).mask_toggle()),
                 ),
@@ -921,14 +1632,16 @@ pub fn render_servers_view(
     }
 
     if keyring_unavailable || form.session_only_secret {
-        editor_card = editor_card.child(
+        let toggle_session_cb = callbacks.on_toggle_session_only.clone();
+        body = body.child(
             h_flex()
-                .gap(rems(0.5))
+                .gap(px(SPACE_SM))
                 .items_center()
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(UiPalette::of(cx).warning)
+                        .flex_grow(1.0)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.warning)
                         .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
                 )
                 .child(
@@ -936,203 +1649,113 @@ pub fn render_servers_view(
                         .label(i18n.text("common", "session_only"))
                         .when(form.session_only_secret, ButtonVariants::primary)
                         .when(!form.session_only_secret, ButtonVariants::ghost)
-                        .on_click(move |_event, window, cx| toggle_session_cb(window, cx)),
+                        .on_click(move |_ev, window, cx| toggle_session_cb(window, cx)),
                 ),
         );
     }
 
-    editor_card = editor_card.child(
+    let cancel_cb = callbacks.on_cancel_edit.clone();
+    let save_cb = callbacks.on_save_server.clone();
+    body = body.child(
         h_flex()
-            .gap(rems(0.5))
+            .pt(px(SPACE_XS))
+            .gap(px(SPACE_SM))
             .justify_end()
-            .when(editing_server_id.is_some(), |el| {
-                el.child(
-                    Button::new("srv-cancel-edit-btn")
-                        .ghost()
-                        .label(i18n.text("common", "cancel"))
-                        .on_click(move |_event, window, cx| cancel_edit_cb(window, cx)),
-                )
-            })
+            .child(
+                Button::new("srv-cancel-edit-btn")
+                    .ghost()
+                    .label(i18n.text("common", "cancel"))
+                    .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
+            )
             .child(
                 Button::new("srv-save-btn")
                     .primary()
                     .label(i18n.text("common", "save"))
-                    .on_click(move |_event, window, cx| save_cb(window, cx)),
+                    .on_click(move |_ev, window, cx| save_cb(window, cx)),
             ),
     );
 
-    let proto_bar = {
-        let mut bar = h_flex()
-            .h(px(CONTROL_HEIGHT_PX))
-            .p(px(2.0))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(RADIUS_MD))
-            .bg(palette.surface_sunken);
-        for (filter, id, label) in [
-            (
-                ServersProtocolFilter::All,
-                "srv-proto-all",
-                i18n.text("servers", "filter_all"),
-            ),
-            (
-                ServersProtocolFilter::Ssh,
-                "srv-proto-ssh",
-                i18n.text("servers", "filter_ssh"),
-            ),
-            (
-                ServersProtocolFilter::RemoteDesktop,
-                "srv-proto-rd",
-                i18n.text("servers", "filter_remote_desktop"),
-            ),
-        ] {
-            let cb = callbacks.on_select_protocol.clone();
-            let active = protocol_filter == filter;
-            bar = bar.child(
-                h_flex()
-                    .id(id)
-                    .h(px(24.0))
-                    .px(px(SPACE_SM))
-                    .items_center()
-                    .rounded(px(RADIUS_SM))
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(palette.surface))
-                    .on_click(move |_ev, window, cx| cb(filter, window, cx))
-                    .child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .font_weight(if active {
-                                gpui_kit::FontWeight::SEMIBOLD
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                palette.ink_primary
-                            } else {
-                                palette.ink_secondary
-                            })
-                            .child(label.to_string()),
-                    ),
-            );
-        }
-        bar
-    };
+    render_modal_overlay(
+        "server-editor-modal",
+        title,
+        640.0,
+        body.overflow_y_scrollbar().into_any_element(),
+        palette,
+        callbacks.on_cancel_edit.clone(),
+    )
+}
 
-    let view_toggle = {
-        let mut bar = h_flex()
-            .h(px(CONTROL_HEIGHT_PX))
-            .p(px(2.0))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(RADIUS_MD))
-            .bg(palette.surface_sunken);
-        for (mode, id, label) in [
-            (
-                ServersViewMode::List,
-                "srv-view-list",
-                i18n.text("servers", "view_list"),
-            ),
-            (
-                ServersViewMode::Cards,
-                "srv-view-cards",
-                i18n.text("servers", "view_cards"),
-            ),
-        ] {
-            let cb = callbacks.on_select_view_mode.clone();
-            let active = view_mode == mode;
-            bar = bar.child(
-                h_flex()
-                    .id(id)
-                    .h(px(24.0))
-                    .px(px(SPACE_SM))
-                    .items_center()
-                    .rounded(px(RADIUS_SM))
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(palette.surface))
-                    .on_click(move |_ev, window, cx| cb(mode, window, cx))
-                    .child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .font_weight(if active {
-                                gpui_kit::FontWeight::SEMIBOLD
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                palette.ink_primary
-                            } else {
-                                palette.ink_secondary
-                            })
-                            .child(label.to_string()),
-                    ),
-            );
-        }
-        bar
-    };
-
-    let cycle_privacy_cb = callbacks.on_cycle_privacy.clone();
-    let toggle_editor_cb = callbacks.on_toggle_editor.clone();
-    let toolbar = h_flex()
+/// Floating compact modal dialog for creating or renaming a server folder.
+pub fn render_folder_modal(
+    folder_name_input: &Entity<InputState>,
+    is_renaming: bool,
+    i18n: &I18n,
+    on_save: ActionCallback,
+    on_close: ActionCallback,
+    cx: &App,
+) -> AnyElement {
+    let palette = UiPalette::of(cx);
+    let title = i18n
+        .text(
+            "servers",
+            if is_renaming {
+                "rename_folder"
+            } else {
+                "add_folder"
+            },
+        )
+        .to_string();
+    let cancel_cb = on_close.clone();
+    let body = v_flex()
         .w_full()
-        .min_h(px(CONTROL_HEIGHT_PX))
-        .gap(px(SPACE_SM))
-        .items_center()
-        .flex_wrap()
-        .child(proto_bar)
+        .gap(px(SPACE_MD))
         .child(
-            div()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_w(px(160.0))
-                .child(Input::new(search_input)),
+            v_flex()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("servers", "folder_name").to_string()),
+                )
+                .child(Input::new(folder_name_input)),
         )
-        .child(
-            Button::new("srv-privacy-toggle")
-                .when(redaction.is_active(), ButtonVariants::primary)
-                .when(!redaction.is_active(), ButtonVariants::ghost)
-                .label(format!(
-                    "{}: {}",
-                    i18n.text("privacy", "toggle_label"),
-                    i18n.text("privacy", redaction.label_key())
-                ))
-                .on_click(move |_ev, window, cx| cycle_privacy_cb(window, cx)),
-        )
-        .child(view_toggle)
-        .child(
-            Button::new("srv-toggle-add")
-                .primary()
-                .label(i18n.text("servers", "add_server"))
-                .on_click(move |_ev, window, cx| toggle_editor_cb(window, cx)),
-        );
-
-    v_flex()
-        .size_full()
-        .px(px(SPACE_XXL))
-        .pt(px(SPACE_MD))
-        .pb(px(SPACE_XXL))
-        .gap(px(SPACE_LG))
-        .child(
-            div()
-                .text_size(px(FONT_DISPLAY_PX))
-                .font_weight(gpui_kit::FontWeight::BOLD)
-                .text_color(palette.ink_primary)
-                .child(i18n.text("servers", "title").to_string()),
-        )
-        .child(toolbar)
-        .when(editor_open || editing_server_id.is_some(), |col| {
-            col.child(editor_card)
-        })
         .child(
             h_flex()
-                .gap(px(SPACE_LG))
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .flex_basis(relative(0.0))
-                .items_start()
-                .child(folder_list)
-                .child(server_list),
+                .gap(px(SPACE_SM))
+                .justify_end()
+                .child(
+                    Button::new("folder-modal-cancel")
+                        .ghost()
+                        .label(i18n.text("common", "cancel"))
+                        .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
+                )
+                .child(
+                    Button::new("folder-modal-save")
+                        .primary()
+                        .label(i18n.text("common", "save"))
+                        .on_click(move |_ev, window, cx| on_save(window, cx)),
+                ),
         )
-        .overflow_y_scrollbar()
+        .into_any_element();
+
+    render_modal_overlay("folder-modal", title, 400.0, body, palette, on_close)
+}
+
+fn field_box(label: &str, input: AnyElement, palette: UiPalette) -> AnyElement {
+    v_flex()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .flex_basis(relative(0.0))
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
+                .child(label.to_string()),
+        )
+        .child(input)
+        .into_any_element()
 }
 
 #[cfg(test)]

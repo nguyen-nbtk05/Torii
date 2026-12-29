@@ -315,6 +315,7 @@ impl ToriiApp {
             return;
         };
         self.state.editing_remote_desktop_id = Some(profile_id);
+        self.state.remote_desktop_editor_open = true;
         self.remote_desktop_form.load_profile(&profile, window, cx);
         cx.notify();
     }
@@ -325,6 +326,7 @@ impl ToriiApp {
         cx: &mut Context<Self>,
     ) {
         self.state.editing_remote_desktop_id = None;
+        self.state.remote_desktop_editor_open = false;
         self.remote_desktop_form.reset(None, window, cx);
         cx.notify();
     }
