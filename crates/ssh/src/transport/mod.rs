@@ -331,11 +331,10 @@ impl client::Handler for SshClientHandler {
 
 /// Build a `russh` client configuration honoring the server's keepalive policy.
 pub fn build_client_config(server: &ServerProfile) -> Arc<client::Config> {
-    Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(server.keepalive.interval_secs as u64)),
-        keepalive_max: server.keepalive.max_missed_probes as usize,
-        ..Default::default()
-    })
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(server.keepalive.interval_secs as u64));
+    config.keepalive_max = server.keepalive.max_missed_probes as usize;
+    Arc::new(config)
 }
 
 /// Open a direct TCP stream with bounded timeout and cancellation support.

@@ -466,11 +466,10 @@ async fn spawn_mock_server_with_keys(
     let auth_attempts = Arc::new(Mutex::new(0));
     let cancel = CancellationToken::new();
 
-    let config = Arc::new(server::Config {
-        keys: vec![host_key],
-        inactivity_timeout: Some(Duration::from_secs(60)),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![host_key];
+    config.inactivity_timeout = Some(Duration::from_secs(60));
+    let config = Arc::new(config);
     let mut mock_server = MockServer {
         allowed_user: "tester".into(),
         allowed_password: "lab-password".into(),
