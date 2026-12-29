@@ -676,13 +676,12 @@ impl Harness {
         let fixture = Arc::new(AsyncMutex::new(fixture));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::from(
-                russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[42; 32]),
-            )],
-            inactivity_timeout: Some(Duration::from_secs(60)),
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[42; 32]),
+        )];
+        config.inactivity_timeout = Some(Duration::from_secs(60));
+        let config = Arc::new(config);
         let handler = SshHandler {
             fixture: fixture.clone(),
             channels: HashMap::new(),

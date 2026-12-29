@@ -31,14 +31,14 @@ remote = { path = "crates/remote" }
 
 alacritty_terminal = "0.26"
 argon2 = { version = "0.6", features = ["zeroize"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 crypto_box = "0.9"
 directories = "6"
 flate2 = "1"
 futures-util = "0.3"
-getrandom = "0.3"
+getrandom = "0.4"
 gpui-kit = { version = "1", features = ["syntect"] }
 hkdf = "0.13"
 hmac = "0.13"
@@ -59,7 +59,7 @@ ironrdp-session = "0.15"
 ironrdp-svc = "0.11"
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
 ironrdp-tokio = "0.14"
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 keyring = "4"
 open = "5"
 percent-encoding = "2"
@@ -68,7 +68,7 @@ portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "http2"] }
 roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
-russh = { version = "0.66", default-features = false, features = [
+russh = { version = "0.67", default-features = false, features = [
     "flate2",
     "ring",
     "cipher-aes-cbc",
@@ -94,7 +94,7 @@ smallvec = "1.16"
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tracing = "0.1"

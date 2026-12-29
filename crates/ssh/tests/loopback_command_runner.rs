@@ -361,11 +361,10 @@ async fn pooled_command_runner_concurrent_truncation_cancel_timeout_and_disconne
     let metrics = Arc::new(ExecMetrics::default());
     let cancel = CancellationToken::new();
     let host_key = generate_ed25519_key();
-    let config = Arc::new(server::Config {
-        keys: vec![host_key],
-        inactivity_timeout: Some(Duration::from_secs(60)),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![host_key];
+    config.inactivity_timeout = Some(Duration::from_secs(60));
+    let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     let task_cancel = cancel.clone();
