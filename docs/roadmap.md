@@ -2,7 +2,7 @@
 
 **English** · [Tiếng Việt](vi/roadmap.md)
 
-Torii is organized into five milestones from workspace setup to remote desktop and sync. See [system architecture](architecture.md) for crate boundaries and `docs/contracts/` for shared technical invariants.
+Torii is organized into six milestones from workspace setup to remote desktop, sync, UI/UX polish, and v0.1 release readiness. See [system architecture](architecture.md) for crate boundaries, [the desktop design system](../DESIGN.md) for UI tokens and patterns, and `docs/contracts/` for shared technical invariants.
 
 ## 1. Milestone overview
 
@@ -12,13 +12,14 @@ Torii is organized into five milestones from workspace setup to remote desktop a
 | M1 | Core storage, SSH engine, and GPUI terminal MVP | Completed | SQLite + OS keyring persistence, server/folder/identity management, SSH client (TCP, ProxyJump, Cloudflare Access WS, SSH agent), and GPU SSH terminal |
 | M2 | Daily workflow tools | Completed | SFTP file manager with traversal protection, lightweight built-in code editor with save-back, port forwarding (`-L`/`-R`/`-D`), and batch snippets |
 | M3 | Agentless monitoring and local shells | Completed | Agentless Linux/macOS/NVIDIA GPU monitoring over SSH with native charts, plus local shell support via Windows ConPTY and Unix PTY |
-| M4 | Remote desktop and E2EE sync | In progress | Native VNC and RDP sessions rendered on GPUI canvas, backup/restore, and cross-device end-to-end encrypted sync (WebDAV/S3/Git) |
+| M4 | Remote desktop and E2EE sync | Completed | Native VNC and RDP sessions rendered on GPUI canvas, encrypted backup/restore, opt-in local vault, and cross-device end-to-end encrypted sync (WebDAV/S3/Git) |
+| M5 | UI/UX design system, real-world QA, and release readiness | In progress | Semantic `DESIGN.md` token engine and desktop UX polish (Command Palette, Privacy Redaction, KeepAlive session switching), real-world and Docker lab QA, Windows/Linux release packaging, and dependency/security automation |
 
 ## 2. Reading milestone status
 
 - "In progress" means work is underway in the repository; only checked-in code with passing tests counts as done.
 - "Planned" means scope and dependencies are outlined, waiting on detailed design and implementation.
-- "Completed" means automated build, lint, quality, unit, and loopback protocol suites pass on both Linux and Windows CI, interactive desktop GPU views and optional local Docker labs are verified outside headless CI runners, and the docs match current behavior.
+- "Completed" means automated formatting, Clippy lint, and `xtask` quality checks pass in CI, automated build, unit, and loopback protocol suites pass on both Linux and Windows CI, interactive desktop GPU views and optional local Docker labs are verified outside headless CI runners, and the docs match current behavior.
 
 ## 3. Milestone acceptance criteria
 
@@ -48,3 +49,9 @@ Torii is organized into five milestones from workspace setup to remote desktop a
 
 - VNC and RDP drivers stream frames onto the GPUI canvas with working keyboard, mouse, and clipboard support.
 - Backup/restore and end-to-end encrypted sync run on user-chosen backends without locking into one cloud provider.
+
+### M5: UI/UX design system, real-world QA, and release readiness
+
+- `apps/desktop` routes all colors, spacing, typography, and corner radii through semantic tokens in `apps/desktop/src/theme/mod.rs` aligned with `DESIGN.md`, delivers Command Palette, Privacy Redaction, and KeepAlive session-switching polish, and passes Light/Dark and English/Vietnamese verification at the `940 × 600px` minimum window size.
+- Interactive SSH, SFTP, built-in editor, monitor, local PTY, VNC/RDP, backup/restore, local vault, and E2EE sync workflows pass real-world dogfooding and controlled local Docker lab verification on Windows and Linux.
+- Automated release builds produce verifiable Windows and Linux packages with checksums, backed by Dependabot, `cargo-audit`/`cargo-deny` CI checks, and `SECURITY.md`.

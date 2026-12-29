@@ -1,156 +1,153 @@
-# Milestone M4 atomic task ledger
+# Milestone M5 UI/UX polish atomic task ledger
 
-Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Every task below defines its exact crate scope, non-negotiable invariants, failure traps to avoid, and mandatory acceptance tests. Do not check off a task until every invariant and test listed under it is implemented and passing.
+Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and [DESIGN.md](DESIGN.md). Every task below defines its exact crate and file scope, non-negotiable invariants, failure traps to avoid, and mandatory acceptance tests. Do not check off a task until every invariant and test listed under it is implemented and passing.
 
-## Global M4 engineering invariants
+## Global M5 UI/UX engineering invariants
 
 - Zero `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, `println!`, or silent `let _ =` error swallowing in production code outside `#[cfg(test)]`.
-- Strict downward crate boundaries: `crates/domain` adds zero runtime I/O dependencies; `crates/remote` depends ONLY on `crates/domain` + protocol/async crates (NEVER `crates/ssh` or GPUI); `crates/sync` depends ONLY on `crates/domain` + crypto/HTTP/async crates (NEVER `crates/storage`, `crates/ssh`, or GPUI); `apps/desktop` never runs blocking SQLite, crypto KDF (`Argon2id`), Git CLI, filesystem, or network I/O on the GPUI UI thread.
-- Follow semantic naming strictly (`cargo xtask quality naming`): keep protocol/standard identifiers (`S3`, `SigV4`, `Bgra8`, `BgrA32`, `Argon2id`, `XChaCha20`, `utf16le`) cleanly aligned with `xtask/src/naming.rs` and avoid arbitrary trailing counters or revision suffixes (use semantic method names such as `list_objects`).
-- Every newly added field on persisted `AppSettings` (which carries `#[serde(deny_unknown_fields)]`) MUST have `#[serde(default)]` so existing M1/M2/M3 SQLite `app_settings` rows load cleanly.
-- Never log, print, serialize, or pass on command-line arguments any raw password, master passphrase, sync passphrase, S3 secret key, WebDAV password, or Git credential; always wrap in `SecretString` / `Zeroizing`.
-- Keep `assets/locales/en.toml` and `assets/locales/vi.toml` at 100% key and placeholder parity using natural Vietnamese technical phrasing.
+- Strict architectural boundaries: do not modify `crates/domain` shared contracts or SQLite schema version 3 during this UI/UX workstream; never introduce blocking filesystem, SQLite, crypto, or network I/O on the GPUI UI thread; keep pure layout/parsing/filtering/redaction logic in deterministic testable helpers.
+- Palette portability: zero raw `rgb(...)` or `rgba(...)` literals inside `apps/desktop/src/views/` or `apps/desktop/src/components/`; route every color through `UiPalette` semantic methods in `apps/desktop/src/theme/mod.rs` so future custom brand palettes swap in one file.
+- Cross-platform native rendering: zero reliance on OS translucency or blur materials (`NSVisualEffectView`, Acrylic, Mica) for contrast; every surface and text pair must be legible on opaque GPUI fills across Windows and Linux.
+- Zero-reflow live updates: enforce tabular numeric layout (`tnum`), fixed right-aligned numeric column widths, width-stable opacity-toggled close icons, and pre-reserved toolbar telemetry slots so live monitor ticks and hover interactions never shift sibling controls.
+- Keep `assets/locales/en.toml` and `assets/locales/vi.toml` at 100% key and placeholder parity using natural Vietnamese technical phrasing, ensuring diacritics and longer Vietnamese labels fit cleanly at `940 × 600px`.
 - Before committing any checkpoint, pass `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo xtask quality`, and `cargo test --workspace --all-targets`.
 
 ---
 
-## Checkpoint 1 — Close M3 and approve M4 contracts
+## Checkpoint 1 — Close M4 in docs, promote `DESIGN.md`, and publish M5 UI/UX plan
 
-- [x] **1.1 Sync merged M3, update roadmap/architecture, approve M4 bilingual contracts, update `xtask` naming standards, and publish M4 `PLAN.md`, `PLAN.vi.md`, and `TASKS.md`**
-  - **Scope:** `docs/roadmap.md`, `docs/vi/roadmap.md`, `docs/architecture.md`, `docs/vi/architecture.md`, `docs/contracts/remote-desktop-contract.md`, `docs/vi/contracts/remote-desktop-contract.md`, `docs/contracts/storage-and-secrets-contract.md`, `docs/vi/contracts/storage-and-secrets-contract.md`, `xtask/src/naming.rs`, `PLAN.md`, `PLAN.vi.md`, `TASKS.md`.
-  - **Invariants:** M3 marked Completed after merged CI pass; single-line Markdown prose rule and symmetric EN-VI heading structure verified by `cargo xtask quality`.
-  - **Acceptance tests:** `cargo xtask quality`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --all-targets` pass cleanly.
-
----
-
-## Checkpoint 2 — `crates/domain` M4 contracts & `crates/storage` schema version 3
-
-- [x] **2.1 Add M4 remote desktop, backup, and E2EE sync models, traits, IDs, settings, and errors in `crates/domain`**
-  - **Scope:** `crates/domain/src/model/{ids.rs,remote_desktop.rs,sync.rs,backup.rs,settings.rs,mod.rs}`, `crates/domain/src/traits/{sync.rs,repositories.rs,mod.rs}`, `crates/domain/src/error.rs`, `crates/domain/src/lib.rs`.
-  - **Invariants:**
-    - `ids.rs`: add `RemoteDesktopId`, `SyncVaultId`, and extend `SecretKind` with `RemoteDesktopPassword` (`remote_desktop_password`), `SyncPassphrase` (`sync_passphrase`), and `SyncBackendSecret` (`sync_backend_secret`). Master vault passwords are never stored in `SecretStore` and therefore have no `SecretKind`.
-    - `remote_desktop.rs`: add `RemoteDesktopProtocol::{Vnc, Rdp}`, `RemoteDesktopTransport::{DirectTcp, SshTunnel { server_id: ServerId }}`, `SharedFolderRule { name, local_path, read_only }` with validation (rejecting empty/NUL/path-separator share names and empty/NUL paths), `RemoteDesktopOptions { enable_clipboard, enable_audio, enable_dynamic_resize, shared_folders }` (`#[serde(deny_unknown_fields)]`), `RemoteDesktopProfile` (`validate()` enforcing non-empty name/host and port `1..=65535`), `RemoteDesktopPhase`, `FramebufferFormat::Bgra8`, `DisplayGeometry`, `PointerButton`, `RemoteInputEvent`, `AudioStatus`, `TlsCertificateInfo`, and `TlsTrustDecision`. Portable RDP profiles omit device-local `shared_folders`, and applying a portable revision preserves local sharing consent only for the same profile and unchanged peer identity.
-    - `sync.rs`: add `SyncBackendKind::{WebDav, S3, Git}`, `SyncEntityKind::{Folder, Identity, Server, HostKey, Snippet, PortForward, RemoteDesktop, Settings, SecretBundle}`, `SyncConfig` (non-secret backend settings + `SecretKeyRef` pointers only, `#[serde(deny_unknown_fields)]`), `SyncTombstone { entity_kind, entity_id, deleted_at_ms, device_id }`, `PutPrecondition::{CreateOnly, IfMatch(String)}`, `SyncObjectMeta { key, etag, size_bytes, modified_at_ms }`, `SyncRecord`, `SyncSnapshot`, `SyncState` bound to `SyncVaultId`, `SyncReport`, canonical natural-key helper for `HostKeyRecord` (`(host_pattern_kind, host, port, algorithm, fingerprint_sha256)`), and `SyncSettings` (`enabled`, `auto_sync_interval_mins`, `device_id`, `backend: Option<SyncConfig>`).
-    - `backup.rs`: add `BackupRestoreMode::{Merge, Replace}`, `BackupExportOptions { include_secrets: bool }`, and `BackupSummary`.
-    - `settings.rs`: add `#[serde(default)] pub sync: SyncSettings`, `#[serde(default)] pub use_local_vault: bool`, and `#[serde(default)] pub local_vault_auto_lock_mins: u16` to `AppSettings`, plus helpers returning portable synced subsets excluding device-local settings (`local_shell_program`, `use_local_vault`, `device_id`, local Git directory paths).
-    - `traits/sync.rs` & `traits/repositories.rs`: add object-safe `SyncBackend` (`test_connection`, `list_objects`, `get_object`, `put_object` accepting `PutPrecondition`, `delete_object`, `commit_batch`) using `BoxFuture` and `&dyn CancellationSignal`, plus `RemoteDesktopRepository`, `SyncTombstoneRepository`, and `SyncStateRepository`.
-    - `error.rs`: add `RemoteDesktopProtocol(String)`, `RemoteDesktopAuthFailed(String)`, `RemoteDesktopTlsMismatch { expected_fingerprint, presented_fingerprint }`, `BackupFormatInvalid(String)`, `BackupAuthenticationFailed`, `VaultLocked`, `SyncBackend(String)`, `SyncConflict(String)`, `SyncRebootstrapRequired { last_sync_at_ms, tombstone_horizon_ms }`, and `SyncCrypto(String)`.
-  - **Acceptance tests:** Unit tests in `crates/domain` covering `RemoteDesktopProfile::validate()`, `SharedFolderRule::validate()`, renewed consent for RDP profile changes affecting the peer, `SecretKind` string round-trips, legacy M1/M2/M3 `AppSettings` JSON deserialization with defaults, unknown-field rejection on new settings/options structs, `Arc<dyn SyncBackend>` object safety, and `cargo xtask quality` confirming `crates/domain` adds zero runtime I/O deps.
-
-- [x] **2.2 Implement SQLite schema version 3 migration, remote desktop repository, and sync tombstone tracking in `crates/storage`**
-  - **Scope:** `crates/storage/src/db/migrations.rs`, `crates/storage/src/repositories/{remote_desktop.rs,sync_tombstone.rs,sync_state.rs,mod.rs}`, existing delete paths across repositories, `crates/storage/src/lib.rs`.
-  - **Invariants:**
-    - Forward `BEGIN IMMEDIATE` migration upgrading `PRAGMA user_version = 2` to `3`, creating `remote_desktops` (with `CHECK (protocol IN ('vnc', 'rdp'))` and `CHECK (port BETWEEN 1 AND 65535)`), `sync_tombstones`, `sync_state`, and indexes `idx_remote_desktops_server_id` and `idx_sync_tombstones_deleted_at`.
-    - Deleting any synced entity (`folders`, `identities`, `servers`, `host_keys`, `snippets`, `port_forwards`, `remote_desktops`) atomically records or updates its `(entity_kind, entity_id)` tombstone in `sync_tombstones` within the same transaction when a local `device_id` is present; saving a live entity clears any older tombstone for the same `(entity_kind, entity_id)`.
-    - `SqliteSyncTombstoneRepository::prune_before(vault_id, cutoff_ms)` removes tombstones older than `90` days (`7_776_000_000 ms`) only after the sync `tombstone_horizon_ms` of the matching authenticated vault has been published and persisted. `SyncState` binds progress to `SyncVaultId`; a different vault starts with fresh progress.
-    - SQLite preserves old `app_settings` rows and rejects obsolete writes that omit schema 3 settings fields after migration, including writes by already-open schema 2 clients.
-    - Repositories strictly serialize/deserialize closed typed domain structs into `transport_json` and `options_json` without untyped JSON writes, and host-key sync application reconciles on `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)` preserving revocation over trusted revisions and tombstones and the `idx_host_keys_single_trusted` constraint. Sync reconciliation uses the losing trusted key's logical `last_seen_ms` for its tombstone even if the losing revision never existed locally. Ordinary local deletion and replacement retain wall-time tombstone tracking.
-  - **Acceptance tests:** Migration tests verifying clean v1 -> v2 -> v3 upgrade preserving all prior rows and rejecting obsolete settings writes, CRUD and validation tests for `SqliteRemoteDesktopRepository`, tombstone write-on-delete / clear-on-save / vault-bound horizon-coordinated 90-day pruning tests, natural-key host-key sync upsert tests (including two devices with different UUIDs for the same key, revoked keys overriding tombstones, tombstoned trusted keys excluded from reconciliation and deterministic logical tombstone sets), and `SqliteSyncStateRepository` round-trip and vault replacement tests.
+- [x] **1.1 Verify M4 CI on `main`, close M4 and open M5 in bilingual docs, promote `DESIGN.md`, and publish M5 `PLAN.md`, `PLAN.vi.md`, and `TASKS.md`**
+  - **Scope:** `docs/roadmap.md`, `docs/vi/roadmap.md`, `docs/architecture.md`, `docs/vi/architecture.md`, `DESIGN.md`, `PLAN.md`, `PLAN.vi.md`, `TASKS.md`, `xtask/src/naming.rs`.
+  - **Invariants:** M4 marked `Completed` only after Linux and Windows CI passed on `main`; `xtask/src/naming.rs` recognizes 6/8-digit CSS `#RRGGBB`/`#RRGGBBAA` hex color literals in Markdown while continuing to flag short work codes (`#D01`, `#CP1`); single-line Markdown prose rule, naming policy, and symmetric EN-VI heading structure verified by `cargo xtask quality`.
+  - **Acceptance tests:** `cargo fmt --all -- --check`, `cargo clippy -p xtask --all-targets -- -D warnings`, `cargo xtask quality`, and `cargo test -p xtask` pass cleanly.
 
 ---
 
-## Checkpoint 3 — `crates/storage`: Encrypted backup/restore & headless local vault
+## Checkpoint 2 — Semantic theme engine, hardcoded color elimination, and M4 cleanups
 
-- [x] **3.1 Implement encrypted `.torii-backup` export and transactional `Merge` / `Replace` restore**
-  - **Scope:** `Cargo.toml`, `crates/storage/Cargo.toml`, `crates/storage/src/backup/{mod.rs,archive.rs}`.
+- [ ] **2.1 Expand `apps/desktop/src/theme/mod.rs` with `UiPalette`, spacing, radius, and typography constants, and raise min window size to `940 × 600px`**
+  - **Scope:** `apps/desktop/src/theme/mod.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
-    - Add workspace crypto/compression deps (`argon2` with `zeroize`, `chacha20poly1305` with `zeroize`, `flate2`). Run `Argon2id` KDF strictly inside `tokio::task::spawn_blocking` so async workers and UI never block.
-    - Export requires a non-empty `SecretString` passphrase for every `.torii-backup` archive, compresses payload JSON with gzip, derives a 256-bit key via `Argon2id` (`m_cost_kib = 65_536`, `t_cost = 3`, `p_cost = 1`, random 16-byte salt), and encrypts with `XChaCha20-Poly1305` (random 24-byte nonce) binding the canonical unencrypted header verbatim as AEAD AAD.
-    - When `include_secrets = true`, loads referenced credentials from `SecretStore` and fails closed if `SecretStore` is locked or unavailable rather than silently omitting secrets.
-    - Restore validates structural header fields, KDF bounds (`m_cost_kib` in `16_384..=262_144`, `t_cost` in `1..=16`, `p_cost` in `1..=16`, 16-byte salt, 24-byte nonce), gzip integrity, decompressed ceiling (`64 MiB` zip-bomb guard), and decoded entity schemas (`DomainError::BackupFormatInvalid`), while mapping all AEAD Poly1305 authentication failures (wrong passphrase, tampered AAD header fields, or tampered ciphertext) uniformly to `DomainError::BackupAuthenticationFailed`.
-    - `BackupRestoreMode::Merge` updates only newer `updated_at_ms` records in one `BEGIN IMMEDIATE` transaction while preserving monotonic `HostKeyRecord` revocation matched by `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)` (`Revoked` always beats `Trusted`).
-    - `BackupRestoreMode::Replace` preserves existing local `Revoked` `HostKeyRecord` rows (upgrading any matching archived `Trusted` row to `Revoked`), verifies `SecretStore` availability and creates a pre-restore SQLite snapshot (`torii.db.pre-restore.<utc_timestamp>`), stages restored credentials under freshly allocated `SecretKeyRef` IDs in `SecretStore` first (rolling back staged refs if any write fails before touching SQLite), commits the `BEGIN IMMEDIATE` SQLite replace pointing at the new refs (rolling back staged refs on SQLite failure), and finally performs best-effort cleanup of superseded old refs.
-  - **Acceptance tests:** Round-trip export/restore tests (with and without secrets), blank passphrase rejection, wrong passphrase / tampered AAD header / tampered ciphertext -> `BackupAuthenticationFailed`, malformed header / out-of-range KDF parameters / oversized gzip -> `BackupFormatInvalid`, `Merge` and `Replace` both preserving monotonic `Revoked` host keys, and `Replace` copy-on-write failure-injection tests proving existing SQLite + `SecretStore` credentials survive a mid-restore secret-write or DB failure intact.
+    - Define `UiPalette` in `apps/desktop/src/theme/mod.rs` exposing every semantic token from `DESIGN.md` for Light and Dark modes (`window`, `surface`, `surface_elevated`, `surface_sunken`, `pill`, `hairline`, `control_border`, `ink_primary`, `ink_secondary`, `ink_tertiary`, `accent`, `on_accent` — Light `#FFFFFF` / Dark `#121318`, `accent_fill`, `series_secondary`, `series_secondary_fill`, `success`, `success_halo`, `warning`, `danger`, `row_selected`, `row_hover`, `terminal_bg`, `terminal_fg`, plus helpers `threshold_color(percent: f64)` returning `danger` at `>= 90.0`, `warning` at `>= 75.0`, and `accent` below, and `ink_on_fill(fill: Hsla) -> Hsla` choosing `#FFFFFF` vs `#121318` by relative luminance for `>= 4.5:1` WCAG AA contrast).
+    - Define typed layout constants matching `DESIGN.md`: `CONTROL_HEIGHT_PX = 28.0`, `TOOLBAR_CAPSULE_HEIGHT_PX = 30.0`, `TABLE_ROW_HEIGHT_PX = 40.0`, `SIDEBAR_MIN_PX = 216.0`, `SIDEBAR_DEFAULT_PX = 224.0`, `SIDEBAR_MAX_PX = 280.0`, `WINDOW_MIN_WIDTH_PX = 940.0`, `WINDOW_MIN_HEIGHT_PX = 600.0`, spacing scale (`4, 8, 12, 16, 20, 24`), and radius scale (`4, 5, 7, 10, 14, 16`).
+    - Keep `UiPalette` brand-agnostic so swapping Phase-1 baseline Indigo/Sky values to a future custom Torii palette requires editing only `UiPalette::light()` / `UiPalette::dark()`.
+    - Update `WindowOptions.window_min_size` in `apps/desktop/src/main.rs` to `Size::new(px(940.0), px(600.0))`.
+  - **Acceptance tests:** Unit tests in `apps/desktop/src/theme/mod.rs` verifying Light/Dark palette resolution, `threshold_color` boundary values (`74.9`, `75.0`, `89.9`, `90.0`), `ink_on_fill` WCAG AA (`>= 4.5:1`) contrast ratios for `accent`, `warning`, and `danger` fills in both Light and Dark modes, always-dark `terminal_bg` contrast in both modes, and theme mode resolution.
 
-- [x] **3.2 Implement opt-in Master Password `LocalVaultSecretStore` for headless Linux**
-  - **Scope:** `crates/storage/src/keyring/vault.rs`, `crates/storage/src/keyring/mod.rs`, `crates/storage/src/lib.rs`.
+- [ ] **2.2 Replace every hardcoded `rgb(...)` / `rgba(...)` color literal across `apps/desktop/src/views/` and `apps/desktop/src/components/` with `UiPalette` tokens**
+  - **Scope:** `apps/desktop/src/components/{sidebar.rs,confirm_dialog.rs,host_key_dialog.rs,paste_confirm_dialog.rs,tls_verify_dialog.rs}`, `apps/desktop/src/views/{home,servers,workspace,terminal,file_transfer,editor,monitor,port_forward,snippets,identities,remote_desktop,settings}/**`.
   - **Invariants:**
-    - Implements `domain::traits::SecretStore` strictly as an explicit opt-in fallback (never silently auto-created without user passphrase).
-    - Persists `<data_dir>/vault.enc` with `0o600` Unix permissions via atomic sibling temp-file write + `sync_all` + rename, generating a fresh random 24-byte `XChaCha20-Poly1305` nonce on every write and binding the vault header verbatim as AEAD AAD.
-    - `unlock(passphrase)` derives the key off the UI thread (`spawn_blocking`), `lock()` and `Drop` zeroize derived keys and decrypted entries in memory, idle auto-lock checks elapsed time before serving calls, and all operations while locked fail with `DomainError::VaultLocked`.
-    - Supports changing the master password atomically (new random salt + fresh key + atomic rewrite).
-  - **Acceptance tests:** Lifecycle unit tests covering create/unlock/get/set/delete/reopen persistence, wrong master password rejection, locked-state `VaultLocked` errors, idle auto-lock trigger, master password rotation, tampered `vault.enc` rejection, and `0o600` permission check on Unix.
+    - Eliminate all 65 existing raw `rgb(...)`/`rgba(...)` calls across views and components (except genuine terminal ANSI palette colors emitted by `crates/terminal::TerminalEngine` snapshots in `views/terminal/mod.rs`, which map terminal cell RGB values rather than chrome colors).
+    - Apply consistent `surface_elevated` + `hairline` styling to all five security/confirmation modals (`confirm_dialog`, `host_key_dialog`, `paste_confirm_dialog`, `tls_verify_dialog`, plus root-share/replace/rebootstrap prompts) with clear monospace fingerprints and `danger` accent exclusively on destructive actions.
+  - **Failure traps to avoid:** Do not break terminal ANSI cell color rendering (`RgbColor` from `TerminalFrameSnapshot`) while removing chrome `rgb(...)` literals; keep terminal canvas and Find bar backgrounds always dark via `palette.terminal_bg`.
+  - **Acceptance tests:** Compile and run full `cargo test -p desktop`; add a targeted test or check verifying zero hardcoded chrome `rgb(` / `rgba(` calls remain outside `apps/desktop/src/theme/mod.rs` and terminal cell ANSI conversion.
+
+- [ ] **2.3 Resolve the three carry-over correctness cleanups from M4 review**
+  - **Scope:** `apps/desktop/src/app/security_actions.rs`, `apps/desktop/src/views/remote_desktop/mod.rs`, `crates/remote/src/vnc/mod.rs`.
+  - **Invariants:**
+    - In `apps/desktop/src/app/security_actions.rs` (`handle_delete_remote_desktop`): acquire `services.settings_lock.lock().await` before deleting the profile, look up the authoritative current `secret_ref` directly from `services.remote_desktops.get(profile_id)` inside the lock (instead of trusting a stale UI snapshot), delete the profile and associated secret consistently, and reload UI profiles cleanly.
+    - In `apps/desktop/src/views/remote_desktop/mod.rs` (`confirm_approved_share_connect`): verify `self.select_profile(approved_profile.id, cx)` (or check locked-profile eligibility so a locked pane never connects to a different profile) before invoking `self.start_session(approved_profile, cx)`, surfacing a clear warning if selection is rejected.
+    - In `crates/remote/src/vnc/mod.rs`: remove the dead `saw_framebuffer_event` local variable and `let _ = saw_framebuffer_event;` statement cleanly while keeping the existing `refresh_due` logic intact.
+  - **Acceptance tests:** Unit tests covering locked-pane rejection in `confirm_approved_share_connect`, fresh `secret_ref` cleanup during concurrent delete/save in `apps/desktop`, and existing VNC loopback tests passing cleanly with zero Clippy warnings.
 
 ---
 
-## Checkpoint 4 — `crates/sync`: E2EE crypto, tombstone merge & WebDAV / S3 / Git backends
+## Checkpoint 3 — Three-zone Sidebar, Command Palette, New Session launcher, and Privacy Redaction
 
-- [x] **4.1 Implement E2EE vault crypto, sentinel canary, and deterministic `merge_snapshots` engine**
-  - **Scope:** `crates/sync/Cargo.toml`, `crates/sync/src/{lib.rs,crypto/mod.rs,merge/mod.rs}`.
+- [ ] **3.1 Upgrade `apps/desktop/src/components/sidebar.rs` to the three-zone layout with host-grouped Open Sessions and Closed Tab Undo**
+  - **Scope:** `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
-    - `crates/sync` depends ONLY on `domain` + crypto/HTTP/async crates (zero `storage`, `ssh`, or `gpui`).
-    - `crypto`: derives a 256-bit `SyncVaultKey` (`ZeroizeOnDrop`) via `Argon2id` + random 16-byte vault salt (validating safe KDF bounds on open), derives domain-separated subkeys via HKDF-SHA256 (`hmac` + `sha2`), seals/verifies the `vault.meta.json` sentinel canary + `tombstone_horizon_ms` (failing fast with `DomainError::SyncCrypto` on wrong passphrase), and seals/opens per-entity objects with `XChaCha20-Poly1305` (fresh 24-byte random nonce per write, AAD binding `vault_id`, `entity_kind`, `entity_id`, and envelope version, with `host_key` using a deterministic SHA-256 ID derived from `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)`).
-    - `merge`: pure deterministic `merge_snapshots(local, remote, now_ms) -> MergePlan` comparing by `(entity_kind, entity_id)` (canonical natural key for `host_key`): higher `updated_at_ms` wins with deterministic lexicographical `device_id` tie-breaker; tombstone with `deleted_at_ms >= updated_at_ms` deletes while `updated_at_ms > deleted_at_ms` preserves newer edits, except that `HostKeyRecord` with `TrustState::Revoked` ALWAYS beats `TrustState::Trusted` and tombstones for the same security identity regardless of per-device UUIDs or timestamps; prunes tombstones older than `90` days (`7_776_000_000 ms`) while advancing the authenticated vault's `tombstone_horizon_ms`; enforces stale-device rejoin guard (`last_sync_at_ms < vault.tombstone_horizon_ms` -> `SyncRebootstrapRequired`, with a missing or different-vault last-sync timestamp treated as zero); strips device-local settings and RDPDR `shared_folders` before encrypting or applying remote records, retaining local share permissions only for the unchanged RDP peer.
-  - **Acceptance tests:** Crypto round-trip, wrong passphrase canary failure, AAD entity-ID swap and cross-vault replay rejection; exhaustive merge tests covering concurrent edits, equal-timestamp `device_id` tie-break, delete vs older edit, delete vs newer edit, revoked host key beating newer trusted keys and tombstones even when originating from different per-device UUIDs, 90-day tombstone pruning advancing `tombstone_horizon_ms`, stale-device rejoin rejecting uploads with `SyncRebootstrapRequired`, changing vaults without inheriting previous progress, and preservation of device-local settings and RDPDR `shared_folders` only for the same peer.
+    - Zone 1 (Top quick bar): `28px` row containing the Command Palette trigger (`Ctrl+K` hint) and `+` New Session trigger (`Ctrl+N` hint), plus sidebar collapse toggle (`Ctrl+B`).
+    - Zone 2 (Scrollable Open Sessions): group active workspaces by host/target with **Local Machine always pinned first** when open. Visually join split-pane siblings under a host using a `1.5px` left `SplitBracket`. Keep row-end status indicators quiet by default (empty when healthy idle; show spinner/orange alert/progress/disconnect mark only when active attention is needed), keep row `×` close button width-stable via opacity on hover, and show `Ctrl+1..9` shortcut badges when holding `Ctrl`.
+    - Zone 3 (Collapsible bottom Library + Footer): render `Home`, `Servers`, `Identities`, `Snippets`, `Port Forward`, and `Remote Desktop` with live item counts; clicking the Library header toggles between full rows and a compact icon strip. Below Library, render a Footer showing compact live E2EE Sync state, Local Vault lock/unlock quick action, and the Settings gear button.
+    - Closed Tab Undo: push closed workspace metadata onto a bounded undo stack in `AppState` and display a floating dismissible undo notice (anchored above Library, or bottom-left of Detail when Sidebar is collapsed) allowing one-click reopen of the last closed session.
+  - **Acceptance tests:** Unit tests in `apps/desktop/src/app/state.rs` (or `sidebar.rs`) verifying host grouping order (`Local Machine` pinned first), Library compact-mode toggle persistence in UI state, quiet status mapping (`Connected` -> quiet, `Connecting`/`Error`/`Disconnected` -> indicator), and bounded Closed Tab Undo push/pop/reopen semantics.
 
-- [x] **4.2 Implement WebDAV, S3-compatible (pure-Rust AWS SigV4), and Git CLI backends plus single-flight `SyncEngine`**
-  - **Scope:** `crates/sync/src/backends/{mod.rs,webdav.rs,s3.rs,git.rs}`, `crates/sync/src/engine.rs`, `crates/sync/src/lib.rs`.
+- [ ] **3.2 Build global Command Palette (`Ctrl+K` / `Ctrl+Shift+P`) and New Session launcher (`Ctrl+N`)**
+  - **Scope:** `apps/desktop/src/components/command_palette.rs`, `apps/desktop/src/components/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
-    - **WebDAV (`webdav.rs`):** async `reqwest` supporting `MKCOL`, `PROPFIND` (depth 1 XML parsing including ETag), `GET`, conditional `PUT` (`If-None-Match: *` for `CreateOnly`, `If-Match` for `IfMatch(etag)`, mapping HTTP `412` to `DomainError::SyncConflict`), and `DELETE` with `set_sensitive(true)` Basic/Bearer auth headers and explicit cancellation.
-    - **S3-compatible (`s3.rs`):** async `reqwest` + pure-Rust AWS Signature Version 4 (`hmac` + `sha2`, zero `aws-sdk-s3`), custom endpoint URL, region, bucket, optional prefix, path-style toggle, XML `list-type=2` pagination (`list_objects` returning ETags), `GET`, conditional `PUT` (`If-None-Match: *` for `CreateOnly`, `If-Match` for `IfMatch(etag)`, mapping HTTP `412` to `DomainError::SyncConflict`), and `DELETE`.
-    - **Git (`git.rs`):** async `tokio::process::Command("git")` inside an isolated `<data_dir>/sync-git/` directory with `GIT_TERMINAL_PROMPT=0` and zero C libgit2 dependency. Commits only encrypted `.enc` blobs and non-secret `vault.meta.json`; handles non-fast-forward remote pushes cleanly by fetching and re-running deterministic E2EE merge before pushing (never `git push --force`), and never passes raw credentials in CLI arguments or logs.
-    - **`SyncEngine` (`engine.rs`):** single-flight guard rejecting overlapping concurrent sync cycles cleanly (`CancellationSignal` support), verifying vault canary and `tombstone_horizon_ms` rejoin eligibility before modifying local state, uploading changed encrypted objects + tombstones with `PutPrecondition`, handling HTTP `412` / `SyncConflict` by refetching changed remote objects, re-running `merge_snapshots`, and retrying up to `3` attempts, and returning a deterministic `ApplySyncPlan` + `SyncReport`.
-  - **Acceptance tests:** Loopback HTTP mock tests for WebDAV (`MKCOL`/`PROPFIND`/`PUT`/`GET`/`DELETE` + `401`/`412` conditional-write conflict retry) and S3 (verifying exact AWS SigV4 `Authorization` and `x-amz-content-sha256` headers, pagination, conditional `Put`/`Get`/`Delete` + `412` refetch/re-merge retry); real local bare-repo Git multi-device sync integration test (`git init --bare` in `tempfile::tempdir()`) proving two simulated devices converge across concurrent edits and deletes with zero plaintext leaked in Git commits; single-flight `SyncEngine` cancellation, stale-device rebootstrap, and error-isolation tests.
+    - Floating centered `surface_elevated` panel (`580px` wide for Command Palette, `480px` for New Session, `r=14px`, `8px` top inset) with a `46px` borderless search input, `1px` `hairline`, scrollable grouped results (`maxHeight 400px`), `1px` `hairline`, and `32px` keyboard-hint footer (`Enter Run`, `Ctrl+Enter SFTP`, `Alt+Enter Monitor`, `Esc Close`).
+    - Pure fuzzy/substring matcher searching Open Sessions, Saved Servers, Remote Desktop profiles, Snippets, Navigation/App Commands (including Privacy Redaction toggle, Light/Dark theme switch, Sync Now, Lock Vault), and direct Quick Connect commands (`ssh user@host -p 2222`) when the query parses as an endpoint.
+    - Hovering or selecting a Saved Server row exposes trailing instant tool buttons (`SFTP`, `Monitor`, `Remote Desktop`) without shifting row text.
+    - Executing any workspace action closes the overlay and returns keyboard focus immediately to the target pane.
+  - **Acceptance tests:** Pure unit tests for query ranking, grouping order, Quick Connect fallback detection, keyboard navigation wrap-around (`Up`/`Down`/`Enter`/`Ctrl+Enter`/`Alt+Enter`/`Esc`), and Privacy Redaction compliance when rendering matched server addresses.
+
+- [ ] **3.3 Implement three-level Privacy Redaction (`Show Everything`, `Hide Addresses`, `Hide Names & Addresses`)**
+  - **Scope:** `apps/desktop/src/components/privacy.rs`, `apps/desktop/src/components/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`, and call sites in `sidebar`, `home`, `servers`, `workspace`, `monitor`, and `remote_desktop`.
+  - **Invariants:**
+    - Define `PrivacyRedactionLevel::{Off, HideAddresses, HideNamesAndAddresses}` in UI state (default `Off`), cycleable from Servers toolbar, Command Palette, and Settings.
+    - Provide `RedactableText` rendering helper displaying either real text or a neutral `11px`-tall `r=4px` `surface_sunken` pill sized to avoid row-height or column reflow.
+    - Render a dismissible pill-shaped `RedactionBanner` when active, showing current level and quick one-click disable.
+    - Mask hostnames, IP addresses, and `user@host:port` strings in `HideAddresses`; additionally mask server display names and remote desktop profile names in `HideNamesAndAddresses`. Never mutate underlying stored domain models or clipboard/SSH connection targets—redaction is strictly presentation-layer.
+  - **Acceptance tests:** Pure unit tests covering all three `PrivacyRedactionLevel` states for host/address/name masking, proving underlying `ServerProfile` / `RemoteDesktopProfile` fields remain untouched.
 
 ---
 
-## Checkpoint 5 — `crates/remote`: Unified driver, keymap & native VNC (RFB 3.8)
+## Checkpoint 4 — Home Quick Connect hero and Servers view redesign
 
-- [x] **5.1 Build `RemoteDesktopDriver`, `LatestFrameMailbox`, cross-platform `keymap.rs`, and native VNC (`RFB 3.8`) driver**
-  - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `crates/remote/src/{lib.rs,driver.rs,keymap.rs,vnc/mod.rs}`.
+- [ ] **4.1 Redesign Home view with Quick Connect OpenSSH command parser, live token pills, recent chips, and deterministic `ServerCard` grid**
+  - **Scope:** `apps/desktop/src/views/home/mod.rs`, `apps/desktop/src/views/home/quick_connect.rs` (or cohesive submodule), `apps/desktop/src/app/mod.rs`, `apps/desktop/src/app/state.rs`.
   - **Invariants:**
-    - `crates/remote` adds `vnc-rs = "0.6"` + `tokio`/`tokio-util`/`bytes` with ZERO dependency on `crates/ssh` or GPUI.
-    - `driver.rs`: defines `FrameBuffer` (`width`, `height`, `bgra: Vec<u8>`, `generation: u64`, optional dirty rect), bounded single-slot `LatestFrameMailbox` (overwriting unconsumed stale frames and notifying once), `RemoteDesktopEvent`, and `RemoteDesktopSessionHandle` (`send_input`, `send_clipboard`, `send_ctrl_alt_del`, `request_resize`, `set_audio_muted`, `request_refresh`, `disconnect`).
-    - `keymap.rs`: pure translation table mapping logical key names and physical key codes to X11 KeySyms (`u32`) and AT Set 1 / RDP scancodes with extended flag (`(u8, bool)`), covering ASCII, shifted symbols, modifiers, `F1`–`F12`, navigation cluster, `Ctrl+Alt+Del`, and Unicode fallback (`0x0100_0000 | codepoint`).
-    - `vnc/mod.rs`: connects over any caller-provided `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream under connect timeout + `CancellationToken`, negotiates RFB 3.8 (`None` / `VncAuth` via `SecretString`), decodes framebuffer updates off the UI thread directly into packed `Bgra8`, handles resize/refresh, bridges RFB clipboard cut-text with a `1 MiB` cap using baseline ISO 8859-1 (Latin-1) encoding (activating UTF-8 only when Extended Clipboard negotiation succeeds and falling back explicitly to Latin-1 otherwise), and shuts down cleanly on `disconnect()` or cancellation.
-  - **Acceptance tests:** Exhaustive `keymap.rs` unit tests, `LatestFrameMailbox` stale-frame coalescing tests, and in-process loopback RFB 3.8 mock server tests verifying handshake, `VncAuth`, Raw/CopyRect decoding into exact `Bgra8` pixels, mouse/key/Latin-1 clipboard round-trip (plus explicit non-Latin-1 fallback), and clean cancellation teardown.
+    - Pure `parse_quick_connect_input(input: &str) -> Option<ParsedQuickConnect>` supporting: `ssh user@host -p 2222`, `ssh -p 2222 user@host`, `ssh host`, `user@host:2222`, `user@[::1]:2222`, `host:2222`, and bare `host` (rejecting empty/whitespace-only or invalid port `0` / `> 65535`, preserving existing ProxyJump and Cloudflare Access WebSocket TLS options in an expandable transport drawer).
+    - Render centered Torii mark (`72px`), capsule Quick Connect input (`maxWidth 560px`, `h=48px`, `1.5px` `accent` focus ring, `32px` circular connect trigger), fixed `28px` feedback row showing live parsed `User` (`accent`), `Host` (`series_secondary`), and `Port` (`ink_secondary`) token pills (or `Open Local Shell` button when empty), recent Quick Connect command chips (`maxWidth 640px`), Attention section (e.g., missing identity or recovery notice), and responsive `ServerCard` grid.
+    - Compute grid column count deterministically from container width (`compute_grid_columns(width_px, 290.0, 12.0)` -> `>= 1`). Each `ServerCard` (`h=96px`, `r=10px`, `surface` + `hairline`) displays name + small `success` `StatusDot` only when connected, monospace redactable `user@host:port`, quick tool icons (`28×24px`, primary tool in `accent`), and either live mini `CPU`/`Mem` bars (`4px` height, `maxWidth 160px`) when a Monitor controller has a sample for that host, folder badge, or relative last-used timestamp.
+  - **Acceptance tests:** Comprehensive unit tests for `parse_quick_connect_input` (IPv4, IPv6 brackets, `ssh` flags before/after target, port bounds, malformed inputs) and `compute_grid_columns` across narrow (`600px`), medium (`940px`), and wide (`1600px`) widths.
+
+- [ ] **4.2 Upgrade Servers view with `28px` toolbar, protocol filter, `List / Cards` switch, pinned Local Machine row, and stripe-free table**
+  - **Scope:** `apps/desktop/src/views/servers/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`.
+  - **Invariants:**
+    - Add a single compact `28px` toolbar housing `All / SSH / Remote Desktop` segmented filter, Privacy Redaction pill button, `List / Cards` layout switch, and `+ Add` button.
+    - Keep `Local Machine` pinned cleanly at the top of the list/grid with instant Local Shell launch and shell selector.
+    - Render `List` mode as a clean stripe-free table (`40px` row height, `1px` `hairline` dividers, `row_hover` plate, zero zebra striping) and `Cards` mode reusing the deterministic `ServerCard` grid helper; preserve folder filtering, rename/delete guards, and existing Add/Edit server form semantics.
+  - **Acceptance tests:** Unit tests for combined folder + protocol (`All / SSH / Remote Desktop`) + search filtering and view-mode switching state.
 
 ---
 
-## Checkpoint 6 — `crates/remote/src/rdp`: Native IronRDP (NLA, CLIPRDR, Resize, RDPSND, RDPDR)
+## Checkpoint 5 — Workspace KeepAlive switching, SessionTabStrip, split overlays, and Terminal polish
 
-- [x] **6.1 Integrate IronRDP stack and add `libasound2-dev` to Linux CI workflow**
-  - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `.github/workflows/test.yml`, `crates/remote/src/rdp/{mod.rs,tls.rs,clipboard.rs,audio.rs,drives.rs}`.
+- [ ] **5.1 Enforce KeepAlive page-switch vs session-close separation and add conditional horizontal `SessionTabStrip`**
+  - **Scope:** `apps/desktop/src/views/workspace/mod.rs`, `apps/desktop/src/app/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/workspace.rs`.
   - **Invariants:**
-    - Add `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio`, `ironrdp-tls` (`default-features = false, features = ["rustls-ring"]`), `ironrdp-graphics`, `ironrdp-cliprdr`, `ironrdp-displaycontrol`, `ironrdp-rdpsnd`, `ironrdp-rdpsnd-native` (`default-features = false` — pure-Rust PCM/ADPCM over `cpal`, zero C `cmake`/`libopus`), `ironrdp-rdpdr`, and `ironrdp-rdpdr-native`. Add `libasound2-dev` to Linux native apt steps in `.github/workflows/test.yml`.
-    - **`tls.rs`:** computes peer X.509 SHA-256 fingerprint during TLS upgrade, matches against saved `RemoteDesktopProfile.tls_fingerprint_sha256`, prompts explicit TOFU via async verifier callback when unset, and fails closed with `DomainError::RemoteDesktopTlsMismatch` on mismatch.
-    - **`mod.rs`:** runs CredSSP/NLA + TLS over any caller-provided async byte stream, publishes `DecodedImage` (`PixelFormat::BgrA32`) directly into `LatestFrameMailbox`, translates keyboard/mouse/wheel/`Ctrl+Alt+Del` via `keymap.rs` to RDP FastPath events, and hooks `ironrdp-displaycontrol` storing `DISPLAYCONTROL_CAPS_PDU` limits (`MaxNumMonitors`, `MaxMonitorAreaFactorA`, `MaxMonitorAreaFactorB`) with `>= 200 ms` debouncing, even-width `200..=8192` clamping, and aspect-ratio-preserving downscaling (or explicit decline) to stay within the server's advertised maximum monitor area.
-    - **`clipboard.rs`:** bridges `ironrdp-cliprdr` `utf16le` / UTF-8 text via `RemoteDesktopEvent::ClipboardReceived` and `send_clipboard` with a strict `1 MiB` decoded-text cap (zero OS clipboard calls in `crates/remote`).
-    - **`audio.rs`:** hooks `ironrdp-rdpsnd` + `ironrdp-rdpsnd-native` honoring live mute toggling; degrades cleanly to `AudioStatus::Unavailable { reason }` when disabled or when no audio output device exists on headless Linux/CI (never failing RDP login).
-    - **`drives.rs`:** attaches only explicit opt-in `SharedFolderRule`s validated for canonical existence and clean share names, surfacing missing folders as explicit per-share warnings and enforcing `read_only` where supported.
-  - **Acceptance tests:** Deterministic unit tests in `crates/remote` covering RDP TLS fingerprint verification (match, TOFU prompt, mismatch rejection), Display Control per-axis + `DISPLAYCONTROL_CAPS_PDU` monitor-area resize clamping/debouncing, CLIPRDR `utf16le` codec + `1 MiB` cap, RDPSND disabled/headless fallback, and RDPDR shared-folder validation (rejecting empty/NUL/separator names, nonexistent directories, and detecting root paths).
+    - Audit every `NavSection` transition in `apps/desktop/src/app/mod.rs` to guarantee switching away from `NavSection::Workspace` preserves all open `TerminalTab`, `FileTransferView`, `RemoteEditorView`, `MonitorView`, and `RemoteDesktopView` entities and background SSH/PTY/monitor/remote-desktop handles untouched; switching back restores the exact active workspace and focused pane.
+    - Render horizontal `SessionTabStrip` (`h=28px` capsule tabs) when the sidebar is collapsed or when the user enables always-show session tabs; visually group split panes belonging to the active workspace inside one bordered capsule with a compact split-axis toggle pill.
+    - Keep every tab's `×` close button mounted at fixed width and toggle opacity on hover so tab widths never jump.
+  - **Acceptance tests:** Unit tests verifying `NavSection` round-trips retain open workspace layouts and active pane IDs without closing any tab or pane, and verifying split-group tab presentation state.
+
+- [ ] **5.2 Upgrade pane toolbars to `30px` grouped capsules, add zero-jitter inline `ServerLoad` strip, dark Find bar, split snap overlay, and Editor auto-SFTP init**
+  - **Scope:** `apps/desktop/src/views/workspace/mod.rs`, `apps/desktop/src/views/terminal/mod.rs`, `apps/desktop/src/views/editor/mod.rs`, `apps/desktop/src/app/workflow.rs`, `apps/desktop/src/app/mod.rs`.
+  - **Invariants:**
+    - Organize each pane header into compact `30px` grouped toolbar capsules (`[Tool Switcher]`, `[Split Right | Split Down]`, `[Snippets | Find]`, `[More / Close]`), hiding SSH-only tools (`SFTP`, `Editor`, `Monitor`) on Local Machine panes.
+    - When a Monitor controller has a live sample for the focused remote server, display a fixed-width zero-jitter inline `ServerLoad` strip (`CPU XX%  Mem XX%  ↓ X.X MiB/s`) using `tnum` digits and `threshold_color` on the Terminal pane toolbar.
+    - Style the Terminal scrollback Find bar strictly with dark terminal tokens (`terminal_bg`, `terminal_fg`, `accent` match highlight) in both Light and Dark app modes.
+    - Add an interactive split-target overlay (`accent_fill`, `r=10px`) when dragging or initiating pane split placement (Left / Right / Top / Bottom) and ensure switching a pane directly to `PaneTool::Editor` automatically ensures/initializes the pooled `SftpFileStore` context for that server so the user can browse/open/save files without visiting `PaneTool::Sftp` first.
+  - **Acceptance tests:** Unit tests for inline `ServerLoad` formatting stability (fixed-width output across 0%–100% and B/s–GiB/s ranges), split-direction target mapping, and `PaneTool::Editor` direct-open initialization without prior `PaneTool::Sftp` activation.
 
 ---
 
-## Checkpoint 7 — `apps/desktop`: Remote Desktop canvas, Backup/Vault/Sync UI & Docker labs
+## Checkpoint 6 — Feature views alignment (`Monitor`, `SFTP`, `Editor`, `Remote Desktop`, `Settings`) and EN/VI localization
 
-- [x] **7.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Remote Desktop, Backup, Local Vault, and E2EE Sync**
-  - **Scope:** `assets/locales/en.toml`, `assets/locales/vi.toml`, `apps/desktop/src/app/i18n.rs`.
+- [ ] **6.1 Polish Monitor dashboard cards (`CoreTile` grid, `75%/90%` thresholds, two-series charts, tabular processes, GPU cards)**
+  - **Scope:** `apps/desktop/src/views/monitor/mod.rs`.
   - **Invariants:**
-    - Complete, natural EN and VI strings for Remote Desktop toolbar, profile editor, RDP TLS TOFU/mismatch prompt, RDPDR root-folder confirmation warning, Backup Export/Import dialogs (`Merge`/`Replace`), Headless Local Vault create/unlock/lock dialogs, and E2EE Sync Settings/status/conflict summary.
-    - Follow the repository bilingual glossary (`trình quản lý khóa hệ thống (OS Keyring)`, `đồng bộ mã hóa đầu cuối (E2EE)`, `bộ đệm khung hình (framebuffer)`, `bể kết nối dùng chung`).
-  - **Acceptance tests:** `en_and_vi_catalogs_have_full_key_and_placeholder_parity` passes with zero missing keys or mismatched placeholders.
+    - Enforce `DESIGN.md` card layout (`r=16px`, `surface`, `hairline`, `16px` padding, `CardHead` `CapsLabel` + single control/peak hint, one `26px` `metric_xl` per card, `20px` gap to `15px` `SubMetricRow`).
+    - Enforce two-series chart palette (`accent` + `series_secondary`) with `15%` peak headroom on Receive/Transmit sparklines/area charts and zero appear-animation replay on live ticks.
+    - Upgrade per-core view to a clean `CoreTile` grid (8 columns for `<= 16` cores, 16 columns for `> 16` cores), tinting bars with `warning` at `>= 75%` and `danger` at `>= 90%`, and selecting contrasting tile text ink via `palette.ink_on_fill(fill)` when fill `> 70%` so `accent`, `warning`, and `danger` fills all meet WCAG AA (`>= 4.5:1`) in both Light and Dark modes.
+    - Enforce right-aligned fixed-width tabular columns (`CPU` `52px`, `Memory` `72px`) in `ProcessesCard`, bolding the active sort column in `ink_primary`, gracefully eliding `user · PID` on narrow panes, and keeping BusyBox missing-field `—` placeholders and structured `GpuStatus::Unavailable`/`Error` messaging intact.
+  - **Acceptance tests:** Unit tests for `CoreTile` column calculation (`4`, `8`, `16`, `32` cores), high-fill label contrast selection (`> 70%`) verifying WCAG AA (`>= 4.5:1`) contrast across Light and Dark `accent`, `warning`, and `danger` fills, `15%` chart peak headroom calculation, and `75%`/`90%` threshold mapping.
 
-- [x] **7.2 Unlock `PaneTool::RemoteDesktop` and build GPUI `RenderImage` canvas view**
-  - **Scope:** `apps/desktop/Cargo.toml`, `apps/desktop/src/views/remote_desktop/mod.rs`, `apps/desktop/src/app/{state.rs,workspace.rs,workflow.rs,mod.rs}`, `apps/desktop/src/views/{workspace,servers}/mod.rs`, `apps/desktop/src/main.rs`.
+- [ ] **6.2 Polish SFTP (`FolderBreadcrumb` + `TransferCard`), Built-in Editor (`7px` dirty-dot-to-`×` tab morph), and Remote Desktop framed stage**
+  - **Scope:** `apps/desktop/src/views/file_transfer/mod.rs`, `apps/desktop/src/app/transfers.rs`, `apps/desktop/src/views/editor/mod.rs`, `apps/desktop/src/views/remote_desktop/mod.rs`, `apps/desktop/src/views/remote_desktop/profile_panel.rs`.
   - **Invariants:**
-    - Unlock `PaneTool::RemoteDesktop` on workspace panes (all 5 workspace tools active) and support both standalone Remote Desktop profiles and profiles linked to a `ServerProfile` (auto-borrowing `SessionPool` + opening an ephemeral tunnel for `RemoteDesktopTransport::SshTunnel { server_id }` and tearing down only the tunnel on close).
-    - Render `LatestFrameMailbox` `Bgra8` frames via `Arc<gpui::RenderImage>` supporting `Fit` (exact inverse pointer coordinate mapping) and `1:1` (scrollable native pixels), and **ALWAYS** call `window.drop_image(previous)` when replacing a frame and on pane close/view drop to prevent GPU VRAM leaks.
-    - Toolbar exposes Connect/Disconnect, `Fit`/`1:1`, `Ctrl+Alt+Del`, Fullscreen, Audio Mute, Dynamic Resize toggle, and Shared Folders status badge; RDPDR root-directory sharing requires explicit confirmation dialog; VNC/RDP passwords use `.masked(true)` inputs cleared after save and stored only in `SecretStore`.
-    - Cleanly disconnect all active Remote Desktop sessions during graceful app shutdown in `apps/desktop/src/main.rs`.
-  - **Acceptance tests:** Desktop unit tests for `PaneTool::RemoteDesktop` workspace transitions, `Fit`/`1:1` inverse pointer coordinate mapping, RDPDR root-path warning detection, and SSH-tunnel lifecycle teardown.
+    - **SFTP:** Add clickable `FolderBreadcrumb` (`h=24px` segments, collapsing middle segments to `…` when path depth exceeds 5, bold current directory), stripe-free `40px` file table, and `TransferCard` layout (`CapsLabel`, middle-truncated filename, `"X of Y · rate"`, `Cancel`, `4px` `accent` bar).
+    - **Editor:** Frame editor inside a single `surface` card with `36px` file tab strip (`h=26px` tabs, `maxWidth 180px`, `7px` dirty indicator dot morphing into `×` on hover without width jump), `1px` `hairline` dividers, and crisp bottom status bar (language, cursor line/col, line ending, dirty state).
+    - **Remote Desktop:** Frame canvas inside a `7px`-radius `1px`-`hairline` stage topped by one compact `28px` session control strip (`Fit / 1:1`, `Ctrl+Alt+Del`, Clipboard, Dynamic Resize, Audio Mute, Shared Folders status badge, Fullscreen, Disconnect/Reconnect) while preserving `window.drop_image(previous)` VRAM safety and all TLS/RDPDR security invariants.
+  - **Acceptance tests:** Unit tests for `FolderBreadcrumb` segment collapsing (`<= 5` segments vs `> 5` segments, root `/`, nested paths), middle filename truncation helper, and existing SFTP/editor/remote-desktop tests passing cleanly.
 
-- [x] **7.3 Build Backup/Restore, Headless Local Vault, and E2EE Sync Settings views and background scheduler**
-  - **Scope:** `apps/desktop/src/views/settings/mod.rs`, `apps/desktop/src/app/{state.rs,mod.rs}`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/main.rs`.
+- [ ] **6.3 Upgrade Settings view with `220px` category sidebar, inline search filter, and grouped card sections, and synchronize `en.toml` / `vi.toml`**
+  - **Scope:** `apps/desktop/src/views/settings/mod.rs`, `apps/desktop/src/views/settings/security_sync_cards.rs`, `apps/desktop/src/views/port_forward/mod.rs`, `apps/desktop/src/views/snippets/mod.rs`, `apps/desktop/src/views/identities/mod.rs`, `assets/locales/en.toml`, `assets/locales/vi.toml`.
   - **Invariants:**
-    - **Backup & Restore:** Export `.torii-backup` (masked passphrase + confirmation + `include_secrets` toggle) and Import `.torii-backup` (file selector, masked passphrase, explicit `Merge` vs `Replace` choice with destructive warning on `Replace`), running all KDF/crypto/DB I/O off the UI thread.
-    - **Headless Local Vault:** Opt-in enable/create/unlock/lock/change-password flow for `LocalVaultSecretStore` when OS keyring is unavailable or opted in, with a Lock indicator/button in Settings/Sidebar.
-    - **E2EE Sync:** Configure WebDAV / S3-compatible / Git backend, store backend credentials (`SyncBackendSecret`) and sync passphrase (`SyncPassphrase`) strictly in `SecretStore` (masked inputs cleared after save), provide **Test Connection**, **Sync Now**, optional auto-sync interval toggle, and live last-sync report/error display. Cancel background sync timers cleanly on app exit.
-  - **Acceptance tests:** Desktop unit tests for Backup/Vault/Sync UI state reducers, masked input clearing, and non-blocking async workflow orchestration.
-
-- [x] **7.4 Add opt-in local Docker VNC and RDP integration labs**
-  - **Scope:** `tests/docker/vnc/`, `tests/docker/rdp/`, `tests/integration/remote_docker_lab.rs`, `apps/desktop/Cargo.toml` (`[[test]] name = "remote_docker_lab"`).
-  - **Invariants:**
-    - Bind Docker VNC (`tigervnc`/`xvfb`) and RDP (`xrdp`) lab containers strictly to `127.0.0.1`; wire `remote_docker_lab` through `apps/desktop/Cargo.toml` (the composition root) so sibling crates stay isolated.
-    - Mark tests `#[ignore]` gated by `TORII_DOCKER_REMOTE=1`, verifying live VNC and RDP connect, non-empty `Bgra8` framebuffer receipt, input send, and clean disconnect.
-  - **Acceptance tests:** `cargo xtask quality`, `cargo test -p xtask`, and `cargo test --workspace --all-targets` pass cleanly on Windows and Linux CI, and `remote_docker_lab` compiles cleanly under `--all-targets`.
+    - Organize Settings into a `220px` category sidebar (`General`, `Terminal`, `Monitor`, `Backup & Vault`, `E2EE Sync`, `Shortcuts`, `About`) plus a top `28px` inline search filter filtering visible sections/rows live across both English and Vietnamese labels.
+    - Render each section with `CapsLabel` above a `r=16px` `surface` card with `Hairline`-separated `40px` rows and `28px` controls; keep all secret inputs masked and cleared immediately after save.
+    - Apply stripe-free `r=10px` `surface` tables, `28px` controls, and dark `CodeBlock` snippet previews to `Port Forward`, `Snippets`, and `Identities`.
+    - Add every new UI label, tooltip, shortcut hint, Privacy Redaction string, and Settings category string to both `assets/locales/en.toml` and `assets/locales/vi.toml` with 100% key and placeholder parity.
+  - **Acceptance tests:** Unit tests for Settings inline search filtering across EN and VI queries, existing `i18n` key/placeholder parity test passing 100%, and full workspace verification gates (`fmt`, `clippy`, `xtask quality`, `test --workspace --all-targets`) passing cleanly.

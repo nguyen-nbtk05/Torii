@@ -679,13 +679,17 @@ pub fn markdown_violations(source: &str, path: &str, policy: &NamingPolicy) -> V
         // Check prose outside inline code and URLs for temporary work markers.
         let prose = strip_inline_code_and_urls(line);
         for token in tokenize_prose_markers(&prose) {
-            if is_work_text_marker(token)
-                && !is_markdown_exempt(path, token, &policy.markdown_exceptions)
+            if is_css_hex_color(token) {
+                continue;
+            }
+            let normalized = token.trim_start_matches('#').trim_end_matches('.');
+            if is_work_text_marker(normalized)
+                && !is_markdown_exempt(path, normalized, &policy.markdown_exceptions)
             {
                 found.push(Violation {
                     path: path.to_string(),
                     line: line_no,
-                    identifier: token.to_string(),
+                    identifier: normalized.to_string(),
                     rule: "temporary work identifier in maintained documentation".to_string(),
                 });
             }
@@ -779,10 +783,41 @@ fn strip_inline_code_and_urls(line: &str) -> String {
 }
 
 fn tokenize_prose_markers(prose: &str) -> Vec<&str> {
-    prose
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-' && ch != '.')
-        .filter(|tok| !tok.is_empty())
-        .collect()
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+
+    for (idx, ch) in prose.char_indices() {
+        if ch == '#' {
+            if let Some(s) = start.replace(idx)
+                && s < idx
+            {
+                tokens.push(&prose[s..idx]);
+            }
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take()
+            && s < idx
+        {
+            tokens.push(&prose[s..idx]);
+        }
+    }
+    if let Some(s) = start
+        && s < prose.len()
+    {
+        tokens.push(&prose[s..]);
+    }
+    tokens
+}
+
+fn is_css_hex_color(token: &str) -> bool {
+    let Some(hex) = token.trim_end_matches('.').strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Detect temporary work tracking tags in prose: `V1`, `V01`, `R2`, `D01`, `C02`,
@@ -968,5 +1003,24 @@ fn bad_helper_v2() {}
         assert_eq!(violations.len(), 2);
         assert!(violations.iter().any(|v| v.identifier == "CP1"));
         assert!(violations.iter().any(|v| v.identifier == "client2"));
+    }
+
+    #[test]
+    fn markdown_ignores_css_hex_colors_but_keeps_short_work_markers() {
+        let doc = "danger-light: \"#D93025\"\nalpha: \"#C01234FF\"\nUses #D93025.\nRef #D01 and #CP1 here.\nSee [checkpoint](PLAN.md#CP1) and CP1#CP2.\n";
+        let violations = markdown_violations(doc, "DESIGN.md", &NamingPolicy::default());
+        assert_eq!(violations.len(), 5);
+        assert_eq!(
+            violations.iter().filter(|v| v.identifier == "D01").count(),
+            1
+        );
+        assert_eq!(
+            violations.iter().filter(|v| v.identifier == "CP1").count(),
+            3
+        );
+        assert_eq!(
+            violations.iter().filter(|v| v.identifier == "CP2").count(),
+            1
+        );
     }
 }
