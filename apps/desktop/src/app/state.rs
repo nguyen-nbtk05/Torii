@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use domain::SecretString;
 use domain::model::{
     AppSettings, BackupRestoreMode, BackupSummary, Folder, HostKeyDecision, HostKeyPrompt,
-    Identity, KnownHostsImportSummary, LocalShellProfile, RemoteDesktopId, RemoteDesktopProfile,
-    ServerId, ServerProfile, SyncReport, TlsCertificateInfo, TlsTrustDecision,
+    Identity, KnownHostsImportSummary, LocalShellProfile, MonitorSample, PortForwardRule,
+    RemoteDesktopId, RemoteDesktopProfile, ServerId, ServerProfile, Snippet, SyncReport,
+    TlsCertificateInfo, TlsTrustDecision,
 };
 use terminal::{SearchMatch, TerminalEngine};
 use tokio::sync::{mpsc, oneshot};
@@ -15,6 +16,21 @@ use tokio_util::sync::CancellationToken;
 
 use super::vault_store::VaultUiStatus;
 use super::workspace::{PaneId, PaneTool, WorkspaceLayout};
+use crate::components::command_palette::PaletteMode;
+use crate::components::privacy::PrivacyRedactionLevel;
+
+/// Maximum number of recently closed workspaces retained for one-click undo reopen.
+pub const MAX_CLOSED_TAB_UNDO: usize = 10;
+
+/// Maximum number of recent Quick Connect commands retained in the Home hero chip bar.
+pub const MAX_RECENT_QUICK_CONNECTS: usize = 6;
+
+/// Metadata for a closed workspace eligible for one-click undo reopen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedWorkspaceEntry {
+    pub title: String,
+    pub target: WorkspaceTabTarget,
+}
 
 /// Active top-level navigation page in the left sidebar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -208,11 +224,24 @@ pub enum FolderFilter {
 pub struct AppState {
     pub active_section: NavSection,
     pub sidebar_collapsed: bool,
+    pub library_compact: bool,
+    #[allow(dead_code)]
+    pub always_show_session_tabs: bool,
+    pub ctrl_held: bool,
+    pub privacy_redaction: PrivacyRedactionLevel,
+    pub palette_mode: Option<PaletteMode>,
+    pub palette_selected: usize,
+    pub closed_tabs_undo: VecDeque<ClosedWorkspaceEntry>,
+    pub undo_banner_visible: bool,
+    pub recent_quick_connects: VecDeque<String>,
+    pub latest_monitor_samples: HashMap<ServerId, MonitorSample>,
     pub settings: AppSettings,
     pub folders: Vec<Folder>,
     pub servers: Vec<ServerProfile>,
     pub identities: Vec<Identity>,
     pub remote_desktops: Vec<RemoteDesktopProfile>,
+    pub snippets: Vec<Snippet>,
+    pub port_forwards: Vec<PortForwardRule>,
     pub workspace_tabs: Vec<WorkspaceTabEntry>,
     pub tabs: Vec<TerminalTab>,
     pub active_tab_id: Option<u64>,
@@ -300,6 +329,7 @@ impl AppState {
             .and_then(WorkspaceLayout::active_terminal)
     }
 
+    #[allow(dead_code)]
     pub fn workspace_tab_count(&self) -> usize {
         self.workspace_tabs.len()
     }
@@ -362,7 +392,54 @@ impl AppState {
         if self.active_tab_id == Some(tab_id) {
             self.active_tab_id = self.workspace_tabs.last().map(|entry| entry.id);
         }
+        if !removed.target.is_ephemeral() {
+            self.push_closed_tab_undo(ClosedWorkspaceEntry {
+                title: removed.title.clone(),
+                target: removed.target.clone(),
+            });
+        }
         Some(removed)
+    }
+
+    /// Push a closed workspace onto the bounded undo stack and reveal the undo notice.
+    pub fn push_closed_tab_undo(&mut self, entry: ClosedWorkspaceEntry) {
+        while self.closed_tabs_undo.len() >= MAX_CLOSED_TAB_UNDO {
+            self.closed_tabs_undo.pop_front();
+        }
+        self.closed_tabs_undo.push_back(entry);
+        self.undo_banner_visible = true;
+    }
+
+    /// Pop the most recently closed workspace for one-click reopen.
+    pub fn pop_closed_tab_undo(&mut self) -> Option<ClosedWorkspaceEntry> {
+        let entry = self.closed_tabs_undo.pop_back();
+        if self.closed_tabs_undo.is_empty() {
+            self.undo_banner_visible = false;
+        }
+        entry
+    }
+
+    /// Dismiss the floating Closed Tab Undo notice without losing history.
+    pub fn dismiss_closed_tab_undo(&mut self) {
+        self.undo_banner_visible = false;
+    }
+
+    /// Record a successful Quick Connect command string for Home chip recall.
+    pub fn record_quick_connect(&mut self, raw: String) {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_quick_connects.retain(|item| item != &trimmed);
+        self.recent_quick_connects.push_front(trimmed);
+        while self.recent_quick_connects.len() > MAX_RECENT_QUICK_CONNECTS {
+            self.recent_quick_connects.pop_back();
+        }
+    }
+
+    /// Toggle the collapsible bottom Library section between full rows and compact icon strip.
+    pub fn toggle_library_compact(&mut self) {
+        self.library_compact = !self.library_compact;
     }
 
     /// Update the status badge for a specific tab.
@@ -755,5 +832,37 @@ mod tests {
         assert_eq!(state.pending_tls_verify[0].prompt.host, "live.example");
         state.resolve_tls_verify(live_id, TlsTrustDecision::TrustOnce);
         assert_eq!(live_rx.try_recv(), Ok(TlsTrustDecision::TrustOnce));
+    }
+
+    #[test]
+    fn closed_tab_undo_is_bounded_and_toggles_library_compact() {
+        let mut state = AppState::default();
+        assert!(!state.library_compact);
+        state.toggle_library_compact();
+        assert!(state.library_compact);
+
+        for i in 0..(MAX_CLOSED_TAB_UNDO + 3) {
+            state.push_closed_tab_undo(ClosedWorkspaceEntry {
+                title: format!("Host {i}"),
+                target: WorkspaceTabTarget::Remote {
+                    server_id: ServerId::generate(),
+                    is_ephemeral: false,
+                },
+            });
+        }
+        assert_eq!(state.closed_tabs_undo.len(), MAX_CLOSED_TAB_UNDO);
+        assert!(state.undo_banner_visible);
+        let latest = state.pop_closed_tab_undo().expect("latest closed tab");
+        assert_eq!(latest.title, format!("Host {}", MAX_CLOSED_TAB_UNDO + 2));
+
+        state.dismiss_closed_tab_undo();
+        assert!(!state.undo_banner_visible);
+
+        for i in 0..(MAX_RECENT_QUICK_CONNECTS + 2) {
+            state.record_quick_connect(format!("ssh ops@node-{i}.local"));
+        }
+        state.record_quick_connect("ssh ops@node-2.local".into());
+        assert_eq!(state.recent_quick_connects.len(), MAX_RECENT_QUICK_CONNECTS);
+        assert_eq!(state.recent_quick_connects[0], "ssh ops@node-2.local");
     }
 }

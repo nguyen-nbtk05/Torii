@@ -190,6 +190,10 @@ impl TerminalView {
                     cx.stop_propagation();
                     return;
                 }
+                // Let global shell-safe workspace shortcuts bubble up to ToriiApp.
+                "p" | "P" | "k" | "K" | "n" | "N" | "b" | "B" => {
+                    return;
+                }
                 _ => {}
             }
         }

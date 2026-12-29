@@ -282,8 +282,41 @@ impl WorkspaceLayout {
         self.root.first_terminal()
     }
 
+    pub fn leaf_panes(&self) -> Vec<WorkspacePane> {
+        let mut out = Vec::new();
+        collect_leaves(&self.root, &mut out);
+        out
+    }
+
+    pub fn is_split(&self) -> bool {
+        matches!(self.root, PaneNode::Split { .. })
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_root_axis(&mut self) -> bool {
+        if let PaneNode::Split { axis, .. } = &mut self.root {
+            *axis = match *axis {
+                SplitAxis::Horizontal => SplitAxis::Vertical,
+                SplitAxis::Vertical => SplitAxis::Horizontal,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn terminal_attached(&self, id: u64) -> bool {
         self.root.contains_terminal(id)
+    }
+}
+
+fn collect_leaves(node: &PaneNode, out: &mut Vec<WorkspacePane>) {
+    match node {
+        PaneNode::Leaf(pane) => out.push(pane.clone()),
+        PaneNode::Split { first, second, .. } => {
+            collect_leaves(first, out);
+            collect_leaves(second, out);
+        }
     }
 }
 

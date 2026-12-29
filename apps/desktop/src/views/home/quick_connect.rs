@@ -1,0 +1,253 @@
+//! Pure OpenSSH-style Quick Connect input parser shared by Home and Command Palette.
+
+/// Parsed SSH Quick Connect target extracted from a command or endpoint string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuickConnect {
+    pub username: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub raw: String,
+}
+
+/// Parse user-typed SSH Quick Connect strings into `(username, host, port)`.
+///
+/// Supported forms:
+/// - `ssh user@host -p 2222` / `ssh -p 2222 user@host` / `ssh -p2222 user@host`
+/// - `ssh -l user -p 2222 host` / `ssh host`
+/// - `user@host:2222` / `user@[::1]:2222` / `[::1]:2222`
+/// - `host:2222` / `user@host` / `host`
+pub fn parse_quick_connect_input(input: &str) -> Option<ParsedQuickConnect> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut idx = 0usize;
+    if tokens[0].eq_ignore_ascii_case("ssh") {
+        idx = 1;
+        if idx >= tokens.len() {
+            return None;
+        }
+    }
+
+    let mut flag_port: Option<u16> = None;
+    let mut flag_user: Option<String> = None;
+    let mut target: Option<&str> = None;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "-p" {
+            let next = *tokens.get(idx + 1)?;
+            flag_port = Some(parse_port(next)?);
+            idx += 2;
+        } else if let Some(inline_port) = tok.strip_prefix("-p")
+            && !inline_port.is_empty()
+        {
+            flag_port = Some(parse_port(inline_port)?);
+            idx += 1;
+        } else if tok == "-l" {
+            let next = *tokens.get(idx + 1)?;
+            if next.is_empty() || next.starts_with('-') {
+                return None;
+            }
+            flag_user = Some(next.to_string());
+            idx += 2;
+        } else if let Some(inline_user) = tok.strip_prefix("-l")
+            && !inline_user.is_empty()
+        {
+            flag_user = Some(inline_user.to_string());
+            idx += 1;
+        } else if tok.starts_with('-') {
+            // Reject unsupported or incomplete flags cleanly rather than misparsing as host.
+            return None;
+        } else {
+            if target.is_some() {
+                return None;
+            }
+            target = Some(tok);
+            idx += 1;
+        }
+    }
+
+    let target_str = target?;
+    let (target_user, host_port) = match target_str.rsplit_once('@') {
+        Some((u, hp)) => {
+            if u.is_empty() || hp.is_empty() {
+                return None;
+            }
+            (Some(u.to_string()), hp)
+        }
+        None => (None, target_str),
+    };
+
+    let (host, target_port) = parse_host_and_optional_port(host_port)?;
+    let port = match (flag_port, target_port) {
+        (Some(p), None) => p,
+        (None, Some(p)) => p,
+        (Some(a), Some(b)) if a == b => a,
+        (Some(_), Some(_)) => return None,
+        (None, None) => 22,
+    };
+
+    let username = target_user.or(flag_user);
+
+    Some(ParsedQuickConnect {
+        username,
+        host,
+        port,
+        raw: trimmed.to_string(),
+    })
+}
+
+/// Return whether `input` looks like an explicit SSH endpoint or command suitable for
+/// surfacing a Quick Connect fallback row in Command Palette.
+pub fn looks_like_quick_connect_query(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ssh ") || trimmed.contains('@') || trimmed.starts_with('[') {
+        return parse_quick_connect_input(trimmed).is_some();
+    }
+    if trimmed.contains(':') || trimmed.contains('.') {
+        return parse_quick_connect_input(trimmed).is_some();
+    }
+    false
+}
+
+fn parse_port(raw: &str) -> Option<u16> {
+    let port: u16 = raw.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn parse_host_and_optional_port(host_port: &str) -> Option<(String, Option<u16>)> {
+    if host_port.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once(']')?;
+        if !is_valid_host_token(ipv6, true) {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((ipv6.to_string(), None));
+        }
+        let port_str = after.strip_prefix(':')?;
+        return Some((ipv6.to_string(), Some(parse_port(port_str)?)));
+    }
+
+    let colon_count = host_port.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        let (host, port_str) = host_port.split_once(':')?;
+        if !is_valid_host_token(host, false) {
+            return None;
+        }
+        return Some((host.to_string(), Some(parse_port(port_str)?)));
+    }
+
+    // Bare IPv6 address (multiple colons, no port) or hostname / IPv4 without port.
+    let allow_colon = colon_count > 1;
+    if !is_valid_host_token(host_port, allow_colon) {
+        return None;
+    }
+    Some((host_port.to_string(), None))
+}
+
+fn is_valid_host_token(host: &str, allow_colon: bool) -> bool {
+    if host.is_empty() || host.starts_with('-') || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.chars().all(|ch| {
+        ch.is_ascii_alphanumeric()
+            || ch == '.'
+            || ch == '-'
+            || ch == '_'
+            || (allow_colon && ch == ':')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openssh_commands_and_flags() {
+        let a = parse_quick_connect_input("ssh ops@prod.example.com -p 2222").unwrap();
+        assert_eq!(a.username.as_deref(), Some("ops"));
+        assert_eq!(a.host, "prod.example.com");
+        assert_eq!(a.port, 2222);
+
+        let b = parse_quick_connect_input("ssh -p 2200 root@10.0.0.5").unwrap();
+        assert_eq!(b.username.as_deref(), Some("root"));
+        assert_eq!(b.host, "10.0.0.5");
+        assert_eq!(b.port, 2200);
+
+        let c = parse_quick_connect_input("SSH -p2222 -l admin bastion.internal").unwrap();
+        assert_eq!(c.username.as_deref(), Some("admin"));
+        assert_eq!(c.host, "bastion.internal");
+        assert_eq!(c.port, 2222);
+
+        let d = parse_quick_connect_input("ssh db-primary").unwrap();
+        assert_eq!(d.username, None);
+        assert_eq!(d.host, "db-primary");
+        assert_eq!(d.port, 22);
+    }
+
+    #[test]
+    fn parses_shorthand_ipv4_and_bracketed_ipv6() {
+        let ipv4 = parse_quick_connect_input("deploy@192.168.1.20:2222").unwrap();
+        assert_eq!(ipv4.username.as_deref(), Some("deploy"));
+        assert_eq!(ipv4.host, "192.168.1.20");
+        assert_eq!(ipv4.port, 2222);
+
+        let ipv6 = parse_quick_connect_input("root@[::1]:2222").unwrap();
+        assert_eq!(ipv6.username.as_deref(), Some("root"));
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, 2222);
+
+        let bare_ipv6 = parse_quick_connect_input("[2001:db8::1]").unwrap();
+        assert_eq!(bare_ipv6.username, None);
+        assert_eq!(bare_ipv6.host, "2001:db8::1");
+        assert_eq!(bare_ipv6.port, 22);
+
+        let bare_host = parse_quick_connect_input("edge.torii.dev").unwrap();
+        assert_eq!(bare_host.username, None);
+        assert_eq!(bare_host.host, "edge.torii.dev");
+        assert_eq!(bare_host.port, 22);
+    }
+
+    #[test]
+    fn rejects_empty_invalid_ports_and_malformed_inputs() {
+        assert!(parse_quick_connect_input("").is_none());
+        assert!(parse_quick_connect_input("   ").is_none());
+        assert!(parse_quick_connect_input("ssh").is_none());
+        assert!(parse_quick_connect_input("ssh user@host -p 0").is_none());
+        assert!(parse_quick_connect_input("ssh user@host -p 70000").is_none());
+        assert!(parse_quick_connect_input("ssh user@host -p").is_none());
+        assert!(parse_quick_connect_input("user@host:0").is_none());
+        assert!(parse_quick_connect_input("user@host:99999").is_none());
+        assert!(parse_quick_connect_input("@host").is_none());
+        assert!(parse_quick_connect_input("user@").is_none());
+        assert!(parse_quick_connect_input("ssh user@host:2222 -p 2200").is_none());
+        assert!(parse_quick_connect_input("user@host\nrm -rf /").is_none());
+    }
+
+    #[test]
+    fn detects_quick_connect_queries_without_false_positives_on_words() {
+        assert!(looks_like_quick_connect_query("ssh ops@10.0.0.1 -p 2222"));
+        assert!(looks_like_quick_connect_query("root@db.local"));
+        assert!(looks_like_quick_connect_query("10.0.0.5"));
+        assert!(looks_like_quick_connect_query("prod:2222"));
+        assert!(looks_like_quick_connect_query("[::1]:2222"));
+        assert!(!looks_like_quick_connect_query("settings"));
+        assert!(!looks_like_quick_connect_query("sync"));
+        assert!(!looks_like_quick_connect_query(""));
+    }
+}

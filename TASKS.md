@@ -54,7 +54,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
 
 ## Checkpoint 3 — Three-zone Sidebar, Command Palette, New Session launcher, and Privacy Redaction
 
-- [ ] **3.1 Upgrade `apps/desktop/src/components/sidebar.rs` to the three-zone layout with host-grouped Open Sessions and Closed Tab Undo**
+- [x] **3.1 Upgrade `apps/desktop/src/components/sidebar.rs` to the three-zone layout with host-grouped Open Sessions and Closed Tab Undo**
   - **Scope:** `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
     - Zone 1 (Top quick bar): `28px` row containing the Command Palette trigger (`Ctrl+K` hint) and `+` New Session trigger (`Ctrl+N` hint), plus sidebar collapse toggle (`Ctrl+B`).
@@ -63,7 +63,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
     - Closed Tab Undo: push closed workspace metadata onto a bounded undo stack in `AppState` and display a floating dismissible undo notice (anchored above Library, or bottom-left of Detail when Sidebar is collapsed) allowing one-click reopen of the last closed session.
   - **Acceptance tests:** Unit tests in `apps/desktop/src/app/state.rs` (or `sidebar.rs`) verifying host grouping order (`Local Machine` pinned first), Library compact-mode toggle persistence in UI state, quiet status mapping (`Connected` -> quiet, `Connecting`/`Error`/`Disconnected` -> indicator), and bounded Closed Tab Undo push/pop/reopen semantics.
 
-- [ ] **3.2 Build global Command Palette (`Ctrl+K` / `Ctrl+Shift+P`) and New Session launcher (`Ctrl+N`)**
+- [x] **3.2 Build global Command Palette (`Ctrl+K` / `Ctrl+Shift+P`) and New Session launcher (`Ctrl+N`)**
   - **Scope:** `apps/desktop/src/components/command_palette.rs`, `apps/desktop/src/components/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
     - Floating centered `surface_elevated` panel (`580px` wide for Command Palette, `480px` for New Session, `r=14px`, `8px` top inset) with a `46px` borderless search input, `1px` `hairline`, scrollable grouped results (`maxHeight 400px`), `1px` `hairline`, and `32px` keyboard-hint footer (`Enter Run`, `Ctrl+Enter SFTP`, `Alt+Enter Monitor`, `Esc Close`).
@@ -72,7 +72,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
     - Executing any workspace action closes the overlay and returns keyboard focus immediately to the target pane.
   - **Acceptance tests:** Pure unit tests for query ranking, grouping order, Quick Connect fallback detection, keyboard navigation wrap-around (`Up`/`Down`/`Enter`/`Ctrl+Enter`/`Alt+Enter`/`Esc`), and Privacy Redaction compliance when rendering matched server addresses.
 
-- [ ] **3.3 Implement three-level Privacy Redaction (`Show Everything`, `Hide Addresses`, `Hide Names & Addresses`)**
+- [x] **3.3 Implement three-level Privacy Redaction (`Show Everything`, `Hide Addresses`, `Hide Names & Addresses`)**
   - **Scope:** `apps/desktop/src/components/privacy.rs`, `apps/desktop/src/components/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`, and call sites in `sidebar`, `home`, `servers`, `workspace`, `monitor`, and `remote_desktop`.
   - **Invariants:**
     - Define `PrivacyRedactionLevel::{Off, HideAddresses, HideNamesAndAddresses}` in UI state (default `Off`), cycleable from Servers toolbar, Command Palette, and Settings.

@@ -1,5 +1,7 @@
 //! Home screen with Quick Connect bar and recent server cards.
 
+pub mod quick_connect;
+
 use domain::model::{LocalShellProfile, ServerId, ServerProfile, TransportKind};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
