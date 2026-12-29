@@ -15,15 +15,19 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px, rems,
+    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, Subscription, Window, div, px, relative, rems,
 };
 use ssh::snippet::{BatchSnippetControl, BatchSnippetEvent, SnippetOutputStream, render_template};
 use tokio::sync::mpsc;
 
 use crate::app::i18n::I18n;
 use crate::app::{AppServices, UiEvent};
-use crate::theme::UiPalette;
+use crate::theme::{
+    FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX,
+    RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    SPACE_XXL, UiPalette,
+};
 
 struct SnippetForm {
     name: Entity<InputState>,
@@ -501,28 +505,36 @@ impl SnippetsView {
 
 impl Render for SnippetsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let mut root = v_flex().size_full().p(rems(1.5)).gap(rems(0.75)).child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .child(self.i18n.text("snippets", "title").to_string()),
-                )
-                .child(
-                    Button::new("snippet-add")
-                        .primary()
-                        .label(self.i18n.text("snippets", "add_snippet"))
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_form(None, window, cx);
-                        })),
-                ),
-        );
-
         let palette = UiPalette::of(cx);
+        let theme = cx.theme();
+        let mut root = v_flex()
+            .size_full()
+            .px(px(SPACE_XXL))
+            .pt(px(SPACE_MD))
+            .pb(px(SPACE_XXL))
+            .gap(px(SPACE_MD))
+            .bg(palette.window)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(FONT_DISPLAY_PX))
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_color(palette.ink_primary)
+                            .child(self.i18n.text("snippets", "title").to_string()),
+                    )
+                    .child(
+                        Button::new("snippet-add")
+                            .primary()
+                            .label(self.i18n.text("snippets", "add_snippet"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_form(None, window, cx);
+                            })),
+                    ),
+            );
+
         if let Some(error) = &self.error {
             root = root.child(
                 div()
@@ -574,12 +586,15 @@ impl Render for SnippetsView {
             card = card
                 .child(
                     div()
-                        .p(rems(0.5))
-                        .rounded(px(4.0))
-                        .bg(theme.background)
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(RADIUS_MD))
+                        .bg(palette.terminal_bg)
                         .border(px(1.0))
-                        .border_color(theme.border)
-                        .text_xs()
+                        .border_color(palette.hairline)
+                        .font_family("JetBrains Mono")
+                        .text_size(px(FONT_CODE_PX))
+                        .text_color(palette.terminal_fg)
                         .child(preview),
                 )
                 .child(
@@ -641,16 +656,17 @@ impl Render for SnippetsView {
             }
             root = root.child(
                 v_flex()
-                    .p(rems(1.0))
-                    .gap(rems(0.5))
-                    .rounded(px(8.0))
+                    .p(px(SPACE_LG))
+                    .gap(px(SPACE_SM))
+                    .rounded(px(RADIUS_CARD))
                     .border(px(1.0))
-                    .border_color(theme.border)
-                    .bg(theme.muted)
+                    .border_color(palette.hairline)
+                    .bg(palette.surface)
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_size(px(FONT_LABEL_PX))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.ink_secondary)
                             .child(
                                 self.i18n
                                     .text(
@@ -661,7 +677,7 @@ impl Render for SnippetsView {
                                             "add_snippet"
                                         },
                                     )
-                                    .to_string(),
+                                    .to_uppercase(),
                             ),
                     )
                     .child(Input::new(&self.form.name))
@@ -783,16 +799,27 @@ impl Render for SnippetsView {
             })
             .collect();
 
-        // Saved snippets list.
+        // Saved snippets list inside a stripe-free `r=10px` `surface` container with dark CodeBlocks.
         if visible_snippets.is_empty() {
             root = root.child(
                 div()
-                    .p(rems(0.75))
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .p(px(SPACE_LG))
+                    .rounded(px(RADIUS_LG))
+                    .bg(palette.surface)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .text_size(px(FONT_BODY_PX))
+                    .text_color(palette.ink_secondary)
                     .child(self.i18n.text("snippets", "empty").to_string()),
             );
         } else {
+            let mut list_card = v_flex()
+                .w_full()
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .overflow_hidden();
             for snippet in visible_snippets {
                 let id = snippet.id;
                 let run_item = snippet.clone();
@@ -802,44 +829,59 @@ impl Render for SnippetsView {
                     .folder_id
                     .and_then(|fid| self.folders.iter().find(|folder| folder.id == fid))
                     .map(|folder| folder.name.clone());
-                let mut title_row = h_flex().gap(rems(0.35)).items_center().child(
+                let mut title_row = h_flex().gap(px(6.0)).items_center().child(
                     div()
-                        .text_sm()
+                        .text_size(px(FONT_TITLE_PX))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.ink_primary)
                         .child(snippet.name.clone()),
                 );
                 if let Some(label) = folder_badge {
                     title_row = title_row.child(
                         div()
-                            .px(px(5.0))
+                            .px(px(6.0))
                             .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(theme.accent)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .rounded(px(RADIUS_SM))
+                            .bg(palette.accent_fill)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.accent)
                             .child(label),
                     );
                 }
-                root = root.child(
+                list_card = list_card.child(
                     h_flex()
-                        .p(rems(0.75))
-                        .gap(rems(0.5))
+                        .w_full()
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_MD))
+                        .gap(px(SPACE_MD))
                         .items_center()
                         .justify_between()
-                        .rounded(px(8.0))
-                        .border(px(1.0))
-                        .border_color(theme.border)
+                        .border_b(px(1.0))
+                        .border_color(palette.hairline)
+                        .hover(move |s| s.bg(palette.row_hover))
                         .child(
-                            v_flex().gap(px(2.0)).child(title_row).child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(snippet.command.clone()),
-                            ),
+                            v_flex()
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .flex_basis(relative(0.0))
+                                .gap(px(6.0))
+                                .child(title_row)
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(palette.terminal_bg)
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(FONT_CODE_PX))
+                                        .text_color(palette.terminal_fg)
+                                        .child(snippet.command.clone()),
+                                ),
                         )
                         .child(
                             h_flex()
-                                .gap(rems(0.25))
+                                .flex_none()
+                                .gap(px(SPACE_XS))
                                 .child(
                                     Button::new(ElementId::Name(
                                         format!("snippet-run-{id}").into(),
@@ -891,6 +933,7 @@ impl Render for SnippetsView {
                         ),
                 );
             }
+            root = root.child(list_card);
         }
 
         if !self.results.is_empty() {

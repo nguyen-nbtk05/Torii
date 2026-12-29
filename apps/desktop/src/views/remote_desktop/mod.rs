@@ -21,7 +21,7 @@ use domain::{DomainError, DomainResult};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler,
@@ -48,7 +48,9 @@ use crate::app::i18n::I18n;
 use crate::app::state::TabStatus;
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
-use crate::theme::UiPalette;
+use crate::theme::{
+    CONTROL_HEIGHT_PX, FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_XS, UiPalette,
+};
 
 pub use profile_panel::{
     RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_manager,
@@ -1387,7 +1389,7 @@ impl Render for RemoteDesktopView {
             }
         }
 
-        let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         let i18n = &self.i18n;
         let active_profile = self
             .selected_profile_id
@@ -1402,12 +1404,12 @@ impl Render for RemoteDesktopView {
         let mut profile_bar = h_flex()
             .w_full()
             .flex_wrap()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .bg(theme.sidebar)
+            .gap(px(SPACE_XS))
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS))
+            .bg(palette.window)
             .border_b(px(1.0))
-            .border_color(theme.border);
+            .border_color(palette.hairline);
 
         for profile in &self.profiles {
             if let Some(locked) = self.locked_profile_id
@@ -1444,23 +1446,49 @@ impl Render for RemoteDesktopView {
             .is_some_and(|p| p.protocol == RemoteDesktopProtocol::Rdp);
 
         let fullscreen_active = window.is_fullscreen();
+        let phase_dot_color = match self.phase {
+            RemoteDesktopPhase::Connected => palette.success,
+            RemoteDesktopPhase::Connecting
+            | RemoteDesktopPhase::Authenticating
+            | RemoteDesktopPhase::Reconnecting => palette.warning,
+            RemoteDesktopPhase::Failed => palette.danger,
+            RemoteDesktopPhase::Closed => palette.ink_tertiary,
+        };
         let mut toolbar = h_flex()
             .w_full()
+            .min_h(px(CONTROL_HEIGHT_PX + 8.0))
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .bg(theme.muted)
+            .gap(px(SPACE_XS))
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS))
+            .bg(palette.surface)
             .border_b(px(1.0))
-            .border_color(theme.border)
+            .border_color(palette.hairline)
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .px(px(4.0))
-                    .child(self.phase_label()),
+                h_flex()
+                    .h(px(CONTROL_HEIGHT_PX))
+                    .px(px(8.0))
+                    .gap(px(5.0))
+                    .items_center()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(palette.pill)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(phase_dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.ink_primary)
+                            .child(self.phase_label()),
+                    ),
             )
             .child(
                 Button::new(ElementId::Name(format!("{id_base}-connect").into()))
@@ -1605,14 +1633,14 @@ impl Render for RemoteDesktopView {
                 let count_text = shared_count.to_string();
                 toolbar = toolbar.child(
                     div()
-                        .px(px(6.0))
+                        .px(px(8.0))
                         .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(theme.background)
+                        .rounded(px(RADIUS_PILL))
+                        .bg(palette.pill)
                         .border(px(1.0))
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(theme.foreground)
+                        .border_color(palette.hairline)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_primary)
                         .child(i18n.format(
                             "remote_desktop",
                             "shared_badge",
@@ -1623,19 +1651,24 @@ impl Render for RemoteDesktopView {
         }
 
         if let Some(AudioStatus::Unavailable { reason }) = &self.audio_status {
-            toolbar =
-                toolbar.child(div().text_xs().text_color(theme.muted_foreground).child(
-                    i18n.format("remote_desktop", "audio_unavailable", &[("reason", reason)]),
-                ));
+            toolbar = toolbar.child(
+                div()
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
+                    .child(i18n.format(
+                        "remote_desktop",
+                        "audio_unavailable",
+                        &[("reason", reason)],
+                    )),
+            );
         }
 
         let mut root = v_flex()
             .size_full()
             .overflow_hidden()
+            .bg(palette.window)
             .child(profile_bar)
             .child(toolbar);
-
-        let palette = UiPalette::of(cx);
         if let Some(error) = &self.last_error {
             root = root.child(
                 div()
@@ -1754,50 +1787,66 @@ impl Render for RemoteDesktopView {
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
                 .size_full()
-                .overflow_hidden()
-                .on_children_prepainted(move |children_bounds, window, _cx| {
-                    if let Some(bounds) = children_bounds.first().copied() {
-                        if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0
-                        {
-                            return;
-                        }
-                        let prev = viewport_cell.replace(Some(bounds));
-                        let size_changed = prev.is_none_or(|b| {
-                            (f32::from(b.size.width) - f32::from(bounds.size.width)).abs() > 1.0
-                                || (f32::from(b.size.height) - f32::from(bounds.size.height)).abs()
-                                    > 1.0
-                        });
-                        if size_changed || dyn_resize_enabled {
-                            let target_w = (f32::from(bounds.size.width).round() as u32)
-                                .max(MIN_DYNAMIC_RESIZE_PX);
-                            let target_h = (f32::from(bounds.size.height).round() as u32)
-                                .max(MIN_DYNAMIC_RESIZE_PX);
-                            let needs_resize =
-                                dyn_resize_enabled && last_sent != Some((target_w, target_h));
-                            if size_changed || needs_resize {
-                                let weak = view_weak.clone();
-                                window.on_next_frame(move |_window, cx| {
-                                    drop(weak.update(cx, |view, view_cx| {
-                                        if dyn_resize_enabled
-                                            && view.dynamic_resize
-                                            && view.scale_mode == CanvasScaleMode::Fit
-                                            && view.phase == RemoteDesktopPhase::Connected
-                                            && view.last_resize_sent != Some((target_w, target_h))
-                                            && let Some(handle) = &view.handle
-                                            && handle.request_resize(target_w, target_h).is_ok()
-                                        {
-                                            view.last_resize_sent = Some((target_w, target_h));
-                                        }
-                                        if size_changed {
-                                            view_cx.notify();
-                                        }
-                                    }));
+                .p(px(SPACE_SM))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(RADIUS_MD))
+                        .border(px(1.0))
+                        .border_color(palette.hairline)
+                        .overflow_hidden()
+                        .on_children_prepainted(move |children_bounds, window, _cx| {
+                            if let Some(bounds) = children_bounds.first().copied() {
+                                if f32::from(bounds.size.width) < 2.0
+                                    || f32::from(bounds.size.height) < 2.0
+                                {
+                                    return;
+                                }
+                                let prev = viewport_cell.replace(Some(bounds));
+                                let size_changed = prev.is_none_or(|b| {
+                                    (f32::from(b.size.width) - f32::from(bounds.size.width)).abs()
+                                        > 1.0
+                                        || (f32::from(b.size.height)
+                                            - f32::from(bounds.size.height))
+                                        .abs()
+                                            > 1.0
                                 });
+                                if size_changed || dyn_resize_enabled {
+                                    let target_w = (f32::from(bounds.size.width).round() as u32)
+                                        .max(MIN_DYNAMIC_RESIZE_PX);
+                                    let target_h = (f32::from(bounds.size.height).round() as u32)
+                                        .max(MIN_DYNAMIC_RESIZE_PX);
+                                    let needs_resize = dyn_resize_enabled
+                                        && last_sent != Some((target_w, target_h));
+                                    if size_changed || needs_resize {
+                                        let weak = view_weak.clone();
+                                        window.on_next_frame(move |_window, cx| {
+                                            drop(weak.update(cx, |view, view_cx| {
+                                                if dyn_resize_enabled
+                                                    && view.dynamic_resize
+                                                    && view.scale_mode == CanvasScaleMode::Fit
+                                                    && view.phase == RemoteDesktopPhase::Connected
+                                                    && view.last_resize_sent
+                                                        != Some((target_w, target_h))
+                                                    && let Some(handle) = &view.handle
+                                                    && handle
+                                                        .request_resize(target_w, target_h)
+                                                        .is_ok()
+                                                {
+                                                    view.last_resize_sent =
+                                                        Some((target_w, target_h));
+                                                }
+                                                if size_changed {
+                                                    view_cx.notify();
+                                                }
+                                            }));
+                                        });
+                                    }
+                                }
                             }
-                        }
-                    }
-                })
-                .child(body),
+                        })
+                        .child(body),
+                ),
         )
     }
 }

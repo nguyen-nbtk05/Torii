@@ -50,6 +50,42 @@ impl TransferRow {
     }
 }
 
+/// Truncate long transfer filenames in the middle so both prefix and extension remain readable.
+pub fn truncate_middle(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return text.to_string();
+    }
+    let keep = max_chars - 1;
+    let tail = keep / 2;
+    let head = keep - tail;
+    let mut out = String::with_capacity(text.len());
+    for c in &chars[..head] {
+        out.push(*c);
+    }
+    out.push('…');
+    for c in &chars[chars.len() - tail..] {
+        out.push(*c);
+    }
+    out
+}
+
+/// Format raw transfer byte counts cleanly in binary units (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_transfer_bytes(bytes: u64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx < units.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", units[idx])
+    }
+}
+
 #[derive(Default)]
 pub struct TransferDrawer {
     pub open: bool,
@@ -113,5 +149,28 @@ impl TransferDrawer {
             }
             TransferEvent::Cancelled { .. } => row.phase = TransferPhase::Cancelled,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn middle_truncation_preserves_prefix_extension_and_unicode_boundaries() {
+        assert_eq!(truncate_middle("short.txt", 20), "short.txt");
+        let truncated = truncate_middle("production-database-snapshot-2026-12-29.tar.zst", 24);
+        assert_eq!(truncated.chars().count(), 24);
+        assert!(truncated.contains('…'));
+        assert!(truncated.starts_with("production"));
+        assert!(truncated.ends_with(".tar.zst"));
+
+        let unicode = truncate_middle("báo-cáo-tài-chính-quý-4-năm-2026.xlsx", 18);
+        assert_eq!(unicode.chars().count(), 18);
+        assert!(unicode.ends_with(".xlsx"));
+
+        assert_eq!(format_transfer_bytes(512), "512 B");
+        assert_eq!(format_transfer_bytes(1536), "1.5 KiB");
+        assert_eq!(format_transfer_bytes(2 * 1024 * 1024), "2.0 MiB");
     }
 }

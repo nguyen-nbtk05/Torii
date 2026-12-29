@@ -126,7 +126,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
 
 ## Checkpoint 6 — Feature views alignment (`Monitor`, `SFTP`, `Editor`, `Remote Desktop`, `Settings`) and EN/VI localization
 
-- [ ] **6.1 Polish Monitor dashboard cards (`CoreTile` grid, `75%/90%` thresholds, two-series charts, tabular processes, GPU cards)**
+- [x] **6.1 Polish Monitor dashboard cards (`CoreTile` grid, `75%/90%` thresholds, two-series charts, tabular processes, GPU cards)**
   - **Scope:** `apps/desktop/src/views/monitor/mod.rs`.
   - **Invariants:**
     - Enforce `DESIGN.md` card layout (`r=16px`, `surface`, `hairline`, `16px` padding, `CardHead` `CapsLabel` + single control/peak hint, one `26px` `metric_xl` per card, `20px` gap to `15px` `SubMetricRow`).
@@ -135,7 +135,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
     - Enforce right-aligned fixed-width tabular columns (`CPU` `52px`, `Memory` `72px`) in `ProcessesCard`, bolding the active sort column in `ink_primary`, gracefully eliding `user · PID` on narrow panes, and keeping BusyBox missing-field `—` placeholders and structured `GpuStatus::Unavailable`/`Error` messaging intact.
   - **Acceptance tests:** Unit tests for `CoreTile` column calculation (`4`, `8`, `16`, `32` cores), high-fill label contrast selection (`> 70%`) verifying WCAG AA (`>= 4.5:1`) contrast across Light and Dark `accent`, `warning`, and `danger` fills, `15%` chart peak headroom calculation, and `75%`/`90%` threshold mapping.
 
-- [ ] **6.2 Polish SFTP (`FolderBreadcrumb` + `TransferCard`), Built-in Editor (`7px` dirty-dot-to-`×` tab morph), and Remote Desktop framed stage**
+- [x] **6.2 Polish SFTP (`FolderBreadcrumb` + `TransferCard`), Built-in Editor (`7px` dirty-dot-to-`×` tab morph), and Remote Desktop framed stage**
   - **Scope:** `apps/desktop/src/views/file_transfer/mod.rs`, `apps/desktop/src/app/transfers.rs`, `apps/desktop/src/views/editor/mod.rs`, `apps/desktop/src/views/remote_desktop/mod.rs`, `apps/desktop/src/views/remote_desktop/profile_panel.rs`.
   - **Invariants:**
     - **SFTP:** Add clickable `FolderBreadcrumb` (`h=24px` segments, collapsing middle segments to `…` when path depth exceeds 5, bold current directory), stripe-free `40px` file table, and `TransferCard` layout (`CapsLabel`, middle-truncated filename, `"X of Y · rate"`, `Cancel`, `4px` `accent` bar).
@@ -143,7 +143,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
     - **Remote Desktop:** Frame canvas inside a `7px`-radius `1px`-`hairline` stage topped by one compact `28px` session control strip (`Fit / 1:1`, `Ctrl+Alt+Del`, Clipboard, Dynamic Resize, Audio Mute, Shared Folders status badge, Fullscreen, Disconnect/Reconnect) while preserving `window.drop_image(previous)` VRAM safety and all TLS/RDPDR security invariants.
   - **Acceptance tests:** Unit tests for `FolderBreadcrumb` segment collapsing (`<= 5` segments vs `> 5` segments, root `/`, nested paths), middle filename truncation helper, and existing SFTP/editor/remote-desktop tests passing cleanly.
 
-- [ ] **6.3 Upgrade Settings view with `220px` category sidebar, inline search filter, and grouped card sections, and synchronize `en.toml` / `vi.toml`**
+- [x] **6.3 Upgrade Settings view with `220px` category sidebar, inline search filter, and grouped card sections, and synchronize `en.toml` / `vi.toml`**
   - **Scope:** `apps/desktop/src/views/settings/mod.rs`, `apps/desktop/src/views/settings/security_sync_cards.rs`, `apps/desktop/src/views/port_forward/mod.rs`, `apps/desktop/src/views/snippets/mod.rs`, `apps/desktop/src/views/identities/mod.rs`, `assets/locales/en.toml`, `assets/locales/vi.toml`.
   - **Invariants:**
     - Organize Settings into a `220px` category sidebar (`General`, `Terminal`, `Monitor`, `Backup & Vault`, `E2EE Sync`, `Shortcuts`, `About`) plus a top `28px` inline search filter filtering visible sections/rows live across both English and Vietnamese labels.

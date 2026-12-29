@@ -10,15 +10,20 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Styled, Window, div,
-    px, relative, rems,
+    App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    Styled, Window, div, px, relative, rems,
 };
 #[cfg(test)]
 use remote::rdp::drives::is_root_shared_path_str;
 
 use crate::app::i18n::I18n;
+use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::UiPalette;
+use crate::theme::{
+    FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX,
+    RADIUS_CARD, RADIUS_LG, RADIUS_MD, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL,
+    TABLE_ROW_HEIGHT_PX, UiPalette,
+};
 
 /// Return the default protocol port when toggling between VNC (`5900`) and RDP (`3389`).
 pub const fn default_port_for_protocol(protocol: RemoteDesktopProtocol) -> u16 {
@@ -429,15 +434,18 @@ pub struct RemoteDesktopEditorCallbacks {
 }
 
 /// Render the Remote Desktop profile editor card and saved profiles list.
+#[allow(clippy::too_many_arguments)]
 pub fn render_remote_desktop_manager(
     profiles: &[RemoteDesktopProfile],
     servers: &[ServerProfile],
     form: &RemoteDesktopForm,
     keyring_unavailable: bool,
+    redaction: PrivacyRedactionLevel,
     i18n: &I18n,
     callbacks: &RemoteDesktopEditorCallbacks,
     cx: &App,
 ) -> impl IntoElement {
+    let palette = UiPalette::of(cx);
     let theme = cx.theme();
     let vnc_cb = callbacks.on_set_protocol.clone();
     let rdp_cb = callbacks.on_set_protocol.clone();
@@ -548,17 +556,17 @@ pub fn render_remote_desktop_manager(
 
     let mut form_card = v_flex()
         .w_full()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
+        .p(px(SPACE_LG))
+        .gap(px(SPACE_MD))
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
         .border(px(1.0))
-        .border_color(theme.border)
+        .border_color(palette.hairline)
         .child(
             div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
+                .text_size(px(FONT_LABEL_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
                 .child(
                     i18n.text(
                         "remote_desktop",
@@ -568,7 +576,7 @@ pub fn render_remote_desktop_manager(
                             "add_profile"
                         },
                     )
-                    .to_string(),
+                    .to_uppercase(),
                 ),
         )
         .child(protocol_row)
@@ -789,16 +797,19 @@ pub fn render_remote_desktop_manager(
             ),
     );
 
-    let mut list = v_flex().w_full().gap(rems(0.5));
+    let mut list = v_flex()
+        .w_full()
+        .rounded(px(RADIUS_LG))
+        .bg(palette.surface)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .overflow_hidden();
     if profiles.is_empty() {
         list = list.child(
             div()
-                .p(rems(1.0))
-                .rounded(px(8.0))
-                .border(px(1.0))
-                .border_color(theme.border)
-                .text_sm()
-                .text_color(theme.muted_foreground)
+                .p(px(SPACE_LG))
+                .text_size(px(FONT_BODY_PX))
+                .text_color(palette.ink_secondary)
                 .child(i18n.text("remote_desktop", "empty_state").to_string()),
         );
     } else {
@@ -819,36 +830,65 @@ pub fn render_remote_desktop_manager(
                     i18n.text("remote_desktop", "transport_ssh_tunnel")
                 }
             };
+            let endpoint = format!("{}:{}", profile.host, profile.port);
             list = list.child(
                 h_flex()
                     .w_full()
-                    .p(rems(0.75))
+                    .min_h(px(TABLE_ROW_HEIGHT_PX + 12.0))
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_SM))
                     .items_center()
                     .justify_between()
-                    .rounded(px(8.0))
-                    .bg(theme.background)
-                    .border(px(1.0))
-                    .border_color(theme.border)
+                    .gap(px(SPACE_MD))
+                    .border_b(px(1.0))
+                    .border_color(palette.hairline)
+                    .hover(move |s| s.bg(palette.row_hover))
                     .child(
                         v_flex()
-                            .gap(rems(0.2))
+                            .gap(px(2.0))
+                            .child(render_redactable_text(
+                                &profile.name,
+                                redaction.hides_names(),
+                                FONT_TITLE_PX,
+                                palette.ink_primary,
+                                true,
+                                palette,
+                            ))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(profile.name.clone()),
-                            )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!(
-                                    "{proto} · {}:{} · {transport_label}",
-                                    profile.host, profile.port
-                                ),
-                            )),
+                                h_flex()
+                                    .gap(px(SPACE_XS + 2.0))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(RADIUS_MD))
+                                            .bg(palette.accent_fill)
+                                            .text_size(px(FONT_HELP_PX))
+                                            .text_color(palette.accent)
+                                            .child(proto.to_string()),
+                                    )
+                                    .child(div().font_family("JetBrains Mono").child(
+                                        render_redactable_text(
+                                            &endpoint,
+                                            redaction.hides_addresses(),
+                                            FONT_CODE_PX,
+                                            palette.ink_secondary,
+                                            false,
+                                            palette,
+                                        ),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_HELP_PX))
+                                            .text_color(palette.ink_tertiary)
+                                            .child(format!("· {transport_label}")),
+                                    ),
+                            ),
                     )
                     .child(
                         h_flex()
-                            .gap(rems(0.5))
+                            .gap(px(SPACE_SM))
                             .child(
                                 Button::new(ElementId::Name(format!("rd-connect-{pid}").into()))
                                     .primary()
@@ -874,13 +914,16 @@ pub fn render_remote_desktop_manager(
 
     v_flex()
         .size_full()
-        .p(rems(1.5))
-        .gap(rems(1.0))
+        .px(px(SPACE_XXL))
+        .pt(px(SPACE_MD))
+        .pb(px(SPACE_XXL))
+        .gap(px(SPACE_LG))
+        .bg(palette.window)
         .child(
             div()
-                .text_xl()
+                .text_size(px(FONT_DISPLAY_PX))
                 .font_weight(gpui_kit::FontWeight::BOLD)
-                .text_color(theme.foreground)
+                .text_color(palette.ink_primary)
                 .child(i18n.text("remote_desktop", "title").to_string()),
         )
         .child(form_card)

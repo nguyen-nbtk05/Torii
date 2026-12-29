@@ -7,7 +7,7 @@ pub mod runtime;
 mod security_actions;
 pub mod state;
 pub mod sync_coordinator;
-mod transfers;
+pub mod transfers;
 pub mod vault_store;
 mod workflow;
 pub mod workspace;
@@ -99,8 +99,8 @@ use crate::views::servers::{
     ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
 };
 use crate::views::settings::{
-    BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsForm, SyncForm, VaultForm,
-    render_settings_view,
+    BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsCategory, SettingsForm, SyncForm,
+    VaultForm, render_settings_view,
 };
 use crate::views::snippets::SnippetsView;
 use crate::views::terminal::TerminalView;
@@ -652,7 +652,17 @@ impl ToriiApp {
         };
 
         let remote_desktop_form = RemoteDesktopForm::new(&i18n, window, cx);
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("settings", "search_placeholder").to_string())
+        });
+        let settings_search_sub = cx.subscribe(&settings_search, |_app, _input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let settings_form = SettingsForm {
+            search: settings_search,
             font_family: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(initial_settings.terminal.font_family.clone())
@@ -810,7 +820,7 @@ impl ToriiApp {
             servers_search_input,
             palette_input,
             root_focus_handle,
-            _input_subs: vec![palette_sub, qc_cmd_sub, srv_search_sub],
+            _input_subs: vec![palette_sub, qc_cmd_sub, srv_search_sub, settings_search_sub],
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
             editor_views: HashMap::new(),
@@ -1597,6 +1607,13 @@ impl ToriiApp {
                 input_cx,
             );
         });
+        self.settings_form.search.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("settings", "search_placeholder").to_string(),
+                window,
+                input_cx,
+            );
+        });
         self.search_input.update(cx, |input, input_cx| {
             input.set_placeholder(
                 i18n.text("terminal", "search_placeholder").to_string(),
@@ -1955,6 +1972,13 @@ impl ToriiApp {
         );
     }
 
+    fn set_privacy_redaction(&mut self, level: PrivacyRedactionLevel, cx: &mut Context<Self>) {
+        self.state.privacy_redaction = level;
+        for view in self.monitor_views.values() {
+            view.update(cx, |view, cx| view.set_privacy_redaction(level, cx));
+        }
+    }
+
     fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = match mode {
             PaletteMode::CommandPalette => self.i18n.text("palette", "placeholder_command"),
@@ -2045,7 +2069,8 @@ impl ToriiApp {
                 self.save_settings(window, cx);
             }
             PaletteAction::CyclePrivacyRedaction => {
-                self.state.privacy_redaction = self.state.privacy_redaction.next();
+                let next = self.state.privacy_redaction.next();
+                self.set_privacy_redaction(next, cx);
             }
             PaletteAction::ToggleSidebar => {
                 self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
@@ -3995,7 +4020,8 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.state.privacy_redaction = app.state.privacy_redaction.next();
+                                let next = app.state.privacy_redaction.next();
+                                app.set_privacy_redaction(next, app_cx);
                                 app_cx.notify();
                             }));
                         })
@@ -4713,6 +4739,7 @@ impl Render for ToriiApp {
                         &self.state.servers,
                         &self.remote_desktop_form,
                         self.state.keyring_unavailable_notice,
+                        self.state.privacy_redaction,
                         &self.i18n,
                         &callbacks,
                         cx,
@@ -4722,6 +4749,15 @@ impl Render for ToriiApp {
             }
             NavSection::Settings => {
                 let callbacks = SettingsCallbacks {
+                    on_select_category: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |category: SettingsCategory, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings_category = category;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
                     on_set_locale: {
                         let weak = app_weak.clone();
                         Rc::new(move |locale: UiLocale, window, cx| {
@@ -4737,6 +4773,25 @@ impl Render for ToriiApp {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.settings.ui_theme = mode;
                                 app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_set_privacy_redaction: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |level: PrivacyRedactionLevel, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.set_privacy_redaction(level, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_always_show_session_tabs: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.always_show_session_tabs =
+                                    !app.state.always_show_session_tabs;
+                                app_cx.notify();
                             }));
                         })
                     },
@@ -4995,6 +5050,9 @@ impl Render for ToriiApp {
                     },
                 };
                 render_settings_view(
+                    self.state.settings_category,
+                    self.state.always_show_session_tabs,
+                    self.state.privacy_redaction,
                     &self.state.settings,
                     &self.settings_form,
                     &self.state.backup_ui,
@@ -5067,7 +5125,8 @@ impl Render for ToriiApp {
                 let weak = app_weak.clone();
                 Rc::new(move |_w, cx| {
                     drop(weak.update(cx, |app, app_cx| {
-                        app.state.privacy_redaction = app.state.privacy_redaction.next();
+                        let next = app.state.privacy_redaction.next();
+                        app.set_privacy_redaction(next, app_cx);
                         app_cx.notify();
                     }));
                 })
@@ -5076,7 +5135,7 @@ impl Render for ToriiApp {
                 let weak = app_weak.clone();
                 Rc::new(move |_w, cx| {
                     drop(weak.update(cx, |app, app_cx| {
-                        app.state.privacy_redaction = PrivacyRedactionLevel::Off;
+                        app.set_privacy_redaction(PrivacyRedactionLevel::Off, app_cx);
                         app_cx.notify();
                     }));
                 })

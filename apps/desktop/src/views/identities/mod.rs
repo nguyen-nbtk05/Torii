@@ -4,11 +4,18 @@ use domain::model::{AuthMethod, Identity, IdentityId, KnownHostsImportSummary};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
-use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{
+    App, Entity, InteractiveElement, IntoElement, ParentElement, Styled, div, px, relative, rems,
+};
 
 use crate::app::i18n::I18n;
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::{
+    FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX,
+    RADIUS_CARD, RADIUS_LG, RADIUS_MD, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XXL,
+    TABLE_ROW_HEIGHT_PX, UiPalette,
+};
 
 /// Form inputs owned by the Identities view.
 pub struct IdentityEditorForm {
@@ -33,7 +40,7 @@ pub fn render_identities_view(
     on_import_known_hosts: ActionCallback,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
+    let palette = UiPalette::of(cx);
 
     let mut auth_row = h_flex().gap(rems(0.5));
     for (method, id, label) in [
@@ -63,16 +70,19 @@ pub fn render_identities_view(
     let save_cb = on_save_identity;
     let import_cb = on_import_known_hosts;
 
-    let mut list_view = v_flex().gap(rems(0.5)).w_full();
+    let mut list_view = v_flex()
+        .w_full()
+        .rounded(px(RADIUS_LG))
+        .bg(palette.surface)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .overflow_hidden();
     if identities.is_empty() {
         list_view = list_view.child(
             div()
-                .p(rems(1.0))
-                .rounded(px(8.0))
-                .border(px(1.0))
-                .border_color(theme.border)
-                .text_sm()
-                .text_color(theme.muted_foreground)
+                .p(px(SPACE_LG))
+                .text_size(px(FONT_BODY_PX))
+                .text_color(palette.ink_secondary)
                 .child(i18n.text("identities", "empty_state").to_string()),
         );
     } else {
@@ -82,26 +92,34 @@ pub fn render_identities_view(
             list_view = list_view.child(
                 h_flex()
                     .w_full()
-                    .p(rems(0.75))
+                    .min_h(px(TABLE_ROW_HEIGHT_PX + 10.0))
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_SM))
                     .items_center()
                     .justify_between()
-                    .rounded(px(8.0))
-                    .bg(theme.background)
-                    .border(px(1.0))
-                    .border_color(theme.border)
+                    .border_b(px(1.0))
+                    .border_color(palette.hairline)
+                    .hover(move |s| s.bg(palette.row_hover))
                     .child(
                         v_flex()
-                            .gap(rems(0.25))
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(FONT_TITLE_PX))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
+                                    .text_color(palette.ink_primary)
                                     .child(identity.name.clone()),
                             )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!("{} · {}", identity.username, identity.auth_method),
-                            )),
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_CODE_PX))
+                                    .text_color(palette.ink_secondary)
+                                    .child(format!(
+                                        "{} · {}",
+                                        identity.username, identity.auth_method
+                                    )),
+                            ),
                     )
                     .child(
                         Button::new(gpui_kit::ElementId::Name(format!("id-del-{id}").into()))
@@ -113,23 +131,30 @@ pub fn render_identities_view(
         }
     }
 
-    let mut root = v_flex().size_full().p(rems(1.5)).gap(rems(1.0)).child(
-        h_flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui_kit::FontWeight::BOLD)
-                    .text_color(theme.foreground)
-                    .child(i18n.text("identities", "title").to_string()),
-            )
-            .child(
-                Button::new("import-known-hosts-btn")
-                    .label(i18n.text("identities", "import_known_hosts"))
-                    .on_click(move |_event, window, cx| import_cb(window, cx)),
-            ),
-    );
+    let mut root = v_flex()
+        .size_full()
+        .px(px(SPACE_XXL))
+        .pt(px(SPACE_MD))
+        .pb(px(SPACE_XXL))
+        .gap(px(SPACE_LG))
+        .bg(palette.window)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(FONT_DISPLAY_PX))
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("identities", "title").to_string()),
+                )
+                .child(
+                    Button::new("import-known-hosts-btn")
+                        .label(i18n.text("identities", "import_known_hosts"))
+                        .on_click(move |_event, window, cx| import_cb(window, cx)),
+                ),
+        );
 
     if let Some(summary) = import_summary {
         let imported = summary.imported.to_string();
@@ -150,31 +175,32 @@ pub fn render_identities_view(
         );
         root = root.child(
             div()
-                .p(rems(0.75))
-                .rounded(px(6.0))
-                .bg(theme.muted)
+                .px(px(SPACE_MD))
+                .py(px(SPACE_SM))
+                .rounded(px(RADIUS_MD))
+                .bg(palette.surface)
                 .border(px(1.0))
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(theme.foreground)
+                .border_color(palette.hairline)
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_primary)
                 .child(message),
         );
     }
 
     let mut form_card = v_flex()
         .w_full()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
+        .p(px(SPACE_LG))
+        .gap(px(SPACE_MD))
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
         .border(px(1.0))
-        .border_color(theme.border)
+        .border_color(palette.hairline)
         .child(
             div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(i18n.text("identities", "add_identity").to_string()),
+                .text_size(px(FONT_LABEL_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
+                .child(i18n.text("identities", "add_identity").to_uppercase()),
         )
         .child(
             h_flex()
@@ -202,8 +228,8 @@ pub fn render_identities_view(
                 .gap(rems(0.25))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
                         .child(i18n.text("servers", "password_label").to_string()),
                 )
                 .child(Input::new(&form.secret).mask_toggle()),
@@ -215,8 +241,8 @@ pub fn render_identities_view(
                     .gap(rems(0.25))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
                             .child(i18n.text("servers", "private_key_label").to_string()),
                     )
                     .child(Textarea::new(&form.private_key)),
@@ -226,8 +252,8 @@ pub fn render_identities_view(
                     .gap(rems(0.25))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
                             .child(i18n.text("servers", "passphrase_label").to_string()),
                     )
                     .child(Input::new(&form.passphrase).mask_toggle()),

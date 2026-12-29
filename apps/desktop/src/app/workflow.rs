@@ -7,7 +7,7 @@ use std::sync::Arc;
 use domain::model::{MonitorPhase, RemotePath, ServerId, TransferId};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext, Context, IntoElement, ParentElement, Styled, Window, div, px, relative,
 };
@@ -18,9 +18,13 @@ use tokio_util::sync::CancellationToken;
 use super::ToriiApp;
 use super::UiEvent;
 use super::state::{NavSection, WorkspaceTabTarget};
-use super::transfers::TransferPhase;
+use super::transfers::{TransferPhase, format_transfer_bytes, truncate_middle};
 use super::workspace::{PaneId, PaneTool, SplitAxis, SplitPlacement, WorkspacePane};
 use crate::components::ActionCallback;
+use crate::theme::{
+    FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_LG, RADIUS_PILL, SPACE_SM, SPACE_XS,
+    UiPalette,
+};
 use crate::views::editor::{RemoteEditorView, should_auto_init_sftp_context};
 use crate::views::file_transfer::FileTransferView;
 use crate::views::monitor::MonitorView;
@@ -50,8 +54,12 @@ impl ToriiApp {
         for view in self.editor_views.values() {
             view.update(cx, |view, cx| view.set_locale(&self.i18n, cx));
         }
+        let privacy_redaction = self.state.privacy_redaction;
         for view in self.monitor_views.values() {
-            view.update(cx, |view, cx| view.set_locale(self.i18n.clone(), cx));
+            view.update(cx, |view, cx| {
+                view.set_locale(self.i18n.clone(), cx);
+                view.set_privacy_redaction(privacy_redaction, cx);
+            });
         }
         let remote_desktops = &self.state.remote_desktops;
         for view in self.remote_desktop_views.values() {
@@ -187,14 +195,17 @@ impl ToriiApp {
                         }
                     });
                     let interval_secs = self.state.settings.monitor.interval_secs;
-                    let view = cx.new(|_| {
-                        MonitorView::new(
+                    let privacy_redaction = self.state.privacy_redaction;
+                    let view = cx.new(|cx| {
+                        let mut mv = MonitorView::new(
                             workspace_id,
                             pane_id,
                             self.i18n.clone(),
                             interval_secs,
                             on_retry,
-                        )
+                        );
+                        mv.set_privacy_redaction(privacy_redaction, cx);
+                        mv
                     });
                     self.monitor_views.insert(key, view);
                 }
@@ -768,7 +779,7 @@ impl ToriiApp {
     }
 
     pub(super) fn render_transfer_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         let count = self
             .transfer_drawer
             .rows
@@ -779,43 +790,57 @@ impl ToriiApp {
         let mut drawer = v_flex()
             .flex_none()
             .w_full()
-            .border_t(px(1.))
-            .border_color(theme.border)
-            .bg(theme.background)
+            .border_t(px(1.0))
+            .border_color(palette.hairline)
+            .bg(palette.window)
             .child(
-                h_flex().px(px(8.)).py(px(4.)).items_center().child(
-                    Button::new("transfer-queue-toggle")
-                        .ghost()
-                        .label(title)
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.transfer_drawer.open = !app.transfer_drawer.open;
-                            cx.notify();
-                        })),
-                ),
+                h_flex()
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_XS))
+                    .items_center()
+                    .child(
+                        Button::new("transfer-queue-toggle")
+                            .ghost()
+                            .label(title)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.transfer_drawer.open = !app.transfer_drawer.open;
+                                cx.notify();
+                            })),
+                    ),
             );
         if self.transfer_drawer.open {
-            let mut rows = v_flex().w_full().gap(px(4.)).p(px(6.));
+            let mut rows = v_flex().w_full().gap(px(6.0)).p(px(SPACE_SM));
             for row in self.transfer_drawer.rows.iter().rev() {
                 let id = row.id;
                 let fraction = row.total.filter(|total| *total > 0).map_or(
                     if row.phase == TransferPhase::Completed {
-                        1.
+                        1.0
                     } else {
-                        0.
+                        0.0
                     },
-                    |total| (row.bytes as f32 / total as f32).clamp(0., 1.),
+                    |total| (row.bytes as f32 / total as f32).clamp(0.0, 1.0),
                 );
-                let label = format!(
-                    "{} · {} / {} · {} KiB/s · {} {}",
-                    self.i18n.text("transfer", row.phase.key()),
-                    row.bytes,
-                    row.total
-                        .map_or_else(|| "?".into(), |value| value.to_string()),
-                    row.bytes_per_second() / 1024,
-                    row.symlinks,
-                    self.i18n.text("transfer", "symlinks_skipped")
-                );
-                let mut controls = h_flex().gap(px(4.));
+                let display_name = truncate_middle(&row.label, 42);
+                let total_str = row.total.map_or_else(|| "?".into(), format_transfer_bytes);
+                let rate_str = format!("{}/s", format_transfer_bytes(row.bytes_per_second()));
+                let progress_summary = if row.symlinks > 0 {
+                    format!(
+                        "{} / {} · {} · {} {}",
+                        format_transfer_bytes(row.bytes),
+                        total_str,
+                        rate_str,
+                        row.symlinks,
+                        self.i18n.text("transfer", "symlinks_skipped")
+                    )
+                } else {
+                    format!(
+                        "{} / {} · {}",
+                        format_transfer_bytes(row.bytes),
+                        total_str,
+                        rate_str
+                    )
+                };
+                let mut controls = h_flex().gap(px(SPACE_XS));
                 if row.phase.is_live() {
                     let (action, text) = if row.phase == TransferPhase::Paused {
                         (TransferAction::Resume, "resume")
@@ -847,52 +872,97 @@ impl ToriiApp {
                                 )),
                             );
                 }
-                let mut body = v_flex()
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .flex_basis(relative(0.0))
-                    .gap(px(3.))
-                    .child(div().text_sm().child(row.label.clone()))
+                let phase_color = match row.phase {
+                    TransferPhase::Completed => palette.success,
+                    TransferPhase::Failed => palette.danger,
+                    TransferPhase::Paused | TransferPhase::Queued => palette.warning,
+                    TransferPhase::Running => palette.accent,
+                    TransferPhase::Cancelled => palette.ink_tertiary,
+                };
+                let mut card = v_flex()
+                    .w_full()
+                    .p(px(10.0))
+                    .gap(px(6.0))
+                    .rounded(px(RADIUS_LG))
+                    .bg(palette.surface)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(label),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                v_flex()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .flex_basis(relative(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_LABEL_PX))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(phase_color)
+                                            .child(
+                                                self.i18n
+                                                    .text("transfer", row.phase.key())
+                                                    .to_uppercase(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(FONT_CODE_PX))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.ink_primary)
+                                            .child(display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(FONT_HELP_PX))
+                                            .text_color(palette.ink_secondary)
+                                            .child(progress_summary),
+                                    ),
+                            )
+                            .child(controls),
                     )
                     .child(
                         div()
-                            .h(px(4.))
+                            .h(px(4.0))
                             .w_full()
-                            .rounded(px(2.))
-                            .bg(theme.muted)
+                            .rounded(px(RADIUS_PILL))
+                            .bg(palette.surface_sunken)
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(fraction))
-                                    .rounded(px(2.))
-                                    .bg(theme.primary),
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(if row.phase == TransferPhase::Failed {
+                                        palette.danger
+                                    } else if row.phase == TransferPhase::Completed {
+                                        palette.success
+                                    } else {
+                                        palette.accent
+                                    }),
                             ),
                     );
                 if let Some(error) = &row.error {
-                    body = body.child(
+                    card = card.child(
                         div()
-                            .text_xs()
-                            .text_color(theme.danger)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.danger)
                             .child(error.clone()),
                     );
                 }
-                rows = rows.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(body)
-                        .child(controls),
-                );
+                rows = rows.child(card);
             }
             drawer = drawer.child(
                 div()
                     .w_full()
-                    .max_h(px(180.))
+                    .max_h(px(210.0))
                     .child(rows)
                     .overflow_y_scrollbar(),
             );

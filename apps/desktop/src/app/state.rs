@@ -19,6 +19,7 @@ use super::workspace::{PaneId, PaneTool, WorkspaceLayout};
 use crate::components::command_palette::PaletteMode;
 use crate::components::privacy::PrivacyRedactionLevel;
 use crate::views::servers::{ServersProtocolFilter, ServersViewMode};
+use crate::views::settings::SettingsCategory;
 
 /// Maximum number of recently closed workspaces retained for one-click undo reopen.
 pub const MAX_CLOSED_TAB_UNDO: usize = 10;
@@ -267,6 +268,7 @@ pub struct AppState {
     pub folder_filter: FolderFilter,
     pub servers_protocol_filter: ServersProtocolFilter,
     pub servers_view_mode: ServersViewMode,
+    pub settings_category: SettingsCategory,
     pub server_editor_open: bool,
     pub editing_server_id: Option<ServerId>,
     pub editing_remote_desktop_id: Option<RemoteDesktopId>,

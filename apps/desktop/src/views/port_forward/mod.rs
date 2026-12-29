@@ -15,8 +15,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    div, px, relative, rems,
+    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, Window, div, px, relative, rems,
 };
 use ssh::forward::ForwardRuntimeState;
 use tokio::sync::{mpsc, watch};
@@ -24,7 +24,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::AppServices;
 use crate::app::i18n::I18n;
-use crate::theme::UiPalette;
+use crate::theme::{
+    FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX,
+    RADIUS_CARD, RADIUS_LG, RADIUS_MD, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL,
+    TABLE_ROW_HEIGHT_PX, UiPalette,
+};
 
 struct RuleForm {
     name: Entity<InputState>,
@@ -521,17 +525,19 @@ impl PortForwardView {
                 cx.notify();
             })));
         }
+        let palette = UiPalette::of(cx);
         let mut card = v_flex()
-            .gap(rems(0.75))
-            .p(rems(1.0))
-            .rounded(px(8.0))
+            .gap(px(SPACE_MD))
+            .p(px(SPACE_LG))
+            .rounded(px(RADIUS_CARD))
             .border(px(1.0))
-            .border_color(theme.border)
-            .bg(theme.background)
+            .border_color(palette.hairline)
+            .bg(palette.surface)
             .child(
                 div()
-                    .text_base()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_size(px(FONT_LABEL_PX))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.ink_secondary)
                     .child(
                         self.i18n
                             .text(
@@ -542,7 +548,7 @@ impl PortForwardView {
                                     "add_rule"
                                 },
                             )
-                            .to_owned(),
+                            .to_uppercase(),
                     ),
             )
             .child(input_field(
@@ -624,8 +630,6 @@ impl PortForwardView {
     }
 
     fn render_rule(&self, rule: &PortForwardRule, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted_foreground = theme.muted_foreground;
         let id = rule.id;
         let busy = self.busy.contains(&id);
         let state = self
@@ -666,24 +670,40 @@ impl PortForwardView {
             (Some(host), Some(port)) => format!(" → {host}:{port}"),
             _ => String::new(),
         };
+        let palette = UiPalette::of(cx);
         let mut details = v_flex()
-            .gap(rems(0.25))
+            .gap(px(2.0))
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(FONT_TITLE_PX))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.ink_primary)
                     .child(rule.name.clone()),
             )
-            .child(div().text_xs().text_color(muted_foreground).child(format!(
-                "{kind} · {}:{}{destination}",
-                rule.bind_host, rule.bind_port
-            )))
-            .child(div().text_xs().text_color(theme.foreground).child(status));
-        let palette = UiPalette::of(cx);
+            .child(
+                div()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(FONT_CODE_PX))
+                    .text_color(palette.ink_secondary)
+                    .child(format!(
+                        "{kind} · {}:{}{destination}",
+                        rule.bind_host, rule.bind_port
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(if running {
+                        palette.success
+                    } else {
+                        palette.ink_tertiary
+                    })
+                    .child(status),
+            );
         if rule.is_non_loopback_bind() {
             details = details.child(
                 div()
-                    .text_xs()
+                    .text_size(px(FONT_HELP_PX))
                     .text_color(palette.warning)
                     .child(self.i18n.text("port_forward", "exposed").to_owned()),
             );
@@ -691,8 +711,8 @@ impl PortForwardView {
         if rule.auto_start_on_connect {
             details = details.child(
                 div()
-                    .text_xs()
-                    .text_color(muted_foreground)
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_tertiary)
                     .child(self.i18n.text("port_forward", "auto_start").to_owned()),
             );
         }
@@ -764,13 +784,16 @@ impl PortForwardView {
                     })),
             );
         h_flex()
-            .p(rems(0.75))
-            .gap(rems(0.5))
+            .w_full()
+            .min_h(px(TABLE_ROW_HEIGHT_PX + 16.0))
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
+            .gap(px(SPACE_MD))
             .items_center()
             .justify_between()
-            .border(px(1.0))
-            .border_color(theme.border)
-            .rounded(px(8.0))
+            .border_b(px(1.0))
+            .border_color(palette.hairline)
+            .hover(move |s| s.bg(palette.row_hover))
             .child(details)
             .child(actions)
     }
@@ -837,45 +860,56 @@ fn input_field(
 
 impl Render for PortForwardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted_foreground = cx.theme().muted_foreground;
-        let mut root = v_flex().size_full().p(rems(1.5)).gap(rems(0.75)).child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .child(self.i18n.text("port_forward", "title").to_owned()),
-                )
-                .child(
-                    h_flex()
-                        .gap(rems(0.5))
-                        .child(
-                            Button::new("forward-refresh")
-                                .label(self.i18n.text("port_forward", "refresh"))
-                                .on_click(cx.listener(|view, _, _, cx| view.reload(cx))),
-                        )
-                        .child(
-                            Button::new("forward-add")
-                                .primary()
-                                .label(self.i18n.text("port_forward", "add_rule"))
-                                .disabled(self.servers.is_empty() || self.saving)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.open_form(None, window, cx)
-                                })),
-                        ),
-                ),
-        );
+        let palette = UiPalette::of(cx);
+        let mut root = v_flex()
+            .size_full()
+            .px(px(SPACE_XXL))
+            .pt(px(SPACE_MD))
+            .pb(px(SPACE_XXL))
+            .gap(px(SPACE_LG))
+            .bg(palette.window)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(FONT_DISPLAY_PX))
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_color(palette.ink_primary)
+                            .child(self.i18n.text("port_forward", "title").to_owned()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                Button::new("forward-refresh")
+                                    .ghost()
+                                    .label(self.i18n.text("port_forward", "refresh"))
+                                    .on_click(cx.listener(|view, _, _, cx| view.reload(cx))),
+                            )
+                            .child(
+                                Button::new("forward-add")
+                                    .primary()
+                                    .label(self.i18n.text("port_forward", "add_rule"))
+                                    .disabled(self.servers.is_empty() || self.saving)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_form(None, window, cx)
+                                    })),
+                            ),
+                    ),
+            );
         if let Some(error) = &self.error {
-            let palette = UiPalette::of(cx);
             root = root.child(
                 div()
                     .border(px(1.0))
                     .border_color(palette.danger)
-                    .rounded(px(6.0))
-                    .p(rems(0.5))
-                    .text_sm()
+                    .rounded(px(RADIUS_MD))
+                    .bg(palette.surface)
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.danger)
                     .child(error.clone()),
             );
         }
@@ -893,8 +927,13 @@ impl Render for PortForwardView {
         if self.rules.is_empty() {
             root = root.child(
                 div()
-                    .text_sm()
-                    .text_color(muted_foreground)
+                    .p(px(SPACE_LG))
+                    .rounded(px(RADIUS_LG))
+                    .bg(palette.surface)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .text_size(px(FONT_BODY_PX))
+                    .text_color(palette.ink_secondary)
                     .child(self.i18n.text("port_forward", "empty").to_owned()),
             );
         }
@@ -915,15 +954,29 @@ impl Render for PortForwardView {
                     || self.i18n.text("port_forward", "unknown_server").to_owned(),
                     |server| server.name.clone(),
                 );
-            root = root.child(
-                div()
-                    .text_base()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(name),
-            );
+            let mut group_table = v_flex()
+                .w_full()
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .overflow_hidden();
             for rule in self.rules.iter().filter(|rule| rule.server_id == id) {
-                root = root.child(self.render_rule(rule, cx));
+                group_table = group_table.child(self.render_rule(rule, cx));
             }
+            root = root.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(SPACE_XS + 2.0))
+                    .child(
+                        div()
+                            .text_size(px(FONT_LABEL_PX))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.ink_secondary)
+                            .child(name.to_uppercase()),
+                    )
+                    .child(group_table),
+            );
         }
         root.overflow_y_scrollbar().into_any_element()
     }

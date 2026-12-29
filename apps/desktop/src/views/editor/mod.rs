@@ -8,12 +8,12 @@ use editor::sync_back::{ConflictPolicy, RemoteDocumentSession, WriteMode};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
-    relative, rems,
+    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px, relative, rems,
 };
 use ssh::sftp::{SftpCancellation, TransferRequest};
 use tokio::sync::mpsc;
@@ -25,7 +25,8 @@ use crate::app::{AppServices, UiEvent};
 use crate::components::ActionCallback;
 use crate::platform::downloads_dir;
 use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, UiPalette,
+    CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, SPACE_SM,
+    SPACE_XS, UiPalette,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -729,10 +730,14 @@ impl Render for RemoteEditorView {
                 }));
             });
         }
-        let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         let mut root = v_flex()
             .size_full()
             .overflow_hidden()
+            .bg(palette.surface)
+            .border(px(1.0))
+            .border_color(palette.hairline)
+            .rounded(px(RADIUS_LG))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "s"
@@ -745,16 +750,16 @@ impl Render for RemoteEditorView {
                 }
             }));
 
-        // Tab strip for open remote files.
+        // `36px` file tab strip (`h=26px`, `maxWidth 180px`, `7px` dirty dot morphing to `×` on hover).
         let mut tab_bar = h_flex()
             .w_full()
-            .px(rems(0.5))
-            .py(rems(0.25))
-            .gap(rems(0.25))
+            .h(px(36.0))
+            .px(px(SPACE_SM))
+            .gap(px(SPACE_XS))
             .items_center()
-            .bg(theme.muted)
+            .bg(palette.window)
             .border_b(px(1.0))
-            .border_color(theme.border);
+            .border_color(palette.hairline);
         for (idx, doc) in self.documents.iter().enumerate() {
             let active = self.active_index == Some(idx);
             let name = doc
@@ -763,28 +768,106 @@ impl Render for RemoteEditorView {
                 .file_name()
                 .unwrap_or(doc.session.path().as_str())
                 .to_owned();
-            let dirty_mark = if doc.dirty { " •" } else { "" };
+            let grp: gpui_kit::SharedString = format!("ed-tab-grp-{idx}").into();
+            let is_dirty = doc.dirty;
             tab_bar = tab_bar.child(
                 h_flex()
-                    .gap(px(2.0))
+                    .id(ElementId::Name(format!("ed-tab-{idx}").into()))
+                    .group(grp.clone())
+                    .h(px(26.0))
+                    .max_w(px(180.0))
+                    .pl(px(10.0))
+                    .pr(px(5.0))
+                    .gap(px(6.0))
                     .items_center()
+                    .rounded(px(RADIUS_MD))
+                    .cursor_pointer()
+                    .bg(if active {
+                        palette.surface
+                    } else {
+                        gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .border(px(1.0))
+                    .border_color(if active {
+                        palette.hairline
+                    } else {
+                        gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .hover(move |s| if active { s } else { s.bg(palette.row_hover) })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.active_index = Some(idx);
+                        cx.notify();
+                    }))
                     .child(
-                        Button::new(ElementId::Name(format!("ed-tab-{idx}").into()))
-                            .label(format!("{name}{dirty_mark}"))
-                            .when(active, ButtonVariants::primary)
-                            .when(!active, ButtonVariants::ghost)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.active_index = Some(idx);
-                                cx.notify();
-                            })),
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(if active {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                palette.ink_primary
+                            } else {
+                                palette.ink_secondary
+                            })
+                            .child(name),
                     )
+                    // Fixed `16×16px` slot: `7px` dirty dot morphs smoothly into `×` on hover with zero width jump.
                     .child(
-                        Button::new(ElementId::Name(format!("ed-close-{idx}").into()))
-                            .ghost()
-                            .label("×")
+                        div()
+                            .id(ElementId::Name(format!("ed-close-{idx}").into()))
+                            .relative()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_none()
+                            .rounded(px(RADIUS_PILL))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.request_close_tab(idx, cx);
-                            })),
+                            }))
+                            .when(is_dirty, |slot| {
+                                slot.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .left(px(0.0))
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(1.0)
+                                        .group_hover(grp.clone(), |s| s.opacity(0.0))
+                                        .child(
+                                            div()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(palette.accent),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .left(px(0.0))
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(FONT_BODY_PX))
+                                    .text_color(palette.ink_secondary)
+                                    .opacity(if is_dirty || !active { 0.0 } else { 0.75 })
+                                    .group_hover(grp, |s| s.opacity(1.0))
+                                    .child("×"),
+                            ),
                     ),
             );
         }
@@ -1175,18 +1258,22 @@ impl Render for RemoteEditorView {
         let active_doc_id = active_doc.id;
         let active_language = active_doc.session.language();
         let line_ending = format!("{:?}", active_doc.session.buffer().line_ending()).to_uppercase();
+        let active_dirty = active_doc.dirty;
+        let active_text = active_doc.editor.read(cx).value();
+        let line_count = active_text.lines().count().max(1);
         let editor_entity = active_doc.editor.clone();
 
         root = root
             .child(
                 h_flex()
                     .w_full()
-                    .px(rems(0.5))
-                    .py(rems(0.25))
-                    .gap(rems(0.35))
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_XS))
+                    .gap(px(6.0))
                     .items_center()
+                    .bg(palette.surface)
                     .border_b(px(1.0))
-                    .border_color(theme.border)
+                    .border_color(palette.hairline)
                     .child(
                         Button::new("ed-save")
                             .primary()
@@ -1261,17 +1348,39 @@ impl Render for RemoteEditorView {
             .child(
                 h_flex()
                     .w_full()
-                    .px(rems(0.5))
-                    .py(px(3.0))
-                    .gap(rems(0.75))
+                    .h(px(26.0))
+                    .px(px(SPACE_SM))
+                    .gap(px(12.0))
                     .items_center()
-                    .bg(theme.muted)
+                    .bg(palette.window)
                     .border_t(px(1.0))
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .border_color(palette.hairline)
+                    .font_family("JetBrains Mono")
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
                     .child(active_language)
+                    .child(format!("{line_count}L"))
                     .child(line_ending)
+                    .child(
+                        div()
+                            .text_color(if active_dirty {
+                                palette.warning
+                            } else {
+                                palette.success
+                            })
+                            .child(
+                                self.i18n
+                                    .text(
+                                        "editor",
+                                        if active_dirty {
+                                            "state_modified"
+                                        } else {
+                                            "state_saved"
+                                        },
+                                    )
+                                    .to_string(),
+                            ),
+                    )
                     .child(
                         div()
                             .flex_grow(1.0)
