@@ -301,11 +301,10 @@ async fn spawn_exec_servers(
     let mut ids = Vec::with_capacity(count);
     for idx in 0..count {
         let host_key = generate_ed25519_key();
-        let config = Arc::new(server::Config {
-            keys: vec![host_key],
-            inactivity_timeout: Some(Duration::from_secs(60)),
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![host_key];
+        config.inactivity_timeout = Some(Duration::from_secs(60));
+        let config = Arc::new(config);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task_cancel = cancel.clone();

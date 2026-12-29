@@ -424,11 +424,10 @@ fn generate_ed25519_key() -> PrivateKey {
 
 async fn spawn_forward_server() -> (SocketAddr, Arc<ServerMetrics>, CancellationToken) {
     let host_key = generate_ed25519_key();
-    let config = Arc::new(server::Config {
-        keys: vec![host_key],
-        inactivity_timeout: Some(Duration::from_secs(60)),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![host_key];
+    config.inactivity_timeout = Some(Duration::from_secs(60));
+    let config = Arc::new(config);
     let metrics = Arc::new(ServerMetrics::default());
     let server_impl = ForwardServer {
         metrics: metrics.clone(),
