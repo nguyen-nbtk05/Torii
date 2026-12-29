@@ -85,7 +85,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
 
 ## Checkpoint 4 — Home Quick Connect hero and Servers view redesign
 
-- [ ] **4.1 Redesign Home view with Quick Connect OpenSSH command parser, live token pills, recent chips, and deterministic `ServerCard` grid**
+- [x] **4.1 Redesign Home view with Quick Connect OpenSSH command parser, live token pills, recent chips, and deterministic `ServerCard` grid**
   - **Scope:** `apps/desktop/src/views/home/mod.rs`, `apps/desktop/src/views/home/quick_connect.rs` (or cohesive submodule), `apps/desktop/src/app/mod.rs`, `apps/desktop/src/app/state.rs`.
   - **Invariants:**
     - Pure `parse_quick_connect_input(input: &str) -> Option<ParsedQuickConnect>` supporting: `ssh user@host -p 2222`, `ssh -p 2222 user@host`, `ssh host`, `user@host:2222`, `user@[::1]:2222`, `host:2222`, and bare `host` (rejecting empty/whitespace-only or invalid port `0` / `> 65535`, preserving existing ProxyJump and Cloudflare Access WebSocket TLS options in an expandable transport drawer).
@@ -93,7 +93,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
     - Compute grid column count deterministically from container width (`compute_grid_columns(width_px, 290.0, 12.0)` -> `>= 1`). Each `ServerCard` (`h=96px`, `r=10px`, `surface` + `hairline`) displays name + small `success` `StatusDot` only when connected, monospace redactable `user@host:port`, quick tool icons (`28×24px`, primary tool in `accent`), and either live mini `CPU`/`Mem` bars (`4px` height, `maxWidth 160px`) when a Monitor controller has a sample for that host, folder badge, or relative last-used timestamp.
   - **Acceptance tests:** Comprehensive unit tests for `parse_quick_connect_input` (IPv4, IPv6 brackets, `ssh` flags before/after target, port bounds, malformed inputs) and `compute_grid_columns` across narrow (`600px`), medium (`940px`), and wide (`1600px`) widths.
 
-- [ ] **4.2 Upgrade Servers view with `28px` toolbar, protocol filter, `List / Cards` switch, pinned Local Machine row, and stripe-free table**
+- [x] **4.2 Upgrade Servers view with `28px` toolbar, protocol filter, `List / Cards` switch, pinned Local Machine row, and stripe-free table**
   - **Scope:** `apps/desktop/src/views/servers/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
     - Add a single compact `28px` toolbar housing `All / SSH / Remote Desktop` segmented filter, Privacy Redaction pill button, `List / Cards` layout switch, and `+ Add` button.

@@ -121,6 +121,15 @@ pub fn looks_like_quick_connect_query(input: &str) -> bool {
     false
 }
 
+/// Deterministically compute responsive card grid columns from container width (`DESIGN.md`).
+pub fn compute_grid_columns(container_width_px: f32, min_card_width_px: f32, gap_px: f32) -> usize {
+    if min_card_width_px <= 0.0 || container_width_px <= min_card_width_px {
+        return 1;
+    }
+    let cols = ((container_width_px + gap_px) / (min_card_width_px + gap_px)).floor() as usize;
+    cols.max(1)
+}
+
 fn parse_port(raw: &str) -> Option<u16> {
     let port: u16 = raw.parse().ok()?;
     (port > 0).then_some(port)
@@ -249,5 +258,13 @@ mod tests {
         assert!(!looks_like_quick_connect_query("settings"));
         assert!(!looks_like_quick_connect_query("sync"));
         assert!(!looks_like_quick_connect_query(""));
+    }
+
+    #[test]
+    fn computes_deterministic_server_card_grid_columns() {
+        assert_eq!(compute_grid_columns(500.0, 290.0, 12.0), 1);
+        assert_eq!(compute_grid_columns(600.0, 290.0, 12.0), 2);
+        assert_eq!(compute_grid_columns(940.0, 290.0, 12.0), 3);
+        assert_eq!(compute_grid_columns(1600.0, 290.0, 12.0), 5);
     }
 }

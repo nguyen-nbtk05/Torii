@@ -83,11 +83,11 @@ use crate::components::{
     wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
-use crate::theme::{SPACE_SM, UiPalette, apply_ui_theme};
+use crate::theme::{SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SPACE_SM, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
-use crate::views::home::quick_connect::ParsedQuickConnect;
-use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view};
+use crate::views::home::quick_connect::{ParsedQuickConnect, parse_quick_connect_input};
+use crate::views::home::{HomeViewProps, QuickConnectForm, QuickTransportMode, render_home_view};
 use crate::views::identities::{IdentityEditorForm, render_identities_view};
 use crate::views::monitor::MonitorView;
 use crate::views::port_forward::PortForwardView;
@@ -478,9 +478,10 @@ pub struct ToriiApp {
     remote_desktop_form: RemoteDesktopForm,
     settings_form: SettingsForm,
     search_input: Entity<InputState>,
+    servers_search_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     root_focus_handle: FocusHandle,
-    _palette_sub: Subscription,
+    _input_subs: Vec<Subscription>,
     terminal_views: HashMap<u64, Entity<TerminalView>>,
     file_views: HashMap<(u64, PaneId), Entity<FileTransferView>>,
     editor_views: HashMap<(u64, PaneId), Entity<RemoteEditorView>>,
@@ -536,6 +537,10 @@ impl ToriiApp {
         let i18n = I18n::new(initial_settings.ui_locale);
 
         let quick_connect = QuickConnectForm {
+            command: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("home", "command_placeholder").to_string())
+            }),
             host: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(i18n.text("home", "host_placeholder").to_string())
@@ -560,6 +565,7 @@ impl ToriiApp {
             }),
             mode: QuickTransportMode::DirectTcp,
             selected_jump_server: None,
+            options_expanded: false,
         };
 
         let server_form = ServerEditorForm {
@@ -766,9 +772,27 @@ impl ToriiApp {
             InputState::new(window, cx)
                 .placeholder(i18n.text("palette", "placeholder_command").to_string())
         });
-        let _palette_sub = cx.subscribe(&palette_input, |app, _input, event, cx| {
+        let servers_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("servers", "search_placeholder").to_string())
+        });
+        let palette_sub = cx.subscribe(&palette_input, |app, _input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 app.state.palette_selected = 0;
+                cx.notify();
+            }
+        });
+        let qc_cmd_sub = cx.subscribe_in(
+            &quick_connect.command,
+            window,
+            |app, _input, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => app.handle_quick_connect(window, cx),
+                _ => {}
+            },
+        );
+        let srv_search_sub = cx.subscribe(&servers_search_input, |_app, _input, event, cx| {
+            if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         });
@@ -783,9 +807,10 @@ impl ToriiApp {
             remote_desktop_form,
             settings_form,
             search_input,
+            servers_search_input,
             palette_input,
             root_focus_handle,
-            _palette_sub,
+            _input_subs: vec![palette_sub, qc_cmd_sub, srv_search_sub],
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
             editor_views: HashMap::new(),
@@ -1579,6 +1604,20 @@ impl ToriiApp {
                 input_cx,
             );
         });
+        self.quick_connect.command.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("home", "command_placeholder").to_string(),
+                window,
+                input_cx,
+            );
+        });
+        self.servers_search_input.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("servers", "search_placeholder").to_string(),
+                window,
+                input_cx,
+            );
+        });
         self.settings_form
             .local_shell_program
             .update(cx, |input, input_cx| {
@@ -2152,6 +2191,25 @@ impl ToriiApp {
     }
 
     fn handle_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_cmd = self
+            .quick_connect
+            .command
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !raw_cmd.is_empty() {
+            if let Some(parsed) = parse_quick_connect_input(&raw_cmd) {
+                self.quick_connect
+                    .command
+                    .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+                self.spawn_quick_connect_parsed(parsed, window, cx);
+            } else {
+                self.state.toast_message = Some(self.i18n.text("home", "invalid_command").into());
+                cx.notify();
+            }
+            return;
+        }
         let host = self.quick_connect.host.read(cx).value().trim().to_string();
         let port: u16 = self
             .quick_connect
@@ -3617,7 +3675,6 @@ impl Render for ToriiApp {
                 }));
             });
         }
-        let is_dark = cx.theme().is_dark();
         let app_weak = cx.entity().downgrade();
 
         let on_select_section = {
@@ -3780,6 +3837,20 @@ impl Render for ToriiApp {
             cx,
         );
 
+        let connected_servers: HashSet<ServerId> = self
+            .state
+            .workspace_tabs
+            .iter()
+            .filter(|tab| matches!(tab.status, TabStatus::Connected))
+            .filter_map(|tab| tab.target.remote_server_id())
+            .collect();
+        let sidebar_width = if self.state.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_PX
+        } else {
+            SIDEBAR_DEFAULT_PX
+        };
+        let detail_width_px = (f32::from(window.viewport_size().width) - sidebar_width).max(320.0);
+
         let content = match self.state.active_section {
             NavSection::Home => {
                 let on_select_mode = {
@@ -3793,6 +3864,16 @@ impl Render for ToriiApp {
                         },
                     )
                 };
+                let on_toggle_options = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.quick_connect.options_expanded =
+                                !app.quick_connect.options_expanded;
+                            app_cx.notify();
+                        }));
+                    })
+                };
                 let on_quick_connect = {
                     let weak = app_weak.clone();
                     Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -3801,12 +3882,24 @@ impl Render for ToriiApp {
                         }));
                     })
                 };
-                let on_connect_server = {
+                let on_run_recent_command = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |cmd: String, window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            if let Some(parsed) = parse_quick_connect_input(&cmd) {
+                                app.spawn_quick_connect_parsed(parsed, window, app_cx);
+                            }
+                        }));
+                    })
+                };
+                let on_connect_server_tool = {
                     let weak = app_weak.clone();
                     Rc::new(
-                        move |server_id: ServerId, window: &mut Window, cx: &mut App| {
+                        move |(server_id, tool): (ServerId, PaneTool),
+                              window: &mut Window,
+                              cx: &mut App| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.open_saved_server(server_id, window, app_cx);
+                                app.open_saved_server_with_tool(server_id, tool, window, app_cx);
                             }));
                         },
                     )
@@ -3831,17 +3924,28 @@ impl Render for ToriiApp {
                     })
                 };
                 render_home_view(
-                    &self.quick_connect,
-                    &self.state.servers,
-                    &self.i18n,
-                    is_dark,
-                    on_select_mode,
-                    on_select_jump,
-                    on_quick_connect,
-                    on_connect_server,
-                    &self.local_shells,
-                    self.state.has_local_tab(),
-                    on_open_local,
+                    HomeViewProps {
+                        form: &self.quick_connect,
+                        servers: &self.state.servers,
+                        folders: &self.state.folders,
+                        identities: &self.state.identities,
+                        connected_servers: &connected_servers,
+                        latest_samples: &self.state.latest_monitor_samples,
+                        recent_commands: &self.state.recent_quick_connects,
+                        local_shells: &self.local_shells,
+                        has_local_tab: self.state.has_local_tab(),
+                        keyring_unavailable: self.state.keyring_unavailable_notice,
+                        redaction: self.state.privacy_redaction,
+                        container_width_px: detail_width_px,
+                        i18n: &self.i18n,
+                        on_select_mode,
+                        on_select_jump,
+                        on_toggle_options,
+                        on_quick_connect,
+                        on_run_recent_command,
+                        on_connect_server_tool,
+                        on_open_local,
+                    },
                     cx,
                 )
                 .into_any_element()
@@ -3853,6 +3957,42 @@ impl Render for ToriiApp {
                         Rc::new(move |filter, _window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.folder_filter = filter;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_select_protocol: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |proto, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.servers_protocol_filter = proto;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_select_view_mode: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |mode, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.servers_view_mode = mode;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_cycle_privacy: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.privacy_redaction = app.state.privacy_redaction.next();
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_editor: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.server_editor_open = !app.state.server_editor_open;
                                 app_cx.notify();
                             }));
                         })
@@ -4002,6 +4142,22 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_connect_server_tool: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |(server_id, tool), window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_saved_server_with_tool(server_id, tool, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_connect_remote_desktop: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |profile_id, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_remote_desktop_tab(profile_id, true, window, app_cx);
+                            }));
+                        })
+                    },
                     on_delete_server: {
                         let weak = app_weak.clone();
                         Rc::new(move |server_id, _window, cx| {
@@ -4086,14 +4242,23 @@ impl Render for ToriiApp {
                 render_servers_view(
                     &self.state.folders,
                     &self.state.servers,
+                    &self.state.remote_desktops,
                     &self.state.identities,
+                    &connected_servers,
+                    &self.state.latest_monitor_samples,
                     self.state.folder_filter,
+                    self.state.servers_protocol_filter,
+                    self.state.servers_view_mode,
+                    self.state.privacy_redaction,
+                    &self.servers_search_input,
+                    self.state.server_editor_open,
                     self.state.editing_server_id,
                     self.state.renaming_folder_id,
                     &self.server_form,
                     self.state.keyring_unavailable_notice,
                     &self.local_shells,
                     self.state.has_local_tab(),
+                    detail_width_px,
                     &self.i18n,
                     &callbacks,
                     cx,

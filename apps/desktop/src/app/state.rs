@@ -18,6 +18,7 @@ use super::vault_store::VaultUiStatus;
 use super::workspace::{PaneId, PaneTool, WorkspaceLayout};
 use crate::components::command_palette::PaletteMode;
 use crate::components::privacy::PrivacyRedactionLevel;
+use crate::views::servers::{ServersProtocolFilter, ServersViewMode};
 
 /// Maximum number of recently closed workspaces retained for one-click undo reopen.
 pub const MAX_CLOSED_TAB_UNDO: usize = 10;
@@ -264,6 +265,9 @@ pub struct AppState {
     pub pending_pastes: VecDeque<PendingPasteDialog>,
     pub next_dialog_id: u64,
     pub folder_filter: FolderFilter,
+    pub servers_protocol_filter: ServersProtocolFilter,
+    pub servers_view_mode: ServersViewMode,
+    pub server_editor_open: bool,
     pub editing_server_id: Option<ServerId>,
     pub editing_remote_desktop_id: Option<RemoteDesktopId>,
     pub renaming_folder_id: Option<domain::model::FolderId>,
