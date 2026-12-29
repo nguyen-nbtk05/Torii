@@ -12,7 +12,7 @@ use crate::app::i18n::I18n;
 use crate::app::state::NavSection;
 use crate::app::vault_store::VaultUiStatus;
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::accent_color;
+use crate::theme::{UiPalette, accent_color};
 
 /// Inputs required to render the collapsible left navigation rail.
 pub struct SidebarProps<'a> {
@@ -45,6 +45,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         on_vault_action,
     } = props;
     let theme = cx.theme();
+    let palette = UiPalette::resolve(is_dark);
     let accent = accent_color(is_dark);
     let width = if collapsed { px(64.0) } else { px(216.0) };
 
@@ -260,7 +261,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                             .h(px(7.0))
                             .flex_none()
                             .rounded(px(4.0))
-                            .bg(gpui_kit::rgb(0x2E7D4F)),
+                            .bg(palette.success),
                     )
                 })
                 .when(!collapsed, |row| {
@@ -291,9 +292,9 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                     i18n.text("vault", "lock_indicator")
                 };
                 let vault_color = if is_unlocked {
-                    gpui_kit::rgb(0x2E7D4F)
+                    palette.success
                 } else {
-                    gpui_kit::rgb(0xE58A3C)
+                    palette.warning
                 };
                 sidebar.child(
                     h_flex()

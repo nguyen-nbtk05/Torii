@@ -2,11 +2,12 @@
 
 use domain::model::{HostKeyCheckResult, HostKeyDecision, HostKeyPrompt};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
-use gpui_kit::{App, IntoElement, ParentElement, Styled, div, hsla, px, rems, rgb};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{App, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::app::i18n::I18n;
 use crate::components::ValueCallback;
+use crate::theme::{RADIUS_LG, RADIUS_MD, UiPalette};
 
 /// Render a blocking modal overlay asking the user to approve or reject a server host key.
 pub fn render_host_key_dialog(
@@ -15,7 +16,7 @@ pub fn render_host_key_dialog(
     on_decision: ValueCallback<HostKeyDecision>,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
+    let palette = UiPalette::of(cx);
     let is_mismatch = matches!(prompt.check_result, HostKeyCheckResult::Mismatch { .. });
     let is_revoked = matches!(prompt.check_result, HostKeyCheckResult::Revoked { .. });
 
@@ -23,19 +24,19 @@ pub fn render_host_key_dialog(
         (
             i18n.text("host_key", "revoked_title"),
             i18n.text("host_key", "revoked_message"),
-            rgb(0xC23320),
+            palette.danger,
         )
     } else if is_mismatch {
         (
             i18n.text("host_key", "mismatch_title"),
             i18n.text("host_key", "mismatch_message"),
-            rgb(0xD42F1A),
+            palette.danger,
         )
     } else {
         (
             i18n.text("host_key", "unknown_title"),
             i18n.text("host_key", "unknown_message"),
-            rgb(0xE58A3C),
+            palette.warning,
         )
     };
 
@@ -43,13 +44,19 @@ pub fn render_host_key_dialog(
     let mut details = v_flex()
         .gap(rems(0.5))
         .p(rems(0.75))
-        .rounded(px(6.0))
-        .bg(theme.muted)
-        .child(detail_row(i18n.text("host_key", "host_label"), target, cx))
+        .rounded(px(RADIUS_MD))
+        .bg(palette.surface_sunken)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .child(detail_row(
+            i18n.text("host_key", "host_label"),
+            target,
+            palette,
+        ))
         .child(detail_row(
             i18n.text("host_key", "algorithm_label"),
             prompt.algorithm.clone(),
-            cx,
+            palette,
         ));
 
     if let HostKeyCheckResult::Mismatch {
@@ -61,18 +68,18 @@ pub fn render_host_key_dialog(
             .child(detail_row(
                 i18n.text("host_key", "stored_fingerprint_label"),
                 stored_fingerprint.clone(),
-                cx,
+                palette,
             ))
             .child(detail_row(
                 i18n.text("host_key", "presented_fingerprint_label"),
                 presented_fingerprint.clone(),
-                cx,
+                palette,
             ));
     } else {
         details = details.child(detail_row(
             i18n.text("host_key", "presented_fingerprint_label"),
             prompt.fingerprint_sha256.clone(),
-            cx,
+            palette,
         ));
     }
 
@@ -117,7 +124,7 @@ pub fn render_host_key_dialog(
     div()
         .absolute()
         .inset(px(0.0))
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
+        .bg(palette.modal_scrim)
         .flex()
         .items_center()
         .justify_center()
@@ -126,8 +133,8 @@ pub fn render_host_key_dialog(
                 .w(px(540.0))
                 .p(rems(1.25))
                 .gap(rems(1.0))
-                .rounded(px(10.0))
-                .bg(theme.background)
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface_elevated)
                 .border(px(1.0))
                 .border_color(header_color)
                 .child(
@@ -140,7 +147,7 @@ pub fn render_host_key_dialog(
                 .child(
                     div()
                         .text_sm()
-                        .text_color(theme.foreground)
+                        .text_color(palette.ink_primary)
                         .child(message.to_string()),
                 )
                 .child(details)
@@ -148,8 +155,7 @@ pub fn render_host_key_dialog(
         )
 }
 
-fn detail_row(label: &str, value: String, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
+fn detail_row(label: &str, value: String, palette: UiPalette) -> impl IntoElement {
     h_flex()
         .gap(rems(0.75))
         .items_start()
@@ -158,8 +164,8 @@ fn detail_row(label: &str, value: String, cx: &App) -> impl IntoElement {
                 .w(px(150.0))
                 .flex_none()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(palette.ink_secondary)
                 .child(label.to_string()),
         )
-        .child(div().text_xs().text_color(theme.foreground).child(value))
+        .child(div().text_xs().text_color(palette.ink_primary).child(value))
 }

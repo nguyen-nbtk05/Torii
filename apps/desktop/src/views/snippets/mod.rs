@@ -16,13 +16,14 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px, rems, rgb,
+    Subscription, Window, div, px, rems,
 };
 use ssh::snippet::{BatchSnippetControl, BatchSnippetEvent, SnippetOutputStream, render_template};
 use tokio::sync::mpsc;
 
 use crate::app::i18n::I18n;
 use crate::app::{AppServices, UiEvent};
+use crate::theme::UiPalette;
 
 struct SnippetForm {
     name: Entity<InputState>,
@@ -521,13 +522,14 @@ impl Render for SnippetsView {
                 ),
         );
 
+        let palette = UiPalette::of(cx);
         if let Some(error) = &self.error {
             root = root.child(
                 div()
                     .p(rems(0.5))
                     .rounded(px(6.0))
                     .border(px(1.0))
-                    .border_color(rgb(0xC23320))
+                    .border_color(palette.danger)
                     .text_xs()
                     .child(error.clone()),
             );
@@ -547,8 +549,8 @@ impl Render for SnippetsView {
                 .gap(rems(0.5))
                 .rounded(px(8.0))
                 .border(px(1.5))
-                .border_color(rgb(0xFF7645))
-                .bg(theme.muted)
+                .border_color(palette.accent)
+                .bg(palette.surface_elevated)
                 .child(
                     div()
                         .text_base()
@@ -996,7 +998,7 @@ impl Render for SnippetsView {
                     item = item.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0xCC7A00))
+                            .text_color(palette.warning)
                             .child(self.i18n.text("snippets", "truncated").to_string()),
                     );
                 }
@@ -1018,7 +1020,7 @@ impl Render for SnippetsView {
                         div()
                             .max_h(px(180.0))
                             .text_xs()
-                            .text_color(rgb(0xC23320))
+                            .text_color(palette.danger)
                             .child(format!(
                                 "{}: {}",
                                 self.i18n.text("snippets", "stderr"),

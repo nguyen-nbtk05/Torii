@@ -7,13 +7,14 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative, rems, rgb,
+    StatefulInteractiveElement, Styled, div, px, relative, rems,
 };
 
 use crate::app::i18n::I18n;
 use crate::app::state::{TabStatus, TerminalTab, WorkspaceTabEntry};
 use crate::app::workspace::{PaneId, PaneNode, PaneTool, SplitAxis, WorkspacePane};
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::UiPalette;
 
 /// Callbacks injected into the Workspace view.
 pub struct WorkspaceCallbacks {
@@ -106,6 +107,7 @@ fn render_pane_node(
         }
         PaneNode::Leaf(pane) => {
             let theme = cx.theme();
+            let palette = UiPalette::of(cx);
             let id = pane.id;
             let mut tools = h_flex()
                 .w_full()
@@ -175,7 +177,7 @@ fn render_pane_node(
                 .overflow_hidden()
                 .border(px(1.))
                 .border_color(if id == active {
-                    rgb(0xFF7645).into()
+                    palette.accent
                 } else {
                     theme.border
                 })
@@ -212,6 +214,7 @@ pub fn render_workspace_view(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let palette = UiPalette::of(cx);
 
     if workspace_tabs.is_empty() {
         return v_flex()
@@ -244,10 +247,10 @@ pub fn render_workspace_view(
         let select_cb = callbacks.on_select_tab.clone();
         let close_cb = callbacks.on_close_tab.clone();
         let dot_color = match &tab.status {
-            TabStatus::Connected => rgb(0x2E7D4F),
-            TabStatus::Connecting => rgb(0xE5B567),
-            TabStatus::Disconnected => rgb(0x6E6762),
-            TabStatus::Error(_) => rgb(0xD42F1A),
+            TabStatus::Connected => palette.success,
+            TabStatus::Connecting => palette.warning,
+            TabStatus::Disconnected => palette.ink_tertiary,
+            TabStatus::Error(_) => palette.danger,
         };
 
         tab_bar = tab_bar.child(
@@ -267,11 +270,7 @@ pub fn render_workspace_view(
                     theme.muted
                 })
                 .border(px(1.0))
-                .border_color(if active {
-                    rgb(0xFF7645).into()
-                } else {
-                    theme.border
-                })
+                .border_color(if active { palette.accent } else { theme.border })
                 .on_click(move |_event, window, cx| select_cb(tab_id, window, cx))
                 .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(dot_color))
                 .child(
@@ -312,11 +311,16 @@ pub fn render_workspace_view(
                         .gap(rems(0.5))
                         .items_center()
                         .justify_between()
-                        .bg(rgb(0xC23320))
-                        .child(div().text_xs().text_color(rgb(0xFFFFFF)).child(format!(
-                            "{}: {message}",
-                            i18n.text("common", "status_error")
-                        )))
+                        .bg(palette.danger)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.ink_on_fill(palette.danger))
+                                .child(format!(
+                                    "{}: {message}",
+                                    i18n.text("common", "status_error")
+                                )),
+                        )
                         .when(!tab.target.is_ephemeral(), |row| {
                             row.child(
                                 Button::new("tab-reconnect-err")

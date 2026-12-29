@@ -13,13 +13,14 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window, div,
-    px, relative, rems, rgb,
+    px, relative, rems,
 };
 
 use crate::app::i18n::I18n;
 use crate::app::state::{BackupUiState, SyncUiState};
 use crate::app::vault_store::VaultUiStatus;
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::UiPalette;
 
 /// Form inputs for encrypted `.torii-backup` export and restore.
 pub struct BackupForm {
@@ -903,8 +904,15 @@ fn render_backup_card(
                 .child(i18n.text("backup", "working").to_string()),
         );
     } else if let Some(err) = &backup_ui.last_error {
-        card = card.child(div().text_xs().text_color(rgb(0xD42F1A)).child(err.clone()));
+        let palette = UiPalette::of(cx);
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.danger)
+                .child(err.clone()),
+        );
     } else if let Some(summary) = &backup_ui.last_summary {
+        let palette = UiPalette::of(cx);
         let s = summary.servers.to_string();
         let i = summary.identities.to_string();
         let rd = summary.remote_desktops.to_string();
@@ -914,16 +922,21 @@ fn render_backup_card(
         } else {
             "export_success"
         };
-        card = card.child(div().text_xs().text_color(rgb(0x2E7D4F)).child(i18n.format(
-            "backup",
-            key,
-            &[
-                ("servers", &s),
-                ("identities", &i),
-                ("remote_desktops", &rd),
-                ("secrets", &sec),
-            ],
-        )));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.success)
+                .child(i18n.format(
+                    "backup",
+                    key,
+                    &[
+                        ("servers", &s),
+                        ("identities", &i),
+                        ("remote_desktops", &rd),
+                        ("secrets", &sec),
+                    ],
+                )),
+        );
     }
     card.into_any_element()
 }
@@ -1321,24 +1334,36 @@ fn render_sync_card(
             ),
         );
     } else if let Some(err) = &sync_ui.last_error {
-        card = card.child(div().text_xs().text_color(rgb(0xD42F1A)).child(err.clone()));
+        let palette = UiPalette::of(cx);
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.danger)
+                .child(err.clone()),
+        );
     } else if let Some(report) = &sync_ui.last_report {
+        let palette = UiPalette::of(cx);
         let up = report.uploaded.to_string();
         let down = report.downloaded.to_string();
         let del = report.deleted.to_string();
         let conf = report.conflicts_resolved.to_string();
         let pr = report.pruned_tombstones.to_string();
-        card = card.child(div().text_xs().text_color(rgb(0x2E7D4F)).child(i18n.format(
-            "sync",
-            "last_report",
-            &[
-                ("uploaded", &up),
-                ("downloaded", &down),
-                ("deleted", &del),
-                ("conflicts", &conf),
-                ("pruned", &pr),
-            ],
-        )));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.success)
+                .child(i18n.format(
+                    "sync",
+                    "last_report",
+                    &[
+                        ("uploaded", &up),
+                        ("downloaded", &down),
+                        ("deleted", &del),
+                        ("conflicts", &conf),
+                        ("pruned", &pr),
+                    ],
+                )),
+        );
     } else {
         card = card.child(
             div()

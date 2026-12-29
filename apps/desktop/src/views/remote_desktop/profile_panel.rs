@@ -11,13 +11,14 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Styled, Window, div,
-    px, relative, rems, rgb,
+    px, relative, rems,
 };
 #[cfg(test)]
 use remote::rdp::drives::is_root_shared_path_str;
 
 use crate::app::i18n::I18n;
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::UiPalette;
 
 /// Return the default protocol port when toggling between VNC (`5900`) and RDP (`3389`).
 pub const fn default_port_for_protocol(protocol: RemoteDesktopProtocol) -> u16 {
@@ -755,7 +756,7 @@ pub fn render_remote_desktop_manager(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xFF7645))
+                        .text_color(UiPalette::of(cx).warning)
                         .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
                 )
                 .child(

@@ -257,12 +257,6 @@ impl ToriiApp {
         profile_id: RemoteDesktopId,
         cx: &mut Context<Self>,
     ) {
-        let secret_ref = self
-            .state
-            .remote_desktops
-            .iter()
-            .find(|p| p.id == profile_id)
-            .and_then(|p| p.secret_ref.clone());
         let deleted_msg = self
             .i18n
             .text("remote_desktop", "deleted_toast")
@@ -270,16 +264,27 @@ impl ToriiApp {
         let services = self.services.clone();
 
         self.services.runtime.spawn(async move {
+            let _settings_guard = services.settings_lock.lock().await;
+            let secret_ref = match services.remote_desktops.get(profile_id).await {
+                Ok(Some(profile)) => profile.secret_ref,
+                Ok(None) => None,
+                Err(err) => {
+                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
+                    return;
+                }
+            };
             if let Err(err) = services.remote_desktops.delete(profile_id).await {
                 drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
                 return;
             }
             if let Some(reference) = secret_ref
                 && let Err(err) = services.secrets.delete(&reference).await
+                && !matches!(err, DomainError::SecretNotFound)
             {
                 tracing::debug!(error = %err, "failed deleting remote desktop password");
             }
             let profiles = services.remote_desktops.list().await.unwrap_or_default();
+            drop(_settings_guard);
             drop(
                 services
                     .ui_tx

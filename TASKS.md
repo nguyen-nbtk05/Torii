@@ -25,7 +25,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
 
 ## Checkpoint 2 — Semantic theme engine, hardcoded color elimination, and M4 cleanups
 
-- [ ] **2.1 Expand `apps/desktop/src/theme/mod.rs` with `UiPalette`, spacing, radius, and typography constants, and raise min window size to `940 × 600px`**
+- [x] **2.1 Expand `apps/desktop/src/theme/mod.rs` with `UiPalette`, spacing, radius, and typography constants, and raise min window size to `940 × 600px`**
   - **Scope:** `apps/desktop/src/theme/mod.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
     - Define `UiPalette` in `apps/desktop/src/theme/mod.rs` exposing every semantic token from `DESIGN.md` for Light and Dark modes (`window`, `surface`, `surface_elevated`, `surface_sunken`, `pill`, `hairline`, `control_border`, `ink_primary`, `ink_secondary`, `ink_tertiary`, `accent`, `on_accent` — Light `#FFFFFF` / Dark `#121318`, `accent_fill`, `series_secondary`, `series_secondary_fill`, `success`, `success_halo`, `warning`, `danger`, `row_selected`, `row_hover`, `terminal_bg`, `terminal_fg`, plus helpers `threshold_color(percent: f64)` returning `danger` at `>= 90.0`, `warning` at `>= 75.0`, and `accent` below, and `ink_on_fill(fill: Hsla) -> Hsla` choosing `#FFFFFF` vs `#121318` by relative luminance for `>= 4.5:1` WCAG AA contrast).
@@ -34,7 +34,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
     - Update `WindowOptions.window_min_size` in `apps/desktop/src/main.rs` to `Size::new(px(940.0), px(600.0))`.
   - **Acceptance tests:** Unit tests in `apps/desktop/src/theme/mod.rs` verifying Light/Dark palette resolution, `threshold_color` boundary values (`74.9`, `75.0`, `89.9`, `90.0`), `ink_on_fill` WCAG AA (`>= 4.5:1`) contrast ratios for `accent`, `warning`, and `danger` fills in both Light and Dark modes, always-dark `terminal_bg` contrast in both modes, and theme mode resolution.
 
-- [ ] **2.2 Replace every hardcoded `rgb(...)` / `rgba(...)` color literal across `apps/desktop/src/views/` and `apps/desktop/src/components/` with `UiPalette` tokens**
+- [x] **2.2 Replace every hardcoded `rgb(...)` / `rgba(...)` color literal across `apps/desktop/src/views/` and `apps/desktop/src/components/` with `UiPalette` tokens**
   - **Scope:** `apps/desktop/src/components/{sidebar.rs,confirm_dialog.rs,host_key_dialog.rs,paste_confirm_dialog.rs,tls_verify_dialog.rs}`, `apps/desktop/src/views/{home,servers,workspace,terminal,file_transfer,editor,monitor,port_forward,snippets,identities,remote_desktop,settings}/**`.
   - **Invariants:**
     - Eliminate all 65 existing raw `rgb(...)`/`rgba(...)` calls across views and components (except genuine terminal ANSI palette colors emitted by `crates/terminal::TerminalEngine` snapshots in `views/terminal/mod.rs`, which map terminal cell RGB values rather than chrome colors).
@@ -42,7 +42,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
   - **Failure traps to avoid:** Do not break terminal ANSI cell color rendering (`RgbColor` from `TerminalFrameSnapshot`) while removing chrome `rgb(...)` literals; keep terminal canvas and Find bar backgrounds always dark via `palette.terminal_bg`.
   - **Acceptance tests:** Compile and run full `cargo test -p desktop`; add a targeted test or check verifying zero hardcoded chrome `rgb(` / `rgba(` calls remain outside `apps/desktop/src/theme/mod.rs` and terminal cell ANSI conversion.
 
-- [ ] **2.3 Resolve the three carry-over correctness cleanups from M4 review**
+- [x] **2.3 Resolve the three carry-over correctness cleanups from M4 review**
   - **Scope:** `apps/desktop/src/app/security_actions.rs`, `apps/desktop/src/views/remote_desktop/mod.rs`, `crates/remote/src/vnc/mod.rs`.
   - **Invariants:**
     - In `apps/desktop/src/app/security_actions.rs` (`handle_delete_remote_desktop`): acquire `services.settings_lock.lock().await` before deleting the profile, look up the authoritative current `secret_ref` directly from `services.remote_desktops.get(profile_id)` inside the lock (instead of trusting a stale UI snapshot), delete the profile and associated secret consistently, and reload UI profiles cleanly.

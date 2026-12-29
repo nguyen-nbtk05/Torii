@@ -2,10 +2,11 @@
 //! (RDPDR root-path sharing, Replace backup restore, and stale-device E2EE sync rebootstrap).
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
-use gpui_kit::{App, ElementId, IntoElement, ParentElement, Styled, div, hsla, px, rems, rgb};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{App, ElementId, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::components::ActionCallback;
+use crate::theme::{RADIUS_LG, UiPalette};
 
 /// Props describing a confirmation modal overlay.
 pub struct ConfirmDialogProps {
@@ -24,11 +25,11 @@ pub fn render_confirm_dialog(
     on_cancel: ActionCallback,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
+    let palette = UiPalette::of(cx);
     let accent = if props.danger {
-        rgb(0xD42F1A)
+        palette.danger
     } else {
-        rgb(0xE58A3C)
+        palette.warning
     };
     let cancel_id = ElementId::Name(format!("{}-cancel", props.id_prefix).into());
     let confirm_id = ElementId::Name(format!("{}-confirm", props.id_prefix).into());
@@ -42,7 +43,7 @@ pub fn render_confirm_dialog(
     div()
         .absolute()
         .inset(px(0.0))
-        .bg(hsla(0.0, 0.0, 0.0, 0.56))
+        .bg(palette.modal_scrim)
         .flex()
         .items_center()
         .justify_center()
@@ -51,8 +52,8 @@ pub fn render_confirm_dialog(
                 .w(px(520.0))
                 .p(rems(1.25))
                 .gap(rems(1.0))
-                .rounded(px(10.0))
-                .bg(theme.background)
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface_elevated)
                 .border(px(1.0))
                 .border_color(accent)
                 .child(
@@ -65,7 +66,7 @@ pub fn render_confirm_dialog(
                 .child(
                     div()
                         .text_sm()
-                        .text_color(theme.foreground)
+                        .text_color(palette.ink_primary)
                         .child(props.message),
                 )
                 .child(

@@ -38,7 +38,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Window, div, px, relative, rems, rgb,
+    Window, div, px, relative, rems,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -79,7 +79,7 @@ use crate::components::{
     render_paste_confirm_dialog, render_sidebar, render_tls_verify_dialog,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
-use crate::theme::apply_ui_theme;
+use crate::theme::{UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view};
@@ -4244,6 +4244,7 @@ impl Render for ToriiApp {
             .overflow_hidden();
 
         if let Some(backup_path) = &self.state.db_recovery_path {
+            let palette = UiPalette::of(cx);
             let banner = self
                 .i18n
                 .format("app", "db_recovered_banner", &[("path", backup_path)]);
@@ -4252,9 +4253,9 @@ impl Render for ToriiApp {
                     .w_full()
                     .px(rems(1.0))
                     .py(rems(0.5))
-                    .bg(rgb(0xC23320))
+                    .bg(palette.danger)
                     .text_xs()
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(palette.ink_on_fill(palette.danger))
                     .child(banner),
             );
         }

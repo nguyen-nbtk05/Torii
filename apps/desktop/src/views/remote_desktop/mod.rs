@@ -29,7 +29,7 @@ use gpui_kit::{
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
     ScrollHandle, StatefulInteractiveElement, Styled, Subscription, UTF16Selection, Window,
-    canvas as input_canvas, div, img, px, relative, rgb,
+    canvas as input_canvas, div, img, px, relative,
 };
 use remote::rdp::drives::{is_root_shared_path, is_root_shared_path_str};
 use remote::{
@@ -48,6 +48,7 @@ use crate::app::i18n::I18n;
 use crate::app::state::TabStatus;
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
+use crate::theme::UiPalette;
 
 pub use profile_panel::{
     RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_manager,
@@ -267,18 +268,18 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
-    pub fn select_profile(&mut self, profile_id: RemoteDesktopId, cx: &mut Context<Self>) {
-        if self.selected_profile_id == Some(profile_id) {
-            return;
+    pub fn select_profile(&mut self, profile_id: RemoteDesktopId, cx: &mut Context<Self>) -> bool {
+        let active_id = self.active_session_identity.as_ref().map(|(id, ..)| *id);
+        if !can_select_profile(
+            self.locked_profile_id,
+            active_id,
+            self.session_is_active(),
+            profile_id,
+        ) {
+            return false;
         }
-        // Never let the toolbar/protocol controls point at B while a session for
-        // A is live (connecting/connected/reconnecting): keep selection pinned to
-        // the session's profile until it ends.
-        if self.session_is_active()
-            && let Some((active_id, ..)) = self.active_session_identity
-            && active_id != profile_id
-        {
-            return;
+        if self.selected_profile_id == Some(profile_id) {
+            return true;
         }
         self.selected_profile_id = Some(profile_id);
         // Invalidate any in-flight share check for the previously selected
@@ -288,6 +289,7 @@ impl RemoteDesktopView {
             self.dynamic_resize = profile.options.enable_dynamic_resize;
         }
         cx.notify();
+        true
     }
 
     fn session_is_active(&self) -> bool {
@@ -386,7 +388,15 @@ impl RemoteDesktopView {
             cx.notify();
             return;
         }
-        self.select_profile(approved_profile.id, cx);
+        if !self.select_profile(approved_profile.id, cx) {
+            self.last_warning = Some(
+                self.i18n
+                    .text("remote_desktop", "share_profile_changed")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         self.start_session(approved_profile, cx);
     }
 
@@ -1625,15 +1635,16 @@ impl Render for RemoteDesktopView {
             .child(profile_bar)
             .child(toolbar);
 
+        let palette = UiPalette::of(cx);
         if let Some(error) = &self.last_error {
             root = root.child(
                 div()
                     .w_full()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .bg(rgb(0xC23320))
+                    .bg(palette.danger)
                     .text_xs()
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(palette.ink_on_fill(palette.danger))
                     .child(i18n.format("remote_desktop", "failed_banner", &[("message", error)])),
             );
         } else if let Some(warning) = &self.last_warning {
@@ -1642,9 +1653,9 @@ impl Render for RemoteDesktopView {
                     .w_full()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .bg(rgb(0xE5B567))
+                    .bg(palette.warning)
                     .text_xs()
-                    .text_color(rgb(0x1F1A12))
+                    .text_color(palette.ink_on_fill(palette.warning))
                     .child(warning.clone()),
             );
         }
@@ -1687,7 +1698,7 @@ impl Render for RemoteDesktopView {
                 .child(input_handler)
                 .key_context("RemoteDesktop")
                 .size_full()
-                .bg(rgb(0x0E1116))
+                .bg(palette.terminal_bg)
                 .on_key_down(cx.listener(Self::handle_key_down))
                 .on_key_up(cx.listener(Self::handle_key_up))
                 .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
@@ -1723,9 +1734,9 @@ impl Render for RemoteDesktopView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(0x0E1116))
+                .bg(palette.terminal_bg)
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(palette.terminal_fg)
                 .child(empty_text.to_string())
                 .into_any_element()
         };
@@ -1789,6 +1800,22 @@ impl Render for RemoteDesktopView {
                 .child(body),
         )
     }
+}
+
+/// Pure eligibility guard for selecting a remote desktop profile inside a pane.
+pub(crate) fn can_select_profile(
+    locked_profile_id: Option<RemoteDesktopId>,
+    active_session_id: Option<RemoteDesktopId>,
+    session_active: bool,
+    target_id: RemoteDesktopId,
+) -> bool {
+    if locked_profile_id.is_some_and(|locked| locked != target_id) {
+        return false;
+    }
+    if session_active && active_session_id.is_some_and(|active| active != target_id) {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1954,5 +1981,17 @@ mod tests {
             modifiers: Modifiers::default()
         }));
         assert!(is_modifier_key("alt"));
+    }
+
+    #[test]
+    fn can_select_profile_respects_locked_pane_and_active_session() {
+        let a = RemoteDesktopId::generate();
+        let b = RemoteDesktopId::generate();
+        assert!(can_select_profile(None, None, false, a));
+        assert!(can_select_profile(Some(a), None, false, a));
+        assert!(!can_select_profile(Some(a), None, false, b));
+        assert!(!can_select_profile(None, Some(a), true, b));
+        assert!(can_select_profile(None, Some(a), true, a));
+        assert!(can_select_profile(None, Some(a), false, b));
     }
 }

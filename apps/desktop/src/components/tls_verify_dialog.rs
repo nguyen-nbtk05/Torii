@@ -2,12 +2,13 @@
 
 use domain::model::TlsTrustDecision;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
-use gpui_kit::{App, IntoElement, ParentElement, Styled, div, hsla, px, rems, rgb};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{App, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::app::i18n::I18n;
 use crate::app::state::PendingTlsVerifyDialog;
 use crate::components::ValueCallback;
+use crate::theme::{RADIUS_LG, RADIUS_MD, UiPalette};
 
 /// Render a blocking modal asking whether to trust an RDP host's presented TLS fingerprint.
 pub fn render_tls_verify_dialog(
@@ -16,24 +17,26 @@ pub fn render_tls_verify_dialog(
     on_decision: ValueCallback<TlsTrustDecision>,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
-    let header_color = rgb(0xE58A3C);
+    let palette = UiPalette::of(cx);
+    let header_color = palette.warning;
     let endpoint = format!("{}:{}", dialog.prompt.host, dialog.prompt.port);
 
     let details = v_flex()
         .gap(rems(0.5))
         .p(rems(0.75))
-        .rounded(px(6.0))
-        .bg(theme.muted)
+        .rounded(px(RADIUS_MD))
+        .bg(palette.surface_sunken)
+        .border(px(1.0))
+        .border_color(palette.hairline)
         .child(detail_row(
             i18n.text("remote_desktop", "tls_host_label"),
             endpoint,
-            cx,
+            palette,
         ))
         .child(detail_row(
             i18n.text("remote_desktop", "tls_presented_fingerprint"),
             dialog.prompt.fingerprint_sha256.clone(),
-            cx,
+            palette,
         ));
 
     let reject_cb = on_decision.clone();
@@ -43,7 +46,7 @@ pub fn render_tls_verify_dialog(
     div()
         .absolute()
         .inset(px(0.0))
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
+        .bg(palette.modal_scrim)
         .flex()
         .items_center()
         .justify_center()
@@ -52,8 +55,8 @@ pub fn render_tls_verify_dialog(
                 .w(px(540.0))
                 .p(rems(1.25))
                 .gap(rems(1.0))
-                .rounded(px(10.0))
-                .bg(theme.background)
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface_elevated)
                 .border(px(1.0))
                 .border_color(header_color)
                 .child(
@@ -64,7 +67,7 @@ pub fn render_tls_verify_dialog(
                         .child(i18n.text("remote_desktop", "tls_unknown_title").to_string()),
                 )
                 .child(
-                    div().text_sm().text_color(theme.foreground).child(
+                    div().text_sm().text_color(palette.ink_primary).child(
                         i18n.text("remote_desktop", "tls_unknown_message")
                             .to_string(),
                     ),
@@ -100,8 +103,7 @@ pub fn render_tls_verify_dialog(
         )
 }
 
-fn detail_row(label: &str, value: String, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
+fn detail_row(label: &str, value: String, palette: UiPalette) -> impl IntoElement {
     h_flex()
         .gap(rems(0.75))
         .items_start()
@@ -110,8 +112,8 @@ fn detail_row(label: &str, value: String, cx: &App) -> impl IntoElement {
                 .w(px(150.0))
                 .flex_none()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(palette.ink_secondary)
                 .child(label.to_string()),
         )
-        .child(div().text_xs().text_color(theme.foreground).child(value))
+        .child(div().text_xs().text_color(palette.ink_primary).child(value))
 }

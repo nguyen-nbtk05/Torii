@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
-    relative, rems, rgb,
+    relative, rems,
 };
 use ssh::sftp::{SftpCancellation, TransferRequest};
 use tokio::sync::mpsc;
@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::i18n::I18n;
 use crate::app::{AppServices, UiEvent};
 use crate::platform::downloads_dir;
+use crate::theme::UiPalette;
 
 struct OpenDocument {
     id: u64,
@@ -702,14 +703,15 @@ impl Render for RemoteEditorView {
         root = root.child(tab_bar);
 
         if let Some(error) = &self.error {
+            let palette = UiPalette::of(cx);
             root = root.child(
                 div()
                     .w_full()
                     .px(rems(0.5))
                     .py(rems(0.25))
-                    .bg(rgb(0xC23320))
+                    .bg(palette.danger)
                     .text_xs()
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(palette.ink_on_fill(palette.danger))
                     .child(error.clone()),
             );
         }
@@ -973,14 +975,15 @@ impl Render for RemoteEditorView {
                         )
                 }
             };
+            let palette = UiPalette::of(cx);
             root = root.child(
                 div()
                     .m(rems(0.5))
                     .p(rems(0.75))
                     .rounded(px(6.0))
                     .border(px(1.5))
-                    .border_color(rgb(0xCC7A00))
-                    .bg(theme.background)
+                    .border_color(palette.warning)
+                    .bg(palette.surface_elevated)
                     .child(card),
             );
         }

@@ -1,13 +1,14 @@
 //! Multi-line paste protection confirmation modal.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{App, IntoElement, ParentElement, Styled, div, hsla, px, rems, rgb};
+use gpui_kit::{App, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::app::i18n::I18n;
 use crate::app::state::PendingPasteDialog;
 use crate::components::ActionCallback;
+use crate::theme::{RADIUS_LG, RADIUS_MD, UiPalette};
 
 /// Render the multi-line paste confirmation modal before sending bytes to the shell.
 pub fn render_paste_confirm_dialog(
@@ -17,14 +18,14 @@ pub fn render_paste_confirm_dialog(
     on_cancel: ActionCallback,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
+    let palette = UiPalette::of(cx);
     let lines_text = dialog.line_count.to_string();
     let message = i18n.format("terminal", "paste_message", &[("lines", &lines_text)]);
 
     div()
         .absolute()
         .inset(px(0.0))
-        .bg(hsla(0.0, 0.0, 0.0, 0.52))
+        .bg(palette.modal_scrim)
         .flex()
         .items_center()
         .justify_center()
@@ -33,34 +34,39 @@ pub fn render_paste_confirm_dialog(
                 .w(px(500.0))
                 .p(rems(1.25))
                 .gap(rems(1.0))
-                .rounded(px(10.0))
-                .bg(theme.background)
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface_elevated)
                 .border(px(1.0))
-                .border_color(theme.border)
+                .border_color(palette.hairline)
                 .child(
                     div()
                         .text_lg()
                         .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(rgb(0xFF7645))
+                        .text_color(palette.warning)
                         .child(i18n.text("terminal", "paste_title").to_string()),
                 )
-                .child(div().text_sm().text_color(theme.foreground).child(message))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.ink_primary)
+                        .child(message),
+                )
                 .when(dialog.contains_control_chars, |el| {
                     el.child(
                         div()
                             .text_xs()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xD42F1A))
+                            .text_color(palette.danger)
                             .child(i18n.text("terminal", "paste_control_warning").to_string()),
                     )
                 })
                 .child(
                     div()
                         .p(rems(0.75))
-                        .rounded(px(6.0))
-                        .bg(theme.muted)
+                        .rounded(px(RADIUS_MD))
+                        .bg(palette.terminal_bg)
                         .text_xs()
-                        .text_color(theme.foreground)
+                        .text_color(palette.terminal_fg)
                         .child(dialog.preview.clone()),
                 )
                 .child(

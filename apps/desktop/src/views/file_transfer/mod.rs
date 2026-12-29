@@ -12,7 +12,6 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, ExternalPaths, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
-    rgb,
 };
 use ssh::sftp::{SftpCancellation, TransferEvent, TransferRequest};
 use tokio::sync::mpsc;
@@ -21,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::i18n::I18n;
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
+use crate::theme::UiPalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
@@ -558,6 +558,7 @@ impl FileTransferView {
 impl Render for FileTransferView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         let can_up = self.current_path.parent().is_some();
 
         let mut root = v_flex()
@@ -567,7 +568,7 @@ impl Render for FileTransferView {
             .gap(rems(0.5))
             .border(px(1.0))
             .border_color(theme.border)
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(0xFF7645)))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(palette.accent))
             .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
                 view.handle_dropped_paths(paths.paths(), cx);
             }))
@@ -660,7 +661,7 @@ impl Render for FileTransferView {
                     .p(rems(0.5))
                     .rounded(px(6.0))
                     .border(px(1.0))
-                    .border_color(rgb(0xC23320))
+                    .border_color(palette.danger)
                     .text_xs()
                     .text_color(theme.foreground)
                     .child(error.clone()),
@@ -679,7 +680,7 @@ impl Render for FileTransferView {
                     .justify_between()
                     .rounded(px(6.0))
                     .border(px(1.0))
-                    .border_color(rgb(0xCC7A00))
+                    .border_color(palette.warning)
                     .bg(theme.muted)
                     .child(div().text_xs().child(prompt))
                     .child(

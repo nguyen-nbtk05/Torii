@@ -9,7 +9,7 @@ use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relativ
 
 use crate::app::i18n::I18n;
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::accent_color;
+use crate::theme::{UiPalette, accent_color};
 
 /// Selected Quick Connect transport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,7 @@ pub fn render_home_view(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let palette = UiPalette::resolve(is_dark);
     let accent = accent_color(is_dark);
 
     let mode_buttons = [
@@ -253,7 +254,7 @@ pub fn render_home_view(
                 .h(px(10.0))
                 .rounded(px(5.0))
                 .bg(if has_local_tab {
-                    gpui_kit::Hsla::from(gpui_kit::rgb(0x2E7D4F))
+                    palette.success
                 } else {
                     theme.muted_foreground
                 }),

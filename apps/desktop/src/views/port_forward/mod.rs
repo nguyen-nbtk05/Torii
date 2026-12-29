@@ -16,7 +16,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    div, px, relative, rems, rgb,
+    div, px, relative, rems,
 };
 use ssh::forward::ForwardRuntimeState;
 use tokio::sync::{mpsc, watch};
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::AppServices;
 use crate::app::i18n::I18n;
+use crate::theme::UiPalette;
 
 struct RuleForm {
     name: Entity<InputState>,
@@ -678,11 +679,12 @@ impl PortForwardView {
                 rule.bind_host, rule.bind_port
             )))
             .child(div().text_xs().text_color(theme.foreground).child(status));
+        let palette = UiPalette::of(cx);
         if rule.is_non_loopback_bind() {
             details = details.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xcc7a00))
+                    .text_color(palette.warning)
                     .child(self.i18n.text("port_forward", "exposed").to_owned()),
             );
         }
@@ -774,14 +776,14 @@ impl PortForwardView {
     }
 
     fn render_warning(&self, rule: &PortForwardRule, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         v_flex()
             .p(rems(1.0))
             .gap(rems(0.5))
             .border(px(2.0))
-            .border_color(rgb(0xcc7a00))
+            .border_color(palette.warning)
             .rounded(px(8.0))
-            .bg(theme.background)
+            .bg(palette.surface_elevated)
             .child(
                 div()
                     .font_weight(gpui_kit::FontWeight::BOLD)
@@ -866,10 +868,11 @@ impl Render for PortForwardView {
                 ),
         );
         if let Some(error) = &self.error {
+            let palette = UiPalette::of(cx);
             root = root.child(
                 div()
                     .border(px(1.0))
-                    .border_color(rgb(0xc23320))
+                    .border_color(palette.danger)
                     .rounded(px(6.0))
                     .p(rems(0.5))
                     .text_sm()

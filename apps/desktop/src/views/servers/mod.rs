@@ -9,11 +9,12 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems, rgb};
+use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems};
 
 use crate::app::i18n::I18n;
 use crate::app::state::FolderFilter;
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::UiPalette;
 
 /// Transport selector inside the Add Server form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +222,7 @@ pub fn render_servers_view(
                     .h(px(8.0))
                     .rounded(px(4.0))
                     .bg(if has_local_tab {
-                        gpui_kit::Hsla::from(rgb(0x2E7D4F))
+                        UiPalette::of(cx).success
                     } else {
                         theme.muted_foreground
                     }),
@@ -592,7 +593,7 @@ pub fn render_servers_view(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xFF7645))
+                        .text_color(UiPalette::of(cx).warning)
                         .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
                 )
                 .child(

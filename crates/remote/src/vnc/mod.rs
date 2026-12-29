@@ -416,11 +416,6 @@ async fn run_vnc_session_loop(
         // every iteration so a continuous event stream cannot starve it.
         let mut drained_any = false;
         let mut drained_count = 0usize;
-        // vnc-rs emits one event per rectangle of a FramebufferUpdate and no
-        // batch-boundary event, so any framebuffer event marks the update as
-        // consumed; an empty update emits nothing and stays covered because the
-        // loop below still runs after every drain batch.
-        let mut saw_framebuffer_event = false;
         loop {
             if cancel.is_cancelled() {
                 break 'session None;
@@ -429,13 +424,6 @@ async fn run_vnc_session_loop(
                 Ok(Some(ev)) => {
                     drained_any = true;
                     drained_count += 1;
-                    saw_framebuffer_event |= matches!(
-                        ev,
-                        VncEvent::RawImage(..)
-                            | VncEvent::Copy(..)
-                            | VncEvent::SetResolution(_)
-                            | VncEvent::DesktopUpdate(_)
-                    );
                     match handle_vnc_event(
                         ev,
                         &mut surface,
@@ -464,7 +452,6 @@ async fn run_vnc_session_loop(
         // vnc-rs exposes no batch-boundary event for empty updates, so any
         // drained batch counts as update activity for refresh purposes.
         let refresh_due = drained_any && surface.width > 0 && surface.height > 0;
-        let _ = saw_framebuffer_event;
         if frame_dirty && surface.width > 0 && surface.height > 0 {
             frame_dirty = false;
             if mailbox

@@ -14,13 +14,14 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Context, ElementId, IntoElement, ParentElement, Render, Styled, Window, div,
-    px, relative, rems, rgb,
+    px, relative, rems,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 
 use crate::app::i18n::I18n;
 use crate::app::workspace::PaneId;
 use crate::components::ActionCallback;
+use crate::theme::UiPalette;
 
 const COLLAPSED_CORE_LIMIT: usize = 4;
 const MONITOR_WIDE_BREAKPOINT_PX: f32 = 760.0;
@@ -620,8 +621,9 @@ impl Render for MonitorView {
         // Network card with distinct RX/TX series colors and legend.
         {
             let mut body = v_flex().gap(rems(0.5));
-            let rx_color = gpui_kit::Hsla::from(rgb(0x2E86DE));
-            let tx_color = gpui_kit::Hsla::from(rgb(0xE67E22));
+            let palette = UiPalette::of(cx);
+            let rx_color = palette.series_secondary;
+            let tx_color = palette.accent;
             if !points.is_empty() {
                 let chart: AnyElement = div()
                     .w_full()
@@ -989,12 +991,17 @@ impl Render for MonitorView {
                     }
                 }
                 Some(GpuStatus::Error { message }) => {
-                    body =
-                        body.child(div().text_xs().text_color(rgb(0xD42F1A)).child(i18n.format(
-                            "monitor",
-                            "failed_message",
-                            &[("message", message)],
-                        )));
+                    let palette = UiPalette::of(cx);
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.danger)
+                            .child(i18n.format(
+                                "monitor",
+                                "failed_message",
+                                &[("message", message)],
+                            )),
+                    );
                 }
                 Some(GpuStatus::Unavailable) => {
                     body = body.child(
@@ -1012,6 +1019,7 @@ impl Render for MonitorView {
             ));
         }
 
+        let palette = UiPalette::of(cx);
         let mut banner: Option<AnyElement> = None;
         match &state.phase {
             MonitorPhase::Unavailable { .. } => {
@@ -1020,9 +1028,9 @@ impl Render for MonitorView {
                         .w_full()
                         .p(rems(0.5))
                         .rounded(px(6.0))
-                        .bg(rgb(0xE5B567))
+                        .bg(palette.warning)
                         .text_xs()
-                        .text_color(rgb(0x1F1A12))
+                        .text_color(palette.ink_on_fill(palette.warning))
                         .child(i18n.text("monitor", "unavailable_message").to_string())
                         .into_any_element(),
                 );
@@ -1033,9 +1041,9 @@ impl Render for MonitorView {
                         .w_full()
                         .p(rems(0.5))
                         .rounded(px(6.0))
-                        .bg(rgb(0xC23320))
+                        .bg(palette.danger)
                         .text_xs()
-                        .text_color(rgb(0xFFFFFF))
+                        .text_color(palette.ink_on_fill(palette.danger))
                         .child(i18n.format("monitor", "failed_message", &[("message", message)]))
                         .into_any_element(),
                 );

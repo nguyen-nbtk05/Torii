@@ -90,7 +90,10 @@ fn main() {
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(Size::new(px(860.0), px(540.0))),
+                window_min_size: Some(Size::new(
+                    px(theme::WINDOW_MIN_WIDTH_PX),
+                    px(theme::WINDOW_MIN_HEIGHT_PX),
+                )),
                 ..Default::default()
             };
 

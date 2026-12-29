@@ -10,7 +10,7 @@ use gpui_kit::{
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
     ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, fill, point, px, rgb, size,
+    UTF16Selection, UnderlineStyle, Window, fill, point, px, size,
 };
 use terminal::{
     RgbColor, SearchQuery, TerminalCursorShape, TerminalEngine, TerminalFrameSnapshot, TerminalKey,
@@ -19,6 +19,7 @@ use terminal::{
 use tokio::sync::mpsc;
 
 use crate::app::state::TerminalInputCommand;
+use crate::theme::{UiPalette, rgb_u8_to_hsla};
 
 /// Callback invoked when the user pastes clipboard text that requires guard checking.
 pub type PasteHandler = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
@@ -484,6 +485,7 @@ impl Render for TerminalView {
         });
 
         if let Some(badge) = scroll_badge {
+            let palette = UiPalette::of(cx);
             container = container.child(
                 gpui_kit::div()
                     .absolute()
@@ -492,9 +494,9 @@ impl Render for TerminalView {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(4.0))
-                    .bg(Hsla::from(rgb(0xFF7645)).opacity(0.9))
+                    .bg(palette.accent.opacity(0.92))
                     .text_xs()
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(palette.on_accent)
                     .child(badge),
             );
         }
@@ -520,7 +522,7 @@ struct TerminalPrepaintState {
 }
 
 fn hsla_from_rgb(color: RgbColor) -> Hsla {
-    rgb(((color.r as u32) << 16) | ((color.g as u32) << 8) | (color.b as u32)).into()
+    rgb_u8_to_hsla(color.r, color.g, color.b)
 }
 
 impl Element for TerminalCanvasElement {
@@ -565,7 +567,7 @@ impl Element for TerminalCanvasElement {
         let probe_run = TextRun {
             len: 1,
             font,
-            color: rgb(0xFFFFFF).into(),
+            color: UiPalette::dark().terminal_fg,
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -683,7 +685,7 @@ impl Element for TerminalCanvasElement {
                     * (matched.end_col.saturating_sub(matched.start_col).max(1) as f32);
                 window.paint_quad(fill(
                     Bounds::new(point(match_x, match_y), size(match_w, cell_size.height)),
-                    Hsla::from(rgb(0xE5B567)).opacity(0.45),
+                    UiPalette::dark().search_highlight,
                 ));
             }
         }
