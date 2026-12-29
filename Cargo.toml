@@ -30,20 +30,43 @@ monitor = { path = "crates/monitor" }
 remote = { path = "crates/remote" }
 
 alacritty_terminal = "0.26"
+argon2 = { version = "0.6", features = ["zeroize"] }
 base64 = "0.22"
 bytes = "1"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 crypto_box = "0.9"
 directories = "6"
+flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.3"
 gpui-kit = { version = "1", features = ["syntect"] }
+hkdf = "0.13"
 hmac = "0.13"
 http = "1"
+image = { version = "0.25", default-features = false }
+ironrdp-cliprdr = "0.10"
+ironrdp-connector = "0.14"
+ironrdp-core = "0.3"
+ironrdp-displaycontrol = "0.12"
+ironrdp-dvc = "0.11"
+ironrdp-graphics = "0.12"
+ironrdp-pdu = "0.12"
+ironrdp-rdpdr = "0.10"
+ironrdp-rdpdr-native = "0.10"
+ironrdp-rdpsnd = "0.12"
+ironrdp-rdpsnd-native = { version = "0.10", default-features = false }
+ironrdp-session = "0.15"
+ironrdp-svc = "0.11"
+ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
+ironrdp-tokio = "0.14"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 keyring = "4"
 open = "5"
+percent-encoding = "2"
+subtle = "2"
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "http2"] }
+roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
 russh = { version = "0.66", default-features = false, features = [
     "flate2",
@@ -67,6 +90,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
+smallvec = "1.16"
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
@@ -77,4 +101,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["serde"] }
+vnc-rs = "0.6"
 zeroize = { version = "1", features = ["derive"] }

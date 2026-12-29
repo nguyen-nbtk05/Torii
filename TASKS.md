@@ -25,32 +25,33 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 2 — `crates/domain` M4 contracts & `crates/storage` schema version 3
 
-- [ ] **2.1 Add M4 remote desktop, backup, and E2EE sync models, traits, IDs, settings, and errors in `crates/domain`**
+- [x] **2.1 Add M4 remote desktop, backup, and E2EE sync models, traits, IDs, settings, and errors in `crates/domain`**
   - **Scope:** `crates/domain/src/model/{ids.rs,remote_desktop.rs,sync.rs,backup.rs,settings.rs,mod.rs}`, `crates/domain/src/traits/{sync.rs,repositories.rs,mod.rs}`, `crates/domain/src/error.rs`, `crates/domain/src/lib.rs`.
   - **Invariants:**
-    - `ids.rs`: add `RemoteDesktopId` and extend `SecretKind` with `RemoteDesktopPassword` (`remote_desktop_password`), `SyncPassphrase` (`sync_passphrase`), and `SyncBackendSecret` (`sync_backend_secret`). Master vault passwords are never stored in `SecretStore` and therefore have no `SecretKind`.
-    - `remote_desktop.rs`: add `RemoteDesktopProtocol::{Vnc, Rdp}`, `RemoteDesktopTransport::{DirectTcp, SshTunnel { server_id: ServerId }}`, `SharedFolderRule { name, local_path, read_only }` with validation (rejecting empty/NUL/path-separator share names and empty/NUL paths), `RemoteDesktopOptions { enable_clipboard, enable_audio, enable_dynamic_resize, shared_folders }` (`#[serde(deny_unknown_fields)]`), `RemoteDesktopProfile` (`validate()` enforcing non-empty name/host and port `1..=65535`), `RemoteDesktopPhase`, `FramebufferFormat::Bgra8`, `DisplayGeometry`, `PointerButton`, `RemoteInputEvent`, `AudioStatus`, `TlsCertificateInfo`, and `TlsTrustDecision`.
-    - `sync.rs`: add `SyncBackendKind::{WebDav, S3, Git}`, `SyncEntityKind::{Folder, Identity, Server, HostKey, Snippet, PortForward, RemoteDesktop, Settings, SecretBundle}`, `SyncConfig` (non-secret backend settings + `SecretKeyRef` pointers only, `#[serde(deny_unknown_fields)]`), `SyncTombstone { entity_kind, entity_id, deleted_at_ms, device_id }`, `PutPrecondition::{CreateOnly, IfMatch(String)}`, `SyncObjectMeta { key, etag, size_bytes, modified_at_ms }`, `SyncRecord`, `SyncSnapshot`, `SyncReport`, canonical natural-key helper for `HostKeyRecord` (`(host_pattern_kind, host, port, algorithm, fingerprint_sha256)`), and `SyncSettings` (`enabled`, `auto_sync_interval_mins`, `device_id`, `backend: Option<SyncConfig>`).
+    - `ids.rs`: add `RemoteDesktopId`, `SyncVaultId`, and extend `SecretKind` with `RemoteDesktopPassword` (`remote_desktop_password`), `SyncPassphrase` (`sync_passphrase`), and `SyncBackendSecret` (`sync_backend_secret`). Master vault passwords are never stored in `SecretStore` and therefore have no `SecretKind`.
+    - `remote_desktop.rs`: add `RemoteDesktopProtocol::{Vnc, Rdp}`, `RemoteDesktopTransport::{DirectTcp, SshTunnel { server_id: ServerId }}`, `SharedFolderRule { name, local_path, read_only }` with validation (rejecting empty/NUL/path-separator share names and empty/NUL paths), `RemoteDesktopOptions { enable_clipboard, enable_audio, enable_dynamic_resize, shared_folders }` (`#[serde(deny_unknown_fields)]`), `RemoteDesktopProfile` (`validate()` enforcing non-empty name/host and port `1..=65535`), `RemoteDesktopPhase`, `FramebufferFormat::Bgra8`, `DisplayGeometry`, `PointerButton`, `RemoteInputEvent`, `AudioStatus`, `TlsCertificateInfo`, and `TlsTrustDecision`. Portable RDP profiles omit device-local `shared_folders`, and applying a portable revision preserves local sharing consent only for the same profile and unchanged peer identity.
+    - `sync.rs`: add `SyncBackendKind::{WebDav, S3, Git}`, `SyncEntityKind::{Folder, Identity, Server, HostKey, Snippet, PortForward, RemoteDesktop, Settings, SecretBundle}`, `SyncConfig` (non-secret backend settings + `SecretKeyRef` pointers only, `#[serde(deny_unknown_fields)]`), `SyncTombstone { entity_kind, entity_id, deleted_at_ms, device_id }`, `PutPrecondition::{CreateOnly, IfMatch(String)}`, `SyncObjectMeta { key, etag, size_bytes, modified_at_ms }`, `SyncRecord`, `SyncSnapshot`, `SyncState` bound to `SyncVaultId`, `SyncReport`, canonical natural-key helper for `HostKeyRecord` (`(host_pattern_kind, host, port, algorithm, fingerprint_sha256)`), and `SyncSettings` (`enabled`, `auto_sync_interval_mins`, `device_id`, `backend: Option<SyncConfig>`).
     - `backup.rs`: add `BackupRestoreMode::{Merge, Replace}`, `BackupExportOptions { include_secrets: bool }`, and `BackupSummary`.
-    - `settings.rs`: add `#[serde(default)] pub sync: SyncSettings`, `#[serde(default)] pub use_local_vault: bool`, and `#[serde(default)] pub local_vault_auto_lock_mins: u16` to `AppSettings`, plus helpers returning portable synced subsets excluding device-local settings (`local_shell_program`, `use_local_vault`, `device_id`, local Git directory paths) and device-local RDPDR `shared_folders`.
+    - `settings.rs`: add `#[serde(default)] pub sync: SyncSettings`, `#[serde(default)] pub use_local_vault: bool`, and `#[serde(default)] pub local_vault_auto_lock_mins: u16` to `AppSettings`, plus helpers returning portable synced subsets excluding device-local settings (`local_shell_program`, `use_local_vault`, `device_id`, local Git directory paths).
     - `traits/sync.rs` & `traits/repositories.rs`: add object-safe `SyncBackend` (`test_connection`, `list_objects`, `get_object`, `put_object` accepting `PutPrecondition`, `delete_object`, `commit_batch`) using `BoxFuture` and `&dyn CancellationSignal`, plus `RemoteDesktopRepository`, `SyncTombstoneRepository`, and `SyncStateRepository`.
     - `error.rs`: add `RemoteDesktopProtocol(String)`, `RemoteDesktopAuthFailed(String)`, `RemoteDesktopTlsMismatch { expected_fingerprint, presented_fingerprint }`, `BackupFormatInvalid(String)`, `BackupAuthenticationFailed`, `VaultLocked`, `SyncBackend(String)`, `SyncConflict(String)`, `SyncRebootstrapRequired { last_sync_at_ms, tombstone_horizon_ms }`, and `SyncCrypto(String)`.
-  - **Acceptance tests:** Unit tests in `crates/domain` covering `RemoteDesktopProfile::validate()`, `SharedFolderRule::validate()`, `SecretKind` string round-trips, legacy M1/M2/M3 `AppSettings` JSON deserialization with defaults, unknown-field rejection on new settings/options structs, `Arc<dyn SyncBackend>` object safety, and `cargo xtask quality` confirming `crates/domain` adds zero runtime I/O deps.
+  - **Acceptance tests:** Unit tests in `crates/domain` covering `RemoteDesktopProfile::validate()`, `SharedFolderRule::validate()`, renewed consent for RDP profile changes affecting the peer, `SecretKind` string round-trips, legacy M1/M2/M3 `AppSettings` JSON deserialization with defaults, unknown-field rejection on new settings/options structs, `Arc<dyn SyncBackend>` object safety, and `cargo xtask quality` confirming `crates/domain` adds zero runtime I/O deps.
 
-- [ ] **2.2 Implement SQLite schema version 3 migration, remote desktop repository, and sync tombstone tracking in `crates/storage`**
+- [x] **2.2 Implement SQLite schema version 3 migration, remote desktop repository, and sync tombstone tracking in `crates/storage`**
   - **Scope:** `crates/storage/src/db/migrations.rs`, `crates/storage/src/repositories/{remote_desktop.rs,sync_tombstone.rs,sync_state.rs,mod.rs}`, existing delete paths across repositories, `crates/storage/src/lib.rs`.
   - **Invariants:**
     - Forward `BEGIN IMMEDIATE` migration upgrading `PRAGMA user_version = 2` to `3`, creating `remote_desktops` (with `CHECK (protocol IN ('vnc', 'rdp'))` and `CHECK (port BETWEEN 1 AND 65535)`), `sync_tombstones`, `sync_state`, and indexes `idx_remote_desktops_server_id` and `idx_sync_tombstones_deleted_at`.
     - Deleting any synced entity (`folders`, `identities`, `servers`, `host_keys`, `snippets`, `port_forwards`, `remote_desktops`) atomically records or updates its `(entity_kind, entity_id)` tombstone in `sync_tombstones` within the same transaction when a local `device_id` is present; saving a live entity clears any older tombstone for the same `(entity_kind, entity_id)`.
-    - `SqliteSyncTombstoneRepository::prune_before(cutoff_ms)` removes tombstones older than `90` days (`7_776_000_000 ms`) strictly as part of advancing the sync `tombstone_horizon_ms` (never discarding deletion history independently of the horizon guard).
-    - Repositories strictly serialize/deserialize closed typed domain structs into `transport_json` and `options_json` without untyped JSON writes, and host-key sync application reconciles on `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)` preserving `Revoked > Trusted` and `idx_host_keys_single_trusted`.
-  - **Acceptance tests:** Migration tests verifying clean v1 -> v2 -> v3 upgrade preserving all prior rows, CRUD and validation tests for `SqliteRemoteDesktopRepository`, tombstone write-on-delete / clear-on-save / horizon-coordinated 90-day pruning tests, natural-key host-key sync upsert tests (including two devices with different UUIDs for the same key), and `SqliteSyncStateRepository` round-trip tests.
+    - `SqliteSyncTombstoneRepository::prune_before(vault_id, cutoff_ms)` removes tombstones older than `90` days (`7_776_000_000 ms`) only after the sync `tombstone_horizon_ms` of the matching authenticated vault has been published and persisted. `SyncState` binds progress to `SyncVaultId`; a different vault starts with fresh progress.
+    - SQLite preserves old `app_settings` rows and rejects obsolete writes that omit schema 3 settings fields after migration, including writes by already-open schema 2 clients.
+    - Repositories strictly serialize/deserialize closed typed domain structs into `transport_json` and `options_json` without untyped JSON writes, and host-key sync application reconciles on `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)` preserving revocation over trusted revisions and tombstones and the `idx_host_keys_single_trusted` constraint. Sync reconciliation uses the losing trusted key's logical `last_seen_ms` for its tombstone even if the losing revision never existed locally. Ordinary local deletion and replacement retain wall-time tombstone tracking.
+  - **Acceptance tests:** Migration tests verifying clean v1 -> v2 -> v3 upgrade preserving all prior rows and rejecting obsolete settings writes, CRUD and validation tests for `SqliteRemoteDesktopRepository`, tombstone write-on-delete / clear-on-save / vault-bound horizon-coordinated 90-day pruning tests, natural-key host-key sync upsert tests (including two devices with different UUIDs for the same key, revoked keys overriding tombstones, tombstoned trusted keys excluded from reconciliation and deterministic logical tombstone sets), and `SqliteSyncStateRepository` round-trip and vault replacement tests.
 
 ---
 
 ## Checkpoint 3 — `crates/storage`: Encrypted backup/restore & headless local vault
 
-- [ ] **3.1 Implement encrypted `.torii-backup` export and transactional `Merge` / `Replace` restore**
+- [x] **3.1 Implement encrypted `.torii-backup` export and transactional `Merge` / `Replace` restore**
   - **Scope:** `Cargo.toml`, `crates/storage/Cargo.toml`, `crates/storage/src/backup/{mod.rs,archive.rs}`.
   - **Invariants:**
     - Add workspace crypto/compression deps (`argon2` with `zeroize`, `chacha20poly1305` with `zeroize`, `flate2`). Run `Argon2id` KDF strictly inside `tokio::task::spawn_blocking` so async workers and UI never block.
@@ -61,7 +62,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - `BackupRestoreMode::Replace` preserves existing local `Revoked` `HostKeyRecord` rows (upgrading any matching archived `Trusted` row to `Revoked`), verifies `SecretStore` availability and creates a pre-restore SQLite snapshot (`torii.db.pre-restore.<utc_timestamp>`), stages restored credentials under freshly allocated `SecretKeyRef` IDs in `SecretStore` first (rolling back staged refs if any write fails before touching SQLite), commits the `BEGIN IMMEDIATE` SQLite replace pointing at the new refs (rolling back staged refs on SQLite failure), and finally performs best-effort cleanup of superseded old refs.
   - **Acceptance tests:** Round-trip export/restore tests (with and without secrets), blank passphrase rejection, wrong passphrase / tampered AAD header / tampered ciphertext -> `BackupAuthenticationFailed`, malformed header / out-of-range KDF parameters / oversized gzip -> `BackupFormatInvalid`, `Merge` and `Replace` both preserving monotonic `Revoked` host keys, and `Replace` copy-on-write failure-injection tests proving existing SQLite + `SecretStore` credentials survive a mid-restore secret-write or DB failure intact.
 
-- [ ] **3.2 Implement opt-in Master Password `LocalVaultSecretStore` for headless Linux**
+- [x] **3.2 Implement opt-in Master Password `LocalVaultSecretStore` for headless Linux**
   - **Scope:** `crates/storage/src/keyring/vault.rs`, `crates/storage/src/keyring/mod.rs`, `crates/storage/src/lib.rs`.
   - **Invariants:**
     - Implements `domain::traits::SecretStore` strictly as an explicit opt-in fallback (never silently auto-created without user passphrase).
@@ -74,15 +75,15 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 4 — `crates/sync`: E2EE crypto, tombstone merge & WebDAV / S3 / Git backends
 
-- [ ] **4.1 Implement E2EE vault crypto, sentinel canary, and deterministic `merge_snapshots` engine**
+- [x] **4.1 Implement E2EE vault crypto, sentinel canary, and deterministic `merge_snapshots` engine**
   - **Scope:** `crates/sync/Cargo.toml`, `crates/sync/src/{lib.rs,crypto/mod.rs,merge/mod.rs}`.
   - **Invariants:**
     - `crates/sync` depends ONLY on `domain` + crypto/HTTP/async crates (zero `storage`, `ssh`, or `gpui`).
     - `crypto`: derives a 256-bit `SyncVaultKey` (`ZeroizeOnDrop`) via `Argon2id` + random 16-byte vault salt (validating safe KDF bounds on open), derives domain-separated subkeys via HKDF-SHA256 (`hmac` + `sha2`), seals/verifies the `vault.meta.json` sentinel canary + `tombstone_horizon_ms` (failing fast with `DomainError::SyncCrypto` on wrong passphrase), and seals/opens per-entity objects with `XChaCha20-Poly1305` (fresh 24-byte random nonce per write, AAD binding `vault_id`, `entity_kind`, `entity_id`, and envelope version, with `host_key` using a deterministic SHA-256 ID derived from `(host_pattern_kind, host, port, algorithm, fingerprint_sha256)`).
-    - `merge`: pure deterministic `merge_snapshots(local, remote, now_ms) -> MergePlan` comparing by `(entity_kind, entity_id)` (canonical natural key for `host_key`): higher `updated_at_ms` wins with deterministic lexicographical `device_id` tie-breaker; tombstone with `deleted_at_ms >= updated_at_ms` deletes while `updated_at_ms > deleted_at_ms` preserves newer edits; `HostKeyRecord` with `TrustState::Revoked` ALWAYS beats `TrustState::Trusted` regardless of per-device UUIDs or timestamps; prunes tombstones older than `90` days (`7_776_000_000 ms`) while advancing `tombstone_horizon_ms`; enforces stale-device rejoin guard (`last_sync_at_ms < vault.tombstone_horizon_ms` -> `SyncRebootstrapRequired`); strips device-local settings and RDPDR `shared_folders` before encrypting or applying remote records.
-  - **Acceptance tests:** Crypto round-trip, wrong passphrase canary failure, AAD entity-ID swap and cross-vault replay rejection; exhaustive merge tests covering concurrent edits, equal-timestamp `device_id` tie-break, delete vs older edit, delete vs newer edit, revoked host key beating newer trusted key even when originating from different per-device UUIDs, 90-day tombstone pruning advancing `tombstone_horizon_ms`, stale-device rejoin rejecting uploads with `SyncRebootstrapRequired`, and preservation of device-local settings and RDPDR `shared_folders`.
+    - `merge`: pure deterministic `merge_snapshots(local, remote, now_ms) -> MergePlan` comparing by `(entity_kind, entity_id)` (canonical natural key for `host_key`): higher `updated_at_ms` wins with deterministic lexicographical `device_id` tie-breaker; tombstone with `deleted_at_ms >= updated_at_ms` deletes while `updated_at_ms > deleted_at_ms` preserves newer edits, except that `HostKeyRecord` with `TrustState::Revoked` ALWAYS beats `TrustState::Trusted` and tombstones for the same security identity regardless of per-device UUIDs or timestamps; prunes tombstones older than `90` days (`7_776_000_000 ms`) while advancing the authenticated vault's `tombstone_horizon_ms`; enforces stale-device rejoin guard (`last_sync_at_ms < vault.tombstone_horizon_ms` -> `SyncRebootstrapRequired`, with a missing or different-vault last-sync timestamp treated as zero); strips device-local settings and RDPDR `shared_folders` before encrypting or applying remote records, retaining local share permissions only for the unchanged RDP peer.
+  - **Acceptance tests:** Crypto round-trip, wrong passphrase canary failure, AAD entity-ID swap and cross-vault replay rejection; exhaustive merge tests covering concurrent edits, equal-timestamp `device_id` tie-break, delete vs older edit, delete vs newer edit, revoked host key beating newer trusted keys and tombstones even when originating from different per-device UUIDs, 90-day tombstone pruning advancing `tombstone_horizon_ms`, stale-device rejoin rejecting uploads with `SyncRebootstrapRequired`, changing vaults without inheriting previous progress, and preservation of device-local settings and RDPDR `shared_folders` only for the same peer.
 
-- [ ] **4.2 Implement WebDAV, S3-compatible (pure-Rust AWS SigV4), and Git CLI backends plus single-flight `SyncEngine`**
+- [x] **4.2 Implement WebDAV, S3-compatible (pure-Rust AWS SigV4), and Git CLI backends plus single-flight `SyncEngine`**
   - **Scope:** `crates/sync/src/backends/{mod.rs,webdav.rs,s3.rs,git.rs}`, `crates/sync/src/engine.rs`, `crates/sync/src/lib.rs`.
   - **Invariants:**
     - **WebDAV (`webdav.rs`):** async `reqwest` supporting `MKCOL`, `PROPFIND` (depth 1 XML parsing including ETag), `GET`, conditional `PUT` (`If-None-Match: *` for `CreateOnly`, `If-Match` for `IfMatch(etag)`, mapping HTTP `412` to `DomainError::SyncConflict`), and `DELETE` with `set_sensitive(true)` Basic/Bearer auth headers and explicit cancellation.
@@ -95,7 +96,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 5 — `crates/remote`: Unified driver, keymap & native VNC (RFB 3.8)
 
-- [ ] **5.1 Build `RemoteDesktopDriver`, `LatestFrameMailbox`, cross-platform `keymap.rs`, and native VNC (`RFB 3.8`) driver**
+- [x] **5.1 Build `RemoteDesktopDriver`, `LatestFrameMailbox`, cross-platform `keymap.rs`, and native VNC (`RFB 3.8`) driver**
   - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `crates/remote/src/{lib.rs,driver.rs,keymap.rs,vnc/mod.rs}`.
   - **Invariants:**
     - `crates/remote` adds `vnc-rs = "0.6"` + `tokio`/`tokio-util`/`bytes` with ZERO dependency on `crates/ssh` or GPUI.
@@ -108,7 +109,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 6 — `crates/remote/src/rdp`: Native IronRDP (NLA, CLIPRDR, Resize, RDPSND, RDPDR)
 
-- [ ] **6.1 Integrate IronRDP stack and add `libasound2-dev` to Linux CI workflow**
+- [x] **6.1 Integrate IronRDP stack and add `libasound2-dev` to Linux CI workflow**
   - **Scope:** `Cargo.toml`, `crates/remote/Cargo.toml`, `.github/workflows/test.yml`, `crates/remote/src/rdp/{mod.rs,tls.rs,clipboard.rs,audio.rs,drives.rs}`.
   - **Invariants:**
     - Add `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio`, `ironrdp-tls` (`default-features = false, features = ["rustls-ring"]`), `ironrdp-graphics`, `ironrdp-cliprdr`, `ironrdp-displaycontrol`, `ironrdp-rdpsnd`, `ironrdp-rdpsnd-native` (`default-features = false` — pure-Rust PCM/ADPCM over `cpal`, zero C `cmake`/`libopus`), `ironrdp-rdpdr`, and `ironrdp-rdpdr-native`. Add `libasound2-dev` to Linux native apt steps in `.github/workflows/test.yml`.
@@ -123,14 +124,14 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
 
 ## Checkpoint 7 — `apps/desktop`: Remote Desktop canvas, Backup/Vault/Sync UI & Docker labs
 
-- [ ] **7.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Remote Desktop, Backup, Local Vault, and E2EE Sync**
+- [x] **7.1 Update `assets/locales/en.toml` and `assets/locales/vi.toml` for Remote Desktop, Backup, Local Vault, and E2EE Sync**
   - **Scope:** `assets/locales/en.toml`, `assets/locales/vi.toml`, `apps/desktop/src/app/i18n.rs`.
   - **Invariants:**
     - Complete, natural EN and VI strings for Remote Desktop toolbar, profile editor, RDP TLS TOFU/mismatch prompt, RDPDR root-folder confirmation warning, Backup Export/Import dialogs (`Merge`/`Replace`), Headless Local Vault create/unlock/lock dialogs, and E2EE Sync Settings/status/conflict summary.
     - Follow the repository bilingual glossary (`trình quản lý khóa hệ thống (OS Keyring)`, `đồng bộ mã hóa đầu cuối (E2EE)`, `bộ đệm khung hình (framebuffer)`, `bể kết nối dùng chung`).
   - **Acceptance tests:** `en_and_vi_catalogs_have_full_key_and_placeholder_parity` passes with zero missing keys or mismatched placeholders.
 
-- [ ] **7.2 Unlock `PaneTool::RemoteDesktop` and build GPUI `RenderImage` canvas view**
+- [x] **7.2 Unlock `PaneTool::RemoteDesktop` and build GPUI `RenderImage` canvas view**
   - **Scope:** `apps/desktop/Cargo.toml`, `apps/desktop/src/views/remote_desktop/mod.rs`, `apps/desktop/src/app/{state.rs,workspace.rs,workflow.rs,mod.rs}`, `apps/desktop/src/views/{workspace,servers}/mod.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
     - Unlock `PaneTool::RemoteDesktop` on workspace panes (all 5 workspace tools active) and support both standalone Remote Desktop profiles and profiles linked to a `ServerProfile` (auto-borrowing `SessionPool` + opening an ephemeral tunnel for `RemoteDesktopTransport::SshTunnel { server_id }` and tearing down only the tunnel on close).
@@ -139,7 +140,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - Cleanly disconnect all active Remote Desktop sessions during graceful app shutdown in `apps/desktop/src/main.rs`.
   - **Acceptance tests:** Desktop unit tests for `PaneTool::RemoteDesktop` workspace transitions, `Fit`/`1:1` inverse pointer coordinate mapping, RDPDR root-path warning detection, and SSH-tunnel lifecycle teardown.
 
-- [ ] **7.3 Build Backup/Restore, Headless Local Vault, and E2EE Sync Settings views and background scheduler**
+- [x] **7.3 Build Backup/Restore, Headless Local Vault, and E2EE Sync Settings views and background scheduler**
   - **Scope:** `apps/desktop/src/views/settings/mod.rs`, `apps/desktop/src/app/{state.rs,mod.rs}`, `apps/desktop/src/components/sidebar.rs`, `apps/desktop/src/main.rs`.
   - **Invariants:**
     - **Backup & Restore:** Export `.torii-backup` (masked passphrase + confirmation + `include_secrets` toggle) and Import `.torii-backup` (file selector, masked passphrase, explicit `Merge` vs `Replace` choice with destructive warning on `Replace`), running all KDF/crypto/DB I/O off the UI thread.
@@ -147,7 +148,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)). Ev
     - **E2EE Sync:** Configure WebDAV / S3-compatible / Git backend, store backend credentials (`SyncBackendSecret`) and sync passphrase (`SyncPassphrase`) strictly in `SecretStore` (masked inputs cleared after save), provide **Test Connection**, **Sync Now**, optional auto-sync interval toggle, and live last-sync report/error display. Cancel background sync timers cleanly on app exit.
   - **Acceptance tests:** Desktop unit tests for Backup/Vault/Sync UI state reducers, masked input clearing, and non-blocking async workflow orchestration.
 
-- [ ] **7.4 Add opt-in local Docker VNC and RDP integration labs**
+- [x] **7.4 Add opt-in local Docker VNC and RDP integration labs**
   - **Scope:** `tests/docker/vnc/`, `tests/docker/rdp/`, `tests/integration/remote_docker_lab.rs`, `apps/desktop/Cargo.toml` (`[[test]] name = "remote_docker_lab"`).
   - **Invariants:**
     - Bind Docker VNC (`tigervnc`/`xvfb`) and RDP (`xrdp`) lab containers strictly to `127.0.0.1`; wire `remote_docker_lab` through `apps/desktop/Cargo.toml` (the composition root) so sibling crates stay isolated.

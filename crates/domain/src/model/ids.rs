@@ -102,6 +102,14 @@ define_uuid_id!(
     "Unique identifier for a port forwarding rule."
 );
 define_uuid_id!(TransferId, "Unique identifier for a file transfer.");
+define_uuid_id!(
+    RemoteDesktopId,
+    "Unique identifier for a remote desktop profile."
+);
+define_uuid_id!(
+    SyncVaultId,
+    "Unique identifier for an encrypted sync vault."
+);
 
 /// Logical category of credential stored in the OS keyring or session cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -112,9 +120,24 @@ pub enum SecretKind {
     KeyPassphrase,
     CloudflareServiceTokenSecret,
     CloudflareJwt,
+    RemoteDesktopPassword,
+    SyncPassphrase,
+    SyncBackendSecret,
 }
 
 impl SecretKind {
+    /// Credential kinds permitted in per-entity E2EE secret bundles.
+    pub const fn is_sync_portable(self) -> bool {
+        matches!(
+            self,
+            Self::Password
+                | Self::PrivateKeyPem
+                | Self::KeyPassphrase
+                | Self::CloudflareServiceTokenSecret
+                | Self::RemoteDesktopPassword
+        )
+    }
+
     /// Return the canonical storage prefix used in `<secret_kind>:<uuid>` keys.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -123,6 +146,9 @@ impl SecretKind {
             Self::KeyPassphrase => "key_passphrase",
             Self::CloudflareServiceTokenSecret => "cloudflare_service_token_secret",
             Self::CloudflareJwt => "cloudflare_jwt",
+            Self::RemoteDesktopPassword => "remote_desktop_password",
+            Self::SyncPassphrase => "sync_passphrase",
+            Self::SyncBackendSecret => "sync_backend_secret",
         }
     }
 }
@@ -143,6 +169,9 @@ impl FromStr for SecretKind {
             "key_passphrase" => Ok(Self::KeyPassphrase),
             "cloudflare_service_token_secret" => Ok(Self::CloudflareServiceTokenSecret),
             "cloudflare_jwt" => Ok(Self::CloudflareJwt),
+            "remote_desktop_password" => Ok(Self::RemoteDesktopPassword),
+            "sync_passphrase" => Ok(Self::SyncPassphrase),
+            "sync_backend_secret" => Ok(Self::SyncBackendSecret),
             other => Err(DomainError::Validation(format!(
                 "unknown secret kind: {other}"
             ))),

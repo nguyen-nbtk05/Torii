@@ -1,34 +1,44 @@
 //! Typed SQLite repositories implementing `crates/domain` persistence traits.
 
 pub mod known_hosts;
-mod port_forward;
-mod snippet;
+pub(crate) mod port_forward;
+pub(crate) mod remote_desktop;
+pub(crate) mod snippet;
+pub(crate) mod sync_state;
+pub(crate) mod sync_tombstone;
 
 pub use port_forward::SqlitePortForwardRepository;
+pub use remote_desktop::SqliteRemoteDesktopRepository;
 pub use snippet::SqliteSnippetRepository;
+pub use sync_state::SqliteSyncStateRepository;
+pub use sync_tombstone::SqliteSyncTombstoneRepository;
 
 use std::str::FromStr;
 
 use domain::model::{
     AppSettings, AuthMethod, CloudflareAuthMode, Folder, FolderId, HostKeyId, HostKeyRecord,
     HostPatternKind, Identity, IdentityId, KeepalivePolicy, SecretKeyRef, ServerId, ServerProfile,
-    TransportKind, TrustState, canonical_openssh_host,
+    TransportKind, TrustState, canonical_openssh_host, normalize_exact_host,
 };
 use domain::traits::{
     BoxFuture, FolderRepository, HostKeyRepository, IdentityRepository, ServerRepository,
     SettingsRepository,
 };
 use domain::{DomainError, DomainResult};
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::db::StorageHandle;
 use crate::repositories::known_hosts::{
-    find_matching_hashed_ids, is_key_revoked_for_exact, matches_hashed_host,
+    find_matching_hashed_ids, is_key_revoked_for_exact, is_key_revoked_for_hashed,
+    matches_hashed_host,
+};
+use sync_tombstone::{
+    read_host_key_tombstone, record_discarded_host_key, remove_discarded_host_key,
 };
 
-const APP_SETTINGS_KEY: &str = "app_settings";
+pub(crate) const APP_SETTINGS_KEY: &str = "app_settings";
 
-fn map_sql_err(context: &str, err: rusqlite::Error) -> DomainError {
+pub(crate) fn map_sql_err(context: &str, err: rusqlite::Error) -> DomainError {
     DomainError::Storage(format!("{context}: {err}"))
 }
 
@@ -49,13 +59,46 @@ fn parse_required_id<T: FromStr<Err = DomainError>>(value: String) -> rusqlite::
     })
 }
 
-fn normalize_exact_host(host: &str) -> String {
-    let trimmed = host.trim().to_ascii_lowercase();
-    trimmed
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(&trimmed)
-        .to_string()
+/// Record nullable relationship changes as local revisions before deleting a parent.
+fn delete_with_detached_children(
+    conn: &mut rusqlite::Connection,
+    id: &str,
+    table: &str,
+    children: &[(&str, &str)],
+) -> DomainResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sql_err("begin parent deletion", err))?;
+    if table == "servers" {
+        // JSON transports reference servers without foreign keys. Silently rewriting
+        // a tunnel or ProxyJump to direct TCP would retarget profiles at a different
+        // machine, so refuse the deletion while dependents still name this server;
+        // the user must repoint them first. (Sync-driven deletions instead preserve
+        // the transport and let connection attempts fail with NotFound.)
+        let referenced = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_desktops WHERE json_extract(transport_json, '$.kind') = 'ssh_tunnel' AND json_extract(transport_json, '$.server_id') = ?1) OR EXISTS(SELECT 1 FROM servers WHERE id <> ?1 AND transport_kind = 'proxy_jump' AND json_extract(transport_config_json, '$.jump_server_id') = ?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        ).map_err(|err| map_sql_err("check server transport dependents", err))?;
+        if referenced {
+            return Err(DomainError::Conflict(
+                "server is still referenced by a remote desktop SSH tunnel or ProxyJump; repoint or remove those profiles first".into(),
+            ));
+        }
+    }
+    for (child, foreign_key) in children {
+        let reset_shares = if *child == "remote_desktops" {
+            ", options_json = json_set(options_json, '$.shared_folders', json('[]'))"
+        } else {
+            ""
+        };
+        tx.execute(&format!("UPDATE {child} SET {foreign_key} = NULL, updated_at_ms = MAX(updated_at_ms + (updated_at_ms < 9223372036854775807), CAST(unixepoch('subsec') * 1000 AS INTEGER)){reset_shares} WHERE {foreign_key} = ?1"), [id])
+            .map_err(|err| map_sql_err("detach synced child", err))?;
+    }
+    tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+        .map_err(|err| map_sql_err("delete synced parent", err))?;
+    tx.commit()
+        .map_err(|err| map_sql_err("commit parent deletion", err))
 }
 
 /// SQLite implementation of [`FolderRepository`].
@@ -70,7 +113,7 @@ impl SqliteFolderRepository {
     }
 }
 
-fn read_folder(row: &Row<'_>) -> rusqlite::Result<Folder> {
+pub(crate) fn read_folder(row: &Row<'_>) -> rusqlite::Result<Folder> {
     Ok(Folder {
         id: parse_required_id(row.get(0)?)?,
         name: row.get(1)?,
@@ -129,7 +172,15 @@ impl FolderRepository for SqliteFolderRepository {
             folder.validate()?;
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|err| map_sql_err("begin folder save", err))?;
+                    if let Some(parent) = folder.parent_id
+                        && tx.query_row("WITH RECURSIVE ancestors(id) AS (SELECT ?1 UNION SELECT f.parent_id FROM folders f JOIN ancestors a ON f.id = a.id WHERE f.parent_id IS NOT NULL) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)", params![parent.as_canonical_string(), folder.id.as_canonical_string()], |row| row.get::<_, bool>(0))
+                            .map_err(|err| map_sql_err("check folder ancestry", err))?
+                    {
+                        return Err(DomainError::Validation("folder parent would create a cycle".into()));
+                    }
+                    tx.execute(
                         "INSERT INTO folders (id, name, parent_id, sort_order, created_at_ms, updated_at_ms)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                          ON CONFLICT(id) DO UPDATE SET
@@ -147,7 +198,7 @@ impl FolderRepository for SqliteFolderRepository {
                         ],
                     )
                     .map_err(|err| map_sql_err("save folder", err))?;
-                    Ok(())
+                    tx.commit().map_err(|err| map_sql_err("commit folder save", err))
                 })
                 .await
         })
@@ -158,12 +209,16 @@ impl FolderRepository for SqliteFolderRepository {
         Box::pin(async move {
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
-                        "DELETE FROM folders WHERE id = ?1",
-                        params![id.as_canonical_string()],
+                    delete_with_detached_children(
+                        conn,
+                        &id.as_canonical_string(),
+                        "folders",
+                        &[
+                            ("folders", "parent_id"),
+                            ("servers", "folder_id"),
+                            ("snippets", "folder_id"),
+                        ],
                     )
-                    .map_err(|err| map_sql_err("delete folder", err))?;
-                    Ok(())
                 })
                 .await
         })
@@ -182,7 +237,7 @@ impl SqliteIdentityRepository {
     }
 }
 
-fn read_identity(row: &Row<'_>) -> rusqlite::Result<Identity> {
+pub(crate) fn read_identity(row: &Row<'_>) -> rusqlite::Result<Identity> {
     let auth_text: String = row.get(3)?;
     Ok(Identity {
         id: parse_required_id(row.get(0)?)?,
@@ -289,12 +344,12 @@ impl IdentityRepository for SqliteIdentityRepository {
         Box::pin(async move {
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
-                        "DELETE FROM identities WHERE id = ?1",
-                        params![id.as_canonical_string()],
+                    delete_with_detached_children(
+                        conn,
+                        &id.as_canonical_string(),
+                        "identities",
+                        &[("servers", "identity_id")],
                     )
-                    .map_err(|err| map_sql_err("delete identity", err))?;
-                    Ok(())
                 })
                 .await
         })
@@ -313,7 +368,7 @@ impl SqliteServerRepository {
     }
 }
 
-fn read_server(row: &Row<'_>) -> rusqlite::Result<ServerProfile> {
+pub(crate) fn read_server(row: &Row<'_>) -> rusqlite::Result<ServerProfile> {
     let auth_method = match row.get::<_, Option<String>>(7)? {
         Some(text) => Some(AuthMethod::from_str(&text).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err))
@@ -557,12 +612,12 @@ impl ServerRepository for SqliteServerRepository {
         Box::pin(async move {
             handle
                 .with_connection(move |conn| {
-                    conn.execute(
-                        "DELETE FROM servers WHERE id = ?1",
-                        params![id.as_canonical_string()],
+                    delete_with_detached_children(
+                        conn,
+                        &id.as_canonical_string(),
+                        "servers",
+                        &[("remote_desktops", "server_id")],
                     )
-                    .map_err(|err| map_sql_err("delete server", err))?;
-                    Ok(())
                 })
                 .await
         })
@@ -579,9 +634,27 @@ impl SqliteHostKeyRepository {
     pub fn new(handle: StorageHandle) -> Self {
         Self { handle }
     }
+
+    /// Apply a sync or backup revision by canonical security identity, preserving local row IDs
+    /// and monotonic revocation. Different trusted keys for one target resolve by latest sighting
+    /// and fingerprint as a stable tie-breaker, respecting the single-trusted-key index.
+    pub async fn upsert_synced(&self, record: &HostKeyRecord) -> DomainResult<()> {
+        let record = normalize_host_key(record)?;
+        self.handle
+            .with_connection(move |conn| {
+                let transaction = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| map_sql_err("begin synced host key update", err))?;
+                upsert_synced_host_key(&transaction, record)?;
+                transaction
+                    .commit()
+                    .map_err(|err| map_sql_err("commit synced host key update", err))
+            })
+            .await
+    }
 }
 
-fn read_host_key(row: &Row<'_>) -> rusqlite::Result<HostKeyRecord> {
+pub(crate) fn read_host_key(row: &Row<'_>) -> rusqlite::Result<HostKeyRecord> {
     let pattern_text: String = row.get(1)?;
     let state_text: String = row.get(7)?;
     let port_raw: i64 = row.get(3)?;
@@ -604,6 +677,252 @@ fn read_host_key(row: &Row<'_>) -> rusqlite::Result<HostKeyRecord> {
         first_seen_ms: row.get(8)?,
         last_seen_ms: row.get(9)?,
     })
+}
+
+pub(crate) fn normalize_host_key(record: &HostKeyRecord) -> DomainResult<HostKeyRecord> {
+    let mut record = record.clone();
+    if record.host_pattern_kind == HostPatternKind::Exact {
+        record.host = normalize_exact_host(&record.host);
+    } else if known_hosts::parse_hashed_host_token(&record.host).is_none() {
+        return Err(DomainError::Validation(
+            "hashed host entry must be a valid '|1|<salt>|<hash>' token".into(),
+        ));
+    }
+    record.validate()?;
+    Ok(record)
+}
+
+fn upsert_host_key(transaction: &Transaction<'_>, record: &HostKeyRecord) -> DomainResult<()> {
+    let updated = transaction.execute(
+        "UPDATE host_keys SET trust_state = CASE WHEN trust_state = 'revoked' THEN 'revoked' ELSE ?6 END,
+             first_seen_ms = MIN(first_seen_ms, ?7), last_seen_ms = MAX(last_seen_ms, ?8)
+         WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 = ?5",
+        params![record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.fingerprint_sha256, record.trust_state.as_str(), record.first_seen_ms, record.last_seen_ms],
+    ).map_err(|err| map_sql_err("update host key by natural key", err))?;
+    if updated > 0 {
+        return Ok(());
+    }
+    let mut id = record.id.as_canonical_string();
+    if transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM host_keys WHERE id = ?1)",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|err| map_sql_err("check host key row ID", err))?
+    {
+        id = HostKeyId::generate().as_canonical_string();
+    }
+    transaction.execute(
+        "INSERT INTO host_keys (id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![id, record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.public_key_blob, record.fingerprint_sha256, record.trust_state.as_str(), record.first_seen_ms, record.last_seen_ms],
+    ).map_err(|err| map_sql_err("upsert host key by natural key", err))?;
+    Ok(())
+}
+
+fn upsert_revoked_host_key(
+    transaction: &Transaction<'_>,
+    record: &HostKeyRecord,
+) -> DomainResult<bool> {
+    upsert_host_key(transaction, record)?;
+    // Preserve cross-representation revocation when an exact host and its OpenSSH hash coexist.
+    let opposite_ids = match record.host_pattern_kind {
+        HostPatternKind::Exact => {
+            let canonical = canonical_openssh_host(&record.host, record.port);
+            find_matching_hashed_ids(
+                transaction,
+                &record.algorithm,
+                Some(&record.fingerprint_sha256),
+                Some(TrustState::Trusted),
+                &canonical,
+            )?
+        }
+        HostPatternKind::HashedHmac => {
+            let mut statement = transaction.prepare("SELECT id, host, port FROM host_keys WHERE host_pattern_kind = 'exact' AND algorithm = ?1 AND fingerprint_sha256 = ?2 AND trust_state = 'trusted'")
+                .map_err(|err| map_sql_err("prepare exact revocation scan", err))?;
+            let candidates = statement
+                .query_map(
+                    params![record.algorithm, record.fingerprint_sha256],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, u16>(2)?,
+                        ))
+                    },
+                )
+                .map_err(|err| map_sql_err("query exact revocation scan", err))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| map_sql_err("collect exact revocation scan", err))?;
+            let mut matching = Vec::new();
+            for (id, host, port) in candidates {
+                if matches_hashed_host(&record.host, &canonical_openssh_host(&host, port))? {
+                    matching.push(id);
+                }
+            }
+            matching
+        }
+    };
+    let changed = !opposite_ids.is_empty();
+    for id in opposite_ids {
+        transaction.execute("UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = MAX(last_seen_ms, ?1) WHERE id = ?2", params![record.last_seen_ms, id])
+            .map_err(|err| map_sql_err("revoke corresponding host key", err))?;
+    }
+    Ok(changed)
+}
+
+/// Reconcile a validated, normalized host key from an encrypted backup archive inside the
+/// caller's transaction, preserving monotonic revocation and single-trusted uniqueness.
+pub(crate) fn reconcile_backup_host_key(
+    transaction: &Transaction<'_>,
+    mut record: HostKeyRecord,
+) -> DomainResult<bool> {
+    let existing: Option<HostKeyRecord> = transaction
+        .query_row(
+            "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
+             WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 = ?5",
+            params![
+                record.host_pattern_kind.as_str(),
+                record.host,
+                record.port,
+                record.algorithm,
+                record.fingerprint_sha256
+            ],
+            read_host_key,
+        )
+        .optional()
+        .map_err(|err| map_sql_err("lookup backup host key", err))?;
+    if let Some(existing) = &existing {
+        record.id = existing.id;
+        record.first_seen_ms = record.first_seen_ms.min(existing.first_seen_ms);
+        record.last_seen_ms = record.last_seen_ms.max(existing.last_seen_ms);
+    }
+    let revoked = match record.host_pattern_kind {
+        HostPatternKind::Exact => is_key_revoked_for_exact(
+            transaction,
+            &record.host,
+            record.port,
+            &record.algorithm,
+            &record.fingerprint_sha256,
+        )?,
+        HostPatternKind::HashedHmac => is_key_revoked_for_hashed(
+            transaction,
+            &record.host,
+            &record.algorithm,
+            &record.fingerprint_sha256,
+        )?,
+    };
+    if revoked || record.trust_state == TrustState::Revoked {
+        record.trust_state = TrustState::Revoked;
+        let changed = existing.as_ref().is_none_or(|old| {
+            old.trust_state != record.trust_state
+                || old.first_seen_ms != record.first_seen_ms
+                || old.last_seen_ms != record.last_seen_ms
+        });
+        let opposite_changed = upsert_revoked_host_key(transaction, &record)?;
+        return Ok(changed || opposite_changed);
+    }
+
+    let competing: Option<HostKeyRecord> = transaction
+        .query_row(
+            "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
+             WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 <> ?5 AND trust_state = 'trusted'",
+            params![
+                record.host_pattern_kind.as_str(),
+                record.host,
+                record.port,
+                record.algorithm,
+                record.fingerprint_sha256
+            ],
+            read_host_key,
+        )
+        .optional()
+        .map_err(|err| map_sql_err("lookup competing backup trusted host key", err))?;
+    let replaced = competing.is_some();
+    if let Some(competing) = competing {
+        if (competing.last_seen_ms, &competing.fingerprint_sha256)
+            > (record.last_seen_ms, &record.fingerprint_sha256)
+        {
+            return Ok(false);
+        }
+        // Go through the synced path's logical tombstone handling so the losing
+        // key is recorded at its sighting time, not the table's wall-clock
+        // delete trigger time.
+        remove_discarded_host_key(transaction, &competing)?;
+    }
+    let changed = existing.as_ref().is_none_or(|old| {
+        old.trust_state != record.trust_state
+            || old.first_seen_ms != record.first_seen_ms
+            || old.last_seen_ms != record.last_seen_ms
+    });
+    upsert_host_key(transaction, &record)?;
+    Ok(replaced || changed)
+}
+
+/// Reconcile a validated, normalized host key in the caller's transaction.
+pub(crate) fn upsert_synced_host_key(
+    transaction: &Transaction<'_>,
+    mut record: HostKeyRecord,
+) -> DomainResult<()> {
+    let existing: Option<HostKeyRecord> = transaction.query_row(
+        "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
+         WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 = ?5",
+        params![record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.fingerprint_sha256], read_host_key,
+    ).optional().map_err(|err| map_sql_err("lookup synced host key", err))?;
+    if let Some(existing) = &existing {
+        record.id = existing.id;
+        record.first_seen_ms = record.first_seen_ms.min(existing.first_seen_ms);
+        record.last_seen_ms = record.last_seen_ms.max(existing.last_seen_ms);
+    }
+    let revoked = match record.host_pattern_kind {
+        HostPatternKind::Exact => is_key_revoked_for_exact(
+            transaction,
+            &record.host,
+            record.port,
+            &record.algorithm,
+            &record.fingerprint_sha256,
+        )?,
+        HostPatternKind::HashedHmac => is_key_revoked_for_hashed(
+            transaction,
+            &record.host,
+            &record.algorithm,
+            &record.fingerprint_sha256,
+        )?,
+    };
+    if revoked || record.trust_state == TrustState::Revoked {
+        record.trust_state = TrustState::Revoked;
+        return upsert_revoked_host_key(transaction, &record).map(|_| ());
+    }
+
+    if let Some(tombstone) =
+        read_host_key_tombstone(transaction, &record.natural_key().sync_entity_id())?
+        && tombstone.deleted_at_ms >= record.last_seen_ms
+    {
+        if let Some(existing) = &existing {
+            remove_discarded_host_key(transaction, existing)?;
+        }
+        return Ok(());
+    }
+
+    let competing: Option<HostKeyRecord> = transaction.query_row(
+        "SELECT id, host_pattern_kind, host, port, algorithm, public_key_blob, fingerprint_sha256, trust_state, first_seen_ms, last_seen_ms FROM host_keys
+         WHERE host_pattern_kind = ?1 AND host = ?2 AND port = ?3 AND algorithm = ?4 AND fingerprint_sha256 <> ?5 AND trust_state = 'trusted'",
+        params![record.host_pattern_kind.as_str(), record.host, record.port, record.algorithm, record.fingerprint_sha256], read_host_key,
+    ).optional().map_err(|err| map_sql_err("lookup competing trusted host key", err))?;
+    if let Some(competing) = competing {
+        let already_deleted =
+            read_host_key_tombstone(transaction, &competing.natural_key().sync_entity_id())?
+                .is_some_and(|tombstone| tombstone.deleted_at_ms >= competing.last_seen_ms);
+        if !already_deleted
+            && (competing.last_seen_ms, &competing.fingerprint_sha256)
+                > (record.last_seen_ms, &record.fingerprint_sha256)
+        {
+            return record_discarded_host_key(transaction, &record);
+        }
+        remove_discarded_host_key(transaction, &competing)?;
+    }
+    upsert_host_key(transaction, &record)
 }
 
 impl HostKeyRepository for SqliteHostKeyRepository {
@@ -767,7 +1086,7 @@ impl HostKeyRepository for SqliteHostKeyRepository {
             handle
                 .with_connection(move |conn| {
                     let transaction = conn
-                        .transaction()
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
                         .map_err(|err| map_sql_err("begin replace_trusted transaction", err))?;
                     if is_key_revoked_for_exact(
                         &transaction,
@@ -797,30 +1116,12 @@ impl HostKeyRepository for SqliteHostKeyRepository {
                         .execute(
                             "DELETE FROM host_keys
                              WHERE host_pattern_kind = 'exact' AND host = ?1 AND port = ?2
-                               AND algorithm = ?3 AND trust_state = 'trusted'",
-                            params![record.host, record.port as i64, record.algorithm],
+                               AND algorithm = ?3 AND trust_state = 'trusted' AND fingerprint_sha256 <> ?4",
+                            params![record.host, record.port as i64, record.algorithm, record.fingerprint_sha256],
                         )
                         .map_err(|err| map_sql_err("delete replaced exact host key", err))?;
 
-                    transaction
-                        .execute(
-                            "INSERT INTO host_keys (
-                                id, host_pattern_kind, host, port, algorithm,
-                                public_key_blob, fingerprint_sha256, trust_state,
-                                first_seen_ms, last_seen_ms
-                             ) VALUES (?1, 'exact', ?2, ?3, ?4, ?5, ?6, 'trusted', ?7, ?8)",
-                            params![
-                                record.id.as_canonical_string(),
-                                record.host,
-                                record.port as i64,
-                                record.algorithm,
-                                record.public_key_blob,
-                                record.fingerprint_sha256,
-                                record.first_seen_ms,
-                                record.last_seen_ms,
-                            ],
-                        )
-                        .map_err(|err| map_sql_err("insert replacement host key", err))?;
+                    upsert_host_key(&transaction, &record)?;
 
                     transaction
                         .commit()
@@ -833,115 +1134,18 @@ impl HostKeyRepository for SqliteHostKeyRepository {
 
     fn save_revoked<'a>(&'a self, record: &'a HostKeyRecord) -> BoxFuture<'a, DomainResult<()>> {
         let handle = self.handle.clone();
-        let mut record = record.clone();
         Box::pin(async move {
-            record.validate()?;
-            if record.host_pattern_kind == HostPatternKind::Exact {
-                record.host = normalize_exact_host(&record.host);
-            } else if crate::repositories::known_hosts::parse_hashed_host_token(&record.host)
-                .is_none()
-            {
-                return Err(DomainError::Validation(
-                    "revoked hashed host entry must be a valid '|1|<salt>|<hash>' token".into(),
-                ));
-            }
+            let mut record = normalize_host_key(record)?;
             record.trust_state = TrustState::Revoked;
             handle
                 .with_connection(move |conn| {
                     let transaction = conn
-                        .transaction()
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
                         .map_err(|err| map_sql_err("begin save_revoked transaction", err))?;
-                    let updated = transaction
-                        .execute(
-                            "UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = ?1
-                             WHERE host_pattern_kind = ?2 AND host = ?3 AND port = ?4
-                               AND algorithm = ?5 AND fingerprint_sha256 = ?6",
-                            params![
-                                record.last_seen_ms,
-                                record.host_pattern_kind.as_str(),
-                                record.host,
-                                record.port as i64,
-                                record.algorithm,
-                                record.fingerprint_sha256,
-                            ],
-                        )
-                        .map_err(|err| map_sql_err("upgrade host key to revoked", err))?;
-
-                    // Always upgrade matching opposite-representation trusted rows so
-                    // exact and hashed records never diverge with one left trusted.
-                    if record.host_pattern_kind == HostPatternKind::Exact {
-                        let canonical = canonical_openssh_host(&record.host, record.port);
-                        let hashed_ids = find_matching_hashed_ids(
-                            &transaction,
-                            &record.algorithm,
-                            Some(&record.fingerprint_sha256),
-                            Some(TrustState::Trusted),
-                            &canonical,
-                        )?;
-                        for row_id in hashed_ids {
-                            transaction
-                                .execute(
-                                    "UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = ?1 WHERE id = ?2",
-                                    params![record.last_seen_ms, row_id],
-                                )
-                                .map_err(|err| map_sql_err("revoke matching hashed key", err))?;
-                        }
-                    } else {
-                        let mut stmt = transaction
-                            .prepare(
-                                "SELECT id, host, port FROM host_keys
-                                 WHERE host_pattern_kind = 'exact' AND algorithm = ?1
-                                   AND fingerprint_sha256 = ?2 AND trust_state = 'trusted'",
-                            )
-                            .map_err(|err| map_sql_err("prepare exact revocation scan", err))?;
-                        let candidates: Vec<(String, String, u16)> = stmt
-                            .query_map(
-                                params![record.algorithm, record.fingerprint_sha256],
-                                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u16)),
-                            )
-                            .map_err(|err| map_sql_err("query exact revocation scan", err))?
-                            .collect::<rusqlite::Result<Vec<_>>>()
-                            .map_err(|err| map_sql_err("collect exact revocation scan", err))?;
-                        drop(stmt);
-                        for (row_id, exact_host, exact_port) in candidates {
-                            let canonical = canonical_openssh_host(&exact_host, exact_port);
-                            if matches_hashed_host(&record.host, &canonical)? {
-                                transaction
-                                    .execute(
-                                        "UPDATE host_keys SET trust_state = 'revoked', last_seen_ms = ?1 WHERE id = ?2",
-                                        params![record.last_seen_ms, row_id],
-                                    )
-                                    .map_err(|err| map_sql_err("revoke exact key via hashed entry", err))?;
-                            }
-                        }
-                    }
-
-                    if updated == 0 {
-                        transaction
-                            .execute(
-                                "INSERT INTO host_keys (
-                                    id, host_pattern_kind, host, port, algorithm,
-                                    public_key_blob, fingerprint_sha256, trust_state,
-                                    first_seen_ms, last_seen_ms
-                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'revoked', ?8, ?9)",
-                                params![
-                                    record.id.as_canonical_string(),
-                                    record.host_pattern_kind.as_str(),
-                                    record.host,
-                                    record.port as i64,
-                                    record.algorithm,
-                                    record.public_key_blob,
-                                    record.fingerprint_sha256,
-                                    record.first_seen_ms,
-                                    record.last_seen_ms,
-                                ],
-                            )
-                            .map_err(|err| map_sql_err("insert revoked host key", err))?;
-                    }
+                    upsert_revoked_host_key(&transaction, &record)?;
                     transaction
                         .commit()
-                        .map_err(|err| map_sql_err("commit save_revoked transaction", err))?;
-                    Ok(())
+                        .map_err(|err| map_sql_err("commit save_revoked transaction", err))
                 })
                 .await
         })
@@ -976,33 +1180,37 @@ impl SqliteSettingsRepository {
     }
 }
 
+pub(crate) fn read_app_settings_entry(
+    conn: &rusqlite::Connection,
+) -> DomainResult<Option<(AppSettings, i64)>> {
+    let stored: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT value_json, updated_at_ms FROM app_settings WHERE key = ?1",
+            params![APP_SETTINGS_KEY],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| map_sql_err("load app settings", err))?;
+    match stored {
+        Some((json, updated_at_ms)) => {
+            let settings: AppSettings = serde_json::from_str(&json)
+                .map_err(|err| DomainError::Storage(format!("invalid app_settings JSON: {err}")))?;
+            settings.validate()?;
+            Ok(Some((settings, updated_at_ms)))
+        }
+        None => Ok(None),
+    }
+}
+
 impl SettingsRepository for SqliteSettingsRepository {
     fn load(&self) -> BoxFuture<'_, DomainResult<AppSettings>> {
         let handle = self.handle.clone();
         Box::pin(async move {
             handle
                 .with_connection(|conn| {
-                    let stored: Option<String> = conn
-                        .query_row(
-                            "SELECT value_json FROM app_settings WHERE key = ?1",
-                            params![APP_SETTINGS_KEY],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(|err| map_sql_err("load app settings", err))?;
-                    match stored {
-                        Some(json) => {
-                            let settings: AppSettings =
-                                serde_json::from_str(&json).map_err(|err| {
-                                    DomainError::Storage(format!(
-                                        "invalid app_settings JSON: {err}"
-                                    ))
-                                })?;
-                            settings.validate()?;
-                            Ok(settings)
-                        }
-                        None => Ok(AppSettings::default()),
-                    }
+                    Ok(read_app_settings_entry(conn)?
+                        .map(|(settings, _updated)| settings)
+                        .unwrap_or_default())
                 })
                 .await
         })
@@ -1021,18 +1229,226 @@ impl SettingsRepository for SqliteSettingsRepository {
                 .as_millis() as i64;
             handle
                 .with_connection(move |conn| {
+                    // The stored revision is the sync revision for portable settings:
+                    // device-local-only changes (sync setup, vault toggle, local shell)
+                    // must not advance it, or a fresh device saving defaults could
+                    // supersede another device's customized portable preferences.
+                    let existing = read_app_settings_entry(conn)?;
+                    let revision_ms = match &existing {
+                        Some((existing_settings, existing_ms))
+                            if existing_settings.portable() == settings.portable() =>
+                        {
+                            *existing_ms
+                        }
+                        // A portable edit must advance past an imported revision even
+                        // when this device's clock is behind the revision's origin.
+                        Some((_, existing_ms)) => now_ms.max(existing_ms.saturating_add(1)),
+                        None if settings.portable() == AppSettings::default().portable() => 0,
+                        None => now_ms,
+                    };
                     conn.execute(
                         "INSERT INTO app_settings (key, value_json, updated_at_ms)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT(key) DO UPDATE SET
                              value_json = excluded.value_json,
                              updated_at_ms = excluded.updated_at_ms",
-                        params![APP_SETTINGS_KEY, json, now_ms],
+                        params![APP_SETTINGS_KEY, json, revision_ms],
                     )
                     .map_err(|err| map_sql_err("save app settings", err))?;
                     Ok(())
                 })
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod sync_host_key_tests {
+    use super::*;
+
+    fn record() -> HostKeyRecord {
+        HostKeyRecord {
+            id: HostKeyId::generate(),
+            host_pattern_kind: HostPatternKind::Exact,
+            host: "EXAMPLE.TEST".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            public_key_blob: vec![1, 2, 3],
+            fingerprint_sha256: "SHA256:fixture".into(),
+            trust_state: TrustState::Trusted,
+            first_seen_ms: 10,
+            last_seen_ms: 20,
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_save_only_advances_revision_for_portable_changes() {
+        use domain::model::UiThemeMode;
+        use domain::traits::SettingsRepository;
+
+        let handle = StorageHandle::open_in_memory().unwrap();
+        let repo = SqliteSettingsRepository::new(handle.clone());
+        let revision = |handle: &StorageHandle| {
+            let handle = handle.clone();
+            async move {
+                handle
+                    .with_connection(|conn| {
+                        Ok(read_app_settings_entry(conn)?.map(|(_, updated)| updated))
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // A first save of default portable preferences carries revision 0 so it
+        // can never supersede a customized vault revision from another device.
+        repo.save(&AppSettings::default()).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(0));
+
+        // Device-local-only changes keep the revision.
+        let mut device_local = AppSettings::default();
+        device_local.sync.device_id = Some("device-a".into());
+        device_local.use_local_vault = true;
+        device_local.terminal.local_shell_program = Some("/bin/sh".into());
+        repo.save(&device_local).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(0));
+
+        // A portable change advances the revision, and later device-local-only
+        // saves preserve it.
+        let mut customized = device_local.clone();
+        customized.ui_theme = UiThemeMode::Dark;
+        repo.save(&customized).await.unwrap();
+        let advanced = revision(&handle).await.unwrap();
+        assert!(advanced > 0);
+        customized.sync.device_id = Some("device-b".into());
+        customized.terminal.local_shell_program = Some("/bin/bash".into());
+        repo.save(&customized).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(advanced));
+
+        // A portable edit also advances past an imported future revision even
+        // though the local wall clock is behind it.
+        let imported = advanced + 10_000_000;
+        handle
+            .with_connection(move |conn| {
+                conn.execute("UPDATE app_settings SET updated_at_ms = ?1", [imported])
+                    .map_err(|err| map_sql_err("seed imported settings revision", err))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut edited = customized.clone();
+        edited.ui_theme = UiThemeMode::Light;
+        repo.save(&edited).await.unwrap();
+        assert_eq!(revision(&handle).await, Some(imported + 1));
+    }
+
+    #[tokio::test]
+    async fn sync_uses_natural_key_across_device_ids_and_never_unrevokes() {
+        let repository = SqliteHostKeyRepository::new(StorageHandle::open_in_memory().unwrap());
+        let trusted = record();
+        repository.save_trusted(&trusted).await.unwrap();
+        let revoked = HostKeyRecord {
+            id: HostKeyId::generate(),
+            host: "[example.test]".into(),
+            trust_state: TrustState::Revoked,
+            first_seen_ms: 5,
+            last_seen_ms: 8,
+            ..trusted.clone()
+        };
+        repository.upsert_synced(&revoked).await.unwrap();
+        let newer_trusted = HostKeyRecord {
+            id: HostKeyId::generate(),
+            last_seen_ms: 50,
+            ..trusted.clone()
+        };
+        repository.upsert_synced(&newer_trusted).await.unwrap();
+        let stored = repository.list().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, trusted.id);
+        assert_eq!(stored[0].natural_key(), trusted.natural_key());
+        assert_eq!(stored[0].trust_state, TrustState::Revoked);
+        assert_eq!(stored[0].first_seen_ms, 5);
+        assert_eq!(stored[0].last_seen_ms, 50);
+    }
+
+    #[tokio::test]
+    async fn different_trusted_keys_resolve_to_one_row_in_either_order() {
+        let left = record();
+        let right = HostKeyRecord {
+            id: HostKeyId::generate(),
+            fingerprint_sha256: "SHA256:newer".into(),
+            public_key_blob: vec![4],
+            last_seen_ms: left.last_seen_ms + 1,
+            ..left.clone()
+        };
+        for (first, second) in [(&left, &right), (&right, &left)] {
+            let repository = SqliteHostKeyRepository::new(StorageHandle::open_in_memory().unwrap());
+            repository.upsert_synced(first).await.unwrap();
+            repository.upsert_synced(second).await.unwrap();
+            let stored = repository.list().await.unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].natural_key(), right.natural_key());
+        }
+    }
+
+    #[tokio::test]
+    async fn synced_revocation_also_reconciles_openssh_hashed_host_records() {
+        let repository = SqliteHostKeyRepository::new(StorageHandle::open_in_memory().unwrap());
+        let trusted = record();
+        repository.save_trusted(&trusted).await.unwrap();
+        let hashed_host = known_hosts::encode_hashed_host(
+            &canonical_openssh_host(&trusted.host, trusted.port),
+            &[7; 20],
+        )
+        .unwrap();
+        let revoked = HostKeyRecord {
+            id: HostKeyId::generate(),
+            host_pattern_kind: HostPatternKind::HashedHmac,
+            host: hashed_host,
+            port: 0,
+            trust_state: TrustState::Revoked,
+            ..trusted.clone()
+        };
+        repository.upsert_synced(&revoked).await.unwrap();
+        repository.upsert_synced(&trusted).await.unwrap();
+        let stored = repository.list().await.unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(
+            stored
+                .iter()
+                .all(|record| record.trust_state == TrustState::Revoked)
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_matches_security_identity_even_if_incoming_row_id_is_already_used() {
+        let repository = SqliteHostKeyRepository::new(StorageHandle::open_in_memory().unwrap());
+        let target = record();
+        let other = HostKeyRecord {
+            id: HostKeyId::generate(),
+            host: "other.test".into(),
+            ..target.clone()
+        };
+        repository.save_trusted(&target).await.unwrap();
+        repository.save_trusted(&other).await.unwrap();
+        repository
+            .save_revoked(&HostKeyRecord {
+                id: other.id,
+                ..target.clone()
+            })
+            .await
+            .unwrap();
+        let stored = repository.list().await.unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(
+            stored
+                .iter()
+                .any(|key| key.id == target.id && key.trust_state == TrustState::Revoked)
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|key| key.id == other.id && key.trust_state == TrustState::Trusted)
+        );
     }
 }

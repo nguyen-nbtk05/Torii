@@ -100,4 +100,44 @@ pub enum DomainError {
 
     #[error("local PTY I/O error: {0}")]
     PtyIo(String),
+
+    #[error("remote desktop protocol error: {0}")]
+    RemoteDesktopProtocol(String),
+
+    #[error("remote desktop authentication failed: {0}")]
+    RemoteDesktopAuthFailed(String),
+
+    #[error(
+        "remote desktop TLS certificate mismatch (expected: {expected_fingerprint}, presented: {presented_fingerprint})"
+    )]
+    RemoteDesktopTlsMismatch {
+        expected_fingerprint: String,
+        presented_fingerprint: String,
+    },
+
+    #[error("invalid backup format: {0}")]
+    BackupFormatInvalid(String),
+
+    #[error("backup authentication failed")]
+    BackupAuthenticationFailed,
+
+    #[error("local vault is locked")]
+    VaultLocked,
+
+    #[error("sync backend error: {0}")]
+    SyncBackend(String),
+
+    #[error("sync conflict: {0}")]
+    SyncConflict(String),
+
+    #[error(
+        "sync requires rebootstrap (last sync: {last_sync_at_ms}, tombstone horizon: {tombstone_horizon_ms})"
+    )]
+    SyncRebootstrapRequired {
+        last_sync_at_ms: i64,
+        tombstone_horizon_ms: i64,
+    },
+
+    #[error("sync cryptography error: {0}")]
+    SyncCrypto(String),
 }

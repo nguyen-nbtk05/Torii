@@ -319,6 +319,56 @@ pub struct ServerProfile {
 }
 
 impl ServerProfile {
+    /// Omit device-local Cloudflare Interactive SSO session metadata from sync.
+    pub fn portable(&self) -> Self {
+        let mut profile = self.clone();
+        if let TransportKind::CloudflareAccessWs {
+            auth:
+                CloudflareAuthMode::InteractiveSso {
+                    jwt_ref,
+                    jwt_expires_at_ms,
+                },
+            ..
+        } = &mut profile.transport
+        {
+            *jwt_ref = None;
+            *jwt_expires_at_ms = None;
+        }
+        profile
+    }
+
+    /// Apply synced metadata while retaining the local SSO token only for the same hostname.
+    pub fn with_local_cloudflare_jwt(&self, local: Option<&Self>) -> Self {
+        let mut profile = self.portable();
+        if let (
+            Some(TransportKind::CloudflareAccessWs {
+                hostname: local_host,
+                auth:
+                    CloudflareAuthMode::InteractiveSso {
+                        jwt_ref: local_ref,
+                        jwt_expires_at_ms: local_expiry,
+                    },
+            }),
+            TransportKind::CloudflareAccessWs {
+                hostname,
+                auth:
+                    CloudflareAuthMode::InteractiveSso {
+                        jwt_ref,
+                        jwt_expires_at_ms,
+                    },
+            },
+        ) = (
+            local.map(|server| &server.transport),
+            &mut profile.transport,
+        ) && local_host.trim().eq_ignore_ascii_case(hostname.trim())
+            && local_ref.is_some() == local_expiry.is_some()
+        {
+            jwt_ref.clone_from(local_ref);
+            *jwt_expires_at_ms = *local_expiry;
+        }
+        profile
+    }
+
     /// Validate server metadata before saving or opening a transport.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.name.trim().is_empty() {

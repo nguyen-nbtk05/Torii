@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
+use crate::model::SyncSettings;
 
 /// User-selectable desktop interface language.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,14 +154,81 @@ pub struct AppSettings {
     pub terminal: TerminalSettings,
     #[serde(default)]
     pub monitor: MonitorSettings,
+    #[serde(default)]
+    pub sync: SyncSettings,
+    #[serde(default)]
+    pub use_local_vault: bool,
+    /// Idle locking interval in minutes. Zero disables automatic locking.
+    #[serde(default)]
+    pub local_vault_auto_lock_mins: u16,
 }
 
 impl AppSettings {
     /// Validate top-level settings and nested terminal settings.
     pub fn validate(&self) -> Result<(), DomainError> {
         self.terminal.validate()?;
-        self.monitor.validate()
+        self.monitor.validate()?;
+        self.sync.validate()
     }
+
+    /// Project user preferences into a payload without local paths or vault configuration.
+    pub fn portable(&self) -> PortableAppSettings {
+        PortableAppSettings {
+            ui_locale: self.ui_locale,
+            ui_theme: self.ui_theme,
+            terminal: PortableTerminalSettings {
+                font_family: self.terminal.font_family.clone(),
+                font_size: self.terminal.font_size,
+                theme_name: self.terminal.theme_name.clone(),
+                scrollback_lines: self.terminal.scrollback_lines,
+                paste_protection: self.terminal.paste_protection,
+                osc52_policy: self.terminal.osc52_policy,
+            },
+            monitor: self.monitor.clone(),
+        }
+    }
+
+    /// Apply portable preferences without changing this device's shell, vault, or sync setup.
+    pub fn with_portable(&self, portable: &PortableAppSettings) -> Result<Self, DomainError> {
+        let settings = Self {
+            ui_locale: portable.ui_locale,
+            ui_theme: portable.ui_theme,
+            terminal: TerminalSettings {
+                font_family: portable.terminal.font_family.clone(),
+                font_size: portable.terminal.font_size,
+                theme_name: portable.terminal.theme_name.clone(),
+                scrollback_lines: portable.terminal.scrollback_lines,
+                paste_protection: portable.terminal.paste_protection,
+                osc52_policy: portable.terminal.osc52_policy,
+                local_shell_program: self.terminal.local_shell_program.clone(),
+            },
+            monitor: portable.monitor.clone(),
+            ..self.clone()
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+}
+
+/// The settings that may be moved safely between devices by E2EE sync.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableAppSettings {
+    pub ui_locale: UiLocale,
+    pub ui_theme: UiThemeMode,
+    pub terminal: PortableTerminalSettings,
+    pub monitor: MonitorSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableTerminalSettings {
+    pub font_family: String,
+    pub font_size: f32,
+    pub theme_name: String,
+    pub scrollback_lines: usize,
+    pub paste_protection: bool,
+    pub osc52_policy: Osc52Policy,
 }
 
 #[cfg(test)]
@@ -174,6 +242,74 @@ mod tests {
         assert_eq!(parsed.monitor.interval_secs, 2);
         assert_eq!(parsed.monitor.history_capacity, 120);
         assert_eq!(parsed.terminal.local_shell_program, None);
+        assert_eq!(parsed.sync, SyncSettings::default());
+        assert!(!parsed.use_local_vault);
+        assert_eq!(parsed.local_vault_auto_lock_mins, 0);
+    }
+
+    #[test]
+    fn legacy_monitor_settings_without_sync_or_vault_deserialize_with_defaults() {
+        let legacy = r#"{"ui_locale":"vi","ui_theme":"dark","terminal":{"font_family":"Fixture","font_size":12.0,"theme_name":"t","scrollback_lines":200,"paste_protection":true,"osc52_policy":"disabled","local_shell_program":"/bin/bash"},"monitor":{"interval_secs":5,"history_capacity":60}}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.validate().is_ok());
+        assert_eq!(parsed.sync, SyncSettings::default());
+        assert!(!parsed.use_local_vault);
+        assert_eq!(parsed.local_vault_auto_lock_mins, 0);
+        assert_eq!(
+            parsed.terminal.local_shell_program.as_deref(),
+            Some("/bin/bash")
+        );
+        assert_eq!(parsed.monitor.interval_secs, 5);
+    }
+
+    #[test]
+    fn portable_settings_omit_and_preserve_device_local_configuration() {
+        use crate::model::SyncConfig;
+
+        let local = AppSettings {
+            sync: SyncSettings {
+                device_id: Some("device-local".into()),
+                backend: Some(SyncConfig::Git {
+                    remote_url: "https://example.test/repo.git".into(),
+                    branch: "main".into(),
+                    local_directory: Some("C:/local/sync".into()),
+                    secret_ref: None,
+                }),
+                ..SyncSettings::default()
+            },
+            use_local_vault: true,
+            local_vault_auto_lock_mins: 15,
+            terminal: TerminalSettings {
+                local_shell_program: Some("C:/local/shell.exe".into()),
+                ..TerminalSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        let portable = local.portable();
+        let json = serde_json::to_string(&portable).unwrap();
+        for excluded in [
+            "device_id",
+            "local_shell_program",
+            "use_local_vault",
+            "local_vault_auto_lock_mins",
+            "local_directory",
+            "C:/local",
+        ] {
+            assert!(!json.contains(excluded));
+        }
+        let remote = PortableAppSettings {
+            ui_locale: UiLocale::Vi,
+            ..portable
+        };
+        let updated = local.with_portable(&remote).unwrap();
+        assert_eq!(updated.ui_locale, UiLocale::Vi);
+        assert_eq!(updated.sync, local.sync);
+        assert_eq!(
+            updated.terminal.local_shell_program,
+            local.terminal.local_shell_program
+        );
+        assert!(updated.use_local_vault);
+        assert_eq!(updated.local_vault_auto_lock_mins, 15);
     }
 
     #[test]

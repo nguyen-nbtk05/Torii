@@ -10,7 +10,7 @@ mod views;
 
 use domain::traits::SettingsRepository;
 use gpui_kit::{AppContext, Bounds, Size, TaskExt, WindowBounds, WindowOptions, px, size};
-use storage::StorageHandle;
+use storage::{SqliteSettingsRepository, StorageHandle};
 
 use crate::app::runtime::AsyncRuntime;
 use crate::app::{AppServices, ToriiApp};
@@ -49,15 +49,34 @@ fn main() {
         );
     }
 
-    let (services, ui_rx) = AppServices::build(runtime.clone(), storage, recovery_notice);
-    let initial_settings = runtime
-        .block_on(services.settings.load())
-        .unwrap_or_default();
+    let settings_repo = SqliteSettingsRepository::new(storage.clone());
+    let initial_settings = match runtime.block_on(settings_repo.load()) {
+        Ok(settings) => settings,
+        Err(err) => {
+            // Never activate secret operations on assumed-default settings: the
+            // vault routing in a failed load is unknown, not "disabled". Defaults
+            // are only reached via Ok when the repository reports no settings row.
+            tracing::error!(
+                error = %err,
+                "failed to load initial settings; refusing to start with unknown vault routing"
+            );
+            return;
+        }
+    };
+    let (services, ui_rx) =
+        AppServices::build(runtime.clone(), storage, &initial_settings, recovery_notice);
 
     let shutdown_runtime = runtime.clone();
     let shutdown_pool = services.pool.clone();
     let shutdown_forwards = services.forward_manager.clone();
     let shutdown_ptys = services.local_ptys.clone();
+    let shutdown_remote_desktops = services.remote_desktops_registry.clone();
+    let shutdown_sync = services.sync_scheduler.clone();
+    let shutdown_manual_sync = services.manual_sync_cancel.clone();
+    let shutdown_manual_tasks = services.manual_sync_tasks.clone();
+    let shutdown_vault = services.persistent_store.local_vault().clone();
+    let shutdown_cycle_lock = services.sync_cycle_lock.clone();
+    let shutdown_settings_lock = services.settings_lock.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -89,6 +108,31 @@ fn main() {
         });
 
     shutdown_runtime.block_on(async {
+        shutdown_manual_sync.cancel();
+        shutdown_manual_tasks.close();
+        shutdown_sync
+            .shutdown(std::time::Duration::from_secs(3))
+            .await;
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shutdown_manual_tasks.wait(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("manual sync tasks exceeded the graceful shutdown window");
+        }
+        // Locking the vault mid-apply would fail secret writes and leave SQLite and
+        // the secret store diverged, so wait out any in-flight apply/rollback first.
+        // Lock order matches run_sync_cycle (cycle lock, then settings lock).
+        {
+            let _cycle_guard = shutdown_cycle_lock.lock().await;
+            let _settings_guard = shutdown_settings_lock.lock().await;
+            shutdown_vault.lock().await;
+        }
+        shutdown_remote_desktops
+            .shutdown(std::time::Duration::from_secs(3))
+            .await;
         shutdown_pool.begin_shutdown();
         shutdown_ptys
             .shutdown(std::time::Duration::from_secs(3))

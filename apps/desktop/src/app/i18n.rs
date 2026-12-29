@@ -125,5 +125,12 @@ mod tests {
             i18n.format("terminal", "paste_message", &[("lines", "5")])
                 .contains('5')
         );
+        for required_section in ["remote_desktop", "backup", "vault", "sync"] {
+            assert!(
+                en.contains_key(required_section),
+                "missing localization section '{required_section}'"
+            );
+        }
+        assert_eq!(i18n.text("workspace", "remote_desktop"), "Màn hình từ xa");
     }
 }

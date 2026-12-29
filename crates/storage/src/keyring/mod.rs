@@ -1,4 +1,9 @@
-//! OS keyring persistence and ephemeral zeroized in-memory session secret cache.
+//! OS keyring persistence, opt-in local encrypted vault, and ephemeral zeroized in-memory
+//! session secret cache.
+
+pub mod vault;
+
+pub use vault::{LOCAL_VAULT_FILE_NAME, LocalVaultSecretStore};
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -461,6 +466,11 @@ impl CompositeSecretStore {
     pub fn session_cache(&self) -> &SessionSecretCache {
         &self.session
     }
+
+    /// Access the underlying persistent store directly, excluding session-only cache entries.
+    pub fn persistent(&self) -> &Arc<dyn SecretStore> {
+        &self.persistent
+    }
 }
 
 impl SecretStore for CompositeSecretStore {
@@ -489,7 +499,11 @@ impl SecretStore for CompositeSecretStore {
             let removed_from_session = self.session.remove(&reference)?;
             match self.persistent.delete(&reference).await {
                 Ok(()) => Ok(()),
-                Err(DomainError::KeyringUnavailable) if removed_from_session => Ok(()),
+                Err(DomainError::KeyringUnavailable | DomainError::VaultLocked)
+                    if removed_from_session =>
+                {
+                    Ok(())
+                }
                 Err(err) => Err(err),
             }
         })

@@ -23,7 +23,7 @@ impl SqlitePortForwardRepository {
     }
 }
 
-fn read_rule(row: &Row<'_>) -> rusqlite::Result<PortForwardRule> {
+pub(crate) fn read_rule(row: &Row<'_>) -> rusqlite::Result<PortForwardRule> {
     let kind: String = row.get(3)?;
     let rule = PortForwardRule {
         id: parse_required_id(row.get(0)?)?,

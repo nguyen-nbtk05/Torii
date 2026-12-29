@@ -5,12 +5,15 @@ pub mod repositories;
 pub mod secret_store;
 pub mod sftp;
 pub mod ssh;
+pub mod sync;
 
 pub use command::{CommandOutput, CommandRunner};
 pub use repositories::{
     FolderRepository, HostKeyRepository, IdentityRepository, PortForwardRepository,
-    ServerRepository, SettingsRepository, SnippetRepository,
+    RemoteDesktopRepository, ServerRepository, SettingsRepository, SnippetRepository,
+    SyncStateRepository, SyncTombstoneRepository,
 };
 pub use secret_store::{BoxFuture, SecretKind, SecretStore};
 pub use sftp::{CancellationSignal, RemoteFileStore, TransferObserver};
 pub use ssh::{HostKeyVerifier, SshSessionHandle, TerminalByteSink, TerminalResize, UrlLauncher};
+pub use sync::SyncBackend;

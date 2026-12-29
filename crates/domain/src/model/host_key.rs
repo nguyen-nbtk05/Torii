@@ -4,6 +4,7 @@ use core::fmt;
 use core::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::DomainError;
 use crate::model::ids::HostKeyId;
@@ -102,6 +103,17 @@ pub struct HostKeyRecord {
 }
 
 impl HostKeyRecord {
+    /// The security identity used for sync and restore, independent of a device's row ID.
+    pub fn natural_key(&self) -> HostKeyNaturalKey {
+        HostKeyNaturalKey::new(
+            self.host_pattern_kind,
+            &self.host,
+            self.port,
+            &self.algorithm,
+            &self.fingerprint_sha256,
+        )
+    }
+
     /// Validate host-key record invariants matching the SQLite contract.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.host.trim().is_empty() {
@@ -146,6 +158,60 @@ impl HostKeyRecord {
             }
         }
         Ok(())
+    }
+}
+
+/// Canonical identity of a particular SSH host public key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostKeyNaturalKey {
+    pub host_pattern_kind: HostPatternKind,
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint_sha256: String,
+}
+
+impl HostKeyNaturalKey {
+    pub fn new(
+        host_pattern_kind: HostPatternKind,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        fingerprint_sha256: &str,
+    ) -> Self {
+        Self {
+            host_pattern_kind,
+            host: match host_pattern_kind {
+                HostPatternKind::Exact => normalize_exact_host(host),
+                HostPatternKind::HashedHmac => host.to_owned(),
+            },
+            port,
+            algorithm: algorithm.to_owned(),
+            fingerprint_sha256: fingerprint_sha256.to_owned(),
+        }
+    }
+
+    /// Stable, path-safe SHA-256 object ID. Length framing makes tuple boundaries unambiguous.
+    pub fn sync_entity_id(&self) -> String {
+        let mut hasher = Sha256::new();
+        let port = self.port.to_be_bytes();
+        for value in [
+            self.host_pattern_kind.as_str().as_bytes(),
+            self.host.as_bytes(),
+            port.as_slice(),
+            self.algorithm.as_bytes(),
+            self.fingerprint_sha256.as_bytes(),
+        ] {
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value);
+        }
+        let mut result = String::with_capacity(64);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for byte in hasher.finalize() {
+            result.push(char::from(HEX[(byte >> 4) as usize]));
+            result.push(char::from(HEX[(byte & 0x0f) as usize]));
+        }
+        result
     }
 }
 
@@ -218,15 +284,21 @@ pub struct KnownHostsImportSummary {
     pub skipped_unsupported: usize,
 }
 
-/// Format a canonical OpenSSH host target (`host` for port 22, `[host]:port` otherwise).
-pub fn canonical_openssh_host(host: &str, port: u16) -> String {
+/// Normalize an exact host name, including bracketed address input.
+pub fn normalize_exact_host(host: &str) -> String {
     let normalized = host.trim().to_ascii_lowercase();
-    let bare = normalized
+    normalized
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(&normalized);
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+/// Format a canonical OpenSSH host target (`host` for port 22, `[host]:port` otherwise).
+pub fn canonical_openssh_host(host: &str, port: u16) -> String {
+    let bare = normalize_exact_host(host);
     if port == 22 {
-        bare.to_string()
+        bare
     } else {
         format!("[{bare}]:{port}")
     }

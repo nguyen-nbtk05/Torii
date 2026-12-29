@@ -2,13 +2,17 @@
 //! and encrypted backup/restore.
 
 pub mod backup;
+pub(crate) mod crypto;
 pub mod db;
 pub mod keyring;
 pub mod repositories;
+pub mod sync_store;
 
+pub use backup::{export_backup, export_backup_to_file, restore_backup, restore_backup_from_file};
 pub use db::{DatabaseRecoveryNotice, StorageHandle};
 pub use keyring::{
-    CompositeSecretStore, KEYRING_SERVICE_NAME, OsKeyringSecretStore, SessionSecretCache,
+    CompositeSecretStore, KEYRING_SERVICE_NAME, LOCAL_VAULT_FILE_NAME, LocalVaultSecretStore,
+    OsKeyringSecretStore, SessionSecretCache,
 };
 pub use repositories::known_hosts::{
     compute_sha256_fingerprint, encode_hashed_host, import_known_hosts, import_known_hosts_file,
@@ -16,8 +20,14 @@ pub use repositories::known_hosts::{
 };
 pub use repositories::{
     SqliteFolderRepository, SqliteHostKeyRepository, SqliteIdentityRepository,
-    SqlitePortForwardRepository, SqliteServerRepository, SqliteSettingsRepository,
-    SqliteSnippetRepository,
+    SqlitePortForwardRepository, SqliteRemoteDesktopRepository, SqliteServerRepository,
+    SqliteSettingsRepository, SqliteSnippetRepository, SqliteSyncStateRepository,
+    SqliteSyncTombstoneRepository,
+};
+pub use sync_store::{
+    LocalSyncBaseline, apply_remote_sync_changes, apply_remote_sync_changes_if_unchanged,
+    collect_local_sync_baseline, collect_local_sync_snapshot,
+    collect_local_sync_snapshot_with_baseline,
 };
 
 #[cfg(test)]
@@ -572,6 +582,20 @@ mod tests {
             .delete(&reference)
             .await
             .expect("deleting session-only secret succeeds without keyring");
+
+        let directory = tempdir().unwrap();
+        let locked_vault = CompositeSecretStore::new(
+            Arc::new(LocalVaultSecretStore::in_data_dir(directory.path())),
+            SessionSecretCache::new(),
+        );
+        locked_vault
+            .set_session_only(&reference, SecretString::new("session-only"))
+            .unwrap();
+        assert!(locked_vault.delete(&reference).await.is_ok());
+        assert!(matches!(
+            locked_vault.delete(&reference).await,
+            Err(DomainError::VaultLocked)
+        ));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use gpui_kit::{
 
 use crate::app::i18n::I18n;
 use crate::app::state::NavSection;
+use crate::app::vault_store::VaultUiStatus;
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::accent_color;
 
@@ -21,9 +22,11 @@ pub struct SidebarProps<'a> {
     pub i18n: &'a I18n,
     pub is_dark: bool,
     pub has_local_tab: bool,
+    pub vault_status: VaultUiStatus,
     pub on_select: ValueCallback<NavSection>,
     pub on_toggle_collapse: ActionCallback,
     pub on_open_local_shell: ActionCallback,
+    pub on_vault_action: ActionCallback,
 }
 
 /// Render the collapsible left navigation sidebar.
@@ -35,9 +38,11 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         i18n,
         is_dark,
         has_local_tab,
+        vault_status,
         on_select,
         on_toggle_collapse,
         on_open_local_shell,
+        on_vault_action,
     } = props;
     let theme = cx.theme();
     let accent = accent_color(is_dark);
@@ -84,6 +89,13 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
             "icons/scroll-text.svg",
             "snippets",
             i18n.text("nav", "snippets"),
+            None,
+        ),
+        (
+            NavSection::RemoteDesktop,
+            "icons/monitor.svg",
+            "remote-desktop",
+            i18n.text("nav", "remote_desktop"),
             None,
         ),
         (
@@ -260,5 +272,62 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                             .child(i18n.text("local", "open_shell").to_string()),
                     )
                 }),
+        )
+        .when(
+            matches!(
+                vault_status,
+                VaultUiStatus::Locked | VaultUiStatus::Unlocked
+            ),
+            |sidebar| {
+                let is_unlocked = vault_status == VaultUiStatus::Unlocked;
+                let vault_icon = if is_unlocked {
+                    "icons/lock-open.svg"
+                } else {
+                    "icons/lock.svg"
+                };
+                let vault_label = if is_unlocked {
+                    i18n.text("vault", "unlocked_indicator")
+                } else {
+                    i18n.text("vault", "lock_indicator")
+                };
+                let vault_color = if is_unlocked {
+                    gpui_kit::rgb(0x2E7D4F)
+                } else {
+                    gpui_kit::rgb(0xE58A3C)
+                };
+                sidebar.child(
+                    h_flex()
+                        .id("sidebar-vault-status")
+                        .w_full()
+                        .h(px(34.0))
+                        .px(rems(0.5))
+                        .gap(rems(0.5))
+                        .items_center()
+                        .when(collapsed, |el| el.justify_center())
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .overflow_hidden()
+                        .bg(theme.muted)
+                        .border(px(1.0))
+                        .border_color(theme.border)
+                        .on_click(move |_event, window, cx| on_vault_action(window, cx))
+                        .child(
+                            Icon::empty()
+                                .path(vault_icon)
+                                .size(px(15.0))
+                                .text_color(vault_color),
+                        )
+                        .when(!collapsed, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(vault_color)
+                                    .overflow_hidden()
+                                    .child(vault_label.to_string()),
+                            )
+                        }),
+                )
+            },
         )
 }

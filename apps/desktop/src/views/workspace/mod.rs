@@ -1,6 +1,5 @@
 //! Multi-tab SSH workspace hosting active GPU terminal sessions and scrollback search.
 
-use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -118,14 +117,16 @@ fn render_pane_node(
                 .bg(theme.muted)
                 .border_b(px(1.))
                 .border_color(theme.border);
-            let mut tool_entries: Vec<(PaneTool, &str)> = vec![(PaneTool::Terminal, "terminal")];
-            if !pane.is_local {
-                tool_entries.extend([
-                    (PaneTool::Sftp, "sftp"),
-                    (PaneTool::Editor, "editor"),
-                    (PaneTool::Monitor, "monitor"),
-                ]);
-            }
+            let tool_entries: Vec<(PaneTool, &str)> = [
+                (PaneTool::Terminal, "terminal"),
+                (PaneTool::Sftp, "sftp"),
+                (PaneTool::Editor, "editor"),
+                (PaneTool::Monitor, "monitor"),
+                (PaneTool::RemoteDesktop, "remote_desktop"),
+            ]
+            .into_iter()
+            .filter(|(tool, _)| pane.supports_tool(*tool))
+            .collect();
             for (tool, key) in tool_entries {
                 let cb = on_action.clone();
                 tools = tools.child(
@@ -136,16 +137,6 @@ fn render_pane_node(
                         .on_click(move |_, window, cx| {
                             cb(PaneAction::Switch(id, tool), window, cx)
                         }),
-                );
-            }
-            if !pane.is_local {
-                tools = tools.child(
-                    Button::new(gpui_kit::ElementId::Name(
-                        format!("pane-{id}-remote_desktop").into(),
-                    ))
-                    .ghost()
-                    .disabled(true)
-                    .label(i18n.text("workspace", "remote_desktop").to_string()),
                 );
             }
             tools = tools.child(

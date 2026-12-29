@@ -1,5 +1,7 @@
 //! Application and terminal settings view with live `en`/`vi` and theme switching.
 
+pub mod security_sync_cards;
+
 use domain::model::{AppSettings, Osc52Policy, UiLocale, UiThemeMode};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -10,7 +12,13 @@ use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relativ
 use terminal::BUNDLED_THEMES;
 
 use crate::app::i18n::I18n;
+use crate::app::state::{BackupUiState, SyncUiState};
+use crate::app::vault_store::VaultUiStatus;
 use crate::components::{ActionCallback, ValueCallback};
+
+pub use security_sync_cards::{
+    BackupForm, SecuritySyncCallbacks, SyncForm, VaultForm, render_security_sync_cards,
+};
 
 /// Editable terminal input controls in the Settings view.
 pub struct SettingsForm {
@@ -18,6 +26,9 @@ pub struct SettingsForm {
     pub font_size: Entity<InputState>,
     pub scrollback_lines: Entity<InputState>,
     pub local_shell_program: Entity<InputState>,
+    pub backup: BackupForm,
+    pub vault: VaultForm,
+    pub sync: SyncForm,
 }
 
 /// Callbacks injected by `ToriiApp` into the Settings view.
@@ -32,11 +43,18 @@ pub struct SettingsCallbacks {
 }
 
 /// Render the Settings view.
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_view(
     settings: &AppSettings,
     form: &SettingsForm,
+    backup_ui: &BackupUiState,
+    vault_status: VaultUiStatus,
+    local_vault_initialized: bool,
+    local_vault_unlocked: bool,
+    sync_ui: &SyncUiState,
     i18n: &I18n,
     callbacks: &SettingsCallbacks,
+    security_callbacks: &SecuritySyncCallbacks,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -283,6 +301,20 @@ pub fn render_settings_view(
                     ),
                 ),
         )
+        .children(render_security_sync_cards(
+            settings,
+            backup_ui,
+            vault_status,
+            local_vault_initialized,
+            local_vault_unlocked,
+            sync_ui,
+            &form.backup,
+            &form.vault,
+            &form.sync,
+            i18n,
+            security_callbacks,
+            cx,
+        ))
         .overflow_y_scrollbar()
 }
 

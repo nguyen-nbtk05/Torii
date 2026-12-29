@@ -21,7 +21,7 @@ impl SqliteSnippetRepository {
     }
 }
 
-fn read_snippet(row: &Row<'_>) -> rusqlite::Result<Snippet> {
+pub(crate) fn read_snippet(row: &Row<'_>) -> rusqlite::Result<Snippet> {
     let tags_json: String = row.get(5)?;
     let tags = serde_json::from_str::<Vec<String>>(&tags_json).map_err(|err| {
         let error = domain::DomainError::Validation(format!(
@@ -161,6 +161,9 @@ mod tests {
         );
         folders.delete(folder.id).await.unwrap();
         snippet.folder_id = None;
+        let detached = repository.get(snippet.id).await.unwrap().unwrap();
+        assert!(detached.updated_at_ms > snippet.updated_at_ms);
+        snippet.updated_at_ms = detached.updated_at_ms;
         assert_eq!(
             repository.get(snippet.id).await.unwrap(),
             Some(snippet.clone())

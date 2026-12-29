@@ -682,6 +682,21 @@ impl PooledSession {
             }
         }
     }
+
+    /// Open a `direct-tcpip` bidirectional stream implementing `AsyncRead + AsyncWrite + Unpin + Send + 'static`.
+    pub async fn open_direct_tcpip_stream(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> DomainResult<
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+    > {
+        self.open_direct_tcpip_with_cancel(host, port, timeout, cancel)
+            .await
+            .map(Channel::into_stream)
+    }
 }
 
 impl SshSessionHandle for PooledSession {

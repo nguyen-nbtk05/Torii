@@ -1,0 +1,85 @@
+//! Reusable confirmation modal overlay for destructive or high-privilege operations
+//! (RDPDR root-path sharing, Replace backup restore, and stale-device E2EE sync rebootstrap).
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::{App, ElementId, IntoElement, ParentElement, Styled, div, hsla, px, rems, rgb};
+
+use crate::components::ActionCallback;
+
+/// Props describing a confirmation modal overlay.
+pub struct ConfirmDialogProps {
+    pub id_prefix: &'static str,
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub cancel_label: String,
+    pub danger: bool,
+}
+
+/// Render a reusable modal confirmation overlay.
+pub fn render_confirm_dialog(
+    props: ConfirmDialogProps,
+    on_confirm: ActionCallback,
+    on_cancel: ActionCallback,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let accent = if props.danger {
+        rgb(0xD42F1A)
+    } else {
+        rgb(0xE58A3C)
+    };
+    let cancel_id = ElementId::Name(format!("{}-cancel", props.id_prefix).into());
+    let confirm_id = ElementId::Name(format!("{}-confirm", props.id_prefix).into());
+    let confirm_btn = Button::new(confirm_id).label(props.confirm_label);
+    let confirm_btn = if props.danger {
+        confirm_btn.danger()
+    } else {
+        confirm_btn.primary()
+    };
+
+    div()
+        .absolute()
+        .inset(px(0.0))
+        .bg(hsla(0.0, 0.0, 0.0, 0.56))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            v_flex()
+                .w(px(520.0))
+                .p(rems(1.25))
+                .gap(rems(1.0))
+                .rounded(px(10.0))
+                .bg(theme.background)
+                .border(px(1.0))
+                .border_color(accent)
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(accent)
+                        .child(props.title),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(props.message),
+                )
+                .child(
+                    h_flex()
+                        .gap(rems(0.5))
+                        .justify_end()
+                        .child(
+                            Button::new(cancel_id)
+                                .label(props.cancel_label)
+                                .on_click(move |_event, window, cx| on_cancel(window, cx)),
+                        )
+                        .child(
+                            confirm_btn.on_click(move |_event, window, cx| on_confirm(window, cx)),
+                        ),
+                ),
+        )
+}

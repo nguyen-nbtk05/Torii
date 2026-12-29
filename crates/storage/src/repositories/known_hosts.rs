@@ -552,7 +552,7 @@ pub(crate) fn is_key_revoked_for_exact(
     Ok(!hashed_revoked.is_empty())
 }
 
-fn is_key_revoked_for_hashed(
+pub(crate) fn is_key_revoked_for_hashed(
     transaction: &Transaction<'_>,
     hashed_token: &str,
     algorithm: &str,
