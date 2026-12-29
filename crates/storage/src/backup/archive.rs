@@ -1201,19 +1201,36 @@ fn preserve_server_refs(
         }
         _ => None,
     });
-    let (local_jwt, local_jwt_expires_at_ms) = match local.and_then(|item| match &item.transport {
-        TransportKind::CloudflareAccessWs {
-            auth:
-                CloudflareAuthMode::InteractiveSso {
-                    jwt_ref,
-                    jwt_expires_at_ms,
-                },
-            ..
-        } => Some((jwt_ref.clone(), *jwt_expires_at_ms)),
-        _ => None,
-    }) {
-        Some((jwt_ref, expires_at_ms)) => (jwt_ref, expires_at_ms),
-        None => (None, None),
+    // A local JWT may only be retained for the same Cloudflare application:
+    // hostnames compared trimmed and ASCII-case-insensitively.
+    let jwt_hostname_matches = match (&server.transport, local.map(|item| &item.transport)) {
+        (
+            TransportKind::CloudflareAccessWs {
+                hostname: archived, ..
+            },
+            Some(TransportKind::CloudflareAccessWs {
+                hostname: local, ..
+            }),
+        ) => archived.trim().eq_ignore_ascii_case(local.trim()),
+        _ => false,
+    };
+    let (local_jwt, local_jwt_expires_at_ms) = if jwt_hostname_matches {
+        match local.and_then(|item| match &item.transport {
+            TransportKind::CloudflareAccessWs {
+                auth:
+                    CloudflareAuthMode::InteractiveSso {
+                        jwt_ref,
+                        jwt_expires_at_ms,
+                    },
+                ..
+            } => Some((jwt_ref.clone(), *jwt_expires_at_ms)),
+            _ => None,
+        }) {
+            Some((jwt_ref, expires_at_ms)) => (jwt_ref, expires_at_ms),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
     };
     if let TransportKind::CloudflareAccessWs { auth, .. } = &mut server.transport {
         match auth {
@@ -1243,14 +1260,31 @@ fn preserve_server_refs(
                     &format!("server '{}' Cloudflare JWT", server.name),
                     warnings,
                 );
-                // A retained local JWT must keep its own expiry; pairing it with
-                // the archived expiry would misstate when it stops being valid.
-                if *jwt_ref != archived_ref && *jwt_ref == local_jwt {
+                if *jwt_ref != archived_ref && *jwt_ref == local_jwt && local_jwt.is_some() {
+                    // A retained local JWT must keep its own expiry; pairing it with
+                    // the archived expiry would misstate when it stops being valid.
                     *jwt_expires_at_ms = local_jwt_expires_at_ms;
+                } else if !jwt_hostname_matches
+                    && archived_ref.is_some()
+                    && !jwt_ref_kept_available(&archived_ref, available)
+                {
+                    // Hostname mismatch and no usable archived secret: leave both
+                    // JWT fields unset rather than carrying a foreign token.
+                    *jwt_ref = None;
+                    *jwt_expires_at_ms = None;
                 }
             }
         }
     }
+}
+
+fn jwt_ref_kept_available(
+    archived_ref: &Option<SecretKeyRef>,
+    available: &BTreeMap<String, ZeroizedSecretText>,
+) -> bool {
+    archived_ref
+        .as_ref()
+        .is_some_and(|reference| available.contains_key(&reference.as_key_string()))
 }
 
 fn preserve_remote_desktop_refs(
@@ -1448,6 +1482,13 @@ fn replace_database_contents(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sql_err("begin replace restore transaction", err))?;
     let old_refs = collect_db_active_refs(&tx)?;
+    // An archive without settings must not wipe this device's settings row:
+    // keep it aside and reinsert it verbatim after the tables are cleared.
+    let preserved_settings = if payload.settings.is_none() {
+        read_app_settings_entry(&tx)?
+    } else {
+        None
+    };
 
     // Delete app_settings first so bulk delete triggers do not synthesize tombstones for local
     // entities, then clear every table while preserving locally revoked host keys.
@@ -1490,6 +1531,14 @@ fn replace_database_contents(
     }
     if let Some(entry) = &payload.settings {
         insert_or_replace_settings(&tx, entry)?;
+    } else if let Some((settings, updated_at_ms)) = preserved_settings {
+        insert_or_replace_settings(
+            &tx,
+            &BackupSettingsEntry {
+                settings,
+                updated_at_ms,
+            },
+        )?;
     }
 
     let remaining_refs = collect_db_active_refs(&tx)?;
@@ -1783,6 +1832,20 @@ fn merge_database_contents(
 
     for snippet in &payload.snippets {
         if upsert_snippet_if_newer(&tx, snippet)? {
+            let conflicting_tombstone: Option<i64> = tx
+                .query_row(
+                    "SELECT deleted_at_ms FROM sync_tombstones WHERE entity_kind = 'snippet' AND entity_id = ?1",
+                    [snippet.id.as_canonical_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| map_sql_err("load snippet tombstone for backup merge", err))?;
+            if conflicting_tombstone.is_some_and(|deleted_at| deleted_at >= snippet.updated_at_ms) {
+                return Err(DomainError::SyncConflict(format!(
+                    "backup snippet '{}' conflicts with a newer local deletion tombstone",
+                    snippet.name
+                )));
+            }
             summary.snippets += 1;
         }
     }
@@ -2606,7 +2669,7 @@ mod tests {
                 },
             }
         };
-        let mut archived = make_server(jwt_transport(Some(archived_jwt), Some(111)));
+        let mut archived = make_server(jwt_transport(Some(archived_jwt.clone()), Some(111)));
         let local = make_server(jwt_transport(Some(local_jwt.clone()), Some(222)));
         let mut warnings = Vec::new();
         preserve_server_refs(&mut archived, Some(&local), &available, &mut warnings);
@@ -2620,6 +2683,65 @@ mod tests {
                 },
                 ..
             } if *reference == local_jwt
+        ));
+
+        // Case/whitespace-insensitive hostname match still retains.
+        let jwt_transport_host =
+            |hostname: &str, jwt_ref: Option<SecretKeyRef>, jwt_expires_at_ms: Option<i64>| {
+                TransportKind::CloudflareAccessWs {
+                    hostname: hostname.into(),
+                    auth: CloudflareAuthMode::InteractiveSso {
+                        jwt_ref,
+                        jwt_expires_at_ms,
+                    },
+                }
+            };
+        let mut archived = make_server(jwt_transport_host(
+            " ACCESS.example ",
+            Some(archived_jwt.clone()),
+            Some(111),
+        ));
+        let local = make_server(jwt_transport_host(
+            "access.EXAMPLE",
+            Some(local_jwt.clone()),
+            Some(333),
+        ));
+        let mut warnings = Vec::new();
+        preserve_server_refs(&mut archived, Some(&local), &available, &mut warnings);
+        assert!(matches!(
+            &archived.transport,
+            TransportKind::CloudflareAccessWs {
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: Some(reference),
+                    jwt_expires_at_ms: Some(333),
+                },
+                ..
+            } if *reference == local_jwt
+        ));
+
+        // Hostname mismatch: both JWT fields are left unset.
+        let mut archived = make_server(jwt_transport_host(
+            "other.example",
+            Some(archived_jwt.clone()),
+            Some(111),
+        ));
+        let local = make_server(jwt_transport_host(
+            "access.example",
+            Some(local_jwt.clone()),
+            Some(222),
+        ));
+        let mut warnings = Vec::new();
+        preserve_server_refs(&mut archived, Some(&local), &available, &mut warnings);
+        assert!(!warnings.is_empty());
+        assert!(matches!(
+            &archived.transport,
+            TransportKind::CloudflareAccessWs {
+                auth: CloudflareAuthMode::InteractiveSso {
+                    jwt_ref: None,
+                    jwt_expires_at_ms: None,
+                },
+                ..
+            }
         ));
     }
 
@@ -2785,6 +2907,125 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_restore_without_archive_settings_keeps_existing_settings() {
+        let src_db = StorageHandle::open_in_memory().unwrap();
+        let src_secrets = SessionSecretCache::new();
+        let (server, _desktop, _secret_ref, _hk) =
+            populate_sample_workspace(&src_db, &src_secrets, 100, "backup-secret").await;
+        let passphrase = SecretString::new("backup-passphrase-alpha");
+        // Build an archive whose payload has no settings entry at all.
+        let mut payload = src_db.with_connection(read_backup_snapshot).await.unwrap();
+        payload.settings = None;
+        let archive_bytes = seal_backup_archive(
+            passphrase.clone(),
+            BackupExportOptions {
+                include_secrets: false,
+            },
+            &payload,
+        )
+        .await
+        .unwrap();
+
+        let target_db = StorageHandle::open_in_memory().unwrap();
+        let target_secrets = SessionSecretCache::new();
+        seed_target_with_local_server(&target_db, &target_secrets, &server).await;
+        let summary = restore_backup(
+            &target_db,
+            &target_secrets,
+            &passphrase,
+            BackupRestoreMode::Replace,
+            &archive_bytes,
+        )
+        .await
+        .unwrap();
+        assert!(!summary.includes_settings);
+        let settings = SqliteSettingsRepository::new(target_db.clone())
+            .load()
+            .await
+            .unwrap();
+        assert!(settings.use_local_vault);
+        assert_eq!(settings.sync.device_id.as_deref(), Some("target-device"));
+        assert_eq!(
+            settings.terminal.local_shell_program.as_deref(),
+            Some("target-shell")
+        );
+        assert!(
+            SqliteServerRepository::new(target_db)
+                .get(server.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_restore_rejects_snippet_conflicting_with_newer_tombstone() {
+        let src_db = StorageHandle::open_in_memory().unwrap();
+        let src_secrets = SessionSecretCache::new();
+        populate_sample_workspace(&src_db, &src_secrets, 100, "backup-secret").await;
+        let passphrase = SecretString::new("backup-passphrase-alpha");
+        let (archive_bytes, _) = export_backup(
+            &src_db,
+            &src_secrets,
+            &passphrase,
+            BackupExportOptions {
+                include_secrets: false,
+            },
+        )
+        .await
+        .unwrap();
+        let snippet_id = src_db
+            .with_connection(|conn| {
+                conn.query_row("SELECT id FROM snippets LIMIT 1", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| map_sql_err("load sample snippet id", err))
+            })
+            .await
+            .unwrap();
+        let snippet_entity_id = snippet_id.clone();
+
+        let target_db = StorageHandle::open_in_memory().unwrap();
+        let target_secrets = SessionSecretCache::new();
+        target_db
+            .with_connection(move |conn| {
+                conn.execute(
+                    "INSERT INTO sync_tombstones (entity_kind, entity_id, deleted_at_ms, device_id) VALUES ('snippet', ?1, 150, 'peer')",
+                    [snippet_entity_id],
+                )
+                .map_err(|err| map_sql_err("insert snippet tombstone", err))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err = restore_backup(
+            &target_db,
+            &target_secrets,
+            &passphrase,
+            BackupRestoreMode::Merge,
+            &archive_bytes,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DomainError::SyncConflict(_)), "got: {err}");
+        let restored = target_db
+            .with_connection(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM snippets WHERE id = ?1",
+                    [snippet_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|err| map_sql_err("count restored snippet", err))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            restored, 0,
+            "the conflicted snippet must roll back with the merge"
         );
     }
 

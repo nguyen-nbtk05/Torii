@@ -15,9 +15,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::{
-    http_client_builder, is_loopback_http_url, normalize_strong_etag, parse_http_endpoint,
-    read_response_bytes, read_response_text, run_cancellable, validate_put_contents,
-    validate_remote_key,
+    http_client_builder_with_loopback_bypass, is_loopback_http_url, normalize_strong_etag,
+    parse_http_endpoint, read_response_bytes, read_response_text, run_cancellable,
+    validate_put_contents, validate_remote_key,
 };
 
 const MAX_COLLECTION_DEPTH: usize = 4;
@@ -61,7 +61,7 @@ impl WebDavBackend {
                     .into(),
             ));
         }
-        let client = http_client_builder()
+        let client = http_client_builder_with_loopback_bypass(is_loopback_http_url(&base_url))
             .build()
             .map_err(|err| DomainError::SyncBackend(format!("build WebDAV HTTP client: {err}")))?;
 

@@ -17,9 +17,9 @@ use url::{Host, Url};
 use zeroize::Zeroizing;
 
 use super::{
-    http_client_builder, is_loopback_http_url, normalize_strong_etag, parse_http_endpoint,
-    read_response_bytes, read_response_text, run_cancellable, validate_put_contents,
-    validate_remote_key,
+    http_client_builder_with_loopback_bypass, is_loopback_http_url, normalize_strong_etag,
+    parse_http_endpoint, read_response_bytes, read_response_text, run_cancellable,
+    validate_put_contents, validate_remote_key,
 };
 
 const HEADER_AMZ_DATE: &str = "x-amz-date";
@@ -84,7 +84,7 @@ impl S3Backend {
             return Err(DomainError::Validation("invalid S3 bucket".into()));
         }
         validate_s3_prefix(config.prefix.as_deref().unwrap_or(""))?;
-        let client = http_client_builder()
+        let client = http_client_builder_with_loopback_bypass(is_loopback_http_url(&endpoint))
             .build()
             .map_err(|err| DomainError::SyncBackend(format!("build S3 HTTP client: {err}")))?;
         let prefix = config

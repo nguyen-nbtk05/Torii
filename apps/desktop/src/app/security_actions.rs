@@ -855,7 +855,11 @@ impl ToriiApp {
         let services = self.services.clone();
         let ok_toast = self.i18n.text("vault", "locked_toast").to_string();
         self.services.runtime.spawn(async move {
+            // Serialize against settings commits (vault switch, sync config) so a
+            // lock cannot interleave with a routing flip; release before querying.
+            let settings_guard = services.settings_lock.lock().await;
             services.persistent_store.local_vault().lock().await;
+            drop(settings_guard);
             let (status, initialized, unlocked) =
                 query_vault_snapshot(&services.persistent_store).await;
             drop(services.ui_tx.send(UiEvent::VaultStatusChanged {

@@ -306,6 +306,11 @@ impl GitBackend {
             .await?;
         } else {
             self.verify_sync_repository(cancel).await?;
+            // Ownership verified; clear long-stale locks before any config write
+            // below (set-url/add/sync.workspace) so a leftover config.lock from a
+            // killed predecessor cannot block every cycle forever. Every caller
+            // holds the state mutex, so no in-process operation uses the repo now.
+            remove_stale_git_lock_files(&self.local_directory, std::time::SystemTime::now());
             let (code, _, _) = self
                 .run_git(
                     &self.local_directory,
@@ -447,10 +452,6 @@ impl GitBackend {
     ) -> DomainResult<()> {
         *state = GitWorkingState::default();
         self.ensure_repo_initialized(cancel).await?;
-        // Ownership is verified by ensure_repo_initialized and every caller holds
-        // the state mutex, so no operation in this process is using the repo now;
-        // clear only long-stale lock files a killed predecessor may have left.
-        remove_stale_git_lock_files(&self.local_directory, std::time::SystemTime::now());
         self.run_git_checked(
             &self.local_directory,
             &["fetch", "--prune", "origin"],

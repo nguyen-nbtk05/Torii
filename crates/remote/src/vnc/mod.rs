@@ -416,6 +416,11 @@ async fn run_vnc_session_loop(
         // every iteration so a continuous event stream cannot starve it.
         let mut drained_any = false;
         let mut drained_count = 0usize;
+        // vnc-rs emits one event per rectangle of a FramebufferUpdate and no
+        // batch-boundary event, so any framebuffer event marks the update as
+        // consumed; an empty update emits nothing and stays covered because the
+        // loop below still runs after every drain batch.
+        let mut saw_framebuffer_event = false;
         loop {
             if cancel.is_cancelled() {
                 break 'session None;
@@ -424,6 +429,13 @@ async fn run_vnc_session_loop(
                 Ok(Some(ev)) => {
                     drained_any = true;
                     drained_count += 1;
+                    saw_framebuffer_event |= matches!(
+                        ev,
+                        VncEvent::RawImage(..)
+                            | VncEvent::Copy(..)
+                            | VncEvent::SetResolution(_)
+                            | VncEvent::DesktopUpdate(_)
+                    );
                     match handle_vnc_event(
                         ev,
                         &mut surface,
@@ -446,6 +458,13 @@ async fn run_vnc_session_loop(
             }
         }
 
+        // RFB is request/response: after every FramebufferUpdate (even an empty
+        // one with no pixel changes) request the next incremental update, or the
+        // session stalls waiting for data the server will never send unsolicited.
+        // vnc-rs exposes no batch-boundary event for empty updates, so any
+        // drained batch counts as update activity for refresh purposes.
+        let refresh_due = drained_any && surface.width > 0 && surface.height > 0;
+        let _ = saw_framebuffer_event;
         if frame_dirty && surface.width > 0 && surface.height > 0 {
             frame_dirty = false;
             if mailbox
@@ -454,6 +473,8 @@ async fn run_vnc_session_loop(
             {
                 emit_event(&event_tx, RemoteDesktopEvent::FrameAvailable);
             }
+        }
+        if refresh_due {
             let refresh_outcome = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break 'session None,
@@ -1121,6 +1142,86 @@ mod tests {
             }
         }
         assert!(saw_closed);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn loopback_empty_framebuffer_update_triggers_next_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (second_request_tx, mut second_request_rx) = mpsc::unbounded_channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut client_ver = [0u8; 12];
+            sock.read_exact(&mut client_ver).await.unwrap();
+            sock.write_all(&[1u8, 2u8]).await.unwrap();
+            let _selected = sock.read_u8().await.unwrap();
+            sock.write_all(&[0x22u8; 16]).await.unwrap();
+            let mut auth_response = [0u8; 16];
+            sock.read_exact(&mut auth_response).await.unwrap();
+            sock.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _shared = sock.read_u8().await.unwrap();
+            let mut server_init = Vec::new();
+            server_init.extend_from_slice(&4u16.to_be_bytes());
+            server_init.extend_from_slice(&2u16.to_be_bytes());
+            server_init.extend_from_slice(&Vec::<u8>::from(PixelFormat::bgra()));
+            server_init.extend_from_slice(&3u32.to_be_bytes());
+            server_init.extend_from_slice(b"Box");
+            sock.write_all(&server_init).await.unwrap();
+
+            let mut request_count = 0usize;
+            while let Ok(msg_type) = sock.read_u8().await {
+                match msg_type {
+                    0 => {
+                        let mut pf = [0u8; 19];
+                        sock.read_exact(&mut pf).await.unwrap();
+                    }
+                    2 => {
+                        let _pad = sock.read_u8().await.unwrap();
+                        let count = sock.read_u16().await.unwrap();
+                        let mut enc = vec![0u8; (count as usize) * 4];
+                        sock.read_exact(&mut enc).await.unwrap();
+                    }
+                    3 => {
+                        let mut req = [0u8; 9];
+                        sock.read_exact(&mut req).await.unwrap();
+                        request_count += 1;
+                        if request_count == 1 {
+                            // Empty FramebufferUpdate: header only, zero rectangles.
+                            let empty: [u8; 4] = [0, 0, 0, 0];
+                            sock.write_all(&empty).await.unwrap();
+                        } else {
+                            let _ = second_request_tx.send(());
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let cancel = CancellationToken::new();
+        let driver = VncDriver::new();
+        let (session, _events) = driver
+            .connect_stream(
+                Box::new(stream),
+                RemoteDesktopConnectionConfig {
+                    profile: vnc_profile(),
+                    password: Some(SecretString::new("vncpass")),
+                    connect_timeout: Duration::from_secs(5),
+                    tls_verifier: None,
+                },
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), second_request_rx.recv())
+            .await
+            .expect("client must request again after an empty update");
+        assert!(received.is_some());
+        session.disconnect();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }

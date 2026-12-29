@@ -152,15 +152,28 @@ fn normalize_vault_path(path: &Path) -> PathBuf {
         Ok(absolute) => absolute,
         Err(_) => path.to_path_buf(),
     };
+    // Only the longest existing ancestor is canonicalized; the remaining suffix
+    // is appended textually. The registry key must be identical before and after
+    // the missing directories are created, so resolve `..`/`.` in the suffix
+    // lexically instead of trusting how it was spelled when first constructed.
     for ancestor in absolute.ancestors() {
         if let Ok(canonical) = fs::canonicalize(ancestor)
             && let Ok(suffix) = absolute.strip_prefix(ancestor)
         {
-            return if suffix.as_os_str().is_empty() {
-                canonical
-            } else {
-                canonical.join(suffix)
-            };
+            let mut normalized = canonical;
+            for component in suffix.components() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    std::path::Component::Normal(part) => normalized.push(part),
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        normalized.push(component.as_os_str());
+                    }
+                }
+            }
+            return normalized;
         }
     }
     absolute
@@ -969,6 +982,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("shortened timeout must immediately zeroize the expired vault outside Tokio");
+    }
+
+    #[tokio::test]
+    async fn handles_created_before_and_after_directory_creation_share_state() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("missing").join("nested");
+        let before = LocalVaultSecretStore::in_data_dir(&nested);
+        std::fs::create_dir_all(&nested).unwrap();
+        let after = LocalVaultSecretStore::in_data_dir(&nested);
+        assert!(
+            Arc::ptr_eq(&before.inner, &after.inner),
+            "handles built before and after directory creation must share one state"
+        );
+        before
+            .create(SecretString::new("shared-master"))
+            .await
+            .unwrap();
+        assert!(after.is_unlocked().await);
     }
 
     #[cfg(unix)]

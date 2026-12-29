@@ -54,6 +54,22 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
         .read_timeout(Duration::from_secs(30))
 }
 
+/// Build the client for one endpoint, bypassing any proxy for loopback targets.
+/// reqwest offers no per-request proxy switch, so the builder is chosen at
+/// construction time: loopback endpoints (the supported cleartext setups) get
+/// `.no_proxy()` so credentialed requests can never reach a cleartext proxy,
+/// while remote endpoints keep the automatic system-proxy behavior.
+pub(crate) fn http_client_builder_with_loopback_bypass(
+    is_loopback: bool,
+) -> reqwest::ClientBuilder {
+    let builder = http_client_builder();
+    if is_loopback {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
 pub(crate) async fn read_response_bytes(
     mut response: reqwest::Response,
     cancel: &dyn CancellationSignal,

@@ -268,13 +268,36 @@ impl RemoteDesktopView {
     }
 
     pub fn select_profile(&mut self, profile_id: RemoteDesktopId, cx: &mut Context<Self>) {
-        if self.selected_profile_id != Some(profile_id) {
-            self.selected_profile_id = Some(profile_id);
-            if let Some(profile) = self.profiles.iter().find(|p| p.id == profile_id) {
-                self.dynamic_resize = profile.options.enable_dynamic_resize;
-            }
-            cx.notify();
+        if self.selected_profile_id == Some(profile_id) {
+            return;
         }
+        // Never let the toolbar/protocol controls point at B while a session for
+        // A is live (connecting/connected/reconnecting): keep selection pinned to
+        // the session's profile until it ends.
+        if self.session_is_active()
+            && let Some((active_id, ..)) = self.active_session_identity
+            && active_id != profile_id
+        {
+            return;
+        }
+        self.selected_profile_id = Some(profile_id);
+        // Invalidate any in-flight share check for the previously selected
+        // profile so its completion cannot start a session after reselection.
+        self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
+        if let Some(profile) = self.profiles.iter().find(|p| p.id == profile_id) {
+            self.dynamic_resize = profile.options.enable_dynamic_resize;
+        }
+        cx.notify();
+    }
+
+    fn session_is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            RemoteDesktopPhase::Connecting
+                | RemoteDesktopPhase::Authenticating
+                | RemoteDesktopPhase::Connected
+                | RemoteDesktopPhase::Reconnecting
+        )
     }
 
     /// Trigger connection for `profile_id` (selecting it).

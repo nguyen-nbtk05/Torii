@@ -846,12 +846,10 @@ pub(crate) fn reconcile_backup_host_key(
         {
             return Ok(false);
         }
-        transaction
-            .execute(
-                "DELETE FROM host_keys WHERE id = ?1",
-                [competing.id.as_canonical_string()],
-            )
-            .map_err(|err| map_sql_err("remove superseded backup host key", err))?;
+        // Go through the synced path's logical tombstone handling so the losing
+        // key is recorded at its sighting time, not the table's wall-clock
+        // delete trigger time.
+        remove_discarded_host_key(transaction, &competing)?;
     }
     let changed = existing.as_ref().is_none_or(|old| {
         old.trust_state != record.trust_state

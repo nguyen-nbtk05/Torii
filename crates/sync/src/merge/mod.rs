@@ -387,7 +387,18 @@ pub fn rebootstrap_snapshot(
             continue;
         }
         let key = (tombstone.entity_kind, tombstone.entity_id.clone());
-        if remote_tombstones.contains_key(&key) || !preserved_keys.insert(key.clone()) {
+        // An obsolete remote tombstone (older than the live remote record it
+        // lost to) must not suppress this unpublished local deletion: only a
+        // remote tombstone that actually wins over the record counts as
+        // already-delivered.
+        let remote_tombstone_wins = remote_tombstones.get(&key).is_some_and(|remote_tomb| {
+            remote_records.get(&key).is_none_or(|remote_rec| {
+                remote_tomb.deleted_at_ms >= remote_rec.updated_at_ms
+                    && (remote_tomb.deleted_at_ms, remote_tomb.device_id.as_str())
+                        >= (tombstone.deleted_at_ms, tombstone.device_id.as_str())
+            })
+        });
+        if remote_tombstone_wins || !preserved_keys.insert(key.clone()) {
             continue;
         }
         if let Some(remote_rec) = remote_records.get(&key)
@@ -674,6 +685,17 @@ fn sanitize_relations(
             return true;
         };
         let owner = owners.get(&id.to_string());
+        // A bundle newer than its owner revision is a replacement whose owner
+        // revision has not landed yet; filtering its entries against the older
+        // owner's refs would empty it and schedule its deletion at its own
+        // timestamp. Keep it intact until the revisions are consistent.
+        let bundle_identity = (record.updated_at_ms, record.device_id.clone());
+        let bundle_newer_than_owner = owner.is_some_and(|(_, time, device)| {
+            (bundle_identity.0, bundle_identity.1.as_str()) > (*time, device.as_str())
+        });
+        if bundle_newer_than_owner {
+            return true;
+        }
         let previous_len = entries.len();
         entries.retain(|reference, _| {
             owner.is_some_and(|(refs, _, _)| refs.contains(reference))
@@ -1000,19 +1022,20 @@ mod tests {
         for (left, right) in [(&local, &remote), (&remote, &local)] {
             let outcome = merge_snapshots(left, right, &vault, 100).unwrap();
             assert!(outcome.merged_records.iter().any(|r| matches!(&r.payload, SyncPayload::Folder(folder) if folder.id == a.min(b) && folder.parent_id.is_none() && folder.updated_at_ms == 11)));
+            // The bundle (t=30) is newer than its owner revision (t=20) with a
+            // different ref, so cleanup defers: the bundle is kept intact this
+            // cycle instead of being emptied and tombstoned at its own timestamp.
             assert!(
-                !outcome
+                outcome
                     .merged_records
                     .iter()
                     .any(|r| r.payload.entity_kind() == SyncEntityKind::SecretBundle)
             );
             assert!(
-                outcome
+                !outcome
                     .surviving_tombstones
                     .iter()
-                    .any(|t| t.entity_kind == SyncEntityKind::SecretBundle
-                        && t.entity_id == owner.as_canonical_string()
-                        && t.deleted_at_ms == 30)
+                    .any(|t| t.entity_kind == SyncEntityKind::SecretBundle)
             );
         }
     }
@@ -1859,6 +1882,85 @@ mod tests {
         );
         assert_eq!(outcome.surviving_tombstones[0].deleted_at_ms, 5_000);
         assert_eq!(outcome.surviving_tombstones[0].device_id, "dev-a");
+    }
+
+    #[tokio::test]
+    async fn rebootstrap_obsolete_remote_tombstone_does_not_suppress_local_deletion() {
+        let (vault, _) = test_vault(0).await;
+        let folder_id = FolderId::generate();
+        let remote = SyncSnapshot {
+            records: vec![folder_record(folder_id, "Live", 300, "dev-b")],
+            tombstones: vec![SyncTombstone {
+                entity_kind: SyncEntityKind::Folder,
+                entity_id: folder_id.as_canonical_string(),
+                deleted_at_ms: 100,
+                device_id: "dev-c".into(),
+            }],
+            state: None,
+        };
+        let local_tombstones = vec![SyncTombstone {
+            entity_kind: SyncEntityKind::Folder,
+            entity_id: folder_id.as_canonical_string(),
+            deleted_at_ms: 400,
+            device_id: "dev-a".into(),
+        }];
+        let outcome = rebootstrap_snapshot(&[], &local_tombstones, &remote, &vault, 5_000).unwrap();
+        assert!(
+            !outcome
+                .local_upserts
+                .iter()
+                .any(|rec| rec.payload.entity_id() == folder_id.as_canonical_string())
+        );
+        assert!(
+            outcome
+                .surviving_tombstones
+                .iter()
+                .any(|t| t.entity_id == folder_id.as_canonical_string()
+                    && t.deleted_at_ms == 5_000),
+            "the newer unpublished local deletion must be preserved: {:?}",
+            outcome.surviving_tombstones
+        );
+    }
+
+    #[tokio::test]
+    async fn newer_secret_bundle_is_not_cleaned_up_against_older_owner() {
+        let (vault, _) = test_vault(0).await;
+        let owner_id = RemoteDesktopId::generate();
+        let new_ref = SecretKeyRef::generate(SecretKind::RemoteDesktopPassword);
+        let mut profile = rdp_record(owner_id, "host", vec![], 100, "dev-a");
+        if let SyncPayload::RemoteDesktop(p) = &mut profile.payload {
+            p.secret_ref = Some(SecretKeyRef::generate(SecretKind::RemoteDesktopPassword));
+        }
+        let bundle = SyncRecord {
+            payload: SyncPayload::SecretBundle {
+                id: owner_id.as_uuid(),
+                entries: BTreeMap::from([(new_ref.clone(), SecretString::new("replacement"))]),
+            },
+            updated_at_ms: 200,
+            device_id: "dev-a".into(),
+        };
+        let local = SyncSnapshot {
+            records: vec![profile],
+            ..Default::default()
+        };
+        let remote = SyncSnapshot {
+            records: vec![bundle],
+            ..Default::default()
+        };
+        let outcome = merge_snapshots(&local, &remote, &vault, 1_000).unwrap();
+        assert!(
+            outcome.merged_records.iter().any(|rec| matches!(
+                &rec.payload,
+                SyncPayload::SecretBundle { entries, .. } if entries.contains_key(&new_ref)
+            )),
+            "a newer replacement bundle must survive cleanup against the older owner"
+        );
+        assert!(
+            !outcome
+                .surviving_tombstones
+                .iter()
+                .any(|t| t.entity_kind == SyncEntityKind::SecretBundle)
+        );
     }
 
     #[tokio::test]
