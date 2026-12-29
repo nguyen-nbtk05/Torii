@@ -24,6 +24,30 @@ pub enum SplitAxis {
     Vertical,
 }
 
+/// Target edge when placing a new split pane via the interactive split snap overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitPlacement {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl SplitPlacement {
+    /// Map a snap direction to its corresponding split axis.
+    pub fn axis(self) -> SplitAxis {
+        match self {
+            Self::Left | Self::Right => SplitAxis::Horizontal,
+            Self::Top | Self::Bottom => SplitAxis::Vertical,
+        }
+    }
+
+    /// Return whether the newly created pane should precede the existing pane.
+    pub fn inserts_before(self) -> bool {
+        matches!(self, Self::Left | Self::Top)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePane {
     pub id: PaneId,
@@ -74,11 +98,11 @@ impl PaneNode {
         }
     }
 
-    fn split(
+    fn split_placed(
         &mut self,
         target: PaneId,
         branch_id: PaneId,
-        axis: SplitAxis,
+        placement: SplitPlacement,
         new_pane: WorkspacePane,
     ) -> bool {
         match self {
@@ -86,18 +110,25 @@ impl PaneNode {
                 let mut inherited = new_pane;
                 inherited.is_local = pane.is_local;
                 inherited.remote_desktop_only = pane.remote_desktop_only;
+                let existing_leaf = Box::new(Self::Leaf(pane.clone()));
+                let new_leaf = Box::new(Self::Leaf(inherited));
+                let (first, second) = if placement.inserts_before() {
+                    (new_leaf, existing_leaf)
+                } else {
+                    (existing_leaf, new_leaf)
+                };
                 *self = Self::Split {
                     id: branch_id,
-                    axis,
-                    first: Box::new(Self::Leaf(pane.clone())),
-                    second: Box::new(Self::Leaf(inherited)),
+                    axis: placement.axis(),
+                    first,
+                    second,
                 };
                 true
             }
             Self::Leaf(_) => false,
             Self::Split { first, second, .. } => {
-                first.split(target, branch_id, axis, new_pane.clone())
-                    || second.split(target, branch_id, axis, new_pane)
+                first.split_placed(target, branch_id, placement, new_pane.clone())
+                    || second.split_placed(target, branch_id, placement, new_pane)
             }
         }
     }
@@ -213,6 +244,19 @@ impl WorkspaceLayout {
     }
 
     pub fn split(&mut self, id: PaneId, axis: SplitAxis, tool: PaneTool) -> Option<PaneId> {
+        let placement = match axis {
+            SplitAxis::Horizontal => SplitPlacement::Right,
+            SplitAxis::Vertical => SplitPlacement::Bottom,
+        };
+        self.split_placed(id, placement, tool)
+    }
+
+    pub fn split_placed(
+        &mut self,
+        id: PaneId,
+        placement: SplitPlacement,
+        tool: PaneTool,
+    ) -> Option<PaneId> {
         let pane = self.root.pane(id)?;
         if !pane.supports_tool(tool) {
             return None;
@@ -220,10 +264,10 @@ impl WorkspaceLayout {
         let branch_id = self.next_id;
         let new_id = branch_id.checked_add(1)?;
         let next = new_id.checked_add(1)?;
-        if !self.root.split(
+        if !self.root.split_placed(
             id,
             branch_id,
-            axis,
+            placement,
             WorkspacePane {
                 id: new_id,
                 tool,
@@ -292,7 +336,13 @@ impl WorkspaceLayout {
         matches!(self.root, PaneNode::Split { .. })
     }
 
-    #[allow(dead_code)]
+    pub fn root_axis(&self) -> Option<SplitAxis> {
+        match self.root {
+            PaneNode::Split { axis, .. } => Some(axis),
+            PaneNode::Leaf(_) => None,
+        }
+    }
+
     pub fn toggle_root_axis(&mut self) -> bool {
         if let PaneNode::Split { axis, .. } = &mut self.root {
             *axis = match *axis {
@@ -415,5 +465,38 @@ mod tests {
         assert!(layout.attach_terminal(sibling, 22));
         assert_eq!(layout.close(sibling).unwrap().terminal_id, Some(22));
         assert_eq!(layout.root.pane(1).unwrap().terminal_id, Some(21));
+    }
+
+    #[test]
+    fn split_placement_maps_axes_ordering_and_toggles_root_axis() {
+        assert_eq!(SplitPlacement::Left.axis(), SplitAxis::Horizontal);
+        assert_eq!(SplitPlacement::Right.axis(), SplitAxis::Horizontal);
+        assert_eq!(SplitPlacement::Top.axis(), SplitAxis::Vertical);
+        assert_eq!(SplitPlacement::Bottom.axis(), SplitAxis::Vertical);
+        assert!(SplitPlacement::Left.inserts_before());
+        assert!(SplitPlacement::Top.inserts_before());
+        assert!(!SplitPlacement::Right.inserts_before());
+        assert!(!SplitPlacement::Bottom.inserts_before());
+
+        let mut left_layout = WorkspaceLayout::new_with_kind(1, false);
+        assert_eq!(left_layout.root_axis(), None);
+        let left_pane = left_layout
+            .split_placed(1, SplitPlacement::Left, PaneTool::Sftp)
+            .expect("split left");
+        assert_eq!(left_layout.root_axis(), Some(SplitAxis::Horizontal));
+        let ordered: Vec<PaneId> = left_layout.leaf_panes().into_iter().map(|p| p.id).collect();
+        assert_eq!(ordered, vec![left_pane, 1]);
+
+        let top_pane = left_layout
+            .split_placed(1, SplitPlacement::Top, PaneTool::Monitor)
+            .expect("split top");
+        let ordered_after_top: Vec<PaneId> =
+            left_layout.leaf_panes().into_iter().map(|p| p.id).collect();
+        assert_eq!(ordered_after_top, vec![left_pane, top_pane, 1]);
+
+        assert!(left_layout.toggle_root_axis());
+        assert_eq!(left_layout.root_axis(), Some(SplitAxis::Vertical));
+        assert!(left_layout.toggle_root_axis());
+        assert_eq!(left_layout.root_axis(), Some(SplitAxis::Horizontal));
     }
 }

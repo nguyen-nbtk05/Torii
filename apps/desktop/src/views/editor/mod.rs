@@ -20,9 +20,37 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::i18n::I18n;
+use crate::app::state::WorkspaceTabTarget;
 use crate::app::{AppServices, UiEvent};
+use crate::components::ActionCallback;
 use crate::platform::downloads_dir;
-use crate::theme::UiPalette;
+use crate::theme::{
+    CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, UiPalette,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SftpWarmupState {
+    Connecting,
+    Ready,
+    Failed(String),
+}
+
+/// Pure helper determining whether switching directly to `PaneTool::Editor` should auto-initialize
+/// the pooled SFTP context for a remote server without requiring a prior `PaneTool::Sftp` tab.
+pub fn should_auto_init_sftp_context(
+    has_existing_editor: bool,
+    target: &WorkspaceTabTarget,
+) -> Option<ServerId> {
+    if has_existing_editor {
+        return None;
+    }
+    target.remote_server_id()
+}
+
+/// Parse a user-entered remote file path for direct Editor open.
+pub fn parse_editor_open_path(raw: &str) -> DomainResult<RemotePath> {
+    RemotePath::new(raw.trim())
+}
 
 struct OpenDocument {
     id: u64,
@@ -84,6 +112,7 @@ enum ViewEvent {
         started_text: String,
         result: DomainResult<RemoteDocumentSession>,
     },
+    SftpReady(Result<(), String>),
     DownloadError(String),
 }
 
@@ -96,10 +125,14 @@ pub struct RemoteEditorView {
     next_doc_id: u64,
     active_index: Option<usize>,
     focus_handle: FocusHandle,
+    open_path_input: Entity<InputState>,
+    _open_path_sub: Subscription,
     save_as_input: Entity<InputState>,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
     find_cursor: usize,
+    sftp_state: SftpWarmupState,
+    on_browse_sftp: Option<ActionCallback>,
     busy: bool,
     status: Option<String>,
     error: Option<String>,
@@ -109,11 +142,13 @@ pub struct RemoteEditorView {
 }
 
 impl RemoteEditorView {
-    /// Construct a new remote editor pane bound to `server_id`.
+    /// Construct a new remote editor pane bound to `server_id` and automatically warm up the
+    /// pooled `SftpFileStore` context so files can be opened/saved without visiting SFTP first.
     pub fn new(
         services: AppServices,
         server_id: ServerId,
         i18n: I18n,
+        on_browse_sftp: Option<ActionCallback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -133,7 +168,21 @@ impl RemoteEditorView {
         })
         .detach();
 
-        Self {
+        let open_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("editor", "open_path_placeholder").to_string())
+        });
+        let open_path_sub = cx.subscribe_in(
+            &open_path_input,
+            window,
+            |view, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.open_from_path_input(window, cx);
+                }
+            },
+        );
+
+        let mut view = Self {
             services,
             server_id,
             i18n: i18n.clone(),
@@ -141,6 +190,8 @@ impl RemoteEditorView {
             next_doc_id: 1,
             active_index: None,
             focus_handle: cx.focus_handle(),
+            open_path_input,
+            _open_path_sub: open_path_sub,
             save_as_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(i18n.text("editor", "save_as_placeholder").to_string())
@@ -154,12 +205,45 @@ impl RemoteEditorView {
                     .placeholder(i18n.text("editor", "replace_placeholder").to_string())
             }),
             find_cursor: 0,
+            sftp_state: SftpWarmupState::Connecting,
+            on_browse_sftp,
             busy: false,
             status: None,
             error: None,
             modal: None,
             pending_events: Vec::new(),
             events,
+        };
+        view.warm_sftp_context();
+        view
+    }
+
+    fn warm_sftp_context(&mut self) {
+        self.sftp_state = SftpWarmupState::Connecting;
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let events = self.events.clone();
+        services.runtime.clone().spawn(async move {
+            let cancel = CancellationToken::new();
+            let outcome = services
+                .remote_file_store(server_id, cancel)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+            if events.send(ViewEvent::SftpReady(outcome)).is_err() {
+                tracing::debug!("editor pane closed before SFTP warmup completed");
+            }
+        });
+    }
+
+    fn open_from_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.open_path_input.read(cx).value().to_string();
+        match parse_editor_open_path(&raw) {
+            Ok(path) => self.open(path, window, cx),
+            Err(err) => {
+                self.error = Some(err.to_string());
+                cx.notify();
+            }
         }
     }
 
@@ -346,6 +430,10 @@ impl RemoteEditorView {
                     }
                 }
                 Err(err) => self.error = Some(err.to_string()),
+            },
+            ViewEvent::SftpReady(outcome) => match outcome {
+                Ok(()) => self.sftp_state = SftpWarmupState::Ready,
+                Err(message) => self.sftp_state = SftpWarmupState::Failed(message),
             },
             ViewEvent::DownloadError(message) => {
                 self.error = Some(message);
@@ -989,6 +1077,22 @@ impl Render for RemoteEditorView {
         }
 
         let Some(active_doc) = self.active_index.and_then(|idx| self.documents.get(idx)) else {
+            let palette = UiPalette::of(cx);
+            let (sftp_badge_text, sftp_badge_color) = match &self.sftp_state {
+                SftpWarmupState::Connecting => (
+                    self.i18n.text("editor", "sftp_connecting").to_string(),
+                    palette.warning,
+                ),
+                SftpWarmupState::Ready => (
+                    self.i18n.text("editor", "sftp_ready").to_string(),
+                    palette.success,
+                ),
+                SftpWarmupState::Failed(err) => (
+                    self.i18n.format("editor", "sftp_failed", &[("error", err)]),
+                    palette.danger,
+                ),
+            };
+            let browse_cb = self.on_browse_sftp.clone();
             return root
                 .child(
                     v_flex()
@@ -997,12 +1101,72 @@ impl Render for RemoteEditorView {
                         .flex_basis(relative(0.0))
                         .items_center()
                         .justify_center()
+                        .gap(px(12.0))
                         .p(rems(1.5))
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(palette.pill)
+                                .border(px(1.0))
+                                .border_color(palette.hairline)
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(sftp_badge_color)
+                                .child(sftp_badge_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_BODY_PX))
+                                .text_color(palette.ink_secondary)
                                 .child(self.i18n.text("editor", "empty").to_string()),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .max_w(px(460.0))
+                                .gap(px(SPACE_SM))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_grow(1.0)
+                                        .flex_shrink(1.0)
+                                        .flex_basis(relative(0.0))
+                                        .h(px(CONTROL_HEIGHT_PX))
+                                        .rounded(px(RADIUS_MD))
+                                        .child(Input::new(&self.open_path_input)),
+                                )
+                                .child(
+                                    Button::new("ed-direct-open")
+                                        .primary()
+                                        .label(self.i18n.text("editor", "open_file"))
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_from_path_input(window, cx);
+                                        })),
+                                )
+                                .when_some(browse_cb, |row, cb| {
+                                    row.child(
+                                        Button::new("ed-browse-sftp")
+                                            .ghost()
+                                            .label(self.i18n.text("editor", "browse_sftp"))
+                                            .on_click(move |_, window, cx| cb(window, cx)),
+                                    )
+                                }),
+                        )
+                        .when(
+                            matches!(self.sftp_state, SftpWarmupState::Failed(_)),
+                            |col| {
+                                col.child(
+                                    Button::new("ed-retry-sftp")
+                                        .ghost()
+                                        .label(self.i18n.text("common", "reconnect"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.warm_sftp_context();
+                                            cx.notify();
+                                        })),
+                                )
+                            },
                         ),
                 )
                 .into_any_element();
@@ -1052,6 +1216,16 @@ impl Render for RemoteEditorView {
                             .label(self.i18n.text("editor", "save_as"))
                             .disabled(self.busy)
                             .on_click(cx.listener(|view, _, _, cx| view.save_as_active(cx))),
+                    )
+                    .child(div().w(px(150.0)).child(Input::new(&self.open_path_input)))
+                    .child(
+                        Button::new("ed-open-more")
+                            .ghost()
+                            .label(self.i18n.text("editor", "open_file"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_from_path_input(window, cx);
+                            })),
                     )
                     .child(
                         div()
@@ -1257,5 +1431,44 @@ mod tests {
         assert_eq!(active_after_remove(2, 0), Some(0));
         assert_eq!(active_after_remove(2, 2), Some(1));
         assert_eq!(active_after_remove(3, 1), Some(1));
+    }
+
+    #[test]
+    fn direct_editor_open_initializes_sftp_context_without_prior_sftp_pane() {
+        use domain::model::{LocalShellKind, LocalShellProfile, RemoteDesktopId};
+
+        let server_id = ServerId::generate();
+        let remote_target = WorkspaceTabTarget::Remote {
+            server_id,
+            is_ephemeral: false,
+        };
+        assert_eq!(
+            should_auto_init_sftp_context(false, &remote_target),
+            Some(server_id)
+        );
+        assert_eq!(should_auto_init_sftp_context(true, &remote_target), None);
+
+        let local_target = WorkspaceTabTarget::Local {
+            profile: LocalShellProfile {
+                kind: LocalShellKind::Custom,
+                display_name: "sh".into(),
+                program: "/bin/sh".into(),
+                args: Vec::new(),
+            },
+        };
+        assert_eq!(should_auto_init_sftp_context(false, &local_target), None);
+
+        let rd_target = WorkspaceTabTarget::RemoteDesktop {
+            profile_id: RemoteDesktopId::generate(),
+        };
+        assert_eq!(should_auto_init_sftp_context(false, &rd_target), None);
+
+        assert_eq!(
+            parse_editor_open_path("  /etc/nginx/nginx.conf  ")
+                .expect("valid remote path")
+                .as_str(),
+            "/etc/nginx/nginx.conf"
+        );
+        assert!(parse_editor_open_path("   ").is_err());
     }
 }

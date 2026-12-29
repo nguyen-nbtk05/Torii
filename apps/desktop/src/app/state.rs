@@ -226,8 +226,8 @@ pub struct AppState {
     pub active_section: NavSection,
     pub sidebar_collapsed: bool,
     pub library_compact: bool,
-    #[allow(dead_code)]
     pub always_show_session_tabs: bool,
+    pub split_overlay_pane: Option<(u64, PaneId)>,
     pub ctrl_held: bool,
     pub privacy_redaction: PrivacyRedactionLevel,
     pub palette_mode: Option<PaletteMode>,
@@ -280,6 +280,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Switch the visible detail page without closing or tearing down any active workspace sessions.
+    pub fn navigate_to(&mut self, section: NavSection) {
+        self.active_section = section;
+        if section != NavSection::Workspace {
+            self.split_overlay_pane = None;
+        }
+    }
+
     /// Allocate a monotonically increasing tab identifier.
     pub fn allocate_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id.saturating_add(1);
@@ -381,6 +389,12 @@ impl AppState {
             .position(|entry| entry.id == tab_id)?;
         let removed = self.workspace_tabs.remove(index);
         self.workspace_layouts.remove(&tab_id);
+        if self
+            .split_overlay_pane
+            .is_some_and(|(ws_id, _)| ws_id == tab_id)
+        {
+            self.split_overlay_pane = None;
+        }
         self.tabs.retain(|tab| {
             if tab.workspace_id == tab_id {
                 if tab.input_tx.send(TerminalInputCommand::Close).is_err() {
@@ -868,5 +882,63 @@ mod tests {
         state.record_quick_connect("ssh ops@node-2.local".into());
         assert_eq!(state.recent_quick_connects.len(), MAX_RECENT_QUICK_CONNECTS);
         assert_eq!(state.recent_quick_connects[0], "ssh ops@node-2.local");
+    }
+
+    #[test]
+    fn nav_section_round_trips_preserve_open_workspaces_and_active_panes() {
+        use domain::model::{LocalShellKind, LocalShellProfile};
+
+        let mut state = AppState::default();
+        let remote_ws = state.allocate_tab_id();
+        state.open_tab(make_dummy_tab(remote_ws));
+        let split_pane = state
+            .workspace_layouts
+            .get_mut(&remote_ws)
+            .expect("remote layout")
+            .split(
+                1,
+                super::super::workspace::SplitAxis::Horizontal,
+                PaneTool::Monitor,
+            )
+            .expect("split monitor pane");
+        state
+            .workspace_layouts
+            .get_mut(&remote_ws)
+            .unwrap()
+            .select(split_pane);
+
+        let local_ws = state.allocate_tab_id();
+        let mut local_tab = make_dummy_tab(local_ws);
+        local_tab.target = WorkspaceTabTarget::Local {
+            profile: LocalShellProfile {
+                kind: LocalShellKind::Custom,
+                display_name: "pwsh".into(),
+                program: "pwsh".into(),
+                args: Vec::new(),
+            },
+        };
+        state.open_tab(local_tab);
+        state.active_tab_id = Some(remote_ws);
+        state.split_overlay_pane = Some((remote_ws, split_pane));
+
+        for section in [
+            NavSection::Home,
+            NavSection::Servers,
+            NavSection::Identities,
+            NavSection::PortForwards,
+            NavSection::Snippets,
+            NavSection::RemoteDesktop,
+            NavSection::Settings,
+            NavSection::Workspace,
+        ] {
+            state.navigate_to(section);
+            assert_eq!(state.active_section, section);
+            assert_eq!(state.workspace_tabs.len(), 2);
+            assert_eq!(state.workspace_layouts.len(), 2);
+            assert_eq!(state.active_tab_id, Some(remote_ws));
+            assert_eq!(state.workspace_layouts[&remote_ws].active, split_pane);
+            assert!(state.tabs.iter().all(|tab| !tab.cancel.is_cancelled()));
+        }
+        assert_eq!(state.split_overlay_pane, None);
     }
 }

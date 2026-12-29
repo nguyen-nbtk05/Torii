@@ -19,13 +19,13 @@ use super::ToriiApp;
 use super::UiEvent;
 use super::state::{NavSection, WorkspaceTabTarget};
 use super::transfers::TransferPhase;
-use super::workspace::{PaneId, PaneTool, SplitAxis, WorkspacePane};
+use super::workspace::{PaneId, PaneTool, SplitAxis, SplitPlacement, WorkspacePane};
 use crate::components::ActionCallback;
-use crate::views::editor::RemoteEditorView;
+use crate::views::editor::{RemoteEditorView, should_auto_init_sftp_context};
 use crate::views::file_transfer::FileTransferView;
 use crate::views::monitor::MonitorView;
 use crate::views::remote_desktop::{RemoteDesktopView, RootShareConfirmCallback};
-use crate::views::workspace::{PaneAction, render_pane_tree};
+use crate::views::workspace::{PaneAction, format_inline_server_load, render_pane_tree};
 
 #[derive(Clone, Copy)]
 enum TransferAction {
@@ -138,13 +138,40 @@ impl ToriiApp {
                     );
                 }
             }
-            (PaneTool::Editor, WorkspaceTabTarget::Remote { server_id, .. }) => {
-                if !self.editor_views.contains_key(&key) {
+            (PaneTool::Editor, target @ WorkspaceTabTarget::Remote { .. }) => {
+                if let Some(server_id) =
+                    should_auto_init_sftp_context(self.editor_views.contains_key(&key), &target)
+                {
                     let services = self.services.clone();
                     let i18n = self.i18n.clone();
+                    let weak = cx.entity().downgrade();
+                    let on_browse_sftp: ActionCallback = Rc::new(move |window, cx| {
+                        if weak
+                            .update(cx, |app, cx| {
+                                app.handle_pane_action(
+                                    workspace_id,
+                                    PaneAction::Switch(pane_id, PaneTool::Sftp),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .is_err()
+                        {
+                            tracing::debug!("workspace released before editor browse SFTP action");
+                        }
+                    });
                     self.editor_views.insert(
                         key,
-                        cx.new(|cx| RemoteEditorView::new(services, server_id, i18n, window, cx)),
+                        cx.new(|cx| {
+                            RemoteEditorView::new(
+                                services,
+                                server_id,
+                                i18n,
+                                Some(on_browse_sftp),
+                                window,
+                                cx,
+                            )
+                        }),
                     );
                 }
             }
@@ -462,31 +489,42 @@ impl ToriiApp {
                 }
             }
             PaneAction::Split(id, axis) => {
-                let (is_local, remote_desktop_only) = self
-                    .state
-                    .workspace_layouts
-                    .get(&workspace_id)
-                    .and_then(|layout| layout.root.pane(id))
-                    .map_or((false, false), |pane| {
-                        (pane.is_local, pane.remote_desktop_only)
-                    });
-                let split_tool = if remote_desktop_only {
-                    PaneTool::RemoteDesktop
-                } else if is_local {
-                    PaneTool::Terminal
-                } else {
-                    PaneTool::Sftp
+                let placement = match axis {
+                    SplitAxis::Horizontal => SplitPlacement::Right,
+                    SplitAxis::Vertical => SplitPlacement::Bottom,
                 };
-                if let Some(new_id) = self
-                    .state
-                    .workspace_layouts
-                    .get_mut(&workspace_id)
-                    .and_then(|layout| layout.split(id, axis, split_tool))
-                {
-                    self.ensure_pane(workspace_id, new_id, split_tool, window, cx);
+                self.split_workspace_pane(workspace_id, id, placement, window, cx);
+            }
+            PaneAction::SplitPlaced(id, placement) => {
+                self.state.split_overlay_pane = None;
+                self.split_workspace_pane(workspace_id, id, placement, window, cx);
+            }
+            PaneAction::ToggleSplitOverlay(id) => {
+                let target = (workspace_id, id);
+                if self.state.split_overlay_pane == Some(target) {
+                    self.state.split_overlay_pane = None;
+                } else {
+                    self.state.split_overlay_pane = Some(target);
+                }
+            }
+            PaneAction::OpenSnippets => {
+                self.state.navigate_to(NavSection::Snippets);
+                self.sync_monitor_visibility(cx);
+            }
+            PaneAction::ToggleFind => {
+                if let Some(tab) = self.state.active_tab_mut() {
+                    tab.search_open = !tab.search_open;
+                    if tab.search_open {
+                        self.search_input.update(cx, |input, input_cx| {
+                            input.focus(window, input_cx);
+                        });
+                    }
                 }
             }
             PaneAction::Close(id) => {
+                if self.state.split_overlay_pane == Some((workspace_id, id)) {
+                    self.state.split_overlay_pane = None;
+                }
                 if self
                     .editor_views
                     .get(&(workspace_id, id))
@@ -528,6 +566,39 @@ impl ToriiApp {
             }
         }
         cx.notify();
+    }
+
+    fn split_workspace_pane(
+        &mut self,
+        workspace_id: u64,
+        id: PaneId,
+        placement: SplitPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (is_local, remote_desktop_only) = self
+            .state
+            .workspace_layouts
+            .get(&workspace_id)
+            .and_then(|layout| layout.root.pane(id))
+            .map_or((false, false), |pane| {
+                (pane.is_local, pane.remote_desktop_only)
+            });
+        let split_tool = if remote_desktop_only {
+            PaneTool::RemoteDesktop
+        } else if is_local {
+            PaneTool::Terminal
+        } else {
+            PaneTool::Sftp
+        };
+        if let Some(new_id) = self
+            .state
+            .workspace_layouts
+            .get_mut(&workspace_id)
+            .and_then(|layout| layout.split_placed(id, placement, split_tool))
+        {
+            self.ensure_pane(workspace_id, new_id, split_tool, window, cx);
+        }
     }
 
     pub(super) fn open_remote_editor(
@@ -658,10 +729,24 @@ impl ToriiApp {
                     .into_any_element()
             })
         };
+        let inline_load = self
+            .state
+            .workspace_tabs
+            .iter()
+            .find(|tab| tab.id == workspace_id)
+            .and_then(|tab| tab.target.remote_server_id())
+            .and_then(|server_id| self.state.latest_monitor_samples.get(&server_id))
+            .map(format_inline_server_load);
+        let split_overlay_pane = self
+            .state
+            .split_overlay_pane
+            .and_then(|(ws_id, pane_id)| (ws_id == workspace_id).then_some(pane_id));
         Some(render_pane_tree(
             workspace_id,
             &layout.root,
             layout.active,
+            inline_load.as_ref(),
+            split_overlay_pane,
             &mut content,
             &on_action,
             &self.i18n,

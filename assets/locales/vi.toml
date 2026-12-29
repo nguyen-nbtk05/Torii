@@ -180,6 +180,14 @@ monitor = "Giám sát"
 remote_desktop = "Màn hình từ xa"
 split_horizontal = "Chia sang phải"
 split_vertical = "Chia xuống dưới"
+split_snap = "Chọn hướng chia"
+split_left = "Chia trái"
+split_right = "Chia phải"
+split_top = "Chia trên"
+split_bottom = "Chia dưới"
+toggle_split_axis = "Đổi hướng chia ô"
+snippets = "Đoạn lệnh"
+find = "Tìm"
 tool_unavailable = "Công cụ khung chưa sẵn sàng."
 
 [transfer]
@@ -225,6 +233,12 @@ drop_hint = "Thả tệp hoặc thư mục cục bộ vào đây để tải lê
 
 [editor]
 empty = "Mở tệp từ SFTP hoặc nhập đường dẫn từ xa để chỉnh sửa."
+open_path_placeholder = "/duong/dan/tep/tu-xa"
+open_file = "Mở"
+browse_sftp = "Duyệt SFTP"
+sftp_connecting = "Đang khởi tạo SFTP..."
+sftp_ready = "SFTP sẵn sàng"
+sftp_failed = "Lỗi SFTP: {error}"
 loading = "Đang tải tệp từ xa..."
 save = "Lưu"
 reload = "Tải lại"

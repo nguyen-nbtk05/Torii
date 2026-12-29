@@ -105,7 +105,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
 
 ## Checkpoint 5 — Workspace KeepAlive switching, SessionTabStrip, split overlays, and Terminal polish
 
-- [ ] **5.1 Enforce KeepAlive page-switch vs session-close separation and add conditional horizontal `SessionTabStrip`**
+- [x] **5.1 Enforce KeepAlive page-switch vs session-close separation and add conditional horizontal `SessionTabStrip`**
   - **Scope:** `apps/desktop/src/views/workspace/mod.rs`, `apps/desktop/src/app/mod.rs`, `apps/desktop/src/app/state.rs`, `apps/desktop/src/app/workspace.rs`.
   - **Invariants:**
     - Audit every `NavSection` transition in `apps/desktop/src/app/mod.rs` to guarantee switching away from `NavSection::Workspace` preserves all open `TerminalTab`, `FileTransferView`, `RemoteEditorView`, `MonitorView`, and `RemoteDesktopView` entities and background SSH/PTY/monitor/remote-desktop handles untouched; switching back restores the exact active workspace and focused pane.
@@ -113,7 +113,7 @@ Authoritative companion to [PLAN.md](PLAN.md) ([Tiếng Việt](PLAN.vi.md)) and
     - Keep every tab's `×` close button mounted at fixed width and toggle opacity on hover so tab widths never jump.
   - **Acceptance tests:** Unit tests verifying `NavSection` round-trips retain open workspace layouts and active pane IDs without closing any tab or pane, and verifying split-group tab presentation state.
 
-- [ ] **5.2 Upgrade pane toolbars to `30px` grouped capsules, add zero-jitter inline `ServerLoad` strip, dark Find bar, split snap overlay, and Editor auto-SFTP init**
+- [x] **5.2 Upgrade pane toolbars to `30px` grouped capsules, add zero-jitter inline `ServerLoad` strip, dark Find bar, split snap overlay, and Editor auto-SFTP init**
   - **Scope:** `apps/desktop/src/views/workspace/mod.rs`, `apps/desktop/src/views/terminal/mod.rs`, `apps/desktop/src/views/editor/mod.rs`, `apps/desktop/src/app/workflow.rs`, `apps/desktop/src/app/mod.rs`.
   - **Invariants:**
     - Organize each pane header into compact `30px` grouped toolbar capsules (`[Tool Switcher]`, `[Split Right | Split Down]`, `[Snippets | Find]`, `[More / Close]`), hiding SSH-only tools (`SFTP`, `Editor`, `Monitor`) on Local Machine panes.

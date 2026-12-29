@@ -2027,11 +2027,12 @@ impl ToriiApp {
                 self.spawn_quick_connect_parsed(parsed, window, cx);
             }
             PaletteAction::Navigate(section) => {
-                self.state.active_section = section;
+                self.state.navigate_to(section);
                 self.sync_monitor_visibility(cx);
+                self.focus_active_terminal_if_workspace(window, cx);
             }
             PaletteAction::OpenSnippet(_snippet_id) => {
-                self.state.active_section = NavSection::Snippets;
+                self.state.navigate_to(NavSection::Snippets);
                 self.sync_monitor_visibility(cx);
             }
             PaletteAction::ToggleTheme => {
@@ -2081,6 +2082,16 @@ impl ToriiApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let primary = mods.control || mods.platform;
+
+        if key == "escape"
+            && self.state.palette_mode.is_none()
+            && self.state.split_overlay_pane.is_some()
+        {
+            self.state.split_overlay_pane = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
 
         if let Some(mode) = self.state.palette_mode {
             let entries = self.current_palette_entries(mode, cx);
@@ -3680,10 +3691,11 @@ impl Render for ToriiApp {
         let on_select_section = {
             let weak = app_weak.clone();
             Rc::new(
-                move |section: NavSection, _window: &mut Window, cx: &mut App| {
+                move |section: NavSection, window: &mut Window, cx: &mut App| {
                     drop(weak.update(cx, |app, app_cx| {
-                        app.state.active_section = section;
+                        app.state.navigate_to(section);
                         app.sync_monitor_visibility(app_cx);
+                        app.focus_active_terminal_if_workspace(window, app_cx);
                         app_cx.notify();
                     }));
                 },
@@ -4341,12 +4353,32 @@ impl Render for ToriiApp {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.active_tab_id = Some(tab_id);
                                 app.sync_monitor_visibility(app_cx);
-                                if let Some(term_id) = app.state.active_terminal_id()
-                                    && let Some(view) = app.terminal_views.get(&term_id).cloned()
-                                {
-                                    view.update(app_cx, |term_view, term_cx| {
-                                        term_view.focus(window, term_cx);
-                                    });
+                                app.focus_active_terminal_if_workspace(window, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_select_pane: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |(ws_id, pane_id), window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.active_tab_id = Some(ws_id);
+                                if let Some(layout) = app.state.workspace_layouts.get_mut(&ws_id) {
+                                    layout.select(pane_id);
+                                }
+                                app.state.sync_workspace_status(ws_id);
+                                app.sync_monitor_visibility(app_cx);
+                                app.focus_active_terminal_if_workspace(window, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_split_axis: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |ws_id, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                if let Some(layout) = app.state.workspace_layouts.get_mut(&ws_id) {
+                                    layout.toggle_root_axis();
                                 }
                                 app_cx.notify();
                             }));
@@ -4503,11 +4535,18 @@ impl Render for ToriiApp {
                 };
                 let pane_content = self.render_workspace_panes(cx);
                 let transfer_drawer = self.render_transfer_drawer(cx);
+                let show_session_tabs =
+                    self.state.sidebar_collapsed || self.state.always_show_session_tabs;
                 render_workspace_view(
                     &self.state.workspace_tabs,
+                    &self.state.workspace_layouts,
                     &self.state.tabs,
                     self.state.active_tab_id,
                     self.state.active_terminal_id(),
+                    show_session_tabs,
+                    self.state.privacy_redaction,
+                    &self.state.servers,
+                    &self.state.remote_desktops,
                     pane_content,
                     transfer_drawer,
                     &self.search_input,
