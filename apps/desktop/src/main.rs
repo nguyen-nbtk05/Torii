@@ -81,6 +81,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(components::ui::ToriiAssets)
         .run(move |cx| {
+            theme::register_bundled_fonts(cx);
             gpui_kit::init(cx);
 
             let bounds = Bounds::centered(

@@ -3,10 +3,39 @@
 
 #![allow(dead_code)]
 
+use std::borrow::Cow;
+
 use domain::model::UiThemeMode;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, BoxShadow, Hsla, Rgba, Window, WindowAppearance, hsla, point, px, rgb};
+
+/// Bundled built-in monospace typeface family registered into GPUI's text system at startup.
+pub const MONO_FONT_FAMILY: &str = "JetBrains Mono";
+
+const BUNDLED_MONO_FONTS: [&[u8]; 6] = [
+    include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../../../assets/fonts/JetBrainsMono-Medium.ttf"),
+    include_bytes!("../../../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
+    include_bytes!("../../../../assets/fonts/JetBrainsMono-Bold.ttf"),
+    include_bytes!("../../../../assets/fonts/JetBrainsMono-Italic.ttf"),
+    include_bytes!("../../../../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
+];
+
+/// Register Torii's bundled JetBrains Mono font weights (Regular, Medium, SemiBold, Bold,
+/// Italic, BoldItalic) into GPUI's platform text system so Windows and Linux render crisp
+/// built-in monospace text identically without requiring manual OS font installation.
+pub fn register_bundled_fonts(cx: &App) {
+    let fonts: Vec<Cow<'static, [u8]>> =
+        BUNDLED_MONO_FONTS.into_iter().map(Cow::Borrowed).collect();
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!(
+            error = %err,
+            family = MONO_FONT_FAMILY,
+            "failed to register bundled JetBrains Mono fonts; falling back to system fonts"
+        );
+    }
+}
 
 /// Minimum and default desktop window dimensions preventing toolbar clipping while fitting
 /// comfortably on 1080p high-DPI (125%/150%) screens when unmaximized.
@@ -383,6 +412,7 @@ pub fn apply_ui_theme(mode: UiThemeMode, window: &mut Window, cx: &mut App) {
     Theme::change(resolved, Some(window), cx);
     let palette = UiPalette::resolve(resolved.is_dark());
     let theme = Theme::global_mut(cx);
+    theme.mono_font_family = MONO_FONT_FAMILY.into();
     theme.colors.background = palette.window;
     theme.colors.foreground = palette.ink_primary;
     theme.colors.muted = palette.control_fill;
@@ -491,6 +521,29 @@ mod tests {
             assert!(relative_luminance(palette.terminal_bg) < 0.04);
             assert!(contrast_ratio(palette.terminal_fg, palette.terminal_bg) >= 10.0);
         }
+    }
+
+    #[test]
+    fn bundled_jetbrains_mono_fonts_and_ofl_license_are_valid() {
+        assert_eq!(BUNDLED_MONO_FONTS.len(), 6);
+        for (idx, bytes) in BUNDLED_MONO_FONTS.iter().enumerate() {
+            assert!(
+                bytes.len() > 100_000,
+                "bundled font #{idx} unexpectedly small ({} bytes)",
+                bytes.len()
+            );
+            assert_eq!(
+                &bytes[..4],
+                &[0x00, 0x01, 0x00, 0x00],
+                "bundled font #{idx} must start with valid TrueType sfnt header"
+            );
+        }
+        let ofl_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/OFL.txt");
+        assert!(
+            ofl_path.is_file(),
+            "SIL OFL license must ship alongside bundled JetBrains Mono fonts"
+        );
     }
 
     #[test]
