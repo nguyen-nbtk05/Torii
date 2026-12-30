@@ -8,14 +8,15 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     AnimationExt, AnyElement, AssetSource, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Result as GpuiResult, SharedString, StatefulInteractiveElement, Styled, div, px,
-    svg,
+    relative, svg,
 };
 
+use crate::app::state::{StatusToast, ToastTone};
 use crate::components::ActionCallback;
-use crate::theme::motion::modal_reveal_animation;
+use crate::theme::motion::{modal_reveal_animation, toast_rise_animation};
 use crate::theme::{
-    FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_PILL, SPACE_LG,
-    SPACE_MD, SPACE_SM, UiPalette,
+    FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG,
+    RADIUS_PILL, SPACE_LG, SPACE_MD, SPACE_SM, UiPalette,
 };
 
 /// Asset path registered for Torii's geometric gate SVG mark.
@@ -148,8 +149,101 @@ pub fn primary_pill_button(
                 .text_size(px(FONT_BODY_PX - 0.5))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.on_accent)
+                .line_height(relative(1.0))
                 .whitespace_nowrap()
                 .child(label),
+        )
+        .into_any_element()
+}
+
+/// Render a compact bottom-right floating status toast (green/amber/red/indigo) that
+/// glides upward without shifting page layout and supports immediate manual dismissal.
+pub fn render_status_toast(
+    toast: &StatusToast,
+    palette: UiPalette,
+    on_dismiss: ActionCallback,
+) -> AnyElement {
+    let (accent, badge_bg) = match toast.tone {
+        ToastTone::Success => (palette.success, palette.success_halo),
+        ToastTone::Warning => (palette.warning, palette.warning.opacity(0.16)),
+        ToastTone::Error => (palette.danger, palette.danger.opacity(0.15)),
+        ToastTone::Info => (palette.accent, palette.accent_fill),
+    };
+    let badge_icon: AnyElement = match toast.tone {
+        ToastTone::Success => ui_icon(IconName::Check, 12.0, accent),
+        ToastTone::Warning => div()
+            .text_size(px(12.0))
+            .font_weight(gpui_kit::FontWeight::BOLD)
+            .text_color(accent)
+            .line_height(relative(1.0))
+            .child("!")
+            .into_any_element(),
+        ToastTone::Error => ui_icon(IconName::X, 12.0, accent),
+        ToastTone::Info => ui_icon(IconName::Info, 12.0, accent),
+    };
+
+    div()
+        .absolute()
+        .bottom(px(16.0))
+        .right(px(20.0))
+        .max_w(px(360.0))
+        .child(
+            h_flex()
+                .id(gpui_kit::ElementId::Name(
+                    format!("status-toast-{}", toast.id).into(),
+                ))
+                .min_w(px(180.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .gap(px(10.0))
+                .items_center()
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface_elevated)
+                .border(px(1.0))
+                .border_color(accent.opacity(0.40))
+                .shadow(palette.pill_shadow())
+                .child(
+                    div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .bg(badge_bg)
+                        .child(badge_icon),
+                )
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .text_size(px(FONT_HELP_PX + 1.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .child(toast.message.clone()),
+                )
+                .child(
+                    div()
+                        .id("dismiss-status-toast")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.row_hover))
+                        .on_click(move |_ev, window, cx| on_dismiss(window, cx))
+                        .child(ui_icon(IconName::X, 11.0, palette.ink_tertiary)),
+                )
+                .with_animation(
+                    gpui_kit::ElementId::Name(format!("status-toast-anim-{}", toast.id).into()),
+                    toast_rise_animation(),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+                ),
         )
         .into_any_element()
 }

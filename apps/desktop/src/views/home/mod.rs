@@ -41,7 +41,7 @@ use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX,
     FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
     SERVER_CARD_HEIGHT_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    SPACE_XXL, UiPalette,
+    SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Selected Quick Connect transport mode.
@@ -497,7 +497,7 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
     // Top floating bar: right-aligned primary Indigo `+ New Server` pill.
     let top_bar = h_flex()
         .w_full()
-        .h(px(48.0))
+        .h(px(TOP_BAR_HEIGHT_PX))
         .px(px(SPACE_XXL))
         .items_center()
         .justify_end()

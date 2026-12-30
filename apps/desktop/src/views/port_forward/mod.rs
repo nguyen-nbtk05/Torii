@@ -30,7 +30,7 @@ use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX,
     FONT_LABEL_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, UiPalette,
+    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 struct RuleForm {
@@ -1003,7 +1003,7 @@ impl Render for PortForwardView {
         // 1. Top floating pill bar: [Refresh] [+ Add Rule]
         let top_bar = h_flex()
             .w_full()
-            .h(px(48.0))
+            .h(px(TOP_BAR_HEIGHT_PX))
             .px(px(SPACE_XXL))
             .gap(px(10.0))
             .items_center()

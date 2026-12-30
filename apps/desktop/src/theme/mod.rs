@@ -54,6 +54,7 @@ pub const SIDEBAR_COLLAPSED_PX: f32 = 56.0;
 pub const SIDEBAR_ROW_HEIGHT_PX: f32 = 34.0;
 
 /// Uniform control, toolbar, table, and card dimensions (`DESIGN.md`).
+pub const TOP_BAR_HEIGHT_PX: f32 = 52.0;
 pub const CONTROL_HEIGHT_PX: f32 = 28.0;
 pub const FLOATING_PILL_HEIGHT_PX: f32 = 32.0;
 pub const TOOLBAR_CAPSULE_HEIGHT_PX: f32 = 30.0;

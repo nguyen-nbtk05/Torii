@@ -35,7 +35,7 @@ use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
     FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
     RADIUS_SM, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG, SPACE_MD, SPACE_XS, SPACE_XXL,
-    UiPalette, rgb_u8_to_hsla,
+    TOP_BAR_HEIGHT_PX, UiPalette, rgb_u8_to_hsla,
 };
 
 pub use security_sync_cards::{
@@ -699,7 +699,7 @@ pub fn render_settings_view(
 
     let top_bar = h_flex()
         .w_full()
-        .h(px(48.0))
+        .h(px(TOP_BAR_HEIGHT_PX))
         .px(px(SPACE_LG))
         .gap(px(10.0))
         .items_center()

@@ -32,9 +32,9 @@ use crate::components::ui::{torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::{spring_move, toast_rise_animation};
 use crate::theme::{
-    FONT_BODY_PX, FONT_HELP_PX, FONT_NAV_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_XS,
-    SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SIDEBAR_ROW_HEIGHT_PX, SPACE_MD, SPACE_SM, SPACE_XS,
-    UiPalette,
+    FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_NAV_PX, RADIUS_LG, RADIUS_MD,
+    RADIUS_PILL, RADIUS_XS, SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SIDEBAR_ROW_HEIGHT_PX,
+    SPACE_MD, SPACE_SM, SPACE_XS, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Live item counts shown right-aligned beside `Manage` rows when non-zero.
@@ -384,6 +384,7 @@ fn nav_row(
                         gpui_kit::FontWeight::NORMAL
                     })
                     .text_color(text_color)
+                    .line_height(relative(1.0))
                     .child(label.to_string()),
             )
             .when_some(count.filter(|n| *n > 0), |row, n| {
@@ -440,13 +441,14 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         SIDEBAR_DEFAULT_PX
     };
 
-    // 1. Top bar: subtle Torii SVG brand mark + floating circular PanelLeft collapse button.
+    // 1. Top bar: aligned pixel-for-pixel (`52px` band, `32px` pill) with every detail top bar.
     let top_bar = h_flex()
         .w_full()
-        .h(px(40.0))
+        .h(px(TOP_BAR_HEIGHT_PX))
         .px(px(if collapsed { 0.0 } else { 4.0 }))
         .items_center()
         .justify_between()
+        .flex_none()
         .when(collapsed, |row| row.justify_center())
         .when(!collapsed, |row| {
             row.child(
@@ -459,6 +461,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                             .text_size(px(14.0))
                             .font_weight(gpui_kit::FontWeight::BOLD)
                             .text_color(palette.ink_primary)
+                            .line_height(relative(1.0))
                             .child(i18n.text("app", "name").to_string()),
                     ),
             )
@@ -466,8 +469,8 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .child(
             div()
                 .id("toggle-sidebar")
-                .w(px(30.0))
-                .h(px(30.0))
+                .w(px(FLOATING_PILL_HEIGHT_PX))
+                .h(px(FLOATING_PILL_HEIGHT_PX))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -934,8 +937,10 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .h_full()
         .flex_none()
         .overflow_hidden()
-        .p(px(10.0))
-        .gap(px(SPACE_SM))
+        .px(px(10.0))
+        .pb(px(10.0))
+        .pt(px(0.0))
+        .gap(px(SPACE_XS))
         .bg(palette.sidebar)
         .border_r(px(1.0))
         .border_color(palette.hairline)

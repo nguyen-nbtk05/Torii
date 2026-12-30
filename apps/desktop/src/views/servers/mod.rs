@@ -36,7 +36,7 @@ use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
     FONT_HELP_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PANEL, RADIUS_PILL, RADIUS_SM,
     SERVER_CARD_GAP_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    SPACE_XXL, UiPalette,
+    SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 use crate::views::home::quick_connect::compute_grid_columns;
 use crate::views::home::render_server_card;
@@ -297,7 +297,7 @@ pub fn render_servers_view(
 
     let top_bar = h_flex()
         .w_full()
-        .h(px(48.0))
+        .h(px(TOP_BAR_HEIGHT_PX))
         .px(px(SPACE_XXL))
         .gap(px(10.0))
         .items_center()

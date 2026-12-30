@@ -222,6 +222,113 @@ pub enum FolderFilter {
     Folder(domain::model::FolderId),
 }
 
+/// Visual severity tone of a floating bottom-right status toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Warning,
+    Error,
+    Info,
+}
+
+impl ToastTone {
+    /// Auto-dismiss duration in milliseconds matched to severity.
+    pub const fn auto_dismiss_ms(self) -> u64 {
+        match self {
+            Self::Success | Self::Info => 3_500,
+            Self::Warning => 5_000,
+            Self::Error => 6_000,
+        }
+    }
+}
+
+/// Active bottom-right floating status toast notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusToast {
+    pub id: u64,
+    pub tone: ToastTone,
+    pub message: String,
+}
+
+/// Classify a localized English or Vietnamese toast message into a semantic severity tone
+/// when the caller did not specify an explicit [`ToastTone`].
+pub fn infer_toast_tone(message: &str) -> ToastTone {
+    let lower = message.to_lowercase();
+    const ERROR_MARKERS: [&str; 17] = [
+        "failed",
+        "error",
+        "invalid",
+        "denied",
+        "rejected",
+        "refused",
+        "timeout",
+        "timed out",
+        "mismatch",
+        "corrupt",
+        "lỗi",
+        "thất bại",
+        "không hợp lệ",
+        "từ chối",
+        "hết thời gian",
+        "không thể",
+        "sai mật khẩu",
+    ];
+    if ERROR_MARKERS.iter().any(|needle| lower.contains(needle)) {
+        return ToastTone::Error;
+    }
+
+    const WARNING_MARKERS: [&str; 19] = [
+        "keyring",
+        "unavailable",
+        "fallback",
+        "requires",
+        "unlock",
+        "locked",
+        "missing",
+        "no active",
+        "stale",
+        "cannot",
+        "must ",
+        "required",
+        "chưa mở khóa",
+        "không khả dụng",
+        "bắt buộc",
+        "không có phiên",
+        "cần ",
+        "đang khóa",
+        "bị khóa",
+    ];
+    if WARNING_MARKERS.iter().any(|needle| lower.contains(needle)) {
+        return ToastTone::Warning;
+    }
+
+    const SUCCESS_MARKERS: [&str; 18] = [
+        "saved",
+        "succeeded",
+        "exported",
+        "restored",
+        "unlocked",
+        "created",
+        "deleted",
+        "synced",
+        "up to date",
+        "updated",
+        "connected",
+        "đã lưu",
+        "thành công",
+        "đã mở khóa",
+        "đã tạo",
+        "đã xóa",
+        "đã đồng bộ",
+        "hoàn tất",
+    ];
+    if SUCCESS_MARKERS.iter().any(|needle| lower.contains(needle)) {
+        return ToastTone::Success;
+    }
+
+    ToastTone::Info
+}
+
 /// Global UI-facing state reduced exclusively on the GPUI main thread.
 #[derive(Default)]
 pub struct AppState {
@@ -258,6 +365,8 @@ pub struct AppState {
     pub backup_ui: BackupUiState,
     pub sync_ui: SyncUiState,
     pub toast_message: Option<String>,
+    pub toast_tone: Option<ToastTone>,
+    pub toast_seq: u64,
     pub last_import_summary: Option<KnownHostsImportSummary>,
     pub pending_host_keys: VecDeque<PendingHostKeyDialog>,
     pub pending_tls_verify: VecDeque<PendingTlsVerifyDialog>,
@@ -295,6 +404,20 @@ impl AppState {
         if section != NavSection::Workspace {
             self.split_overlay_pane = None;
         }
+    }
+
+    /// Record a bottom-right status toast with explicit severity tone, advancing the
+    /// monotonic sequence counter so repeated identical messages restart auto-dismiss.
+    pub fn set_toast(&mut self, tone: ToastTone, message: String) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toast_tone = Some(tone);
+        self.toast_message = Some(message);
+    }
+
+    /// Clear any active floating status toast.
+    pub fn clear_toast(&mut self) {
+        self.toast_message = None;
+        self.toast_tone = None;
     }
 
     /// Allocate a monotonically increasing tab identifier.
@@ -993,5 +1116,38 @@ mod tests {
             assert!(state.tabs.iter().all(|tab| !tab.cancel.is_cancelled()));
         }
         assert_eq!(state.split_overlay_pane, None);
+    }
+
+    #[test]
+    fn status_toast_tones_and_sequence_reset_behave_deterministically() {
+        assert_eq!(infer_toast_tone("Settings saved."), ToastTone::Success);
+        assert_eq!(infer_toast_tone("Đã lưu cài đặt."), ToastTone::Success);
+        assert_eq!(
+            infer_toast_tone("OS keyring is unavailable; storing secrets for this session only."),
+            ToastTone::Warning
+        );
+        assert_eq!(
+            infer_toast_tone("Kho bí mật cục bộ đang khóa."),
+            ToastTone::Warning
+        );
+        assert_eq!(
+            infer_toast_tone("Connection timed out while syncing."),
+            ToastTone::Error
+        );
+        assert_eq!(infer_toast_tone("Lỗi: không hợp lệ."), ToastTone::Error);
+        assert_eq!(infer_toast_tone("Torii ready."), ToastTone::Info);
+
+        assert!(ToastTone::Success.auto_dismiss_ms() < ToastTone::Warning.auto_dismiss_ms());
+        assert!(ToastTone::Warning.auto_dismiss_ms() < ToastTone::Error.auto_dismiss_ms());
+
+        let mut state = AppState::default();
+        state.set_toast(ToastTone::Success, "Settings saved.".into());
+        let first_seq = state.toast_seq;
+        state.set_toast(ToastTone::Success, "Settings saved.".into());
+        assert_eq!(state.toast_seq, first_seq + 1);
+        assert_eq!(state.toast_tone, Some(ToastTone::Success));
+        state.clear_toast();
+        assert_eq!(state.toast_message, None);
+        assert_eq!(state.toast_tone, None);
     }
 }
