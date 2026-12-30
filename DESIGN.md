@@ -2,63 +2,63 @@
 name: Torii
 description: Native GPU-accelerated SSH and server operations workspace for Windows and Linux built with Rust, GPUI, gpui-kit, and Lucide icons.
 colors:
-  window-light: "#E3E4E6"
-  window-dark: "#16171B"
-  sidebar-light: "#E2E6E9"
-  sidebar-dark: "#191B20"
-  surface-light: "#F3F3F5"
-  surface-dark: "#22242B"
+  window-light: "#E8E5E1"
+  window-dark: "#141312"
+  sidebar-light: "#E5E2DD"
+  sidebar-dark: "#191716"
+  surface-light: "#F7F5F2"
+  surface-dark: "#211F1D"
   surface-elevated-light: "#FFFFFF"
-  surface-elevated-dark: "#2A2D36"
-  surface-sunken-light: "#E4E5E9"
-  surface-sunken-dark: "#121318"
-  pill-light: "#EFF0F2"
-  pill-dark: "#272932"
-  control-fill-light: "#E4E5E9"
-  control-fill-dark: "#2D303A"
-  sub-selected-light: "#D2D3D5"
-  sub-selected-dark: "rgba(255, 255, 255, 0.11)"
-  hairline-light: "rgba(20, 22, 30, 0.08)"
-  hairline-dark: "rgba(255, 255, 255, 0.09)"
-  control-border-light: "rgba(20, 22, 30, 0.22)"
-  control-border-dark: "rgba(255, 255, 255, 0.22)"
-  ink-primary-light: "#18191D"
-  ink-primary-dark: "#F4F5F8"
-  ink-secondary-light: "#5A5D66"
-  ink-secondary-dark: "#A6AAB5"
-  ink-tertiary-light: "#8A8D96"
-  ink-tertiary-dark: "#747884"
-  accent-light: "#4A49C1"
-  accent-hover-light: "#3A38B3"
-  accent-dark: "#7C7BFF"
-  accent-hover-dark: "#6C6AF5"
+  surface-elevated-dark: "#2B2825"
+  surface-sunken-light: "#E6E2DC"
+  surface-sunken-dark: "#100F0E"
+  pill-light: "#F3F1EE"
+  pill-dark: "#262321"
+  control-fill-light: "#E9E6E1"
+  control-fill-dark: "#2E2A27"
+  sub-selected-light: "#D7D3CD"
+  sub-selected-dark: "rgba(255, 245, 238, 0.10)"
+  hairline-light: "rgba(34, 30, 28, 0.08)"
+  hairline-dark: "rgba(255, 245, 238, 0.09)"
+  control-border-light: "rgba(34, 30, 28, 0.20)"
+  control-border-dark: "rgba(255, 245, 238, 0.22)"
+  ink-primary-light: "#1E1A18"
+  ink-primary-dark: "#F5F2EE"
+  ink-secondary-light: "#5E5752"
+  ink-secondary-dark: "#AFA8A2"
+  ink-tertiary-light: "#8C847E"
+  ink-tertiary-dark: "#7E7771"
+  accent-light: "#D42F1A"
+  accent-hover-light: "#B82513"
+  accent-dark: "#FF7645"
+  accent-hover-dark: "#F25B3A"
   on-accent-light: "#FFFFFF"
-  on-accent-dark: "#121318"
-  accent-muted-light: "#CFCFE8"
-  accent-muted-dark: "rgba(124, 123, 255, 0.26)"
-  accent-fill-light: "rgba(74, 73, 193, 0.13)"
-  accent-fill-dark: "rgba(124, 123, 255, 0.18)"
-  series-secondary-light: "#3B94D6"
-  series-secondary-dark: "#6CBCF2"
-  series-secondary-fill-light: "rgba(59, 148, 214, 0.18)"
-  series-secondary-fill-dark: "rgba(108, 188, 242, 0.16)"
-  success-light: "#24A148"
+  on-accent-dark: "#141312"
+  accent-muted-light: "#E8B7AE"
+  accent-muted-dark: "rgba(255, 118, 69, 0.28)"
+  accent-fill-light: "rgba(212, 47, 26, 0.12)"
+  accent-fill-dark: "rgba(255, 118, 69, 0.18)"
+  series-secondary-light: "#1F7A8C"
+  series-secondary-dark: "#5CC8D7"
+  series-secondary-fill-light: "rgba(31, 122, 140, 0.16)"
+  series-secondary-fill-dark: "rgba(92, 200, 215, 0.16)"
+  success-light: "#248A49"
   success-dark: "#34D158"
-  success-halo-light: "rgba(36, 161, 72, 0.15)"
+  success-halo-light: "rgba(36, 138, 73, 0.15)"
   success-halo-dark: "rgba(52, 209, 88, 0.20)"
-  warning-light: "#A86400"
+  warning-light: "#A66300"
   warning-dark: "#FFB340"
-  danger-light: "#D93025"
-  danger-dark: "#FF6961"
-  row-selected-light: "rgba(74, 73, 193, 0.13)"
-  row-selected-dark: "rgba(124, 123, 255, 0.20)"
-  row-hover-light: "rgba(20, 22, 30, 0.05)"
-  row-hover-dark: "rgba(255, 255, 255, 0.06)"
-  terminal-bg-light: "#292C33"
-  terminal-chrome-light: "#16171B"
-  terminal-bg-dark: "#16171B"
-  terminal-chrome-dark: "#111216"
-  terminal-fg: "#E6E7EA"
+  danger-light: "#B81D24"
+  danger-dark: "#FF5449"
+  row-selected-light: "rgba(212, 47, 26, 0.12)"
+  row-selected-dark: "rgba(255, 118, 69, 0.18)"
+  row-hover-light: "rgba(34, 30, 28, 0.05)"
+  row-hover-dark: "rgba(255, 245, 238, 0.06)"
+  terminal-bg-light: "#1F1C1A"
+  terminal-chrome-light: "#141312"
+  terminal-bg-dark: "#141312"
+  terminal-chrome-dark: "#0E0D0C"
+  terminal-fg: "#E6E4E1"
 typography:
   display:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
@@ -190,58 +190,58 @@ components:
 # Design system: Torii
 
 > [!NOTE]
-> **Two-phase palette strategy:** During Milestone M5 layout stabilization, Torii adopts a soft cool-mist paper palette (`#E3E4E6` canvas, `#E2E6E9` sidebar, `#F3F3F5` elevated paper cards, `#4A49C1` Indigo single-focus accent, and `#3B94D6` Telemetry Sky secondary series) isolated behind brand-agnostic semantic tokens in `apps/desktop/src/theme/mod.rs`. After layout stabilization, swapping to a custom brand palette harmonizing with `assets/icons/logo-mark.svg` requires editing only `UiPalette::light()` and `UiPalette::dark()`.
+> **Torii Brand Palette:** Torii harmonizes its desktop UI directly with `assets/icons/logo-mark.svg`, `assets/icons/app-icon.svg`, and the bundled `Torii Light` / `Torii Dark` terminal themes—pairing Japanese Torii Vermilion (`#D42F1A` Light / `#FF7645` Dark) and Kyoto Slate-Teal (`#1F7A8C` / `#5CC8D7`) over warm washi-stone paper (`#E8E5E1` / `#F7F5F2`) and obsidian dark (`#141312` / `#211F1D`) surfaces isolated behind brand-agnostic semantic tokens in `apps/desktop/src/theme/mod.rs`.
 
 ## Overview
 
-**Creative North Star: "Soft Elevated Paper on Cool Mist"**
+**Creative North Star: "Warm Washi Paper & Torii Vermilion"**
 
-Torii is a native GPU-accelerated SSH and server operations workbench for Windows and Linux built with Rust, GPUI, `gpui-kit`, and curated Lucide icons. Rather than boxing every element inside heavy gray borders, Torii separates visual hierarchy through gentle luminance steps between the cool-mist window canvas (`window`), quiet sidebar (`sidebar`), floating pill toolbars (`pill`), and soft elevated paper cards (`surface`) lifted by diffuse ambient shadows.
+Torii is a native GPU-accelerated SSH and server operations workbench for Windows and Linux built with Rust, GPUI, `gpui-kit`, and curated Lucide icons. Rather than boxing every element inside heavy dark borders, Torii separates visual hierarchy through gentle luminance steps between the warm mineral window canvas (`window`), quiet sidebar (`sidebar`), floating pill toolbars (`pill`), and soft elevated washi paper cards (`surface`) lifted by diffuse ambient shadows.
 
-Every screen honors single-focus accent discipline: only one or two primary interactive elements per viewport carry solid Indigo (`accent`), while secondary navigation (`Settings` sub-sidebar), inline table actions, and recessed controls stay calm and neutral. Bilingual English and Vietnamese copy (`assets/locales/en.toml` and `assets/locales/vi.toml`) are first-class citizens across all views at the `940 × 600px` minimum window size and `1040 × 660px` default unmaximized window size.
+Every screen honors single-focus accent discipline: only one or two primary interactive elements per viewport carry solid Torii Vermilion (`accent`), while secondary navigation (`Settings` sub-sidebar), inline table actions, and recessed controls stay calm and neutral. Bilingual English and Vietnamese copy (`assets/locales/en.toml` and `assets/locales/vi.toml`) are first-class citizens across all views at the `940 × 600px` minimum window size and `1040 × 660px` default unmaximized window size.
 
 Key characteristics:
 
-- Shadow-lifted paper cards (`#F3F3F5` Light / `#22242B` Dark, `r=16px`) over a calm cool-mist canvas (`#E3E4E6` Light / `#16171B` Dark) with `1px` inset hairline dividers (`rgba(20, 22, 30, 0.08)` Light / `rgba(255, 255, 255, 0.09)` Dark) and zero zebra striping.
-- Top-to-bottom Main Sidebar (`196px` default, collapsible to `56px`) with solid Indigo active pills (`#4A49C1`, white icon/label/count), Indigo-tinted Lucide icons for inactive items, sentence-case `Manage` and `Sessions` headers (`Sessions` hidden when empty), and `Settings` anchored at the bottom.
-- Floating `32px` pill top toolbars per page (`+ New Server`, `Privacy`, `Open Terminals...`, seamless `appearance(false)` pill search fields with zero double-border boxes).
-- Modal-first CRUD editors: `+ New Server`, `+ Add Identity`, `+ Add Snippet`, `+ Add Rule`, and `+ New Remote Desktop` open clean floating `surface-elevated` overlays so list views remain calm and uncluttered.
+- Shadow-lifted paper cards (`#F7F5F2` Light / `#211F1D` Dark, `r=16px`) over a calm warm-stone canvas (`#E8E5E1` Light / `#141312` Dark) with `1px` inset hairline dividers (`rgba(34, 30, 28, 0.08)` Light / `rgba(255, 245, 238, 0.09)` Dark) and zero zebra striping.
+- Top-to-bottom Main Sidebar (`196px` default, drag-resizable `176–320px`, collapsible to `56px`) with solid Vermilion active pills (`#D42F1A` Light / `#FF7645` Dark), Vermilion-tinted Lucide icons for inactive items, sentence-case `Manage` and `Sessions` headers (`Sessions` hidden when empty), and `Settings` anchored at the bottom.
+- Floating `32px` pill top toolbars aligned inside a uniform `52px` header band (`PAGE_PADDING_X_PX = 20px` flush with page cards below) with seamless `appearance(false)` pill search fields and zero double-border boxes.
+- Modal-first CRUD editors and bottom-right auto-dismissing severity toasts (green/amber/red/vermilion) so list views remain calm and never shift vertically.
 - KeepAlive session navigation and zero-reflow live updates (`tnum` tabular digits, fixed numeric widths, opacity-toggled close controls, and zero chart appear-animation replay).
 
 ## Colors
 
-All colors flow exclusively through `UiPalette` in `apps/desktop/src/theme/mod.rs`, which also synchronizes `gpui-kit`'s global `ThemeColor` tokens so native buttons, switches, focus rings, and scrollbars match Torii automatically.
+All colors flow exclusively through `UiPalette` in `apps/desktop/src/theme/mod.rs`, which also synchronizes `gpui-kit`'s global `ThemeColor` and derived `ThemeTokens` via `Theme::update(...)` so native buttons, switches, focus rings, inputs, and scrollbars match Torii automatically.
 
 ### Primary and secondary
 
-- **Indigo Primary (`accent`)** — Light `#4A49C1` (hover `#3A38B3`) / Dark `#7C7BFF` (hover `#6C6AF5`): Solid fill for the active Main Sidebar row, top-bar primary pill (`+ New Server`), `ServerCard` `Connect` pill, enabled switches and sliders, active preview pill, and primary Monitor chart series.
-- **On Accent (`on-accent`)** — Light `#FFFFFF` / Dark `#121318`: High-contrast foreground on solid `accent` fills (`>= 4.5:1` WCAG AA), backed by dynamic `ink_on_fill(fill)` contrast selection for every status and threshold fill.
-- **Muted Accent (`accent-muted`)** — Light `#CFCFE8` / Dark `rgba(124, 123, 255, 0.26)`: Resting circle tint for the Quick Connect submit arrow before a valid target is typed.
-- **Accent Wash (`accent-fill`)** — Light `rgba(74, 73, 193, 0.13)` / Dark `rgba(124, 123, 255, 0.18)`: Soft tint for sparkline fills, badges, and split drag-and-drop snap zones.
-- **Telemetry Sky (`series-secondary`)** — Light `#3B94D6` / Dark `#6CBCF2`: Secondary Monitor series (Network RX, RAM Cache, GPU VRAM, and Quick Connect `Host` tokens).
+- **Torii Vermilion (`accent`)** — Light `#D42F1A` (hover `#B82513`, exact `logo-mark.svg` pillar) / Dark `#FF7645` (hover `#F25B3A`, exact `logo-mark.svg` lintel and `torii-dark.toml` cursor): Solid fill for the active Main Sidebar row, top-bar primary pill (`+ New Server`), `ServerCard` `Connect` pill, enabled switches and sliders, active preview pill, and primary Monitor chart series.
+- **On Accent (`on-accent`)** — Light `#FFFFFF` (`4.99:1` WCAG AA on `#D42F1A`) / Dark `#141312` (`7.08:1` WCAG AAA on `#FF7645`), backed by dynamic `ink_on_fill(fill)` contrast selection for every status and threshold fill.
+- **Muted Accent (`accent-muted`)** — Light `#E8B7AE` / Dark `rgba(255, 118, 69, 0.28)`: Resting circle tint for the Quick Connect submit arrow before a valid target is typed.
+- **Accent Wash (`accent-fill`)** — Light `rgba(212, 47, 26, 0.12)` / Dark `rgba(255, 118, 69, 0.18)`: Soft tint for sparkline fills, badges, and split drag-and-drop snap zones.
+- **Kyoto Slate-Teal (`series-secondary`)** — Light `#1F7A8C` / Dark `#5CC8D7`: Secondary Monitor series (Network RX, RAM Cache, GPU VRAM, and Quick Connect `Host` tokens).
 
 ### Semantic status
 
-- **Connected Emerald (`success`)** — Light `#24A148` / Dark `#34D158`: Live session dots, synced indicators, and completed transfers.
-- **Load Amber (`warning`)** — Light `#A86400` / Dark `#FFB340`: Threshold `>= 75%`, reconnecting/checking states, missing identity warnings, and exposed non-loopback port forwards.
-- **Fault Coral (`danger`)** — Light `#D93025` / Dark `#FF6961`: Threshold `>= 90%`, host-key/TLS mismatch errors, connection faults, and destructive actions (`Delete`, `Replace`).
+- **Connected Emerald (`success`)** — Light `#248A49` / Dark `#34D158`: Live session dots, synced indicators, success toasts, and completed transfers.
+- **Load Amber (`warning`)** — Light `#A66300` / Dark `#FFB340`: Threshold `>= 75%`, reconnecting/checking states, missing identity warnings, warning toasts, and exposed non-loopback port forwards.
+- **Fault Crimson (`danger`)** — Light `#B81D24` / Dark `#FF5449`: Threshold `>= 90%`, host-key/TLS mismatch errors, connection faults, error toasts, and destructive actions (`Delete`, `Replace`).
 
 ### Neutral surfaces and inks
 
-- **Window Canvas (`window`)** — Light `#E3E4E6` / Dark `#16171B`: Calm cool-mist backdrop behind cards and Settings sub-sidebar.
-- **Main Sidebar (`sidebar`)** — Light `#E2E6E9` / Dark `#191B20`: Subtle cool tint separating the left navigation rail without heavy vertical rules.
-- **Paper Card Surface (`surface`)** — Light `#F3F3F5` / Dark `#22242B`: Elevated fill for `ServerCard`, the single-card `Servers` table, `Snippets` cards, Monitor cards, and Settings section cards.
-- **Elevated Overlay (`surface-elevated`)** — Light `#FFFFFF` / Dark `#2A2D36`: Floating Command Palette, CRUD editor modals, Batch Execution modal, security dialogs, and elevated keycaps (`#FEFFFF` Light).
-- **Floating Pill (`pill`) & Control Fill (`control-fill`)** — Light `#EFF0F2` / `#E4E5E9`, Dark `#272932` / `#2D303A`: Top-bar floating capsules, recessed pill search inputs, dropdown pills, and secondary action pills (`Files`, `Monitor`, table `Connect`).
-- **Sub-Sidebar Selected (`sub-selected`)** — Light `#D2D3D5` / Dark `rgba(255, 255, 255, 0.11)`: Neutral active pill in the Settings secondary sidebar paired with an `accent`-tinted `14px` icon so it never competes with the solid Indigo `Settings` button in the Main Sidebar.
-- **Hairline (`hairline`)** — Light `rgba(20, 22, 30, 0.08)` / Dark `rgba(255, 255, 255, 0.09)`: Crisp `1px` inset row separators inside cards.
-- **Ink Hierarchy:** `ink-primary` (`#18191D` / `#F4F5F8`), `ink-secondary` (`#5A5D66` / `#A6AAB5`), and `ink-tertiary` (`#8A8D96` / `#747884`).
-- **Terminal Surface (`terminal-bg` / `terminal-chrome` / `terminal-fg`)** — Always dark (`#292C33` / `#16171B` Light, `#16171B` / `#111216` Dark, foreground `#E6E7EA`) for terminal viewports, Find bars, Settings terminal preview, and snippet code blocks.
+- **Window Canvas (`window`)** — Light `#E8E5E1` / Dark `#141312`: Calm warm-stone / obsidian backdrop behind cards and Settings sub-sidebar.
+- **Main Sidebar (`sidebar`)** — Light `#E5E2DD` / Dark `#191716`: Subtle tonal step separating the left navigation rail without heavy vertical rules.
+- **Paper Card Surface (`surface`)** — Light `#F7F5F2` / Dark `#211F1D`: Elevated fill for `ServerCard`, the single-card `Servers` table, `Snippets` cards, Monitor cards, and Settings section cards.
+- **Elevated Overlay (`surface-elevated`)** — Light `#FFFFFF` / Dark `#2B2825`: Floating Command Palette, CRUD editor modals, Batch Execution modal, security dialogs, status toasts, modal inputs, and elevated keycaps.
+- **Floating Pill (`pill`) & Control Fill (`control-fill`)** — Light `#F3F1EE` / `#E9E6E1`, Dark `#262321` / `#2E2A27`: Top-bar floating capsules, recessed pill search inputs, dropdown pills, and secondary action pills (`Files`, `Monitor`, table `Connect`).
+- **Sub-Sidebar Selected (`sub-selected`)** — Light `#D7D3CD` / Dark `rgba(255, 245, 238, 0.10)`: Neutral active pill in the Settings secondary sidebar paired with an `accent`-tinted `14px` icon so it never competes with the solid Vermilion `Settings` button in the Main Sidebar.
+- **Hairline (`hairline`)** — Light `rgba(34, 30, 28, 0.08)` / Dark `rgba(255, 245, 238, 0.09)`: Crisp `1px` inset row separators inside cards.
+- **Ink Hierarchy:** `ink-primary` (`#1E1A18` / `#F5F2EE`), `ink-secondary` (`#5E5752` / `#AFA8A2`), and `ink-tertiary` (`#8C847E` / `#7E7771`).
+- **Terminal Surface (`terminal-bg` / `terminal-chrome` / `terminal-fg`)** — Always dark (`#1F1C1A` / `#141312` Light, `#141312` / `#0E0D0C` Dark, foreground `#E6E4E1`) for terminal viewports, Find bars, Settings terminal preview, and snippet code blocks.
 
 ### Named color rules
 
 - **The Palette Portability Rule.** Every color read in `apps/desktop/src/views/`, `apps/desktop/src/components/`, and `apps/desktop/src/app/` MUST come from `UiPalette` in `apps/desktop/src/theme/mod.rs`—never raw `rgb(...)` or `rgba(...)` literals.
-- **The Single-Focus Accent Rule.** Solid Indigo `accent` is reserved for primary navigation selection in the Main Sidebar, primary call-to-action pills (`+ New Server`, card `Connect`), active toggles/sliders, and primary chart series.
+- **The Single-Focus Accent Rule.** Solid Torii Vermilion `accent` is reserved for primary navigation selection in the Main Sidebar, primary call-to-action pills (`+ New Server`, card `Connect`), active toggles/sliders, and primary chart series.
 - **The Always-Dark Terminal Rule.** Terminal canvases, terminal Find bars, Settings live terminal previews, and snippet code previews stay dark in both Light and Dark modes.
 
 ## Typography
@@ -287,8 +287,7 @@ All animations live behind `apps/desktop/src/theme/motion.rs` using GPUI's nativ
 
 - **Single-layer page arrival (`160ms`, `cubic-bezier(0.22, 1.0, 0.36, 1.0)`):** Switching top-level navigation pages or Settings sub-categories glides the active stage in with a `5px` upward settle and `0 -> 1` fade without staggering individual cards or re-triggering on scroll.
 - **Floating modals and Command Palette (`160ms`):** Scrim backdrops cross-fade in while dialog panels and the Command Palette settle smoothly over `8–10px`.
-- **Structural spring (`response 0.28s`, `damping 0.86`):** Collapsing and expanding the Main Sidebar (`196px <-> 56px`) runs on a velocity-preserving damped spring (`with_spring`), paired with a `260ms` upward glide on the `Closed Tab Undo` toast.
-- **Ambient Home aurora & starlight (`60 FPS`):** On the empty Home canvas, three wide analytical Gaussian pastel washes (Indigo, Telemetry Sky, and soft Rose) sit behind 18 delicate saturated accent sparks (`2.4–6.5px`) with subtle luminous halos drifting radially over a seamless `720s` loop, freezing automatically under `Reduce Motion` and unmounting immediately when leaving empty Home.
+- **Structural spring (`response 0.28s`, `damping 0.86`):** Collapsing and expanding the Main Sidebar (`width <-> 56px`) or resetting its drag-resized width (`176–320px`) runs on a velocity-preserving damped spring (`with_spring`), paired with a `260ms` upward glide on floating bottom toasts.
 - **Zero-flicker telemetry meters (`response 0.28s`, critically damped `1.0`):** Monitor `UsageBar`, `SplitBar`, `CoreTile`, GPU meters, and `ServerCard` mini bars smoothly retarget across live samples without overshooting or replaying on initial mount, while `AreaChart` and `LineChart` keep `.appear(false)`.
 
 ## Interaction and iconography

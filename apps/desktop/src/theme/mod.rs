@@ -140,9 +140,6 @@ pub struct UiPalette {
     pub terminal_fg: Hsla,
     pub modal_scrim: Hsla,
     pub search_highlight: Hsla,
-    pub empty_backdrop: Hsla,
-    pub ambient_dot: Hsla,
-    pub ambient_rose: Hsla,
 }
 
 fn hex(code: u32) -> Hsla {
@@ -154,87 +151,81 @@ fn hex_alpha(code: u32, alpha: f32) -> Hsla {
 }
 
 impl UiPalette {
-    /// Light mode cool-mist paper + Indigo `#4A49C1` / Telemetry Sky palette.
+    /// Light mode warm washi-stone paper + Torii logo Vermilion (`#D42F1A`) & Kyoto Slate-Teal.
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            window: hex(0xE3E4E6),
-            sidebar: hex(0xE2E6E9),
-            surface: hex(0xF3F3F5),
+            window: hex(0xE8E5E1),
+            sidebar: hex(0xE5E2DD),
+            surface: hex(0xF7F5F2),
             surface_elevated: hex(0xFFFFFF),
-            surface_sunken: hex(0xE4E5E9),
-            pill: hex(0xEFF0F2),
-            control_fill: hex(0xE4E5E9),
-            sub_selected: hex(0xD2D3D5),
-            hairline: hex_alpha(0x14161E, 0.08),
-            control_border: hex_alpha(0x14161E, 0.20),
-            dashed_border: hex_alpha(0x14161E, 0.22),
-            ink_primary: hex(0x18191D),
-            ink_secondary: hex(0x5A5D66),
-            ink_tertiary: hex(0x8A8D96),
-            accent: hex(0x4A49C1),
-            accent_hover: hex(0x3A38B3),
+            surface_sunken: hex(0xE6E2DC),
+            pill: hex(0xF3F1EE),
+            control_fill: hex(0xE9E6E1),
+            sub_selected: hex(0xD7D3CD),
+            hairline: hex_alpha(0x221E1C, 0.08),
+            control_border: hex_alpha(0x221E1C, 0.20),
+            dashed_border: hex_alpha(0x221E1C, 0.22),
+            ink_primary: hex(0x1E1A18),
+            ink_secondary: hex(0x5E5752),
+            ink_tertiary: hex(0x8C847E),
+            accent: hex(0xD42F1A),
+            accent_hover: hex(0xB82513),
             on_accent: hex(0xFFFFFF),
-            accent_muted: hex(0xCFCFE8),
-            accent_fill: hex_alpha(0x4A49C1, 0.13),
-            series_secondary: hex(0x3B94D6),
-            series_secondary_fill: hex_alpha(0x3B94D6, 0.18),
-            success: hex(0x24A148),
-            success_halo: hex_alpha(0x24A148, 0.15),
-            warning: hex(0xA86400),
-            danger: hex(0xD93025),
-            row_selected: hex_alpha(0x4A49C1, 0.13),
-            row_hover: hex_alpha(0x14161E, 0.05),
-            terminal_bg: hex(0x292C33),
-            terminal_chrome: hex(0x16171B),
-            terminal_fg: hex(0xE6E7EA),
+            accent_muted: hex(0xE8B7AE),
+            accent_fill: hex_alpha(0xD42F1A, 0.12),
+            series_secondary: hex(0x1F7A8C),
+            series_secondary_fill: hex_alpha(0x1F7A8C, 0.16),
+            success: hex(0x248A49),
+            success_halo: hex_alpha(0x248A49, 0.15),
+            warning: hex(0xA66300),
+            danger: hex(0xB81D24),
+            row_selected: hex_alpha(0xD42F1A, 0.12),
+            row_hover: hex_alpha(0x221E1C, 0.05),
+            terminal_bg: hex(0x1F1C1A),
+            terminal_chrome: hex(0x141312),
+            terminal_fg: hex(0xE6E4E1),
             modal_scrim: hsla(0.0, 0.0, 0.0, 0.34),
             search_highlight: hex_alpha(0xFFB340, 0.45),
-            empty_backdrop: hex(0xECEEF5),
-            ambient_dot: hex(0x4A49C1),
-            ambient_rose: hex(0xED8CC7),
         }
     }
 
-    /// Dark mode cool-mist slate + Indigo `#7C7BFF` / Telemetry Sky palette.
+    /// Dark mode warm obsidian + luminous Torii logo Vermilion (`#FF7645`) & Cyan (`#5CC8D7`).
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            window: hex(0x16171B),
-            sidebar: hex(0x191B20),
-            surface: hex(0x22242B),
-            surface_elevated: hex(0x2A2D36),
-            surface_sunken: hex(0x121318),
-            pill: hex(0x272932),
-            control_fill: hex(0x2D303A),
-            sub_selected: hex_alpha(0xFFFFFF, 0.11),
-            hairline: hex_alpha(0xFFFFFF, 0.09),
-            control_border: hex_alpha(0xFFFFFF, 0.22),
-            dashed_border: hex_alpha(0xFFFFFF, 0.22),
-            ink_primary: hex(0xF4F5F8),
-            ink_secondary: hex(0xA6AAB5),
-            ink_tertiary: hex(0x747884),
-            accent: hex(0x7C7BFF),
-            accent_hover: hex(0x6C6AF5),
-            on_accent: hex(0x121318),
-            accent_muted: hex_alpha(0x7C7BFF, 0.28),
-            accent_fill: hex_alpha(0x7C7BFF, 0.18),
-            series_secondary: hex(0x6CBCF2),
-            series_secondary_fill: hex_alpha(0x6CBCF2, 0.16),
+            window: hex(0x141312),
+            sidebar: hex(0x191716),
+            surface: hex(0x211F1D),
+            surface_elevated: hex(0x2B2825),
+            surface_sunken: hex(0x100F0E),
+            pill: hex(0x262321),
+            control_fill: hex(0x2E2A27),
+            sub_selected: hex_alpha(0xFFF5EE, 0.10),
+            hairline: hex_alpha(0xFFF5EE, 0.09),
+            control_border: hex_alpha(0xFFF5EE, 0.22),
+            dashed_border: hex_alpha(0xFFF5EE, 0.22),
+            ink_primary: hex(0xF5F2EE),
+            ink_secondary: hex(0xAFA8A2),
+            ink_tertiary: hex(0x7E7771),
+            accent: hex(0xFF7645),
+            accent_hover: hex(0xF25B3A),
+            on_accent: hex(0x141312),
+            accent_muted: hex_alpha(0xFF7645, 0.28),
+            accent_fill: hex_alpha(0xFF7645, 0.18),
+            series_secondary: hex(0x5CC8D7),
+            series_secondary_fill: hex_alpha(0x5CC8D7, 0.16),
             success: hex(0x34D158),
             success_halo: hex_alpha(0x34D158, 0.20),
             warning: hex(0xFFB340),
-            danger: hex(0xFF6961),
-            row_selected: hex_alpha(0x7C7BFF, 0.20),
-            row_hover: hex_alpha(0xFFFFFF, 0.06),
-            terminal_bg: hex(0x16171B),
-            terminal_chrome: hex(0x111216),
-            terminal_fg: hex(0xE6E7EA),
+            danger: hex(0xFF5449),
+            row_selected: hex_alpha(0xFF7645, 0.18),
+            row_hover: hex_alpha(0xFFF5EE, 0.06),
+            terminal_bg: hex(0x141312),
+            terminal_chrome: hex(0x0E0D0C),
+            terminal_fg: hex(0xE6E4E1),
             modal_scrim: hsla(0.0, 0.0, 0.0, 0.56),
             search_highlight: hex_alpha(0xFFB340, 0.45),
-            empty_backdrop: hex(0x16171E),
-            ambient_dot: hex(0x8B8AFF),
-            ambient_rose: hex(0xC973AD),
         }
     }
 
@@ -262,14 +253,14 @@ impl UiPalette {
         };
         vec![
             BoxShadow {
-                color: hsla(0.62, 0.18, 0.08, ambient_a),
+                color: hsla(0.06, 0.14, 0.06, ambient_a),
                 offset: point(px(0.0), px(5.0)),
                 blur_radius: px(16.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: hsla(0.62, 0.18, 0.08, contact_a),
+                color: hsla(0.06, 0.14, 0.06, contact_a),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(3.0),
                 spread_radius: px(0.0),
@@ -278,7 +269,7 @@ impl UiPalette {
         ]
     }
 
-    /// Subtle luminous Indigo shadow bloom when hovering interactive `ServerCard` tiles.
+    /// Subtle luminous accent shadow bloom when hovering interactive `ServerCard` tiles.
     pub fn card_hover_shadow(self) -> Vec<BoxShadow> {
         let (glow_a, contact_a) = if self.is_dark {
             (0.24, 0.22)
@@ -294,7 +285,7 @@ impl UiPalette {
                 inset: false,
             },
             BoxShadow {
-                color: hsla(0.62, 0.18, 0.08, contact_a),
+                color: hsla(0.06, 0.14, 0.06, contact_a),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(4.0),
                 spread_radius: px(0.0),
@@ -307,7 +298,7 @@ impl UiPalette {
     pub fn pill_shadow(self) -> Vec<BoxShadow> {
         let alpha = if self.is_dark { 0.24 } else { 0.065 };
         vec![BoxShadow {
-            color: hsla(0.62, 0.18, 0.08, alpha),
+            color: hsla(0.06, 0.14, 0.06, alpha),
             offset: point(px(0.0), px(2.0)),
             blur_radius: px(8.0),
             spread_radius: px(0.0),
@@ -324,14 +315,14 @@ impl UiPalette {
         };
         vec![
             BoxShadow {
-                color: hsla(0.62, 0.18, 0.08, ambient_a),
+                color: hsla(0.06, 0.14, 0.06, ambient_a),
                 offset: point(px(0.0), px(10.0)),
                 blur_radius: px(26.0),
                 spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: hsla(0.62, 0.18, 0.08, contact_a),
+                color: hsla(0.06, 0.14, 0.06, contact_a),
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(6.0),
                 spread_radius: px(0.0),
@@ -356,7 +347,7 @@ impl UiPalette {
     pub fn keycap_shadow(self) -> Vec<BoxShadow> {
         let alpha = if self.is_dark { 0.30 } else { 0.10 };
         vec![BoxShadow {
-            color: hsla(0.62, 0.18, 0.08, alpha),
+            color: hsla(0.06, 0.14, 0.06, alpha),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),

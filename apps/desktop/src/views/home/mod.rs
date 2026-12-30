@@ -1,12 +1,11 @@
 //! Home screen matching `DESIGN.md`:
 //!
-//! - **Empty state** (no saved servers): vertically centered white rounded Torii logo card on soft
-//!   pastel backdrop (`empty_backdrop`) with subtle ambient dots, borderless Quick Connect pill,
-//!   `"Did you mean ...?"` autocomplete suggestion chip, single `Open Local Terminal` pill, and
-//!   subtle version footer.
-//! - **Populated state**: cool-mist canvas with floating `+ New Server` top pill, borderless Quick
-//!   Connect pill, `Servers N` + `Show All` header, shadow-lifted `#F3F3F5` `r=16px` `ServerCard`
-//!   grid (`h=144px`), and final dashed `+ New Server` ghost card.
+//! - **Empty state** (no saved servers): calm centered white rounded Torii logo card on the
+//!   warm mineral window canvas, borderless Quick Connect pill, `"Did you mean ...?"`
+//!   autocomplete suggestion chip, single `Open Local Terminal` pill, and subtle version footer.
+//! - **Populated state**: floating `+ New Server` top pill, borderless Quick Connect pill,
+//!   `Servers N` + `Show All` header, shadow-lifted `r=16px` `ServerCard` grid (`h=144px`), and
+//!   final dashed `+ New Server` ghost card.
 
 pub mod quick_connect;
 
@@ -22,9 +21,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnimationExt, AnyElement, App, Bounds, BoxShadow, Corners, ElementId, Entity,
-    InteractiveElement, IntoElement, ParentElement, SpringAnimation, StatefulInteractiveElement,
-    Styled, canvas, div, fill, point, px, relative, size,
+    AnimationExt, AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, div, px, relative,
 };
 
 use self::quick_connect::{compute_grid_columns, parse_quick_connect_input, suggest_quick_connect};
@@ -33,10 +31,7 @@ use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{primary_pill_button, torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::motion::{
-    HOME_BACKDROP_LOOP_SECS, evaluate_star_frame, home_backdrop_animation, home_backdrop_stars,
-    page_arrival_animation, spring_meter,
-};
+use crate::theme::motion::{page_arrival_animation, spring_meter};
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX,
     FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
@@ -825,7 +820,7 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
         None
     };
 
-    // Empty Home State (Rayon 3.1 calm centered canvas with 30 FPS drifting ambient starfield).
+    // Empty Home State: calm centered hero on the clean window canvas (zero distracting particles).
     if is_empty {
         let version_label = i18n.format(
             "home",
@@ -836,9 +831,8 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
         let empty_canvas = v_flex()
             .relative()
             .size_full()
-            .bg(palette.empty_backdrop)
-            .overflow_hidden()
-            .child(render_home_drifting_backdrop(palette));
+            .bg(palette.window)
+            .overflow_hidden();
 
         let mut center_hero = v_flex()
             .flex_grow(1.0)
@@ -1161,117 +1155,4 @@ fn token_pill(
                 .text_color(palette.ink_primary)
                 .child(value.to_string()),
         )
-}
-
-/// GPU-painted pastel aurora washes + drifting starlight sparks for the empty Home canvas:
-/// three wide Gaussian radial washes (Indigo, Telemetry Sky, soft Rose) behind 18 delicate
-/// saturated accent sparks (`2.4–6.5px`) drifting outward with subtle glow halos over a
-/// seamless 720s loop. Freezes under `App::reduce_motion()` and unmounts when leaving empty Home.
-fn render_home_drifting_backdrop(palette: UiPalette) -> AnyElement {
-    let stars = home_backdrop_stars();
-    let dot_color = palette.ambient_dot;
-    let wash_strength = if palette.is_dark { 0.24 } else { 0.16 };
-    let washes = [
-        (0.28_f32, 0.26_f32, 0.24_f32, palette.accent, wash_strength),
-        (
-            0.76_f32,
-            0.60_f32,
-            0.22_f32,
-            palette.series_secondary,
-            wash_strength * 0.85,
-        ),
-        (
-            0.38_f32,
-            0.84_f32,
-            0.20_f32,
-            palette.ambient_rose,
-            wash_strength * 0.80,
-        ),
-    ];
-
-    div()
-        .absolute()
-        .inset(px(0.0))
-        .size_full()
-        .overflow_hidden()
-        .with_animation(
-            "home-empty-backdrop-dots",
-            home_backdrop_animation(),
-            move |el, delta| {
-                let time_secs = delta * HOME_BACKDROP_LOOP_SECS;
-                el.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _cx| {
-                            let width = f32::from(bounds.size.width);
-                            let height = f32::from(bounds.size.height);
-                            if width <= 1.0 || height <= 1.0 {
-                                return;
-                            }
-                            let origin_x = f32::from(bounds.origin.x);
-                            let origin_y = f32::from(bounds.origin.y);
-                            let side = width.max(height);
-
-                            // 1. Three wide, soft analytical Gaussian pastel washes.
-                            for (cx_pct, cy_pct, radius_ratio, color, alpha) in washes {
-                                let orb_radius = side * radius_ratio;
-                                let orb_diameter = orb_radius * 2.0;
-                                let orb_bounds = Bounds {
-                                    origin: point(
-                                        px(origin_x + width * cx_pct - orb_radius),
-                                        px(origin_y + height * cy_pct - orb_radius),
-                                    ),
-                                    size: size(px(orb_diameter), px(orb_diameter)),
-                                };
-                                let glow = [BoxShadow {
-                                    color: color.opacity(alpha),
-                                    offset: point(px(0.0), px(0.0)),
-                                    blur_radius: px(orb_radius * 0.85),
-                                    spread_radius: px(0.0),
-                                    inset: false,
-                                }];
-                                window.paint_drop_shadows(
-                                    orb_bounds,
-                                    Corners::all(px(orb_radius)),
-                                    &glow,
-                                );
-                            }
-
-                            // 2. Eighteen crisp, luminous drifting accent sparks.
-                            for star in stars {
-                                let frame = evaluate_star_frame(star, width, height, time_secs);
-                                if frame.opacity <= 0.01 {
-                                    continue;
-                                }
-                                let radius = frame.diameter_px * 0.5;
-                                let dot_bounds = Bounds {
-                                    origin: point(
-                                        px(origin_x + frame.center_x - radius),
-                                        px(origin_y + frame.center_y - radius),
-                                    ),
-                                    size: size(px(frame.diameter_px), px(frame.diameter_px)),
-                                };
-                                let halo = [BoxShadow {
-                                    color: dot_color.opacity(frame.opacity * 0.45),
-                                    offset: point(px(0.0), px(0.0)),
-                                    blur_radius: px(frame.diameter_px * 1.1),
-                                    spread_radius: px(0.5),
-                                    inset: false,
-                                }];
-                                window.paint_drop_shadows(
-                                    dot_bounds,
-                                    Corners::all(px(radius)),
-                                    &halo,
-                                );
-                                let mut quad = fill(dot_bounds, dot_color.opacity(frame.opacity));
-                                quad.corner_radii = Corners::all(px(radius));
-                                window.paint_quad(quad);
-                            }
-                        },
-                    )
-                    .size_full(),
-                )
-            },
-        )
-        .into_any_element()
 }
