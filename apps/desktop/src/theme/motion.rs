@@ -20,21 +20,16 @@ pub const DURATION_MOVE_MS: u64 = 280;
 pub const DURATION_REVEAL_MS: u64 = 160;
 
 /// Maximum frame rate for the drifting ambient starfield on the empty Home backdrop.
-pub const HOME_BACKDROP_MAX_FPS: f32 = 30.0;
+pub const HOME_BACKDROP_MAX_FPS: f32 = 60.0;
 
 /// Seamless loop duration in seconds for the empty Home drifting backdrop.
 ///
-/// Every star period (`15`, `16`, `18`, `20`, `24` s) and both global sway periods (`45`, `60` s)
-/// divide `720.0` cleanly with zero remainder, eliminating wrap seams.
+/// Every star period (`20`, `24`, `30`, `36` s) divides `720.0` cleanly with zero remainder,
+/// eliminating wrap seams.
 pub const HOME_BACKDROP_LOOP_SECS: f32 = 720.0;
 
 /// Number of soft drifting accent dots rendered on the empty Home backdrop.
 pub const HOME_STAR_COUNT: usize = 18;
-
-const SWAY_PERIOD_X_SECS: f32 = 45.0;
-const SWAY_PERIOD_Y_SECS: f32 = 60.0;
-const SWAY_AMPLITUDE_X_PX: f32 = 14.0;
-const SWAY_AMPLITUDE_Y_PX: f32 = 10.0;
 
 /// Convert a perceptual spring `(response_secs, damping_ratio)` into GPUI's physical
 /// `(stiffness, damping, mass = 1.0)` [`SpringConfig`].
@@ -163,30 +158,43 @@ pub struct StarFrame {
     pub opacity: f32,
 }
 
-/// Deterministic 18-dot starfield whose radial periods all divide [`HOME_BACKDROP_LOOP_SECS`].
+/// Deterministic 32-bit SplitMix hash mapped to `[0.0, 1.0)` so star angles, phases, sizes,
+/// and opacities are uncorrelated (no spiral arms or grid alignment).
+fn hash_unit(seed: u32) -> f32 {
+    let mut z = seed.wrapping_add(0x9E37_79B9);
+    z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
+    z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35);
+    z ^= z >> 16;
+    (z >> 8) as f32 / ((1u32 << 24) as f32)
+}
+
+/// Deterministic 18-dot starfield with stratified uncorrelated angles whose radial periods
+/// all divide [`HOME_BACKDROP_LOOP_SECS`].
 pub fn home_backdrop_stars() -> [DriftingStar; HOME_STAR_COUNT] {
-    const PERIODS: [f32; 5] = [15.0, 16.0, 18.0, 20.0, 24.0];
-    const GOLDEN_ANGLE_RAD: f32 = 2.399_963_1;
+    const PERIODS: [f32; 4] = [20.0, 24.0, 30.0, 36.0];
 
     std::array::from_fn(|idx| {
-        let i = idx as f32;
+        let base = (idx as u32).wrapping_mul(5);
+        // Stratified angular sectors with uncorrelated jitter avoid both clumping and spirals.
+        let sector = (idx as f32 + 0.15 + hash_unit(base) * 0.70) / HOME_STAR_COUNT as f32;
         let period_secs = PERIODS[idx % PERIODS.len()];
-        let unit_a = ((idx * 7 + 3) % HOME_STAR_COUNT) as f32 / HOME_STAR_COUNT as f32;
-        let unit_b = ((idx * 11 + 5) % HOME_STAR_COUNT) as f32 / HOME_STAR_COUNT as f32;
-        let unit_c = ((idx * 13 + 2) % HOME_STAR_COUNT) as f32 / HOME_STAR_COUNT as f32;
+        let phase_unit = hash_unit(base + 1);
+        let reach_unit = hash_unit(base + 2);
+        let size_unit = hash_unit(base + 3);
+        let alpha_unit = hash_unit(base + 4);
         DriftingStar {
-            angle_rad: (i * GOLDEN_ANGLE_RAD + 0.35).rem_euclid(TAU),
+            angle_rad: (sector * TAU).rem_euclid(TAU),
             period_secs,
-            phase_secs: unit_a * period_secs,
-            reach_scale: 0.70 + unit_b * 0.30,
-            base_diameter_px: 4.0 + unit_c * 3.0,
-            peak_opacity: 0.45 + unit_b * 0.35,
+            phase_secs: phase_unit * period_secs,
+            reach_scale: 0.72 + reach_unit * 0.28,
+            base_diameter_px: 2.4 + size_unit * 2.4,
+            peak_opacity: 0.55 + alpha_unit * 0.35,
         }
     })
 }
 
-/// Compute screen-space position, diameter, and opacity of `star` inside a `(width, height)` stage
-/// at continuous loop time `time_secs`.
+/// Compute screen-space position, diameter, and opacity of `star` gliding smoothly outward in a
+/// pure straight radial ray from behind the centered Home emblem at loop time `time_secs`.
 pub fn evaluate_star_frame(
     star: DriftingStar,
     width: f32,
@@ -197,17 +205,14 @@ pub fn evaluate_star_frame(
     let center_y = height * 0.42;
     let reach = width.hypot(height) * 0.5;
 
-    let sway_x = (TAU * time_secs / SWAY_PERIOD_X_SECS).sin() * SWAY_AMPLITUDE_X_PX;
-    let sway_y = (TAU * time_secs / SWAY_PERIOD_Y_SECS).cos() * SWAY_AMPLITUDE_Y_PX;
-
     let progress = ((time_secs + star.phase_secs) / star.period_secs).rem_euclid(1.0);
-    let distance = 40.0 + progress * reach * star.reach_scale;
-    let diameter_px = star.base_diameter_px * (1.0 + progress * 0.8);
+    let distance = 58.0 + progress * reach * star.reach_scale;
+    let diameter_px = star.base_diameter_px * (1.0 + progress * 0.35);
     let opacity = (progress * PI).sin().clamp(0.0, 1.0) * star.peak_opacity;
 
     StarFrame {
-        center_x: center_x + star.angle_rad.cos() * distance + sway_x,
-        center_y: center_y + star.angle_rad.sin() * distance + sway_y,
+        center_x: center_x + star.angle_rad.cos() * distance,
+        center_y: center_y + star.angle_rad.sin() * distance,
         diameter_px,
         opacity,
     }
@@ -253,9 +258,9 @@ mod tests {
         assert_eq!(stars.len(), HOME_STAR_COUNT);
 
         for star in stars {
-            assert!((14.0..=24.0).contains(&star.period_secs));
-            assert!((4.0..=7.0).contains(&star.base_diameter_px));
-            assert!((0.45..=0.80).contains(&star.peak_opacity));
+            assert!((20.0..=36.0).contains(&star.period_secs));
+            assert!((2.4..=4.8).contains(&star.base_diameter_px));
+            assert!((0.55..=0.90).contains(&star.peak_opacity));
 
             let at_start = evaluate_star_frame(star, 1040.0, 660.0, 0.0);
             let at_wrap = evaluate_star_frame(star, 1040.0, 660.0, HOME_BACKDROP_LOOP_SECS);
@@ -264,6 +269,23 @@ mod tests {
             assert!((at_start.diameter_px - at_wrap.diameter_px).abs() < 1e-2);
             assert!((at_start.opacity - at_wrap.opacity).abs() < 1e-2);
             assert!((0.0..=1.0).contains(&at_start.opacity));
+
+            // Verify pure straight radial drift (zero spiral curvature) via 2D cross product.
+            let early = evaluate_star_frame(star, 1040.0, 660.0, 1.0);
+            let later = evaluate_star_frame(star, 1040.0, 660.0, 2.0);
+            let origin_x = 1040.0 * 0.5;
+            let origin_y = 660.0 * 0.42;
+            let early_dx = early.center_x - origin_x;
+            let early_dy = early.center_y - origin_y;
+            let later_dx = later.center_x - origin_x;
+            let later_dy = later.center_y - origin_y;
+            let cross = (early_dx * later_dy - early_dy * later_dx).abs();
+            let norm = early_dx.hypot(early_dy) * later_dx.hypot(later_dy);
+            let sin_delta = cross / norm.max(1.0);
+            assert!(
+                sin_delta < 1e-4,
+                "star trajectory must stay purely radial without spiral curvature (sin_delta={sin_delta})"
+            );
         }
     }
 }

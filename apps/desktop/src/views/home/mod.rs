@@ -22,9 +22,9 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnimationExt, AnyElement, App, Bounds, Corners, ElementId, Entity, InteractiveElement,
-    IntoElement, ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, canvas, div,
-    fill, point, px, relative, size,
+    AnimationExt, AnyElement, App, Bounds, BoxShadow, Corners, ElementId, Entity,
+    InteractiveElement, IntoElement, ParentElement, SpringAnimation, StatefulInteractiveElement,
+    Styled, canvas, div, fill, point, px, relative, size,
 };
 
 use self::quick_connect::{compute_grid_columns, parse_quick_connect_input, suggest_quick_connect};
@@ -1163,12 +1163,32 @@ fn token_pill(
         )
 }
 
-/// 30 FPS GPU-painted drifting starfield for the empty Home canvas (`18` soft accent dots
-/// spiraling gently outward with global sway over a seamless 720s loop). Automatically freezes
-/// when `App::reduce_motion()` is enabled and unmounts immediately when leaving empty Home.
+/// GPU-painted pastel aurora washes + drifting starlight sparks for the empty Home canvas:
+/// three wide Gaussian radial washes (Indigo, Telemetry Sky, soft Rose) behind 18 delicate
+/// saturated accent sparks (`2.4–6.5px`) drifting outward with subtle glow halos over a
+/// seamless 720s loop. Freezes under `App::reduce_motion()` and unmounts when leaving empty Home.
 fn render_home_drifting_backdrop(palette: UiPalette) -> AnyElement {
     let stars = home_backdrop_stars();
     let dot_color = palette.ambient_dot;
+    let wash_strength = if palette.is_dark { 0.24 } else { 0.16 };
+    let washes = [
+        (0.28_f32, 0.26_f32, 0.24_f32, palette.accent, wash_strength),
+        (
+            0.76_f32,
+            0.60_f32,
+            0.22_f32,
+            palette.series_secondary,
+            wash_strength * 0.85,
+        ),
+        (
+            0.38_f32,
+            0.84_f32,
+            0.20_f32,
+            palette.ambient_rose,
+            wash_strength * 0.80,
+        ),
+    ];
+
     div()
         .absolute()
         .inset(px(0.0))
@@ -1190,9 +1210,37 @@ fn render_home_drifting_backdrop(palette: UiPalette) -> AnyElement {
                             }
                             let origin_x = f32::from(bounds.origin.x);
                             let origin_y = f32::from(bounds.origin.y);
+                            let side = width.max(height);
+
+                            // 1. Three wide, soft analytical Gaussian pastel washes.
+                            for (cx_pct, cy_pct, radius_ratio, color, alpha) in washes {
+                                let orb_radius = side * radius_ratio;
+                                let orb_diameter = orb_radius * 2.0;
+                                let orb_bounds = Bounds {
+                                    origin: point(
+                                        px(origin_x + width * cx_pct - orb_radius),
+                                        px(origin_y + height * cy_pct - orb_radius),
+                                    ),
+                                    size: size(px(orb_diameter), px(orb_diameter)),
+                                };
+                                let glow = [BoxShadow {
+                                    color: color.opacity(alpha),
+                                    offset: point(px(0.0), px(0.0)),
+                                    blur_radius: px(orb_radius * 0.85),
+                                    spread_radius: px(0.0),
+                                    inset: false,
+                                }];
+                                window.paint_drop_shadows(
+                                    orb_bounds,
+                                    Corners::all(px(orb_radius)),
+                                    &glow,
+                                );
+                            }
+
+                            // 2. Eighteen crisp, luminous drifting accent sparks.
                             for star in stars {
                                 let frame = evaluate_star_frame(star, width, height, time_secs);
-                                if frame.opacity <= 0.005 {
+                                if frame.opacity <= 0.01 {
                                     continue;
                                 }
                                 let radius = frame.diameter_px * 0.5;
@@ -1203,6 +1251,18 @@ fn render_home_drifting_backdrop(palette: UiPalette) -> AnyElement {
                                     ),
                                     size: size(px(frame.diameter_px), px(frame.diameter_px)),
                                 };
+                                let halo = [BoxShadow {
+                                    color: dot_color.opacity(frame.opacity * 0.45),
+                                    offset: point(px(0.0), px(0.0)),
+                                    blur_radius: px(frame.diameter_px * 1.1),
+                                    spread_radius: px(0.5),
+                                    inset: false,
+                                }];
+                                window.paint_drop_shadows(
+                                    dot_bounds,
+                                    Corners::all(px(radius)),
+                                    &halo,
+                                );
                                 let mut quad = fill(dot_bounds, dot_color.opacity(frame.opacity));
                                 quad.corner_radii = Corners::all(px(radius));
                                 window.paint_quad(quad);

@@ -140,6 +140,7 @@ pub struct UiPalette {
     pub search_highlight: Hsla,
     pub empty_backdrop: Hsla,
     pub ambient_dot: Hsla,
+    pub ambient_rose: Hsla,
 }
 
 fn hex(code: u32) -> Hsla {
@@ -187,8 +188,9 @@ impl UiPalette {
             terminal_fg: hex(0xE6E7EA),
             modal_scrim: hsla(0.0, 0.0, 0.0, 0.34),
             search_highlight: hex_alpha(0xFFB340, 0.45),
-            empty_backdrop: hex(0xD9D7E0),
-            ambient_dot: hex_alpha(0x4A49C1, 0.42),
+            empty_backdrop: hex(0xECEEF5),
+            ambient_dot: hex(0x4A49C1),
+            ambient_rose: hex(0xED8CC7),
         }
     }
 
@@ -228,8 +230,9 @@ impl UiPalette {
             terminal_fg: hex(0xE6E7EA),
             modal_scrim: hsla(0.0, 0.0, 0.0, 0.56),
             search_highlight: hex_alpha(0xFFB340, 0.45),
-            empty_backdrop: hex(0x1A1B24),
-            ambient_dot: hex_alpha(0x7C7BFF, 0.36),
+            empty_backdrop: hex(0x16171E),
+            ambient_dot: hex(0x8B8AFF),
+            ambient_rose: hex(0xC973AD),
         }
     }
 

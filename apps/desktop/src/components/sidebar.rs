@@ -255,6 +255,7 @@ pub fn render_closed_tab_undo(
 ) -> AnyElement {
     let palette = UiPalette::of(cx);
     let hidden = !entry.target.is_local() && redaction.hides_names();
+    let display_title = compact_session_title(&entry.title);
     h_flex()
         .id("closed-tab-undo-notice")
         .w_full()
@@ -272,6 +273,7 @@ pub fn render_closed_tab_undo(
             h_flex()
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .gap(px(SPACE_XS))
                 .items_center()
                 .overflow_hidden()
@@ -283,7 +285,7 @@ pub fn render_closed_tab_undo(
                         .child(i18n.text("sidebar", "closed_prefix").to_string()),
                 )
                 .child(render_redactable_text(
-                    &entry.title,
+                    &display_title,
                     hidden,
                     FONT_HELP_PX,
                     palette.ink_primary,
