@@ -3,10 +3,11 @@
 use domain::model::{HostKeyCheckResult, HostKeyDecision, HostKeyPrompt};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::{App, IntoElement, ParentElement, Styled, div, px, rems};
+use gpui_kit::{AnimationExt, App, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::app::i18n::I18n;
 use crate::components::ValueCallback;
+use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{RADIUS_LG, RADIUS_MD, UiPalette};
 
 /// Render a blocking modal overlay asking the user to approve or reject a server host key.
@@ -121,6 +122,36 @@ pub fn render_host_key_dialog(
             );
     }
 
+    let panel = v_flex()
+        .w(px(540.0))
+        .p(rems(1.25))
+        .gap(rems(1.0))
+        .rounded(px(RADIUS_LG))
+        .bg(palette.surface_elevated)
+        .border(px(1.0))
+        .border_color(header_color)
+        .shadow(palette.modal_shadow())
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(header_color)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(palette.ink_primary)
+                .child(message.to_string()),
+        )
+        .child(details)
+        .child(actions)
+        .with_animation(
+            "host-key-panel-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+        );
+
     div()
         .absolute()
         .inset(px(0.0))
@@ -128,30 +159,11 @@ pub fn render_host_key_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            v_flex()
-                .w(px(540.0))
-                .p(rems(1.25))
-                .gap(rems(1.0))
-                .rounded(px(RADIUS_LG))
-                .bg(palette.surface_elevated)
-                .border(px(1.0))
-                .border_color(header_color)
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(header_color)
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.ink_primary)
-                        .child(message.to_string()),
-                )
-                .child(details)
-                .child(actions),
+        .child(panel)
+        .with_animation(
+            "host-key-scrim-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
         )
 }
 

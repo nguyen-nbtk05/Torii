@@ -281,6 +281,16 @@ Torii achieves depth natively in GPUI across Windows and Linux using multi-layer
 - **Floating modals and Command Palette (`modal_shadow`):** Deep separation shadow (`0 18px 42px rgba(0, 0, 0, 0.24)` Light / `0.48` Dark) over a soft `modal_scrim`.
 - **Keycaps (`keycap_shadow`):** Tight `1px` tactile edge shadow (`0 1px 2px rgba(18, 22, 38, 0.12)`).
 
+## Motion and animation
+
+All animations live behind `apps/desktop/src/theme/motion.rs` using GPUI's native `AnimationExt` and `SpringAnimation` primitives, which honor `App::reduce_motion()` automatically and stop scheduling frames as soon as motion settles:
+
+- **Single-layer page arrival (`160ms`, `cubic-bezier(0.22, 1.0, 0.36, 1.0)`):** Switching top-level navigation pages or Settings sub-categories glides the active stage in with a `5px` upward settle and `0 -> 1` fade without staggering individual cards or re-triggering on scroll.
+- **Floating modals and Command Palette (`160ms`):** Scrim backdrops cross-fade in while dialog panels and the Command Palette settle smoothly over `8–10px`.
+- **Structural spring (`response 0.28s`, `damping 0.86`):** Collapsing and expanding the Main Sidebar (`196px <-> 56px`) runs on a velocity-preserving damped spring (`with_spring`), paired with a `260ms` upward glide on the `Closed Tab Undo` toast.
+- **30 FPS ambient Home starfield:** On the empty Home canvas, 18 deterministic accent dots drift radially with gentle global sway over a seamless `720s` loop capped at `30 FPS` (`with_max_fps(30.0)`), freezing automatically under `Reduce Motion` and unmounting immediately when leaving empty Home.
+- **Zero-flicker telemetry meters (`response 0.28s`, critically damped `1.0`):** Monitor `UsageBar`, `SplitBar`, `CoreTile`, GPU meters, and `ServerCard` mini bars smoothly retarget across live samples without overshooting or replaying on initial mount, while `AreaChart` and `LineChart` keep `.appear(false)`.
+
 ## Interaction and iconography
 
 - **Curated Lucide icons:** Embedded selectively via `gpui_kit::assets::icon_assets!` composed with `gpui_kit::assets::Assets` plus Torii's native `logo-mark.svg`, keeping binary overhead minimal while giving every sidebar item, pill button, card action, and Settings sub-category a crisp `14–16px` vector icon.

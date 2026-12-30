@@ -11,8 +11,8 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative, rems,
+    AnimationExt, AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, px, relative, rems,
 };
 
 use crate::app::i18n::I18n;
@@ -22,6 +22,7 @@ use crate::app::workspace::{
 };
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::motion::page_arrival_animation;
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_LG,
     RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACE_SM, SPACE_XS, TOOLBAR_CAPSULE_HEIGHT_PX, UiPalette,
@@ -645,6 +646,13 @@ fn render_split_snap_overlay(
                 .child(make_zone(SplitPlacement::Right, "split_right", "right")),
         )
         .child(make_zone(SplitPlacement::Bottom, "split_bottom", "bottom"))
+        .with_animation(
+            gpui_kit::ElementId::Name(
+                format!("snap-overlay-reveal-{workspace_id}-{pane_id}").into(),
+            ),
+            page_arrival_animation(),
+            |el, delta| el.opacity(delta),
+        )
         .into_any_element()
 }
 
@@ -1140,6 +1148,11 @@ pub fn render_workspace_view(
                         .hover(move |s| s.bg(palette.accent_fill))
                         .on_click(move |_event, window, cx| close_search_cb(window, cx))
                         .child("×"),
+                )
+                .with_animation(
+                    "terminal-find-bar-reveal",
+                    page_arrival_animation(),
+                    |el, delta| el.opacity(delta),
                 ),
         );
     }

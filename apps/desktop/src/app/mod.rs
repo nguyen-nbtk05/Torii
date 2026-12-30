@@ -36,9 +36,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ModifiersChangedEvent, ParentElement, Render, Styled, Subscription, WeakEntity,
-    Window, div, px, relative, rems,
+    AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement, Render,
+    Styled, Subscription, WeakEntity, Window, div, px, relative, rems,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -82,6 +82,7 @@ use crate::components::{
     wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
+use crate::theme::motion::page_arrival_animation;
 use crate::theme::{SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SPACE_SM, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
@@ -5217,6 +5218,22 @@ impl Render for ToriiApp {
             );
         }
 
+        let section_key = match self.state.active_section {
+            NavSection::Home => "home",
+            NavSection::Servers => "servers",
+            NavSection::Identities => "identities",
+            NavSection::Snippets => "snippets",
+            NavSection::PortForwards => "port-forwards",
+            NavSection::RemoteDesktop => "remote-desktop",
+            NavSection::Settings => "settings",
+            NavSection::Workspace => "workspace",
+        };
+        let animated_content = div().size_full().child(content).with_animation(
+            ElementId::Name(format!("page-arrival-{section_key}").into()),
+            page_arrival_animation(),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 5.0)),
+        );
+
         main_area = main_area.child(
             div()
                 .relative()
@@ -5224,7 +5241,7 @@ impl Render for ToriiApp {
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
                 .size_full()
-                .child(content)
+                .child(animated_content)
                 .children((self.state.sidebar_collapsed).then_some(()).and_then(|_| {
                     closed_tab_undo.map(|entry| {
                         div()

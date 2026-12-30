@@ -17,8 +17,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    AnimationExt, AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement,
+    SpringAnimation, StatefulInteractiveElement, Styled, div, px, relative,
 };
 
 use crate::app::i18n::I18n;
@@ -30,6 +30,7 @@ use crate::app::workspace::{PaneId, PaneTool, WorkspaceLayout};
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::motion::{spring_move, toast_rise_animation};
 use crate::theme::{
     FONT_BODY_PX, FONT_HELP_PX, FONT_NAV_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_XS,
     SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SIDEBAR_ROW_HEIGHT_PX, SPACE_MD, SPACE_SM, SPACE_XS,
@@ -316,6 +317,11 @@ pub fn render_closed_tab_undo(
                         .child(ui_icon(IconName::X, 12.0, palette.ink_secondary)),
                 ),
         )
+        .with_animation(
+            ElementId::Name(format!("closed-tab-undo-reveal-{}", entry.title).into()),
+            toast_rise_animation(),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+        )
         .into_any_element()
 }
 
@@ -426,10 +432,10 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
     } = props;
 
     let palette = UiPalette::of(cx);
-    let width = if collapsed {
-        px(SIDEBAR_COLLAPSED_PX)
+    let target_width_px = if collapsed {
+        SIDEBAR_COLLAPSED_PX
     } else {
-        px(SIDEBAR_DEFAULT_PX)
+        SIDEBAR_DEFAULT_PX
     };
 
     // 1. Top bar: subtle Torii SVG brand mark + floating circular PanelLeft collapse button.
@@ -923,9 +929,9 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
     bottom_anchor = bottom_anchor.child(settings_row);
 
     v_flex()
-        .w(width)
         .h_full()
         .flex_none()
+        .overflow_hidden()
         .p(px(10.0))
         .gap(px(SPACE_SM))
         .bg(palette.sidebar)
@@ -934,6 +940,13 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .child(top_bar)
         .child(middle_scroll.overflow_y_scrollbar())
         .child(bottom_anchor)
+        .with_spring(
+            "main-sidebar-width-spring",
+            SpringAnimation::new(spring_move())
+                .to(target_width_px)
+                .with_epsilon(0.5),
+            |el, width_px| el.w(px(width_px.max(SIDEBAR_COLLAPSED_PX))),
+        )
 }
 
 fn pane_tool_label(tool: PaneTool, i18n: &I18n) -> &str {

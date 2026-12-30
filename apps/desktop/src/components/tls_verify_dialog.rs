@@ -3,11 +3,12 @@
 use domain::model::TlsTrustDecision;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::{App, IntoElement, ParentElement, Styled, div, px, rems};
+use gpui_kit::{AnimationExt, App, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::app::i18n::I18n;
 use crate::app::state::PendingTlsVerifyDialog;
 use crate::components::ValueCallback;
+use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{RADIUS_LG, RADIUS_MD, UiPalette};
 
 /// Render a blocking modal asking whether to trust an RDP host's presented TLS fingerprint.
@@ -43,6 +44,62 @@ pub fn render_tls_verify_dialog(
     let once_cb = on_decision.clone();
     let save_cb = on_decision;
 
+    let panel = v_flex()
+        .w(px(540.0))
+        .p(rems(1.25))
+        .gap(rems(1.0))
+        .rounded(px(RADIUS_LG))
+        .bg(palette.surface_elevated)
+        .border(px(1.0))
+        .border_color(header_color)
+        .shadow(palette.modal_shadow())
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(header_color)
+                .child(i18n.text("remote_desktop", "tls_unknown_title").to_string()),
+        )
+        .child(
+            div().text_sm().text_color(palette.ink_primary).child(
+                i18n.text("remote_desktop", "tls_unknown_message")
+                    .to_string(),
+            ),
+        )
+        .child(details)
+        .child(
+            h_flex()
+                .gap(rems(0.5))
+                .justify_end()
+                .child(
+                    Button::new("rdp-tls-reject")
+                        .label(i18n.text("remote_desktop", "tls_reject"))
+                        .on_click(move |_event, window, cx| {
+                            reject_cb(TlsTrustDecision::Reject, window, cx)
+                        }),
+                )
+                .child(
+                    Button::new("rdp-tls-once")
+                        .label(i18n.text("remote_desktop", "tls_trust_once"))
+                        .on_click(move |_event, window, cx| {
+                            once_cb(TlsTrustDecision::TrustOnce, window, cx)
+                        }),
+                )
+                .child(
+                    Button::new("rdp-tls-save")
+                        .primary()
+                        .label(i18n.text("remote_desktop", "tls_trust_save"))
+                        .on_click(move |_event, window, cx| {
+                            save_cb(TlsTrustDecision::TrustAndSave, window, cx)
+                        }),
+                ),
+        )
+        .with_animation(
+            "rdp-tls-panel-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+        );
+
     div()
         .absolute()
         .inset(px(0.0))
@@ -50,56 +107,11 @@ pub fn render_tls_verify_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            v_flex()
-                .w(px(540.0))
-                .p(rems(1.25))
-                .gap(rems(1.0))
-                .rounded(px(RADIUS_LG))
-                .bg(palette.surface_elevated)
-                .border(px(1.0))
-                .border_color(header_color)
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(header_color)
-                        .child(i18n.text("remote_desktop", "tls_unknown_title").to_string()),
-                )
-                .child(
-                    div().text_sm().text_color(palette.ink_primary).child(
-                        i18n.text("remote_desktop", "tls_unknown_message")
-                            .to_string(),
-                    ),
-                )
-                .child(details)
-                .child(
-                    h_flex()
-                        .gap(rems(0.5))
-                        .justify_end()
-                        .child(
-                            Button::new("rdp-tls-reject")
-                                .label(i18n.text("remote_desktop", "tls_reject"))
-                                .on_click(move |_event, window, cx| {
-                                    reject_cb(TlsTrustDecision::Reject, window, cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("rdp-tls-once")
-                                .label(i18n.text("remote_desktop", "tls_trust_once"))
-                                .on_click(move |_event, window, cx| {
-                                    once_cb(TlsTrustDecision::TrustOnce, window, cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("rdp-tls-save")
-                                .primary()
-                                .label(i18n.text("remote_desktop", "tls_trust_save"))
-                                .on_click(move |_event, window, cx| {
-                                    save_cb(TlsTrustDecision::TrustAndSave, window, cx)
-                                }),
-                        ),
-                ),
+        .child(panel)
+        .with_animation(
+            "rdp-tls-scrim-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
         )
 }
 

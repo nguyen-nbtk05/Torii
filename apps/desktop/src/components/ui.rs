@@ -6,11 +6,13 @@ use std::borrow::Cow;
 use gpui_kit::assets::{Assets, IconName, icon_assets};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AssetSource, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Result as GpuiResult, SharedString, StatefulInteractiveElement, Styled, div, px, svg,
+    AnimationExt, AnyElement, AssetSource, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Result as GpuiResult, SharedString, StatefulInteractiveElement, Styled, div, px,
+    svg,
 };
 
 use crate::components::ActionCallback;
+use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_PILL, SPACE_LG,
     SPACE_MD, SPACE_SM, UiPalette,
@@ -163,6 +165,71 @@ pub fn render_modal_overlay(
 ) -> AnyElement {
     let backdrop_close = on_close.clone();
     let header_close = on_close;
+    let panel = v_flex()
+        .id(gpui_kit::ElementId::Name(
+            format!("{id_prefix}-panel").into(),
+        ))
+        .w_full()
+        .max_w(px(max_width_px))
+        .max_h(px(580.0))
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface_elevated)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.modal_shadow())
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(48.0))
+                .flex_none()
+                .px(px(SPACE_LG))
+                .items_center()
+                .justify_between()
+                .border_b(px(1.0))
+                .border_color(palette.hairline)
+                .child(
+                    div()
+                        .text_size(px(FONT_TITLE_PX + 2.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.ink_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(
+                            format!("{id_prefix}-close").into(),
+                        ))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.row_hover))
+                        .on_click(move |_, window, cx| header_close(window, cx))
+                        .child(ui_icon(IconName::X, 15.0, palette.ink_secondary)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_h(px(0.0))
+                .p(px(SPACE_LG))
+                .gap(px(SPACE_MD))
+                .overflow_hidden()
+                .child(body),
+        )
+        .with_animation(
+            gpui_kit::ElementId::Name(format!("{id_prefix}-panel-reveal").into()),
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+        );
+
     div()
         .id(gpui_kit::ElementId::Name(
             format!("{id_prefix}-scrim").into(),
@@ -179,66 +246,11 @@ pub fn render_modal_overlay(
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             backdrop_close(window, cx);
         })
-        .child(
-            v_flex()
-                .id(gpui_kit::ElementId::Name(
-                    format!("{id_prefix}-panel").into(),
-                ))
-                .w_full()
-                .max_w(px(max_width_px))
-                .max_h(px(580.0))
-                .rounded(px(RADIUS_CARD))
-                .bg(palette.surface_elevated)
-                .border(px(1.0))
-                .border_color(palette.hairline)
-                .shadow(palette.modal_shadow())
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    h_flex()
-                        .w_full()
-                        .h(px(48.0))
-                        .flex_none()
-                        .px(px(SPACE_LG))
-                        .items_center()
-                        .justify_between()
-                        .border_b(px(1.0))
-                        .border_color(palette.hairline)
-                        .child(
-                            div()
-                                .text_size(px(FONT_TITLE_PX + 2.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.ink_primary)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .id(gpui_kit::ElementId::Name(
-                                    format!("{id_prefix}-close").into(),
-                                ))
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(RADIUS_PILL))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(palette.row_hover))
-                                .on_click(move |_, window, cx| header_close(window, cx))
-                                .child(ui_icon(IconName::X, 15.0, palette.ink_secondary)),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_h(px(0.0))
-                        .p(px(SPACE_LG))
-                        .gap(px(SPACE_MD))
-                        .overflow_hidden()
-                        .child(body),
-                ),
+        .child(panel)
+        .with_animation(
+            gpui_kit::ElementId::Name(format!("{id_prefix}-scrim-reveal").into()),
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
         )
         .into_any_element()
 }

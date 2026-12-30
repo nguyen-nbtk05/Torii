@@ -22,8 +22,9 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    AnimationExt, AnyElement, App, Bounds, Corners, ElementId, Entity, InteractiveElement,
+    IntoElement, ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, canvas, div,
+    fill, point, px, relative, size,
 };
 
 use self::quick_connect::{compute_grid_columns, parse_quick_connect_input, suggest_quick_connect};
@@ -32,6 +33,10 @@ use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{primary_pill_button, torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::motion::{
+    HOME_BACKDROP_LOOP_SECS, evaluate_star_frame, home_backdrop_animation, home_backdrop_stars,
+    page_arrival_animation, spring_meter,
+};
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX,
     FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
@@ -136,8 +141,18 @@ pub fn render_server_card(
             .items_center()
             .justify_between()
             .gap(px(SPACE_SM))
-            .child(mini_usage_bar("CPU", cpu_pct, palette))
-            .child(mini_usage_bar("MEM", mem_pct, palette))
+            .child(mini_usage_bar(
+                format!("{id_prefix}-mini-cpu-{sid}"),
+                "CPU",
+                cpu_pct,
+                palette,
+            ))
+            .child(mini_usage_bar(
+                format!("{id_prefix}-mini-mem-{sid}"),
+                "MEM",
+                mem_pct,
+                palette,
+            ))
             .into_any_element()
     } else {
         let (left_label, right_value) = if let Some(folder) = folder_name {
@@ -177,7 +192,10 @@ pub fn render_server_card(
         .border(px(1.0))
         .border_color(palette.hairline)
         .shadow(palette.card_shadow())
-        .hover(move |s| s.border_color(palette.accent.opacity(0.42)))
+        .hover(move |s| {
+            s.border_color(palette.accent.opacity(0.42))
+                .shadow(palette.card_hover_shadow())
+        })
         .child(
             // Header: Server name + connected dot + `···` edit menu + monospace address.
             v_flex()
@@ -355,7 +373,7 @@ fn card_secondary_pill(
         )
 }
 
-fn mini_usage_bar(label: &str, pct: f64, palette: UiPalette) -> impl IntoElement {
+fn mini_usage_bar(id: String, label: &str, pct: f64, palette: UiPalette) -> impl IntoElement {
     let fill_color = palette.threshold_color(pct);
     let fill_ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
     v_flex()
@@ -390,9 +408,15 @@ fn mini_usage_bar(label: &str, pct: f64, palette: UiPalette) -> impl IntoElement
                 .child(
                     div()
                         .h_full()
-                        .w(relative(fill_ratio))
                         .rounded(px(RADIUS_PILL))
-                        .bg(fill_color),
+                        .bg(fill_color)
+                        .with_spring(
+                            ElementId::Name(id.into()),
+                            SpringAnimation::new(spring_meter())
+                                .to(fill_ratio)
+                                .with_epsilon(0.002),
+                            |el, value| el.w(relative(value.clamp(0.0, 1.0))),
+                        ),
                 ),
         )
 }
@@ -601,6 +625,11 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
                         .text_size(px(FONT_HELP_PX))
                         .text_color(palette.ink_primary)
                         .child(prompt_text),
+                )
+                .with_animation(
+                    "qc-did-you-mean-reveal",
+                    page_arrival_animation(),
+                    |el, delta| el.opacity(delta),
                 ),
         );
     } else if has_text && parsed.is_none() {
@@ -783,45 +812,33 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
                     ),
             );
         }
-        Some(drawer.into_any_element())
+        Some(
+            drawer
+                .with_animation(
+                    "qc-options-drawer-reveal",
+                    page_arrival_animation(),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 4.0)),
+                )
+                .into_any_element(),
+        )
     } else {
         None
     };
 
-    // Empty Home State (Rayon 3.1 calm centered canvas when no servers are saved yet).
+    // Empty Home State (Rayon 3.1 calm centered canvas with 30 FPS drifting ambient starfield).
     if is_empty {
         let version_label = i18n.format(
             "home",
             "version_footer",
             &[("version", env!("CARGO_PKG_VERSION"))],
         );
-        let ambient_dots = [
-            (0.18, 0.22, 6.0, 0.55),
-            (0.74, 0.16, 5.0, 0.45),
-            (0.28, 0.56, 4.5, 0.40),
-            (0.82, 0.64, 7.0, 0.50),
-            (0.66, 0.84, 5.5, 0.45),
-            (0.12, 0.78, 4.0, 0.35),
-        ];
 
-        let mut empty_canvas = v_flex()
+        let empty_canvas = v_flex()
             .relative()
             .size_full()
             .bg(palette.empty_backdrop)
-            .overflow_hidden();
-
-        for (x_pct, y_pct, size, alpha) in ambient_dots {
-            empty_canvas = empty_canvas.child(
-                div()
-                    .absolute()
-                    .left(relative(x_pct))
-                    .top(relative(y_pct))
-                    .w(px(size))
-                    .h(px(size))
-                    .rounded(px(RADIUS_PILL))
-                    .bg(palette.ambient_dot.opacity(alpha)),
-            );
-        }
+            .overflow_hidden()
+            .child(render_home_drifting_backdrop(palette));
 
         let mut center_hero = v_flex()
             .flex_grow(1.0)
@@ -1144,4 +1161,57 @@ fn token_pill(
                 .text_color(palette.ink_primary)
                 .child(value.to_string()),
         )
+}
+
+/// 30 FPS GPU-painted drifting starfield for the empty Home canvas (`18` soft accent dots
+/// spiraling gently outward with global sway over a seamless 720s loop). Automatically freezes
+/// when `App::reduce_motion()` is enabled and unmounts immediately when leaving empty Home.
+fn render_home_drifting_backdrop(palette: UiPalette) -> AnyElement {
+    let stars = home_backdrop_stars();
+    let dot_color = palette.ambient_dot;
+    div()
+        .absolute()
+        .inset(px(0.0))
+        .size_full()
+        .overflow_hidden()
+        .with_animation(
+            "home-empty-backdrop-dots",
+            home_backdrop_animation(),
+            move |el, delta| {
+                let time_secs = delta * HOME_BACKDROP_LOOP_SECS;
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _cx| {
+                            let width = f32::from(bounds.size.width);
+                            let height = f32::from(bounds.size.height);
+                            if width <= 1.0 || height <= 1.0 {
+                                return;
+                            }
+                            let origin_x = f32::from(bounds.origin.x);
+                            let origin_y = f32::from(bounds.origin.y);
+                            for star in stars {
+                                let frame = evaluate_star_frame(star, width, height, time_secs);
+                                if frame.opacity <= 0.005 {
+                                    continue;
+                                }
+                                let radius = frame.diameter_px * 0.5;
+                                let dot_bounds = Bounds {
+                                    origin: point(
+                                        px(origin_x + frame.center_x - radius),
+                                        px(origin_y + frame.center_y - radius),
+                                    ),
+                                    size: size(px(frame.diameter_px), px(frame.diameter_px)),
+                                };
+                                let mut quad = fill(dot_bounds, dot_color.opacity(frame.opacity));
+                                quad.corner_radii = Corners::all(px(radius));
+                                window.paint_quad(quad);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        )
+        .into_any_element()
 }

@@ -15,8 +15,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, ElementId, Hsla, IntoElement, ParentElement, Render, Styled, Window, div,
-    px, relative,
+    AnimationExt, AnyElement, Context, ElementId, Hsla, IntoElement, ParentElement, Render,
+    SpringAnimation, Styled, Window, div, px, relative,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 
@@ -24,6 +24,7 @@ use crate::app::i18n::I18n;
 use crate::app::workspace::PaneId;
 use crate::components::ActionCallback;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::theme::motion::spring_meter;
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_METRIC_MD_PX,
     FONT_METRIC_XL_PX, FONT_TITLE_PX, MONITOR_WIDE_BREAKPOINT_PX, RADIUS_CARD, RADIUS_MD,
@@ -306,7 +307,7 @@ impl MonitorView {
     }
 }
 
-fn usage_bar(percent: f64, color: Hsla, palette: UiPalette) -> AnyElement {
+fn usage_bar(id: String, percent: f64, color: Hsla, palette: UiPalette) -> AnyElement {
     let fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
     div()
         .w_full()
@@ -317,9 +318,15 @@ fn usage_bar(percent: f64, color: Hsla, palette: UiPalette) -> AnyElement {
         .child(
             div()
                 .h_full()
-                .w(relative(fraction))
                 .rounded(px(RADIUS_PILL))
-                .bg(color),
+                .bg(color)
+                .with_spring(
+                    ElementId::Name(id.into()),
+                    SpringAnimation::new(spring_meter())
+                        .to(fraction)
+                        .with_epsilon(0.002),
+                    |el, value| el.w(relative(value.clamp(0.0, 1.0))),
+                ),
         )
         .into_any_element()
 }
@@ -403,12 +410,14 @@ fn monitor_card(
 }
 
 fn compact_gpu_meter_row(
+    id: String,
     label: &str,
     percent: f64,
     bar_color: Hsla,
     palette: UiPalette,
 ) -> AnyElement {
     let pct = percent.clamp(0.0, 100.0);
+    let fraction = (pct / 100.0) as f32;
     h_flex()
         .w_full()
         .gap(px(SPACE_SM))
@@ -434,9 +443,15 @@ fn compact_gpu_meter_row(
                 .child(
                     div()
                         .h_full()
-                        .w(relative((pct / 100.0) as f32))
                         .rounded(px(RADIUS_PILL))
-                        .bg(bar_color),
+                        .bg(bar_color)
+                        .with_spring(
+                            ElementId::Name(id.into()),
+                            SpringAnimation::new(spring_meter())
+                                .to(fraction)
+                                .with_epsilon(0.002),
+                            |el, value| el.w(relative(value.clamp(0.0, 1.0))),
+                        ),
                 ),
         )
         .into_any_element()
@@ -760,8 +775,20 @@ impl Render for MonitorView {
                                         .bottom(px(0.0))
                                         .left(px(0.0))
                                         .w_full()
-                                        .h(relative(fill_fraction))
-                                        .bg(fill_color),
+                                        .bg(fill_color)
+                                        .with_spring(
+                                            ElementId::Name(
+                                                format!(
+                                                    "{id_prefix}-core-fill-{}",
+                                                    core.core_index
+                                                )
+                                                .into(),
+                                            ),
+                                            SpringAnimation::new(spring_meter())
+                                                .to(fill_fraction)
+                                                .with_epsilon(0.002),
+                                            |el, value| el.h(relative(value.clamp(0.0, 1.0))),
+                                        ),
                                 )
                                 .child(
                                     v_flex()
@@ -841,7 +868,7 @@ impl Render for MonitorView {
                         )),
                         palette,
                     ))
-                    // 16px SplitBar (Used / Cache / Free track)
+                    // 14px SplitBar (Used / Cache / Free track) with critically-damped springs.
                     .child(
                         h_flex()
                             .w_full()
@@ -850,16 +877,22 @@ impl Render for MonitorView {
                             .bg(palette.surface_sunken)
                             .overflow_hidden()
                             .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((used_pct / 100.0).clamp(0.0, 1.0) as f32))
-                                    .bg(used_color),
+                                div().h_full().bg(used_color).with_spring(
+                                    ElementId::Name(format!("{id_prefix}-mem-used-bar").into()),
+                                    SpringAnimation::new(spring_meter())
+                                        .to((used_pct / 100.0).clamp(0.0, 1.0) as f32)
+                                        .with_epsilon(0.002),
+                                    |el, value| el.w(relative(value.clamp(0.0, 1.0))),
+                                ),
                             )
                             .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((cache_pct / 100.0).clamp(0.0, 1.0) as f32))
-                                    .bg(palette.series_secondary),
+                                div().h_full().bg(palette.series_secondary).with_spring(
+                                    ElementId::Name(format!("{id_prefix}-mem-cache-bar").into()),
+                                    SpringAnimation::new(spring_meter())
+                                        .to((cache_pct / 100.0).clamp(0.0, 1.0) as f32)
+                                        .with_epsilon(0.002),
+                                    |el, value| el.w(relative(value.clamp(0.0, 1.0))),
+                                ),
                             ),
                     )
                     .child(
@@ -920,6 +953,7 @@ impl Render for MonitorView {
                         palette,
                     ));
                     body = body.child(sub).child(usage_bar(
+                        format!("{id_prefix}-swap-bar"),
                         swap_pct,
                         palette.threshold_color(swap_pct),
                         palette,
@@ -977,7 +1011,12 @@ impl Render for MonitorView {
                                             )),
                                     ),
                             )
-                            .child(usage_bar(pct, bar_color, palette)),
+                            .child(usage_bar(
+                                format!("{id_prefix}-disk-bar-{}", disk.mount_point),
+                                pct,
+                                bar_color,
+                                palette,
+                            )),
                     );
                 }
             }
@@ -1349,6 +1388,7 @@ impl Render for MonitorView {
                             if let Some(util) = device.gpu_utilization_percent {
                                 let util_f = f64::from(util);
                                 compact = compact.child(compact_gpu_meter_row(
+                                    format!("{id_prefix}-gpu-compact-util-{device_index}"),
                                     "GPU",
                                     util_f,
                                     palette.threshold_color(util_f),
@@ -1369,7 +1409,11 @@ impl Render for MonitorView {
                                     palette.series_secondary
                                 };
                                 compact = compact.child(compact_gpu_meter_row(
-                                    "VRAM", vram_pct, vram_color, palette,
+                                    format!("{id_prefix}-gpu-compact-vram-{device_index}"),
+                                    "VRAM",
+                                    vram_pct,
+                                    vram_color,
+                                    palette,
                                 ));
                             }
                             let mut meta_parts: Vec<String> = Vec::new();
@@ -1411,7 +1455,12 @@ impl Render for MonitorView {
                                     device.temperature_celsius.map(|t| format!("{t}°C")),
                                     palette,
                                 ))
-                                .child(usage_bar(util_f, palette.threshold_color(util_f), palette));
+                                .child(usage_bar(
+                                    format!("{id_prefix}-gpu-util-{device_index}"),
+                                    util_f,
+                                    palette.threshold_color(util_f),
+                                    palette,
+                                ));
                         }
                         let gpu_points: Vec<(usize, f64)> = state
                             .history
@@ -1479,7 +1528,12 @@ impl Render for MonitorView {
                                                 .child(format!("{used} MiB / {total} MiB")),
                                         ),
                                 )
-                                .child(usage_bar(vram_pct, vram_color, palette));
+                                .child(usage_bar(
+                                    format!("{id_prefix}-gpu-vram-{device_index}"),
+                                    vram_pct,
+                                    vram_color,
+                                    palette,
+                                ));
                         }
                         if let Some(fan) = device.fan_speed_percent {
                             dev_box = dev_box.child(sub_metric(

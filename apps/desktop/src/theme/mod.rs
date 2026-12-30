@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod motion;
+
 use std::borrow::Cow;
 
 use domain::model::UiThemeMode;
@@ -265,6 +267,31 @@ impl UiPalette {
                 color: hsla(0.62, 0.18, 0.08, contact_a),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Subtle luminous Indigo shadow bloom when hovering interactive `ServerCard` tiles.
+    pub fn card_hover_shadow(self) -> Vec<BoxShadow> {
+        let (glow_a, contact_a) = if self.is_dark {
+            (0.24, 0.22)
+        } else {
+            (0.12, 0.06)
+        };
+        vec![
+            BoxShadow {
+                color: self.accent.opacity(glow_a),
+                offset: point(px(0.0), px(6.0)),
+                blur_radius: px(16.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hsla(0.62, 0.18, 0.08, contact_a),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(4.0),
                 spread_radius: px(0.0),
                 inset: false,
             },

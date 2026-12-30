@@ -19,8 +19,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    AnimationExt, AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use terminal::{BUNDLED_THEMES, TerminalColorScheme, resolve_bundled_theme};
 
@@ -30,6 +30,7 @@ use crate::app::vault_store::VaultUiStatus;
 use crate::components::privacy::PrivacyRedactionLevel;
 use crate::components::ui::{inset_hairline, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::motion::page_arrival_animation;
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
     FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
@@ -1400,7 +1401,23 @@ pub fn render_settings_view(
                         .flex_shrink(1.0)
                         .flex_basis(relative(0.0))
                         .h_full()
-                        .child(content)
+                        .child(
+                            content.with_animation(
+                                ElementId::Name(
+                                    format!(
+                                        "settings-detail-arrival-{}",
+                                        if filtering {
+                                            "search"
+                                        } else {
+                                            selected_category.locale_key()
+                                        }
+                                    )
+                                    .into(),
+                                ),
+                                page_arrival_animation(),
+                                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 5.0)),
+                            ),
+                        )
                         .overflow_y_scrollbar(),
                 ),
         )

@@ -11,8 +11,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnimationExt, App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::app::i18n::I18n;
@@ -21,6 +21,7 @@ use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::ui_icon;
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{
     FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_MD, RADIUS_PANEL, RADIUS_XS,
     SPACE_MD, SPACE_SM, SPACE_XS, UiPalette,
@@ -646,6 +647,42 @@ pub fn render_command_palette(
         )
         .child(key_hint("Esc", i18n.text("common", "close"), palette));
 
+    let panel = v_flex()
+        .id("command-palette-panel")
+        .w(px(mode.width_px()))
+        .rounded(px(RADIUS_PANEL))
+        .bg(palette.surface_elevated)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.modal_shadow())
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(48.0))
+                .px(px(14.0))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .border_b(px(1.0))
+                .border_color(palette.hairline)
+                .child(ui_icon(IconName::Search, 16.0, palette.ink_tertiary))
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .child(Input::new(input).appearance(false)),
+                ),
+        )
+        .child(list.overflow_y_scrollbar())
+        .child(footer)
+        .with_animation(
+            "command-palette-panel-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 8.0)),
+        );
+
     div()
         .id("command-palette-backdrop")
         .absolute()
@@ -658,37 +695,11 @@ pub fn render_command_palette(
         .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
             close_backdrop(window, cx);
         })
-        .child(
-            v_flex()
-                .id("command-palette-panel")
-                .w(px(mode.width_px()))
-                .rounded(px(RADIUS_PANEL))
-                .bg(palette.surface_elevated)
-                .border(px(1.0))
-                .border_color(palette.hairline)
-                .shadow(palette.modal_shadow())
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .child(
-                    h_flex()
-                        .w_full()
-                        .h(px(48.0))
-                        .px(px(14.0))
-                        .gap(px(SPACE_SM))
-                        .items_center()
-                        .border_b(px(1.0))
-                        .border_color(palette.hairline)
-                        .child(ui_icon(IconName::Search, 16.0, palette.ink_tertiary))
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .child(Input::new(input).appearance(false)),
-                        ),
-                )
-                .child(list.overflow_y_scrollbar())
-                .child(footer),
+        .child(panel)
+        .with_animation(
+            "command-palette-scrim-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
         )
 }
 
