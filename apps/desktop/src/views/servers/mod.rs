@@ -34,9 +34,9 @@ use crate::components::ui::{inset_hairline, primary_pill_button, render_modal_ov
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
-    FONT_HELP_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PANEL, RADIUS_PILL, RADIUS_SM,
-    SERVER_CARD_GAP_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PANEL,
+    RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 use crate::views::home::quick_connect::compute_grid_columns;
 use crate::views::home::render_server_card;
@@ -298,7 +298,7 @@ pub fn render_servers_view(
     let top_bar = h_flex()
         .w_full()
         .h(px(TOP_BAR_HEIGHT_PX))
-        .px(px(SPACE_XXL))
+        .px(px(PAGE_PADDING_X_PX))
         .gap(px(10.0))
         .items_center()
         .justify_end()
@@ -505,7 +505,7 @@ pub fn render_servers_view(
                 .into_any_element()
         } else if view_mode == ServersViewMode::Cards {
             let cols = compute_grid_columns(
-                (container_width_px - 2.0 * SPACE_XXL).max(SERVER_CARD_MIN_WIDTH_PX),
+                (container_width_px - 2.0 * PAGE_PADDING_X_PX).max(SERVER_CARD_MIN_WIDTH_PX),
                 SERVER_CARD_MIN_WIDTH_PX,
                 SERVER_CARD_GAP_PX,
             );
@@ -835,7 +835,7 @@ pub fn render_servers_view(
 
     let scroll_body = v_flex()
         .w_full()
-        .px(px(SPACE_XXL))
+        .px(px(PAGE_PADDING_X_PX))
         .pt(px(SPACE_XS))
         .pb(px(SPACE_XXL))
         .gap(px(SPACE_MD))
@@ -980,7 +980,7 @@ pub fn render_servers_view(
                     div()
                         .absolute()
                         .top(px(46.0))
-                        .right(px(SPACE_XXL + 230.0))
+                        .right(px(PAGE_PADDING_X_PX + 230.0))
                         .child(popover),
                 ),
         );

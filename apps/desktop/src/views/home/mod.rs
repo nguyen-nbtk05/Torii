@@ -39,9 +39,9 @@ use crate::theme::motion::{
 };
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX,
-    FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
-    SERVER_CARD_HEIGHT_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    SERVER_CARD_GAP_PX, SERVER_CARD_HEIGHT_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Selected Quick Connect transport mode.
@@ -494,11 +494,11 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
     let suggestion = suggest_quick_connect(&cmd_value, recent_commands, servers);
     let is_empty = servers.is_empty();
 
-    // Top floating bar: right-aligned primary Indigo `+ New Server` pill.
+    // Top floating bar: right-aligned primary Indigo `+ New Server` pill flush with page margin.
     let top_bar = h_flex()
         .w_full()
         .h(px(TOP_BAR_HEIGHT_PX))
-        .px(px(SPACE_XXL))
+        .px(px(PAGE_PADDING_X_PX))
         .items_center()
         .justify_end()
         .flex_none()
@@ -972,7 +972,7 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
 
     let mut scroll_body = v_flex()
         .w_full()
-        .px(px(SPACE_XXL))
+        .px(px(PAGE_PADDING_X_PX))
         .pt(px(SPACE_SM))
         .pb(px(SPACE_XXL))
         .gap(px(SPACE_XL))
@@ -1021,7 +1021,7 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
     // Section header: `Servers  N` left + `Show All` right.
     let folder_map: HashMap<_, _> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();
     let cols = compute_grid_columns(
-        (container_width_px - 2.0 * SPACE_XXL).max(SERVER_CARD_MIN_WIDTH_PX),
+        (container_width_px - 2.0 * PAGE_PADDING_X_PX).max(SERVER_CARD_MIN_WIDTH_PX),
         SERVER_CARD_MIN_WIDTH_PX,
         SERVER_CARD_GAP_PX,
     );

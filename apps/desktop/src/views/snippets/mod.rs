@@ -29,8 +29,8 @@ use crate::app::{AppServices, UiEvent};
 use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
-    FONT_HELP_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
+    RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 use crate::views::home::quick_connect::compute_grid_columns;
 
@@ -535,7 +535,7 @@ impl Render for SnippetsView {
         let mut top_bar = h_flex()
             .w_full()
             .h(px(TOP_BAR_HEIGHT_PX))
-            .px(px(SPACE_XXL))
+            .px(px(PAGE_PADDING_X_PX))
             .gap(px(10.0))
             .items_center()
             .justify_end()
@@ -620,7 +620,7 @@ impl Render for SnippetsView {
         // 2. Main scrollable body: title + targets selector + folder filter + 3-col snippet grid.
         let mut body = v_flex()
             .w_full()
-            .px(px(SPACE_XXL))
+            .px(px(PAGE_PADDING_X_PX))
             .pt(px(SPACE_XS))
             .pb(px(SPACE_XXL))
             .gap(px(SPACE_MD))

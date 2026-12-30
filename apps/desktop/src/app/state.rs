@@ -334,6 +334,9 @@ pub fn infer_toast_tone(message: &str) -> ToastTone {
 pub struct AppState {
     pub active_section: NavSection,
     pub sidebar_collapsed: bool,
+    pub sidebar_width_override: Option<f32>,
+    pub sidebar_resizing: bool,
+    pub sidebar_resize_grab_offset_px: f32,
     pub always_show_session_tabs: bool,
     pub split_overlay_pane: Option<(u64, PaneId)>,
     pub open_terminals_menu_open: bool,
@@ -404,6 +407,24 @@ impl AppState {
         if section != NavSection::Workspace {
             self.split_overlay_pane = None;
         }
+    }
+
+    /// Active expanded Main Sidebar width in pixels, clamped to `[SIDEBAR_MIN_PX, SIDEBAR_MAX_PX]`.
+    pub fn sidebar_width_px(&self) -> f32 {
+        self.sidebar_width_override
+            .unwrap_or(crate::theme::SIDEBAR_DEFAULT_PX)
+            .clamp(crate::theme::SIDEBAR_MIN_PX, crate::theme::SIDEBAR_MAX_PX)
+    }
+
+    /// Update the user-resized Main Sidebar width, clamping within safe layout bounds.
+    pub fn set_sidebar_width_px(&mut self, width_px: f32) {
+        self.sidebar_width_override =
+            Some(width_px.clamp(crate::theme::SIDEBAR_MIN_PX, crate::theme::SIDEBAR_MAX_PX));
+    }
+
+    /// Reset the Main Sidebar width back to its default (`SIDEBAR_DEFAULT_PX`).
+    pub fn reset_sidebar_width(&mut self) {
+        self.sidebar_width_override = None;
     }
 
     /// Record a bottom-right status toast with explicit severity tone, advancing the
@@ -1149,5 +1170,23 @@ mod tests {
         state.clear_toast();
         assert_eq!(state.toast_message, None);
         assert_eq!(state.toast_tone, None);
+    }
+
+    #[test]
+    fn sidebar_resize_width_clamps_bounds_and_resets_to_default() {
+        let mut state = AppState::default();
+        assert_eq!(state.sidebar_width_px(), crate::theme::SIDEBAR_DEFAULT_PX);
+
+        state.set_sidebar_width_px(90.0);
+        assert_eq!(state.sidebar_width_px(), crate::theme::SIDEBAR_MIN_PX);
+
+        state.set_sidebar_width_px(600.0);
+        assert_eq!(state.sidebar_width_px(), crate::theme::SIDEBAR_MAX_PX);
+
+        state.set_sidebar_width_px(248.0);
+        assert_eq!(state.sidebar_width_px(), 248.0);
+
+        state.reset_sidebar_width();
+        assert_eq!(state.sidebar_width_px(), crate::theme::SIDEBAR_DEFAULT_PX);
     }
 }

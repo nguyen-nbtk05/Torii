@@ -17,8 +17,9 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnimationExt, AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement,
-    SpringAnimation, StatefulInteractiveElement, Styled, div, px, relative,
+    AnimationExt, AnyElement, App, ElementId, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SpringAnimation, SpringPlayback, StatefulInteractiveElement, Styled, div, px,
+    relative,
 };
 
 use crate::app::i18n::I18n;
@@ -33,8 +34,8 @@ use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::{spring_move, toast_rise_animation};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_NAV_PX, RADIUS_LG, RADIUS_MD,
-    RADIUS_PILL, RADIUS_XS, SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SIDEBAR_ROW_HEIGHT_PX,
-    SPACE_MD, SPACE_SM, SPACE_XS, TOP_BAR_HEIGHT_PX, UiPalette,
+    RADIUS_PILL, RADIUS_XS, SIDEBAR_COLLAPSED_PX, SIDEBAR_ROW_HEIGHT_PX, SPACE_MD, SPACE_SM,
+    SPACE_XS, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Live item counts shown right-aligned beside `Manage` rows when non-zero.
@@ -216,10 +217,12 @@ pub fn group_open_sessions(
     groups
 }
 
-/// Inputs required to render the collapsible left sidebar.
+/// Inputs required to render the collapsible, resizable left sidebar.
 pub struct SidebarProps<'a> {
     pub active: NavSection,
     pub collapsed: bool,
+    pub width_px: f32,
+    pub resizing: bool,
     pub ctrl_held: bool,
     pub redaction: PrivacyRedactionLevel,
     pub workspace_tabs: &'a [WorkspaceTabEntry],
@@ -240,6 +243,8 @@ pub struct SidebarProps<'a> {
     pub on_reopen_closed_tab: ActionCallback,
     pub on_dismiss_closed_tab: ActionCallback,
     pub on_toggle_collapse: ActionCallback,
+    pub on_start_resize: ValueCallback<f32>,
+    pub on_reset_width: ActionCallback,
     pub on_vault_action: ActionCallback,
     pub on_sync_action: ActionCallback,
 }
@@ -410,6 +415,8 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
     let SidebarProps {
         active,
         collapsed,
+        width_px,
+        resizing,
         ctrl_held,
         redaction,
         workspace_tabs,
@@ -430,6 +437,8 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         on_reopen_closed_tab,
         on_dismiss_closed_tab,
         on_toggle_collapse,
+        on_start_resize,
+        on_reset_width,
         on_vault_action,
         on_sync_action,
     } = props;
@@ -438,14 +447,16 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
     let target_width_px = if collapsed {
         SIDEBAR_COLLAPSED_PX
     } else {
-        SIDEBAR_DEFAULT_PX
+        width_px
     };
 
-    // 1. Top bar: aligned pixel-for-pixel (`52px` band, `32px` pill) with every detail top bar.
+    // 1. Top bar: aligned pixel-for-pixel (`52px` band, `32px` pill) with every detail top bar,
+    //    and flush on the right edge (`pr=0`) with the `Home` / `Settings` pills below.
     let top_bar = h_flex()
         .w_full()
         .h(px(TOP_BAR_HEIGHT_PX))
-        .px(px(if collapsed { 0.0 } else { 4.0 }))
+        .pl(px(if collapsed { 0.0 } else { 10.0 }))
+        .pr(px(0.0))
         .items_center()
         .justify_between()
         .flex_none()
@@ -933,7 +944,8 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
 
     bottom_anchor = bottom_anchor.child(settings_row);
 
-    v_flex()
+    let mut rail = v_flex()
+        .relative()
         .h_full()
         .flex_none()
         .overflow_hidden()
@@ -946,14 +958,52 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .border_color(palette.hairline)
         .child(top_bar)
         .child(middle_scroll.overflow_y_scrollbar())
-        .child(bottom_anchor)
-        .with_spring(
-            "main-sidebar-width-spring",
-            SpringAnimation::new(spring_move())
-                .to(target_width_px)
-                .with_epsilon(0.5),
-            |el, width_px| el.w(px(width_px.max(SIDEBAR_COLLAPSED_PX))),
-        )
+        .child(bottom_anchor);
+
+    if !collapsed {
+        let start_cb = on_start_resize;
+        let reset_cb = on_reset_width;
+        rail = rail.child(
+            div()
+                .id("main-sidebar-resize-handle")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .w(px(6.0))
+                .h_full()
+                .flex()
+                .justify_end()
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    if event.click_count >= 2 {
+                        reset_cb(window, cx);
+                    } else {
+                        start_cb(f32::from(event.position.x), window, cx);
+                    }
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .when(resizing, |bar| bar.bg(palette.accent.opacity(0.75)))
+                        .hover(move |s| s.bg(palette.accent.opacity(0.55))),
+                ),
+        );
+    }
+
+    rail.with_spring(
+        "main-sidebar-width-spring",
+        SpringAnimation::new(spring_move())
+            .to(target_width_px)
+            .with_epsilon(0.5)
+            .playback(if resizing {
+                SpringPlayback::Completed
+            } else {
+                SpringPlayback::Running
+            }),
+        |el, width_val| el.w(px(width_val.max(SIDEBAR_COLLAPSED_PX))),
+    )
 }
 
 fn pane_tool_label(tool: PaneTool, i18n: &I18n) -> &str {

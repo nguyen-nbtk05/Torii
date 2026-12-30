@@ -46,15 +46,16 @@ pub const WINDOW_MIN_HEIGHT_PX: f32 = 600.0;
 pub const WINDOW_DEFAULT_WIDTH_PX: f32 = 1040.0;
 pub const WINDOW_DEFAULT_HEIGHT_PX: f32 = 660.0;
 
-/// Sidebar width bounds (`196px` default matching the clean compact left rail).
-pub const SIDEBAR_MIN_PX: f32 = 184.0;
+/// Sidebar width bounds (`196px` default, resizable `176..320px`, collapsible to `56px`).
+pub const SIDEBAR_MIN_PX: f32 = 176.0;
 pub const SIDEBAR_DEFAULT_PX: f32 = 196.0;
-pub const SIDEBAR_MAX_PX: f32 = 260.0;
+pub const SIDEBAR_MAX_PX: f32 = 320.0;
 pub const SIDEBAR_COLLAPSED_PX: f32 = 56.0;
 pub const SIDEBAR_ROW_HEIGHT_PX: f32 = 34.0;
 
 /// Uniform control, toolbar, table, and card dimensions (`DESIGN.md`).
 pub const TOP_BAR_HEIGHT_PX: f32 = 52.0;
+pub const PAGE_PADDING_X_PX: f32 = 20.0;
 pub const CONTROL_HEIGHT_PX: f32 = 28.0;
 pub const FLOATING_PILL_HEIGHT_PX: f32 = 32.0;
 pub const TOOLBAR_CAPSULE_HEIGHT_PX: f32 = 30.0;

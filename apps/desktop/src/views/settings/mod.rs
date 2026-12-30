@@ -33,9 +33,9 @@ use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::page_arrival_animation;
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
-    FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
-    RADIUS_SM, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG, SPACE_MD, SPACE_XS, SPACE_XXL,
-    TOP_BAR_HEIGHT_PX, UiPalette, rgb_u8_to_hsla,
+    FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG,
+    RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG, SPACE_MD,
+    SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette, rgb_u8_to_hsla,
 };
 
 pub use security_sync_cards::{
@@ -700,7 +700,8 @@ pub fn render_settings_view(
     let top_bar = h_flex()
         .w_full()
         .h(px(TOP_BAR_HEIGHT_PX))
-        .px(px(SPACE_LG))
+        .pl(px(SPACE_MD))
+        .pr(px(PAGE_PADDING_X_PX))
         .gap(px(10.0))
         .items_center()
         .justify_between()
@@ -821,7 +822,7 @@ pub fn render_settings_view(
 
     let mut content = v_flex()
         .w_full()
-        .px(px(SPACE_XXL))
+        .px(px(PAGE_PADDING_X_PX))
         .pt(px(SPACE_XS))
         .pb(px(SPACE_XXL))
         .gap(px(SPACE_LG));

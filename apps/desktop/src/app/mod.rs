@@ -36,8 +36,9 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::{
     AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement, Render,
-    Styled, Subscription, WeakEntity, Window, div, px, relative, rems,
+    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Subscription, WeakEntity, Window,
+    div, px, relative, rems,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -83,7 +84,7 @@ use crate::components::{
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
 use crate::theme::motion::page_arrival_animation;
-use crate::theme::{SIDEBAR_COLLAPSED_PX, SIDEBAR_DEFAULT_PX, SPACE_SM, UiPalette, apply_ui_theme};
+use crate::theme::{SIDEBAR_COLLAPSED_PX, SPACE_SM, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::quick_connect::{ParsedQuickConnect, parse_quick_connect_input};
@@ -2123,6 +2124,40 @@ impl ToriiApp {
         cx.notify();
     }
 
+    fn handle_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.sidebar_resizing {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.state.sidebar_resizing = false;
+            cx.notify();
+            return;
+        }
+        let target = f32::from(event.position.x) - self.state.sidebar_resize_grab_offset_px;
+        let previous = self.state.sidebar_width_px();
+        self.state.set_sidebar_width_px(target);
+        if (self.state.sidebar_width_px() - previous).abs() >= 0.5 {
+            cx.notify();
+        }
+    }
+
+    fn handle_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.sidebar_resizing {
+            self.state.sidebar_resizing = false;
+            cx.notify();
+        }
+    }
+
     fn handle_root_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
@@ -4009,6 +4044,8 @@ impl Render for ToriiApp {
             SidebarProps {
                 active: self.state.active_section,
                 collapsed: self.state.sidebar_collapsed,
+                width_px: self.state.sidebar_width_px(),
+                resizing: self.state.sidebar_resizing,
                 ctrl_held: self.state.ctrl_held,
                 redaction: self.state.privacy_redaction,
                 workspace_tabs: &self.state.workspace_tabs,
@@ -4068,6 +4105,27 @@ impl Render for ToriiApp {
                 on_reopen_closed_tab: on_reopen_closed_tab.clone(),
                 on_dismiss_closed_tab: on_dismiss_closed_tab.clone(),
                 on_toggle_collapse,
+                on_start_resize: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |mouse_x: f32, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            let current = app.state.sidebar_width_px();
+                            app.state.sidebar_resizing = true;
+                            app.state.sidebar_resize_grab_offset_px = mouse_x - current;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_reset_width: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.sidebar_resizing = false;
+                            app.state.reset_sidebar_width();
+                            app_cx.notify();
+                        }));
+                    })
+                },
                 on_vault_action: {
                     let weak = app_weak.clone();
                     Rc::new(move |window, cx| {
@@ -4104,7 +4162,7 @@ impl Render for ToriiApp {
         let sidebar_width = if self.state.sidebar_collapsed {
             SIDEBAR_COLLAPSED_PX
         } else {
-            SIDEBAR_DEFAULT_PX
+            self.state.sidebar_width_px()
         };
         let detail_width_px = (f32::from(window.viewport_size().width) - sidebar_width).max(320.0);
 
@@ -5312,6 +5370,8 @@ impl Render for ToriiApp {
             .track_focus(&self.root_focus_handle)
             .on_key_down(cx.listener(Self::handle_root_key_down))
             .on_modifiers_changed(cx.listener(Self::handle_root_modifiers_changed))
+            .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .bg(shell_palette.window)
             .text_color(shell_palette.ink_primary)
             .child(sidebar)
