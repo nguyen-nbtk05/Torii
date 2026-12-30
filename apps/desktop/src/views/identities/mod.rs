@@ -8,7 +8,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px, relative,
 };
 
@@ -33,18 +33,13 @@ pub struct IdentityEditorForm {
     pub auth_method: AuthMethod,
 }
 
-/// Render reusable identities paper table, top floating pill bar, and floating Add Identity modal.
+/// Render reusable identities paper table and top floating pill bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_identities_view(
     identities: &[Identity],
-    form: &IdentityEditorForm,
-    editor_open: bool,
     import_summary: Option<&KnownHostsImportSummary>,
     i18n: &I18n,
     on_open_editor: ActionCallback,
-    on_close_editor: ActionCallback,
-    on_set_auth: ValueCallback<AuthMethod>,
-    on_save_identity: ActionCallback,
     on_delete_identity: ValueCallback<IdentityId>,
     on_import_known_hosts: ActionCallback,
     cx: &App,
@@ -285,7 +280,7 @@ pub fn render_identities_view(
 
     scroll_body = scroll_body.child(table_card);
 
-    let mut page = v_flex()
+    v_flex()
         .relative()
         .size_full()
         .bg(palette.window)
@@ -299,141 +294,147 @@ pub fn render_identities_view(
                 .w_full()
                 .child(scroll_body)
                 .overflow_y_scrollbar(),
+        )
+}
+
+/// Render the floating Add Identity modal overlay across the full window shell.
+pub fn render_identity_editor_modal(
+    form: &IdentityEditorForm,
+    i18n: &I18n,
+    on_set_auth: ValueCallback<AuthMethod>,
+    on_save_identity: ActionCallback,
+    on_close_editor: ActionCallback,
+    cx: &App,
+) -> AnyElement {
+    let palette = UiPalette::of(cx);
+    let mut auth_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
+    for (method, id, label) in [
+        (
+            AuthMethod::Password,
+            "id-auth-password",
+            i18n.text("servers", "auth_password"),
+        ),
+        (
+            AuthMethod::PrivateKey,
+            "id-auth-key",
+            i18n.text("servers", "auth_private_key"),
+        ),
+        (
+            AuthMethod::SshAgent,
+            "id-auth-agent",
+            i18n.text("servers", "auth_ssh_agent"),
+        ),
+    ] {
+        let cb = on_set_auth.clone();
+        let active = form.auth_method == method;
+        auth_row = auth_row.child(
+            Button::new(id)
+                .label(label)
+                .when(active, ButtonVariants::primary)
+                .when(!active, ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| cb(method, window, cx)),
         );
+    }
 
-    // 3. Floating Add Identity modal overlay.
-    if editor_open {
-        let mut auth_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
-        for (method, id, label) in [
-            (
-                AuthMethod::Password,
-                "id-auth-password",
-                i18n.text("servers", "auth_password"),
-            ),
-            (
-                AuthMethod::PrivateKey,
-                "id-auth-key",
-                i18n.text("servers", "auth_private_key"),
-            ),
-            (
-                AuthMethod::SshAgent,
-                "id-auth-agent",
-                i18n.text("servers", "auth_ssh_agent"),
-            ),
-        ] {
-            let cb = on_set_auth.clone();
-            let active = form.auth_method == method;
-            auth_row = auth_row.child(
-                Button::new(id)
-                    .label(label)
-                    .when(active, ButtonVariants::primary)
-                    .when(!active, ButtonVariants::ghost)
-                    .on_click(move |_ev, window, cx| cb(method, window, cx)),
-            );
-        }
+    let mut body = v_flex()
+        .w_full()
+        .gap(px(SPACE_MD))
+        .child(
+            h_flex()
+                .gap(px(SPACE_SM))
+                .child(
+                    v_flex()
+                        .flex_grow(1.0)
+                        .flex_basis(relative(0.0))
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
+                                .child(i18n.text("identities", "identity_name").to_string()),
+                        )
+                        .child(Input::new(&form.name)),
+                )
+                .child(
+                    v_flex()
+                        .flex_grow(1.0)
+                        .flex_basis(relative(0.0))
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
+                                .child(i18n.text("identities", "username").to_string()),
+                        )
+                        .child(Input::new(&form.username)),
+                ),
+        )
+        .child(auth_row);
 
-        let mut body = v_flex()
-            .w_full()
-            .gap(px(SPACE_MD))
+    if form.auth_method == AuthMethod::Password {
+        body = body.child(
+            v_flex()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("servers", "password_label").to_string()),
+                )
+                .child(Input::new(&form.secret).mask_toggle()),
+        );
+    } else if form.auth_method == AuthMethod::PrivateKey {
+        body = body
             .child(
-                h_flex()
-                    .gap(px(SPACE_SM))
-                    .child(
-                        v_flex()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_secondary)
-                                    .child(i18n.text("identities", "identity_name").to_string()),
-                            )
-                            .child(Input::new(&form.name)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_secondary)
-                                    .child(i18n.text("identities", "username").to_string()),
-                            )
-                            .child(Input::new(&form.username)),
-                    ),
-            )
-            .child(auth_row);
-
-        if form.auth_method == AuthMethod::Password {
-            body = body.child(
                 v_flex()
                     .gap(px(4.0))
                     .child(
                         div()
                             .text_size(px(FONT_HELP_PX))
                             .text_color(palette.ink_secondary)
-                            .child(i18n.text("servers", "password_label").to_string()),
+                            .child(i18n.text("servers", "private_key_label").to_string()),
                     )
-                    .child(Input::new(&form.secret).mask_toggle()),
+                    .child(Textarea::new(&form.private_key)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(i18n.text("servers", "passphrase_label").to_string()),
+                    )
+                    .child(Input::new(&form.passphrase).mask_toggle()),
             );
-        } else if form.auth_method == AuthMethod::PrivateKey {
-            body = body
-                .child(
-                    v_flex()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_secondary)
-                                .child(i18n.text("servers", "private_key_label").to_string()),
-                        )
-                        .child(Textarea::new(&form.private_key)),
-                )
-                .child(
-                    v_flex()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_secondary)
-                                .child(i18n.text("servers", "passphrase_label").to_string()),
-                        )
-                        .child(Input::new(&form.passphrase).mask_toggle()),
-                );
-        }
-
-        let cancel_cb = on_close_editor.clone();
-        body = body.child(
-            h_flex()
-                .pt(px(SPACE_XS))
-                .gap(px(SPACE_SM))
-                .justify_end()
-                .child(
-                    Button::new("id-modal-cancel")
-                        .ghost()
-                        .label(i18n.text("common", "cancel"))
-                        .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
-                )
-                .child(
-                    Button::new("id-save-btn")
-                        .primary()
-                        .label(i18n.text("common", "save"))
-                        .on_click(move |_ev, window, cx| on_save_identity(window, cx)),
-                ),
-        );
-
-        page = page.child(render_modal_overlay(
-            "identity-editor-modal",
-            i18n.text("identities", "add_identity").to_string(),
-            540.0,
-            body.overflow_y_scrollbar().into_any_element(),
-            palette,
-            on_close_editor,
-        ));
     }
 
-    page
+    let cancel_cb = on_close_editor.clone();
+    body = body.child(
+        h_flex()
+            .pt(px(SPACE_XS))
+            .gap(px(SPACE_SM))
+            .justify_end()
+            .child(
+                Button::new("id-modal-cancel")
+                    .ghost()
+                    .label(i18n.text("common", "cancel"))
+                    .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
+            )
+            .child(
+                Button::new("id-save-btn")
+                    .primary()
+                    .label(i18n.text("common", "save"))
+                    .on_click(move |_ev, window, cx| on_save_identity(window, cx)),
+            ),
+    );
+
+    render_modal_overlay(
+        "identity-editor-modal",
+        i18n.text("identities", "add_identity").to_string(),
+        540.0,
+        body.overflow_y_scrollbar().into_any_element(),
+        palette,
+        on_close_editor,
+    )
 }

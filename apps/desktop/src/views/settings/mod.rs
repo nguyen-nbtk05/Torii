@@ -577,6 +577,7 @@ pub fn render_settings_view(
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded_l(px(RADIUS_PILL))
                 .opacity(if can_back { 1.0 } else { 0.35 })
                 .when(can_back, |el| {
                     el.cursor_pointer().hover(move |s| s.bg(palette.row_hover))
@@ -597,6 +598,7 @@ pub fn render_settings_view(
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded_r(px(RADIUS_PILL))
                 .opacity(if can_forward { 1.0 } else { 0.35 })
                 .when(can_forward, |el| {
                     el.cursor_pointer().hover(move |s| s.bg(palette.row_hover))
@@ -624,6 +626,7 @@ pub fn render_settings_view(
                 .px(px(12.0))
                 .gap(px(6.0))
                 .items_center()
+                .rounded_l(px(RADIUS_PILL))
                 .cursor_pointer()
                 .hover(move |s| s.bg(palette.row_hover))
                 .on_click(move |_, window, cx| reset_cb(window, cx))
@@ -645,6 +648,7 @@ pub fn render_settings_view(
                 .px(px(12.0))
                 .gap(px(6.0))
                 .items_center()
+                .rounded_r(px(RADIUS_PILL))
                 .cursor_pointer()
                 .when(preview_visible, |el| el.bg(palette.accent))
                 .when(!preview_visible, |el| {

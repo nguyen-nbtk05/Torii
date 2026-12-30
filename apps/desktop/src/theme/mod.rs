@@ -405,45 +405,70 @@ pub fn resolve_theme_mode(mode: UiThemeMode, window_appearance: WindowAppearance
     }
 }
 
-/// Apply the configured UI theme mode and synchronize `gpui-kit`'s global `ThemeColor` tokens
-/// with [`UiPalette`] so native buttons, switches, inputs, and scrollbars match Torii seamlessly.
+/// Apply the configured UI theme mode and synchronize `gpui-kit`'s global `ThemeColor` and
+/// derived `ThemeTokens` via [`Theme::update`] so native buttons, switches, inputs, carets, and
+/// scrollbars match Torii seamlessly without stale black button tokens.
 pub fn apply_ui_theme(mode: UiThemeMode, window: &mut Window, cx: &mut App) {
     let resolved = resolve_theme_mode(mode, window.appearance());
     Theme::change(resolved, Some(window), cx);
     let palette = UiPalette::resolve(resolved.is_dark());
-    let theme = Theme::global_mut(cx);
-    theme.mono_font_family = MONO_FONT_FAMILY.into();
-    theme.colors.background = palette.window;
-    theme.colors.foreground = palette.ink_primary;
-    theme.colors.muted = palette.control_fill;
-    theme.colors.muted_foreground = palette.ink_secondary;
-    theme.colors.border = palette.hairline;
-    theme.colors.input = palette.control_border;
-    theme.colors.ring = palette.accent;
-    theme.colors.primary = palette.accent;
-    theme.colors.primary_hover = palette.accent_hover;
-    theme.colors.primary_active = palette.accent_hover;
-    theme.colors.primary_foreground = palette.on_accent;
-    theme.colors.secondary = palette.control_fill;
-    theme.colors.secondary_hover = palette.sub_selected;
-    theme.colors.secondary_active = palette.sub_selected;
-    theme.colors.secondary_foreground = palette.ink_primary;
-    theme.colors.sidebar = palette.sidebar;
-    theme.colors.sidebar_border = palette.hairline;
-    theme.colors.sidebar_foreground = palette.ink_primary;
-    theme.colors.sidebar_primary = palette.accent;
-    theme.colors.sidebar_primary_foreground = palette.on_accent;
-    theme.colors.popover = palette.surface_elevated;
-    theme.colors.popover_foreground = palette.ink_primary;
-    theme.colors.danger = palette.danger;
-    theme.colors.danger_foreground = palette.ink_on_fill(palette.danger);
-    theme.colors.success = palette.success;
-    theme.colors.success_foreground = palette.ink_on_fill(palette.success);
-    theme.colors.warning = palette.warning;
-    theme.colors.warning_foreground = palette.ink_on_fill(palette.warning);
-    theme.colors.selection = palette.accent_fill;
-    theme.colors.scrollbar_thumb = palette.ink_tertiary.opacity(0.42);
-    theme.colors.scrollbar_thumb_hover = palette.ink_secondary.opacity(0.65);
+    let danger_fg = palette.ink_on_fill(palette.danger);
+    let success_fg = palette.ink_on_fill(palette.success);
+    let warning_fg = palette.ink_on_fill(palette.warning);
+    Theme::update(cx, |theme| {
+        theme.mono_font_family = MONO_FONT_FAMILY.into();
+        // `gpui-component` paints light-mode `Input` fills using `colors.background`, so keeping
+        // it at `surface_elevated` gives inputs inside modals crisp white surfaces while views
+        // explicitly paint `.bg(palette.window)` on their root canvas.
+        theme.colors.background = palette.surface_elevated;
+        theme.colors.foreground = palette.ink_primary;
+        theme.colors.muted = palette.control_fill;
+        theme.colors.muted_foreground = palette.ink_secondary;
+        theme.colors.border = palette.hairline;
+        theme.colors.input = palette.control_border;
+        theme.colors.ring = palette.accent;
+        theme.colors.caret = palette.accent;
+        theme.colors.accent = palette.row_hover;
+        theme.colors.accent_foreground = palette.ink_primary;
+        theme.colors.primary = palette.accent;
+        theme.colors.primary_hover = palette.accent_hover;
+        theme.colors.primary_active = palette.accent_hover;
+        theme.colors.primary_foreground = palette.on_accent;
+        theme.colors.button_primary = palette.accent;
+        theme.colors.button_primary_hover = palette.accent_hover;
+        theme.colors.button_primary_active = palette.accent_hover;
+        theme.colors.button_primary_foreground = palette.on_accent;
+        theme.colors.secondary = palette.control_fill;
+        theme.colors.secondary_hover = palette.sub_selected;
+        theme.colors.secondary_active = palette.sub_selected;
+        theme.colors.secondary_foreground = palette.ink_primary;
+        theme.colors.button_secondary = palette.control_fill;
+        theme.colors.button_secondary_hover = palette.sub_selected;
+        theme.colors.button_secondary_active = palette.sub_selected;
+        theme.colors.button_secondary_foreground = palette.ink_primary;
+        theme.colors.sidebar = palette.sidebar;
+        theme.colors.sidebar_border = palette.hairline;
+        theme.colors.sidebar_foreground = palette.ink_primary;
+        theme.colors.sidebar_primary = palette.accent;
+        theme.colors.sidebar_primary_foreground = palette.on_accent;
+        theme.colors.popover = palette.surface_elevated;
+        theme.colors.popover_foreground = palette.ink_primary;
+        theme.colors.danger = palette.danger;
+        theme.colors.danger_hover = palette.danger.opacity(0.88);
+        theme.colors.danger_active = palette.danger;
+        theme.colors.danger_foreground = danger_fg;
+        theme.colors.button_danger = palette.danger;
+        theme.colors.button_danger_hover = palette.danger.opacity(0.88);
+        theme.colors.button_danger_active = palette.danger;
+        theme.colors.button_danger_foreground = danger_fg;
+        theme.colors.success = palette.success;
+        theme.colors.success_foreground = success_fg;
+        theme.colors.warning = palette.warning;
+        theme.colors.warning_foreground = warning_fg;
+        theme.colors.selection = palette.accent_fill;
+        theme.colors.scrollbar_thumb = palette.ink_tertiary.opacity(0.42);
+        theme.colors.scrollbar_thumb_hover = palette.ink_secondary.opacity(0.65);
+    });
 }
 
 /// Semantic accent color adapting cleanly to Light and Dark surfaces.

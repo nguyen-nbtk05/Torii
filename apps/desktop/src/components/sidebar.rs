@@ -72,6 +72,40 @@ pub fn is_notable_tab_status(status: &TabStatus) -> bool {
     !matches!(status, TabStatus::Connected)
 }
 
+/// Shorten raw OS executable paths emitted as ConPTY/PTY OSC titles (for example
+/// `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe` → `PowerShell`) while leaving
+/// custom session titles intact.
+pub fn compact_session_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let looks_like_windows_exe = trimmed.len() > 3
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.contains('\\') || trimmed.contains('/'));
+    let looks_like_unix_bin = trimmed.starts_with('/') && !trimmed.contains(' ');
+    if !looks_like_windows_exe && !looks_like_unix_bin {
+        return trimmed.to_string();
+    }
+    let leaf = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(trimmed);
+    match leaf.to_ascii_lowercase().as_str() {
+        "powershell.exe" => "PowerShell".to_string(),
+        "pwsh.exe" | "pwsh" => "PowerShell 7".to_string(),
+        "cmd.exe" => "Command Prompt".to_string(),
+        "wsl.exe" => "WSL".to_string(),
+        "bash.exe" => "Git Bash".to_string(),
+        _ => leaf
+            .strip_suffix(".exe")
+            .or_else(|| leaf.strip_suffix(".EXE"))
+            .unwrap_or(leaf)
+            .to_string(),
+    }
+}
+
 /// Group open workspace tabs by host with `Local Machine` always pinned first.
 pub fn group_open_sessions(
     tabs: &[WorkspaceTabEntry],
@@ -666,13 +700,15 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                         )
                     })
                     .when(!collapsed, |el| {
+                        let display_title = compact_session_title(&ws.title);
                         el.child(
                             div()
                                 .flex_grow(1.0)
                                 .flex_shrink(1.0)
+                                .min_w(px(0.0))
                                 .overflow_hidden()
                                 .child(render_redactable_text(
-                                    &ws.title,
+                                    &display_title,
                                     !ws.is_local && redaction.hides_names(),
                                     FONT_BODY_PX,
                                     if is_selected {
@@ -984,5 +1020,20 @@ mod tests {
         assert!(is_notable_tab_status(&TabStatus::Connecting));
         assert!(is_notable_tab_status(&TabStatus::Disconnected));
         assert!(is_notable_tab_status(&TabStatus::Error("timeout".into())));
+    }
+
+    #[test]
+    fn compacts_windows_and_unix_executable_paths_without_altering_custom_titles() {
+        assert_eq!(
+            compact_session_title(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "PowerShell"
+        );
+        assert_eq!(
+            compact_session_title(r"C:\Windows\System32\cmd.exe"),
+            "Command Prompt"
+        );
+        assert_eq!(compact_session_title("/usr/bin/zsh"), "zsh");
+        assert_eq!(compact_session_title("ops@prod: ~/app"), "ops@prod: ~/app");
+        assert_eq!(compact_session_title("Prod API"), "Prod API");
     }
 }

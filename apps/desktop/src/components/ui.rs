@@ -186,7 +186,7 @@ pub fn render_modal_overlay(
                 ))
                 .w_full()
                 .max_w(px(max_width_px))
-                .max_h(px(620.0))
+                .max_h(px(580.0))
                 .rounded(px(RADIUS_CARD))
                 .bg(palette.surface_elevated)
                 .border(px(1.0))
@@ -198,6 +198,7 @@ pub fn render_modal_overlay(
                     h_flex()
                         .w_full()
                         .h(px(48.0))
+                        .flex_none()
                         .px(px(SPACE_LG))
                         .items_center()
                         .justify_between()
@@ -227,7 +228,17 @@ pub fn render_modal_overlay(
                                 .child(ui_icon(IconName::X, 15.0, palette.ink_secondary)),
                         ),
                 )
-                .child(div().w_full().p(px(SPACE_LG)).gap(px(SPACE_MD)).child(body)),
+                .child(
+                    div()
+                        .w_full()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .min_h(px(0.0))
+                        .p(px(SPACE_LG))
+                        .gap(px(SPACE_MD))
+                        .overflow_hidden()
+                        .child(body),
+                ),
         )
         .into_any_element()
 }

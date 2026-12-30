@@ -37,8 +37,8 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ModifiersChangedEvent, ParentElement, Render, Styled, Subscription, Window, div,
-    px, relative, rems,
+    KeyDownEvent, ModifiersChangedEvent, ParentElement, Render, Styled, Subscription, WeakEntity,
+    Window, div, px, relative, rems,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -87,12 +87,14 @@ use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::quick_connect::{ParsedQuickConnect, parse_quick_connect_input};
 use crate::views::home::{HomeViewProps, QuickConnectForm, QuickTransportMode, render_home_view};
-use crate::views::identities::{IdentityEditorForm, render_identities_view};
+use crate::views::identities::{
+    IdentityEditorForm, render_identities_view, render_identity_editor_modal,
+};
 use crate::views::monitor::MonitorView;
 use crate::views::port_forward::PortForwardView;
 use crate::views::remote_desktop::{
     RemoteDesktopEditorCallbacks, RemoteDesktopForm, RemoteDesktopView,
-    render_remote_desktop_manager,
+    render_remote_desktop_editor_modal, render_remote_desktop_manager,
 };
 use crate::views::servers::{
     ServerEditorForm, ServerEditorModalCallbacks, ServerTransportChoice, ServersViewCallbacks,
@@ -779,6 +781,8 @@ impl ToriiApp {
             cx.new(|cx| PortForwardView::new(services.clone(), i18n.clone(), window, cx));
         let snippets_view =
             cx.new(|cx| SnippetsView::new(services.clone(), i18n.clone(), window, cx));
+        let port_forward_obs = cx.observe(&port_forward_view, |_app, _view, cx| cx.notify());
+        let snippets_obs = cx.observe(&snippets_view, |_app, _view, cx| cx.notify());
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n.text("palette", "placeholder_command").to_string())
@@ -821,7 +825,14 @@ impl ToriiApp {
             servers_search_input,
             palette_input,
             root_focus_handle,
-            _input_subs: vec![palette_sub, qc_cmd_sub, srv_search_sub, settings_search_sub],
+            _input_subs: vec![
+                palette_sub,
+                qc_cmd_sub,
+                srv_search_sub,
+                settings_search_sub,
+                port_forward_obs,
+                snippets_obs,
+            ],
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
             editor_views: HashMap::new(),
@@ -1280,6 +1291,7 @@ impl ToriiApp {
                     || self.state.editing_remote_desktop_id == Some(saved_id)
                 {
                     self.state.editing_remote_desktop_id = None;
+                    self.state.remote_desktop_editor_open = false;
                     self.state.clear_remote_desktop_form = true;
                 }
                 self.refresh_workflow_context(cx);
@@ -2138,9 +2150,27 @@ impl ToriiApp {
                 cx.stop_propagation();
                 return;
             }
-            if self.state.remote_desktop_editor_open {
-                self.state.remote_desktop_editor_open = false;
-                self.state.editing_remote_desktop_id = None;
+            if self.state.remote_desktop_editor_open
+                || self.remote_desktop_form.editing_id.is_some()
+            {
+                self.cancel_edit_remote_desktop(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.active_section == NavSection::Snippets
+                && self
+                    .snippets_view
+                    .update(cx, |view, view_cx| view.dismiss_modals(view_cx))
+            {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.active_section == NavSection::PortForwards
+                && self
+                    .port_forward_view
+                    .update(cx, |view, view_cx| view.dismiss_modals(view_cx))
+            {
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -3645,6 +3675,166 @@ impl ToriiApp {
             }
         });
     }
+
+    fn build_remote_desktop_callbacks(app_weak: &WeakEntity<Self>) -> RemoteDesktopEditorCallbacks {
+        RemoteDesktopEditorCallbacks {
+            on_open_new: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.cancel_edit_remote_desktop(window, app_cx);
+                        app.state.remote_desktop_editor_open = true;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_set_protocol: {
+                let weak = app_weak.clone();
+                Rc::new(move |protocol, window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.set_remote_desktop_protocol(protocol, window, app_cx);
+                    }));
+                })
+            },
+            on_set_ssh_tunnel: {
+                let weak = app_weak.clone();
+                Rc::new(move |tunnel, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.use_ssh_tunnel = tunnel;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_select_server: {
+                let weak = app_weak.clone();
+                Rc::new(move |server_id, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.selected_server_id = server_id;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_clipboard: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.enable_clipboard =
+                            !app.remote_desktop_form.enable_clipboard;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_audio: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.enable_audio =
+                            !app.remote_desktop_form.enable_audio;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_dynamic_resize: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.enable_dynamic_resize =
+                            !app.remote_desktop_form.enable_dynamic_resize;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_clear_certificate: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.preserved_tls_fingerprint = None;
+                        app.remote_desktop_form.shared_folders.clear();
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_share_read_only: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.share_read_only =
+                            !app.remote_desktop_form.share_read_only;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_add_share: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.add_remote_desktop_share(window, app_cx);
+                    }));
+                })
+            },
+            on_remove_share: {
+                let weak = app_weak.clone();
+                Rc::new(move |index, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        if index < app.remote_desktop_form.shared_folders.len() {
+                            app.remote_desktop_form.shared_folders.remove(index);
+                            app_cx.notify();
+                        }
+                    }));
+                })
+            },
+            on_toggle_session_only: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.session_only_password =
+                            !app.remote_desktop_form.session_only_password;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_save_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.handle_save_remote_desktop(window, app_cx);
+                    }));
+                })
+            },
+            on_cancel_edit: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.cancel_edit_remote_desktop(window, app_cx);
+                    }));
+                })
+            },
+            on_edit_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |profile_id, window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.begin_edit_remote_desktop(profile_id, window, app_cx);
+                    }));
+                })
+            },
+            on_connect_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |profile_id, window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.open_remote_desktop_tab(profile_id, true, window, app_cx);
+                    }));
+                })
+            },
+            on_delete_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |profile_id, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.handle_delete_remote_desktop(profile_id, app_cx);
+                    }));
+                })
+            },
+        }
+    }
 }
 
 impl Render for ToriiApp {
@@ -4301,8 +4491,6 @@ impl Render for ToriiApp {
             }
             NavSection::Identities => render_identities_view(
                 &self.state.identities,
-                &self.identity_form,
-                self.state.identity_editor_open,
                 self.state.last_import_summary.as_ref(),
                 &self.i18n,
                 {
@@ -4311,33 +4499,6 @@ impl Render for ToriiApp {
                         drop(weak.update(cx, |app, app_cx| {
                             app.state.identity_editor_open = true;
                             app_cx.notify();
-                        }));
-                    })
-                },
-                {
-                    let weak = app_weak.clone();
-                    Rc::new(move |_window, cx| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.state.identity_editor_open = false;
-                            app_cx.notify();
-                        }));
-                    })
-                },
-                {
-                    let weak = app_weak.clone();
-                    Rc::new(move |method, window, cx| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.identity_form.auth_method = method;
-                            app.refresh_input_placeholders(window, app_cx);
-                            app_cx.notify();
-                        }));
-                    })
-                },
-                {
-                    let weak = app_weak.clone();
-                    Rc::new(move |window, cx| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.handle_save_identity(window, app_cx);
                         }));
                     })
                 },
@@ -4600,169 +4761,9 @@ impl Render for ToriiApp {
             NavSection::PortForwards => self.port_forward_view.clone().into_any_element(),
             NavSection::Snippets => self.snippets_view.clone().into_any_element(),
             NavSection::RemoteDesktop => {
-                let callbacks = RemoteDesktopEditorCallbacks {
-                    on_open_new: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.cancel_edit_remote_desktop(window, app_cx);
-                                app.state.remote_desktop_editor_open = true;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_set_protocol: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |protocol, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.set_remote_desktop_protocol(protocol, window, app_cx);
-                            }));
-                        })
-                    },
-                    on_set_ssh_tunnel: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |tunnel, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.use_ssh_tunnel = tunnel;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_select_server: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |server_id, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.selected_server_id = server_id;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_clipboard: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.enable_clipboard =
-                                    !app.remote_desktop_form.enable_clipboard;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_audio: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.enable_audio =
-                                    !app.remote_desktop_form.enable_audio;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_dynamic_resize: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.enable_dynamic_resize =
-                                    !app.remote_desktop_form.enable_dynamic_resize;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_clear_certificate: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.preserved_tls_fingerprint = None;
-                                app.remote_desktop_form.shared_folders.clear();
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_share_read_only: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.share_read_only =
-                                    !app.remote_desktop_form.share_read_only;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_add_share: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.add_remote_desktop_share(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_remove_share: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |index, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                if index < app.remote_desktop_form.shared_folders.len() {
-                                    app.remote_desktop_form.shared_folders.remove(index);
-                                    app_cx.notify();
-                                }
-                            }));
-                        })
-                    },
-                    on_toggle_session_only: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.session_only_password =
-                                    !app.remote_desktop_form.session_only_password;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_save_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.handle_save_remote_desktop(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_cancel_edit: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.cancel_edit_remote_desktop(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_edit_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |profile_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.begin_edit_remote_desktop(profile_id, window, app_cx);
-                            }));
-                        })
-                    },
-                    on_connect_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |profile_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.open_remote_desktop_tab(profile_id, true, window, app_cx);
-                            }));
-                        })
-                    },
-                    on_delete_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |profile_id, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.handle_delete_remote_desktop(profile_id, app_cx);
-                            }));
-                        })
-                    },
-                };
+                let callbacks = Self::build_remote_desktop_callbacks(&app_weak);
                 render_remote_desktop_manager(
                     &self.state.remote_desktops,
-                    &self.state.servers,
-                    &self.remote_desktop_form,
-                    self.state.remote_desktop_editor_open,
-                    self.state.keyring_unavailable_notice,
                     self.state.privacy_redaction,
                     &self.i18n,
                     &callbacks,
@@ -5541,6 +5542,63 @@ impl Render for ToriiApp {
                 }),
                 cx,
             ));
+        }
+
+        if self.state.identity_editor_open {
+            let auth_weak = app_weak.clone();
+            let save_weak = app_weak.clone();
+            let close_weak = app_weak.clone();
+            shell = shell.child(render_identity_editor_modal(
+                &self.identity_form,
+                &self.i18n,
+                Rc::new(move |method, window, cx| {
+                    drop(auth_weak.update(cx, |app, app_cx| {
+                        app.identity_form.auth_method = method;
+                        app.refresh_input_placeholders(window, app_cx);
+                        app_cx.notify();
+                    }));
+                }),
+                Rc::new(move |window, cx| {
+                    drop(save_weak.update(cx, |app, app_cx| {
+                        app.handle_save_identity(window, app_cx);
+                    }));
+                }),
+                Rc::new(move |_window, cx| {
+                    drop(close_weak.update(cx, |app, app_cx| {
+                        app.state.identity_editor_open = false;
+                        app_cx.notify();
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if self.state.remote_desktop_editor_open || self.remote_desktop_form.editing_id.is_some() {
+            let rd_callbacks = Self::build_remote_desktop_callbacks(&app_weak);
+            shell = shell.child(render_remote_desktop_editor_modal(
+                &self.state.servers,
+                &self.remote_desktop_form,
+                self.state.keyring_unavailable_notice,
+                &self.i18n,
+                &rd_callbacks,
+                cx,
+            ));
+        }
+
+        if self.state.active_section == NavSection::Snippets
+            && let Some(modal) = self
+                .snippets_view
+                .update(cx, |view, view_cx| view.render_modals(view_cx))
+        {
+            shell = shell.child(modal);
+        }
+
+        if self.state.active_section == NavSection::PortForwards
+            && let Some(modal) = self
+                .port_forward_view
+                .update(cx, |view, view_cx| view.render_modals(view_cx))
+        {
+            shell = shell.child(modal);
         }
 
         if let Some(mode) = self.state.palette_mode {

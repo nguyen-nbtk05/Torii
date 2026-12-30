@@ -4,9 +4,11 @@
 //! using width-stable neutral pills without mutating underlying domain models or connection
 //! targets.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::h_flex;
-use gpui_kit::{AnyElement, App, Hsla, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::{
+    AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
 
 use crate::app::i18n::I18n;
 use crate::components::ActionCallback;
@@ -95,9 +97,12 @@ pub fn render_redactable_text(
 ) -> AnyElement {
     if !hidden {
         let mut el = div()
+            .min_w(px(0.0))
             .text_size(px(font_size_px))
             .text_color(text_color)
-            .overflow_hidden();
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis();
         if bold {
             el = el.font_weight(gpui_kit::FontWeight::SEMIBOLD);
         }
@@ -132,8 +137,9 @@ pub fn render_redaction_banner(
 
     Some(
         h_flex()
-            .h(px(CONTROL_HEIGHT_PX))
-            .px(px(SPACE_SM))
+            .h(px(CONTROL_HEIGHT_PX + 2.0))
+            .pl(px(12.0))
+            .pr(px(4.0))
             .gap(px(SPACE_SM))
             .items_center()
             .justify_between()
@@ -141,22 +147,29 @@ pub fn render_redaction_banner(
             .bg(palette.pill)
             .border(px(1.0))
             .border_color(palette.hairline)
+            .shadow(palette.pill_shadow())
             .child(
                 h_flex()
-                    .gap(px(SPACE_XS))
+                    .gap(px(6.0))
                     .items_center()
+                    .min_w(px(0.0))
                     .child(
                         div()
                             .w(px(7.0))
                             .h(px(7.0))
+                            .flex_none()
                             .rounded(px(RADIUS_PILL))
                             .bg(palette.warning),
                     )
                     .child(
                         div()
+                            .min_w(px(0.0))
                             .text_size(px(FONT_HELP_PX))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(palette.ink_primary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
                             .child(summary),
                     ),
             )
@@ -164,17 +177,42 @@ pub fn render_redaction_banner(
                 h_flex()
                     .gap(px(SPACE_XS))
                     .items_center()
+                    .flex_none()
                     .child(
-                        Button::new("privacy-banner-cycle")
-                            .ghost()
-                            .label(i18n.text("privacy", "cycle_short"))
-                            .on_click(move |_ev, window, cx| on_cycle(window, cx)),
+                        h_flex()
+                            .id("privacy-banner-cycle")
+                            .h(px(22.0))
+                            .px(px(10.0))
+                            .items_center()
+                            .rounded(px(RADIUS_PILL))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
+                            .on_click(move |_ev, window, cx| on_cycle(window, cx))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.ink_primary)
+                                    .child(i18n.text("privacy", "cycle_short").to_string()),
+                            ),
                     )
                     .child(
-                        Button::new("privacy-banner-off")
-                            .ghost()
-                            .label(i18n.text("privacy", "disable_short"))
-                            .on_click(move |_ev, window, cx| on_disable(window, cx)),
+                        h_flex()
+                            .id("privacy-banner-off")
+                            .h(px(22.0))
+                            .px(px(10.0))
+                            .items_center()
+                            .rounded(px(RADIUS_PILL))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
+                            .on_click(move |_ev, window, cx| on_disable(window, cx))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.ink_secondary)
+                                    .child(i18n.text("privacy", "disable_short").to_string()),
+                            ),
                     ),
             )
             .into_any_element(),

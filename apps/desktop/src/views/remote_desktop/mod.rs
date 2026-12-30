@@ -53,7 +53,8 @@ use crate::theme::{
 };
 
 pub use profile_panel::{
-    RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_manager,
+    RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_editor_modal,
+    render_remote_desktop_manager,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);

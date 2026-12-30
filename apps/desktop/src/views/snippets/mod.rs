@@ -17,9 +17,9 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
-    relative,
+    AnyElement, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, relative,
 };
 use ssh::snippet::{BatchSnippetControl, BatchSnippetEvent, SnippetOutputStream, render_template};
 use tokio::sync::mpsc;
@@ -1044,7 +1044,7 @@ impl Render for SnippetsView {
             body = body.child(grid);
         }
 
-        let mut root = v_flex()
+        v_flex()
             .relative()
             .size_full()
             .bg(palette.window)
@@ -1058,7 +1058,37 @@ impl Render for SnippetsView {
                     .w_full()
                     .child(body)
                     .overflow_y_scrollbar(),
-            );
+            )
+            .into_any_element()
+    }
+}
+
+impl SnippetsView {
+    /// Dismiss the top-most open modal (`Esc` key) and return whether a modal was closed.
+    pub fn dismiss_modals(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_run.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.form_open {
+            self.form_open = false;
+            self.form.editing = None;
+            cx.notify();
+            return true;
+        }
+        if self.batch_modal_open {
+            self.batch_modal_open = false;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// Render any active Snippet modals (Add/Edit, Variable Preview, or Parallel Batch Output)
+    /// so `ToriiApp` can mount them at the top-level window shell covering sidebar and banners.
+    pub fn render_modals(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let palette = UiPalette::of(cx);
+        let mut layer: Option<AnyElement> = None;
 
         // 3. Floating Add / Edit Snippet Modal.
         if self.form_open {
@@ -1183,7 +1213,7 @@ impl Render for SnippetsView {
                                 ),
                         ),
                 );
-            root = root.child(
+            layer = Some(
                 div()
                     .id("snippet-form-scrim")
                     .absolute()
@@ -1203,7 +1233,8 @@ impl Render for SnippetsView {
                             cx.notify();
                         }),
                     )
-                    .child(modal_panel),
+                    .child(modal_panel)
+                    .into_any_element(),
             );
         }
 
@@ -1317,7 +1348,7 @@ impl Render for SnippetsView {
                 )
                 .child(content);
 
-            root = root.child(
+            layer = Some(
                 div()
                     .id("snippet-preview-scrim")
                     .absolute()
@@ -1336,7 +1367,8 @@ impl Render for SnippetsView {
                             cx.notify();
                         }),
                     )
-                    .child(modal_panel),
+                    .child(modal_panel)
+                    .into_any_element(),
             );
         }
 
@@ -1670,7 +1702,7 @@ impl Render for SnippetsView {
                         .overflow_x_scrollbar(),
                 );
 
-            root = root.child(
+            layer = Some(
                 div()
                     .id("snippet-batch-scrim")
                     .absolute()
@@ -1689,11 +1721,12 @@ impl Render for SnippetsView {
                             cx.notify();
                         }),
                     )
-                    .child(batch_panel),
+                    .child(batch_panel)
+                    .into_any_element(),
             );
         }
 
-        root.into_any_element()
+        layer
     }
 }
 

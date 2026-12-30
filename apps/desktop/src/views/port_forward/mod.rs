@@ -16,8 +16,9 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
+    AnyElement, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    relative, rems,
 };
 use ssh::forward::ForwardRuntimeState;
 use tokio::sync::{mpsc, watch};
@@ -1170,7 +1171,7 @@ impl Render for PortForwardView {
             );
         }
 
-        let mut root = v_flex()
+        v_flex()
             .relative()
             .size_full()
             .bg(palette.window)
@@ -1184,19 +1185,38 @@ impl Render for PortForwardView {
                     .w_full()
                     .child(body)
                     .overflow_y_scrollbar(),
-            );
+            )
+            .into_any_element()
+    }
+}
 
-        if self.form_open {
-            root = root.child(self.render_form_modal(cx));
+impl PortForwardView {
+    /// Dismiss any open Port Forward modal on `Esc` and return whether one was closed.
+    pub fn dismiss_modals(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_warning.take().is_some() {
+            cx.notify();
+            return true;
         }
+        if self.form_open && !self.saving {
+            self.form_open = false;
+            self.form.editing = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
 
+    /// Render any active Port Forward modal so `ToriiApp` mounts it across the full window shell.
+    pub fn render_modals(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(action) = &self.pending_warning
             && let Some(rule) = action.exposed_rule()
         {
-            root = root.child(self.render_warning_modal(rule, cx));
+            return Some(self.render_warning_modal(rule, cx).into_any_element());
         }
-
-        root.into_any_element()
+        if self.form_open {
+            return Some(self.render_form_modal(cx).into_any_element());
+        }
+        None
     }
 }
 
