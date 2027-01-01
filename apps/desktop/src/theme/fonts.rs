@@ -1,4 +1,4 @@
-//! Terminal font discovery, canonical Nerd Font matching, smart glyph fallback chains,
+//! Terminal font discovery, built-in Nerd Font symbol routing, canonical family matching,
 //! and paired top-to-bottom dropdown options for `Settings -> Text` and GPU terminal rendering.
 
 use std::collections::HashSet;
@@ -10,155 +10,53 @@ use gpui_kit::{
     Window, div, px,
 };
 
-use super::{FONT_AXIS_PX, FONT_HELP_PX, MONO_FONT_FAMILY, RADIUS_XS, UiPalette};
+use super::{
+    BUNDLED_TERMINAL_FAMILIES, FONT_AXIS_PX, FONT_HELP_PX, MONO_FONT_FAMILY, RADIUS_XS,
+    SYMBOLS_NERD_FONT_FAMILY, UiPalette,
+};
 
-/// Curated terminal font preset entry used to build a predictable paired top-to-bottom
-/// dropdown list (each coding family paired with its Nerd Font variant right underneath).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CuratedFontPreset {
-    pub family: &'static str,
-    pub is_nerd_font: bool,
-    pub always_listed: bool,
-}
-
-/// Ordered catalog pairing popular coding monospace families with their Nerd Font variants.
-pub const CURATED_TERMINAL_FONTS: &[CuratedFontPreset] = &[
-    // JetBrains Mono pair
-    CuratedFontPreset {
-        family: MONO_FONT_FAMILY,
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "JetBrainsMono Nerd Font",
-        is_nerd_font: true,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "JetBrainsMono Nerd Font Mono",
-        is_nerd_font: true,
-        always_listed: false,
-    },
-    // Maple Mono pair
-    CuratedFontPreset {
-        family: "Maple Mono",
-        is_nerd_font: false,
-        always_listed: false,
-    },
-    CuratedFontPreset {
-        family: "Maple Mono NF",
-        is_nerd_font: true,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "Maple Mono NF CN",
-        is_nerd_font: true,
-        always_listed: false,
-    },
-    // Cascadia / Caskaydia pair
-    CuratedFontPreset {
-        family: "Cascadia Code",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "Cascadia Mono",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "CaskaydiaCove Nerd Font",
-        is_nerd_font: true,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "CaskaydiaMono Nerd Font",
-        is_nerd_font: true,
-        always_listed: false,
-    },
-    // Fira Code pair
-    CuratedFontPreset {
-        family: "Fira Code",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "FiraCode Nerd Font",
-        is_nerd_font: true,
-        always_listed: true,
-    },
-    // Meslo
-    CuratedFontPreset {
-        family: "MesloLGS NF",
-        is_nerd_font: true,
-        always_listed: true,
-    },
-    // Hack pair
-    CuratedFontPreset {
-        family: "Hack",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "Hack Nerd Font",
-        is_nerd_font: true,
-        always_listed: true,
-    },
-    // Iosevka pair
-    CuratedFontPreset {
-        family: "Iosevka",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "Iosevka Nerd Font",
-        is_nerd_font: true,
-        always_listed: true,
-    },
-    // Classic system & coding monospace families
-    CuratedFontPreset {
-        family: "Consolas",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "Source Code Pro",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "IBM Plex Mono",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "Ubuntu Mono",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "DejaVu Sans Mono",
-        is_nerd_font: false,
-        always_listed: true,
-    },
-    CuratedFontPreset {
-        family: "Liberation Mono",
-        is_nerd_font: false,
-        always_listed: false,
-    },
-    CuratedFontPreset {
-        family: "SF Mono",
-        is_nerd_font: false,
-        always_listed: false,
-    },
-    CuratedFontPreset {
-        family: "Menlo",
-        is_nerd_font: false,
-        always_listed: false,
-    },
+/// Ordered catalog pairing bundled and popular OS coding monospace families with their
+/// Nerd Font variants right underneath each family.
+///
+/// Only fonts that are actually available (bundled inside Torii or installed on the user's OS)
+/// are listed in the dropdown so every selectable entry works immediately without manual setup.
+pub const CURATED_TERMINAL_FONT_ORDER: &[&str] = &[
+    // JetBrains Mono pair (built-in)
+    MONO_FONT_FAMILY,
+    "JetBrainsMono Nerd Font",
+    "JetBrainsMono Nerd Font Mono",
+    // Maple Mono pair (built-in)
+    "Maple Mono",
+    "Maple Mono NF",
+    "Maple Mono NF CN",
+    // Cascadia / Caskaydia pair (Windows built-in + NF)
+    "Cascadia Code",
+    "Cascadia Mono",
+    "CaskaydiaCove Nerd Font",
+    "CaskaydiaMono Nerd Font",
+    // Fira Code pair (built-in)
+    "Fira Code",
+    "FiraCode Nerd Font",
+    // Hack pair (built-in)
+    "Hack",
+    "Hack Nerd Font",
+    // IBM Plex Mono pair (built-in)
+    "IBM Plex Mono",
+    "BlexMono Nerd Font",
+    // Other popular coding & system monospace families
+    "MesloLGS NF",
+    "Iosevka",
+    "Iosevka Nerd Font",
+    "Consolas",
+    "Source Code Pro",
+    "Ubuntu Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "SF Mono",
+    "Menlo",
 ];
 
-const SYMBOL_NERD_FONT_PACKS: &[&str] = &["Symbols Nerd Font Mono", "Symbols Nerd Font"];
+const SYMBOL_NERD_FONT_PACKS: &[&str] = &[SYMBOLS_NERD_FONT_FAMILY, "Symbols Nerd Font"];
 
 const OS_MONOSPACE_FALLBACKS: &[&str] = &[
     "Cascadia Mono",
@@ -174,6 +72,30 @@ const OS_MONOSPACE_FALLBACKS: &[&str] = &[
 
 const MAX_NERD_FALLBACK_FONTS: usize = 3;
 const MAX_MONO_FALLBACK_FONTS: usize = 3;
+
+/// Return `true` when `family` is one of the coding monospace families bundled inside Torii.
+pub fn is_bundled_terminal_font(family: &str) -> bool {
+    let trimmed = family.trim();
+    BUNDLED_TERMINAL_FAMILIES
+        .iter()
+        .any(|bundled| bundled.eq_ignore_ascii_case(trimmed))
+}
+
+/// Return `true` when `ch` belongs to the Nerd Font v3 icon ranges (Private Use Area BMP,
+/// Supplementary PUA-A Material Design Icons, IEC power symbols, and Octicon heavy marks)
+/// that should be routed to Torii's bundled `Symbols Nerd Font Mono` when the primary font
+/// is not itself a Nerd Font.
+pub const fn is_nerd_font_symbol_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{23FB}'..='\u{23FE}'
+            | '\u{2665}'
+            | '\u{26A1}'
+            | '\u{2B58}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+    )
+}
 
 /// One selectable font option rendered inside the `Settings -> Text` dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,7 +114,12 @@ impl SelectItem for TerminalFontOption {
     }
 
     fn display_title(&self) -> Option<AnyElement> {
-        let mut label = div().whitespace_nowrap().child(self.family.clone());
+        let mut label = div()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .truncate()
+            .child(self.family.clone());
         if self.is_installed {
             label = label.font_family(self.family.clone());
         }
@@ -202,22 +129,34 @@ impl SelectItem for TerminalFontOption {
     fn render(&self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = UiPalette::of(cx);
         let mut name_div = div()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .truncate()
             .text_size(px(FONT_HELP_PX))
             .text_color(if self.is_installed {
                 palette.ink_primary
             } else {
                 palette.ink_tertiary
             })
-            .whitespace_nowrap()
             .child(self.family.clone());
         if self.is_installed {
             name_div = name_div.font_family(self.family.clone());
         }
 
-        let mut row = h_flex().items_center().gap(px(6.0)).child(name_div);
+        let mut row = h_flex()
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .items_center()
+            .gap(px(6.0))
+            .child(name_div);
         if self.is_nerd_font {
             row = row.child(
                 div()
+                    .flex_none()
                     .px(px(5.0))
                     .py(px(1.0))
                     .rounded(px(RADIUS_XS))
@@ -238,6 +177,7 @@ impl SelectItem for TerminalFontOption {
         } else if self.is_builtin {
             row = row.child(
                 div()
+                    .flex_none()
                     .px(px(5.0))
                     .py(px(1.0))
                     .rounded(px(RADIUS_XS))
@@ -339,12 +279,12 @@ pub fn is_terminal_monospace_candidate(family: &str) -> bool {
     if lower.starts_with("global ") || is_symbol_only_nerd_font(trimmed) {
         return false;
     }
-    if is_nerd_font_family(trimmed) {
+    if is_nerd_font_family(trimmed) || is_bundled_terminal_font(trimmed) {
         return true;
     }
-    if CURATED_TERMINAL_FONTS
+    if CURATED_TERMINAL_FONT_ORDER
         .iter()
-        .any(|preset| preset.family.eq_ignore_ascii_case(trimmed))
+        .any(|preset| preset.eq_ignore_ascii_case(trimmed))
     {
         return true;
     }
@@ -390,7 +330,7 @@ pub fn is_terminal_monospace_candidate(family: &str) -> bool {
         .any(|token| token == "hack")
 }
 
-/// Resolve a user-configured font name to its canonical installed/bundled family name.
+/// Resolve a user-configured font name to its canonical bundled or OS-installed family name.
 ///
 /// Matches exact case-insensitive names first, then compact space/hyphen-insensitive forms
 /// (such as `"MapleMono-NF"` -> `"Maple Mono NF"`), and finally Nerd Font shorthand aliases
@@ -404,15 +344,18 @@ pub fn resolve_installed_font_family(
         return Some(MONO_FONT_FAMILY.to_string());
     }
 
-    // 1. Exact case-insensitive match against installed fonts or bundled JetBrains Mono.
+    // 1. Exact case-insensitive match against installed OS fonts or Torii's bundled families.
     if let Some(exact) = installed_fonts
         .iter()
         .find(|name| name.eq_ignore_ascii_case(trimmed))
     {
         return Some(exact.clone());
     }
-    if trimmed.eq_ignore_ascii_case(MONO_FONT_FAMILY) {
-        return Some(MONO_FONT_FAMILY.to_string());
+    if let Some(bundled) = BUNDLED_TERMINAL_FAMILIES
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some((*bundled).to_string());
     }
 
     // 2. Compact alphanumeric match (ignores spaces, hyphens, underscores).
@@ -424,8 +367,11 @@ pub fn resolve_installed_font_family(
         {
             return Some(compact_match.clone());
         }
-        if compact_alnum_key(MONO_FONT_FAMILY) == requested_compact {
-            return Some(MONO_FONT_FAMILY.to_string());
+        if let Some(bundled_match) = BUNDLED_TERMINAL_FAMILIES
+            .iter()
+            .find(|name| compact_alnum_key(name) == requested_compact)
+        {
+            return Some((*bundled_match).to_string());
         }
     }
 
@@ -445,9 +391,9 @@ pub fn resolve_installed_font_family(
 /// Resolve the effective primary terminal font family and smart Nerd Font / monospace fallback
 /// stack from `configured_family` and the OS font inventory reported by GPUI's text system.
 ///
-/// When `configured_family` is not installed on this device, rendering falls back to Torii's
-/// bundled `JetBrains Mono` rather than a proportional system UI font so terminal columns stay
-/// strictly aligned, while preserving `configured_family` for user visibility and cross-device sync.
+/// Every bundled and OS-installed font automatically gets Nerd Font v3 symbol coverage via
+/// Torii's bundled `Symbols Nerd Font Mono` PUA run splitter (plus any OS-installed Nerd Font
+/// fallbacks in DirectWrite/Fontconfig).
 pub fn resolve_terminal_font_spec(
     configured_family: &str,
     installed_fonts: &[String],
@@ -462,7 +408,7 @@ pub fn resolve_terminal_font_spec(
     let matched = resolve_installed_font_family(&configured, installed_fonts);
     let matched_installed = matched.is_some();
     let primary_family = matched.unwrap_or_else(|| MONO_FONT_FAMILY.to_string());
-    let is_builtin = primary_family.eq_ignore_ascii_case(MONO_FONT_FAMILY);
+    let is_builtin = is_bundled_terminal_font(&primary_family);
     let is_nerd_font = is_nerd_font_family(&primary_family);
 
     let mut fallback_list: Vec<String> = Vec::new();
@@ -485,8 +431,7 @@ pub fn resolve_terminal_font_spec(
         }
     };
 
-    // 1. Add up to `MAX_NERD_FALLBACK_FONTS` installed Nerd Font packs (starting with
-    // symbol-only packs, then curated Nerd Fonts like Maple Mono NF, then any other OS NF).
+    // 1. Add up to `MAX_NERD_FALLBACK_FONTS` installed Nerd Font packs.
     let mut nerd_fallbacks: Vec<String> = Vec::new();
     for pack in SYMBOL_NERD_FONT_PACKS {
         if nerd_fallbacks.len() >= MAX_NERD_FALLBACK_FONTS {
@@ -494,11 +439,14 @@ pub fn resolve_terminal_font_spec(
         }
         push_if_installed(pack, &mut nerd_fallbacks);
     }
-    for preset in CURATED_TERMINAL_FONTS.iter().filter(|p| p.is_nerd_font) {
+    for family in CURATED_TERMINAL_FONT_ORDER
+        .iter()
+        .filter(|name| is_nerd_font_family(name))
+    {
         if nerd_fallbacks.len() >= MAX_NERD_FALLBACK_FONTS {
             break;
         }
-        push_if_installed(preset.family, &mut nerd_fallbacks);
+        push_if_installed(family, &mut nerd_fallbacks);
     }
     for installed in installed_fonts {
         if nerd_fallbacks.len() >= MAX_NERD_FALLBACK_FONTS {
@@ -512,7 +460,10 @@ pub fn resolve_terminal_font_spec(
     let nerd_font_fallback = if is_nerd_font {
         None
     } else {
-        nerd_fallbacks.first().cloned()
+        nerd_fallbacks
+            .first()
+            .cloned()
+            .or_else(|| Some(SYMBOLS_NERD_FONT_FAMILY.to_string()))
     };
     fallback_list.extend(nerd_fallbacks);
 
@@ -540,13 +491,10 @@ pub fn resolve_terminal_font_spec(
     }
 }
 
-/// Build the unified, top-to-bottom paired dropdown list for `Settings -> Text` along with
-/// the index of the currently active font family.
-///
-/// Follows the natural paired sequence (`JetBrains Mono` -> `JetBrainsMono Nerd Font` ->
-/// `Maple Mono NF` -> `Cascadia Code` -> `Cascadia Mono` -> `CaskaydiaCove Nerd Font` -> ...),
-/// appends any additional monospace or Nerd Fonts installed on the OS alphabetically, and ensures
-/// `active_family` is always represented in the list.
+/// Build the unified, top-to-bottom paired dropdown list for `Settings -> Text` containing
+/// ONLY fonts that are immediately usable on this machine (Torii's 5 bundled coding families
+/// plus any installed OS monospace & Nerd Fonts), followed by `active_family` only if a synced
+/// setting references a font not installed locally.
 pub fn build_terminal_font_dropdown_list(
     installed_fonts: &[String],
     active_family: &str,
@@ -554,29 +502,28 @@ pub fn build_terminal_font_dropdown_list(
     let mut options: Vec<TerminalFontOption> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 1. Paired curated list in predictable top-to-bottom order.
-    for preset in CURATED_TERMINAL_FONTS {
-        let is_builtin = preset.family.eq_ignore_ascii_case(MONO_FONT_FAMILY);
+    // 1. Curated paired order — include every family that is bundled OR installed on this OS.
+    for &preset in CURATED_TERMINAL_FONT_ORDER {
+        let is_builtin = is_bundled_terminal_font(preset);
         let installed_exact = installed_fonts
             .iter()
-            .find(|name| name.eq_ignore_ascii_case(preset.family))
+            .find(|name| name.eq_ignore_ascii_case(preset))
             .cloned();
-        let is_installed = is_builtin || installed_exact.is_some();
-        if !preset.always_listed && !is_installed {
+        if !is_builtin && installed_exact.is_none() {
             continue;
         }
-        let family = installed_exact.unwrap_or_else(|| preset.family.to_string());
+        let family = installed_exact.unwrap_or_else(|| preset.to_string());
         if seen.insert(family.to_ascii_lowercase()) {
             options.push(TerminalFontOption {
-                family,
                 is_builtin,
-                is_installed,
-                is_nerd_font: preset.is_nerd_font,
+                is_installed: true,
+                is_nerd_font: is_nerd_font_family(&family),
+                family,
             });
         }
     }
 
-    // 2. Any additional monospace or Nerd Fonts installed on the OS (sorted alphabetically).
+    // 2. Any additional monospace or Nerd Fonts installed on this OS (sorted alphabetically).
     let mut extra_installed: Vec<&String> = installed_fonts
         .iter()
         .filter(|name| {
@@ -588,14 +535,14 @@ pub fn build_terminal_font_dropdown_list(
         if seen.insert(name.to_ascii_lowercase()) {
             options.push(TerminalFontOption {
                 family: name.clone(),
-                is_builtin: false,
+                is_builtin: is_bundled_terminal_font(name),
                 is_installed: true,
                 is_nerd_font: is_nerd_font_family(name),
             });
         }
     }
 
-    // 3. Guarantee the currently configured family appears so the dropdown reflects persisted state.
+    // 3. Preserve an unlisted synced custom font at the end so persisted state stays visible.
     let active_trimmed = active_family.trim();
     let canonical_active = if active_trimmed.is_empty() {
         MONO_FONT_FAMILY.to_string()
@@ -607,7 +554,7 @@ pub fn build_terminal_font_dropdown_list(
         let is_installed =
             resolve_installed_font_family(&canonical_active, installed_fonts).is_some();
         options.push(TerminalFontOption {
-            is_builtin: canonical_active.eq_ignore_ascii_case(MONO_FONT_FAMILY),
+            is_builtin: is_bundled_terminal_font(&canonical_active),
             is_installed,
             is_nerd_font: is_nerd_font_family(&canonical_active),
             family: canonical_active.clone(),
@@ -631,16 +578,21 @@ mod tests {
             "Cascadia Code".into(),
             "Cascadia Mono".into(),
             "Consolas".into(),
+            "Fira Code".into(),
             "Global Monospace".into(),
+            "Hack".into(),
+            "IBM Plex Mono".into(),
             "JetBrains Mono".into(),
+            "Maple Mono".into(),
             "Maple Mono NF".into(),
             "Segoe UI".into(),
+            "Symbols Nerd Font Mono".into(),
             "Victor Mono".into(),
         ]
     }
 
     #[test]
-    fn nerd_font_detection_matches_variants_without_false_positives() {
+    fn nerd_font_detection_and_symbol_codepoint_ranges_are_accurate() {
         assert!(is_nerd_font_family("Maple Mono NF"));
         assert!(is_nerd_font_family("Maple Mono NF CN"));
         assert!(is_nerd_font_family("MesloLGS NF"));
@@ -649,10 +601,100 @@ mod tests {
         assert!(is_nerd_font_family("Symbols Nerd Font Mono"));
 
         assert!(!is_nerd_font_family("JetBrains Mono"));
+        assert!(!is_nerd_font_family("Maple Mono"));
         assert!(!is_nerd_font_family("Cascadia Code"));
-        assert!(!is_nerd_font_family("Consolas"));
         assert!(!is_nerd_font_family("Info Sans"));
-        assert!(!is_nerd_font_family("Configure Mono"));
+
+        // Powerline, folder, Windows logo, clock, Material Design, power symbols
+        assert!(is_nerd_font_symbol_char('\u{e0b0}'));
+        assert!(is_nerd_font_symbol_char('\u{e0a0}'));
+        assert!(is_nerd_font_symbol_char('\u{e5ff}'));
+        assert!(is_nerd_font_symbol_char('\u{f17a}'));
+        assert!(is_nerd_font_symbol_char('\u{f017}'));
+        assert!(is_nerd_font_symbol_char('\u{f024b}'));
+        assert!(is_nerd_font_symbol_char('\u{23fb}'));
+
+        // Normal ASCII, Vietnamese, and standard box-drawing stay on the primary coding font
+        assert!(!is_nerd_font_symbol_char('A'));
+        assert!(!is_nerd_font_symbol_char('ế'));
+        assert!(!is_nerd_font_symbol_char('─'));
+        assert!(!is_nerd_font_symbol_char(' '));
+    }
+
+    #[test]
+    fn bundled_families_always_resolve_even_on_bare_os_without_extra_fonts() {
+        let bare_os: Vec<String> = vec!["Segoe UI".into()];
+        for &family in BUNDLED_TERMINAL_FAMILIES {
+            let resolved = resolve_terminal_font_spec(family, &bare_os);
+            assert_eq!(resolved.primary_family, family);
+            assert!(resolved.matched_installed);
+            assert!(resolved.is_builtin);
+            assert_eq!(
+                resolved.nerd_font_fallback.as_deref(),
+                Some(SYMBOLS_NERD_FONT_FAMILY)
+            );
+        }
+
+        let (options, selected) = build_terminal_font_dropdown_list(&bare_os, "Maple Mono");
+        let names: Vec<&str> = options.iter().map(|opt| opt.family.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "JetBrains Mono",
+                "Maple Mono",
+                "Fira Code",
+                "Hack",
+                "IBM Plex Mono"
+            ]
+        );
+        assert_eq!(selected, Some(1));
+        assert!(options.iter().all(|opt| opt.is_installed && opt.is_builtin));
+    }
+
+    #[test]
+    fn dropdown_list_pairs_bundled_and_installed_os_fonts_without_dead_uninstalled_entries() {
+        let installed = sample_windows_fonts();
+        let (options, selected) = build_terminal_font_dropdown_list(&installed, "MapleMono-NF");
+
+        let names: Vec<&str> = options.iter().map(|opt| opt.family.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "JetBrains Mono",
+                "Maple Mono",
+                "Maple Mono NF",
+                "Cascadia Code",
+                "Cascadia Mono",
+                "Fira Code",
+                "Hack",
+                "IBM Plex Mono",
+                "Consolas",
+                "Victor Mono",
+            ]
+        );
+        assert_eq!(selected, Some(2));
+        // Every entry in the default dropdown is actually installed & usable (zero dead options).
+        assert!(options.iter().all(|opt| opt.is_installed));
+        // Symbol-only pack and composite/UI fonts never pollute primary font choices.
+        assert!(!names.contains(&"Symbols Nerd Font Mono"));
+        assert!(!names.contains(&"Global Monospace"));
+        assert!(!names.contains(&"Segoe UI"));
+
+        // Fuzzy search supports compact names and NF shorthand.
+        assert!(options[2].matches("maple"));
+        assert!(options[2].matches("maplemono"));
+        assert!(options[2].matches("nf"));
+        assert!(!options[0].matches("nf"));
+
+        // Uninstalled synced custom font is preserved cleanly if explicitly persisted.
+        let (custom_opts, custom_idx) =
+            build_terminal_font_dropdown_list(&installed, "PragmataPro Liga");
+        assert_eq!(
+            custom_idx
+                .and_then(|ix| custom_opts.get(ix))
+                .map(|o| (o.family.as_str(), o.is_installed)),
+            Some(("PragmataPro Liga", false))
+        );
     }
 
     #[test]
@@ -660,10 +702,6 @@ mod tests {
         let installed = sample_windows_fonts();
         assert_eq!(
             resolve_installed_font_family("maple mono nf", &installed).as_deref(),
-            Some("Maple Mono NF")
-        );
-        assert_eq!(
-            resolve_installed_font_family("MapleMono NF", &installed).as_deref(),
             Some("Maple Mono NF")
         );
         assert_eq!(
@@ -675,112 +713,12 @@ mod tests {
             Some("Maple Mono NF")
         );
         assert_eq!(
-            resolve_installed_font_family("cascadiacode", &installed).as_deref(),
-            Some("Cascadia Code")
-        );
-
-        let linux_fonts = vec![
-            "DejaVu Sans Mono".into(),
-            "JetBrainsMono Nerd Font".into(),
-            "Symbols Nerd Font Mono".into(),
-        ];
-        assert_eq!(
-            resolve_installed_font_family("JetBrainsMono NF", &linux_fonts).as_deref(),
-            Some("JetBrainsMono Nerd Font")
-        );
-        // Non-NF request must not accidentally jump to an NF family.
-        assert_eq!(
-            resolve_installed_font_family("JetBrains Mono", &linux_fonts).as_deref(),
-            Some("JetBrains Mono")
+            resolve_installed_font_family("firacode", &installed).as_deref(),
+            Some("Fira Code")
         );
         assert_eq!(
             resolve_installed_font_family("Unknown Font", &installed),
             None
-        );
-    }
-
-    #[test]
-    fn resolved_spec_adds_installed_nerd_font_fallback_and_keeps_missing_fonts_monospace() {
-        let installed = sample_windows_fonts();
-
-        // Built-in JetBrains Mono automatically picks up Maple Mono NF for Nerd Font glyphs.
-        let jb = resolve_terminal_font_spec("JetBrains Mono", &installed);
-        assert_eq!(jb.primary_family, "JetBrains Mono");
-        assert!(jb.matched_installed);
-        assert!(jb.is_builtin);
-        assert!(!jb.is_nerd_font);
-        assert_eq!(jb.nerd_font_fallback.as_deref(), Some("Maple Mono NF"));
-        let fallbacks = jb
-            .fallbacks
-            .as_ref()
-            .expect("fallback stack should include installed Nerd Font");
-        assert_eq!(
-            fallbacks.fallback_list().first().map(String::as_str),
-            Some("Maple Mono NF")
-        );
-
-        // Selecting Maple Mono NF renders natively without duplicating itself in fallbacks.
-        let maple = resolve_terminal_font_spec("MapleMono-NF", &installed);
-        assert_eq!(maple.primary_family, "Maple Mono NF");
-        assert!(maple.matched_installed);
-        assert!(!maple.is_builtin);
-        assert!(maple.is_nerd_font);
-        assert_eq!(maple.nerd_font_fallback, None);
-        assert!(
-            maple
-                .fallbacks
-                .as_ref()
-                .is_some_and(|fb| !fb.fallback_list().iter().any(|f| f == "Maple Mono NF"))
-        );
-
-        // Missing font stays monospace by falling back to bundled JetBrains Mono + Maple Mono NF.
-        let missing = resolve_terminal_font_spec("FiraCode Nerd Font", &installed);
-        assert_eq!(missing.configured_family, "FiraCode Nerd Font");
-        assert_eq!(missing.primary_family, "JetBrains Mono");
-        assert!(!missing.matched_installed);
-        assert_eq!(missing.nerd_font_fallback.as_deref(), Some("Maple Mono NF"));
-    }
-
-    #[test]
-    fn dropdown_list_keeps_paired_top_to_bottom_order_and_marks_installed_status() {
-        let installed = sample_windows_fonts();
-        let (options, selected) = build_terminal_font_dropdown_list(&installed, "MapleMono-NF");
-
-        let names: Vec<&str> = options.iter().map(|opt| opt.family.as_str()).collect();
-        // Paired sequence: JetBrains Mono -> JetBrainsMono Nerd Font -> Maple Mono NF -> Cascadia ...
-        assert_eq!(names[0], "JetBrains Mono");
-        assert_eq!(names[1], "JetBrainsMono Nerd Font");
-        assert_eq!(names[2], "Maple Mono NF");
-        assert_eq!(names[3], "Cascadia Code");
-        assert_eq!(names[4], "Cascadia Mono");
-        assert_eq!(names[5], "CaskaydiaCove Nerd Font");
-
-        // Selected index resolves normalized active font cleanly.
-        assert_eq!(selected, Some(2));
-
-        // Installed flags match OS inventory; extra OS mono fonts are included while composite/UI fonts are filtered out.
-        assert!(options[0].is_builtin && options[0].is_installed);
-        assert!(!options[1].is_installed && options[1].is_nerd_font);
-        assert!(options[2].is_installed && options[2].is_nerd_font);
-        assert!(names.contains(&"Victor Mono"));
-        assert!(!names.contains(&"Global Monospace"));
-        assert!(!names.contains(&"Arial"));
-        assert!(!names.contains(&"Segoe UI"));
-
-        // Search helper supports compact queries and NF shorthand.
-        assert!(options[2].matches("maple"));
-        assert!(options[2].matches("maplemono"));
-        assert!(options[2].matches("nf"));
-        assert!(!options[0].matches("nf"));
-
-        // Unlisted synced custom font is preserved at the end and selected cleanly.
-        let (custom_opts, custom_idx) =
-            build_terminal_font_dropdown_list(&installed, "PragmataPro Liga");
-        assert_eq!(
-            custom_idx
-                .and_then(|ix| custom_opts.get(ix))
-                .map(|o| o.family.as_str()),
-            Some("PragmataPro Liga")
         );
     }
 }

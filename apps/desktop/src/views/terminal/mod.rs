@@ -20,7 +20,8 @@ use terminal::{
 use tokio::sync::mpsc;
 
 use crate::app::state::TerminalInputCommand;
-use crate::theme::{UiPalette, rgb_u8_to_hsla};
+use crate::theme::fonts::{is_nerd_font_family, is_nerd_font_symbol_char};
+use crate::theme::{SYMBOLS_NERD_FONT_FAMILY, UiPalette, rgb_u8_to_hsla};
 
 /// Callback invoked when the user pastes clipboard text that requires guard checking.
 pub type PasteHandler = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
@@ -676,6 +677,88 @@ fn hsla_from_rgb(color: RgbColor) -> Hsla {
     rgb_u8_to_hsla(color.r, color.g, color.b)
 }
 
+/// Split a terminal text run into sub-runs so Nerd Font v3 PUA icons route directly to Torii's
+/// bundled `Symbols Nerd Font Mono` when the primary font is not itself a Nerd Font.
+///
+/// Runs without Nerd Font symbol codepoints take a zero-scan-overhead single-run fast path.
+fn split_nerd_font_runs(
+    text: &str,
+    primary_font: &Font,
+    symbol_font: Option<&Font>,
+    color: Hsla,
+    underline: Option<UnderlineStyle>,
+) -> smallvec::SmallVec<[TextRun; 4]> {
+    let mut runs = smallvec::SmallVec::<[TextRun; 4]>::new();
+    let Some(symbol_font) = symbol_font else {
+        runs.push(TextRun {
+            len: text.len(),
+            font: primary_font.clone(),
+            color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        });
+        return runs;
+    };
+
+    if !text.chars().any(is_nerd_font_symbol_char) {
+        runs.push(TextRun {
+            len: text.len(),
+            font: primary_font.clone(),
+            color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        });
+        return runs;
+    }
+
+    let mut run_start = 0usize;
+    let mut current_is_symbol: Option<bool> = None;
+    for (byte_idx, ch) in text.char_indices() {
+        let is_symbol = is_nerd_font_symbol_char(ch);
+        match current_is_symbol {
+            Some(prev) if prev != is_symbol => {
+                runs.push(TextRun {
+                    len: byte_idx - run_start,
+                    font: if prev {
+                        symbol_font.clone()
+                    } else {
+                        primary_font.clone()
+                    },
+                    color,
+                    background_color: None,
+                    underline,
+                    strikethrough: None,
+                });
+                run_start = byte_idx;
+                current_is_symbol = Some(is_symbol);
+            }
+            None => {
+                current_is_symbol = Some(is_symbol);
+            }
+            _ => {}
+        }
+    }
+    if run_start < text.len()
+        && let Some(is_symbol) = current_is_symbol
+    {
+        runs.push(TextRun {
+            len: text.len() - run_start,
+            font: if is_symbol {
+                symbol_font.clone()
+            } else {
+                primary_font.clone()
+            },
+            color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
 impl Element for TerminalCanvasElement {
     type RequestLayoutState = ();
     type PrepaintState = TerminalPrepaintState;
@@ -886,6 +969,10 @@ impl Element for TerminalCanvasElement {
         }
 
         // Pass 2: paint text runs and underlines on top of backgrounds and highlights.
+        let bundled_symbol_font = (!is_nerd_font_family(self.font_family.as_ref())).then(|| Font {
+            family: SYMBOLS_NERD_FONT_FAMILY.into(),
+            ..Default::default()
+        });
         for row in &snapshot.rows_data {
             let row_y = content_bounds.origin.y + cell_size.height * (row.row as f32);
             for run in &row.runs {
@@ -916,22 +1003,22 @@ impl Element for TerminalCanvasElement {
                     },
                     ..Default::default()
                 };
-                let text_run = TextRun {
-                    len: run.text.len(),
-                    font,
-                    color: text_color,
-                    background_color: None,
-                    underline: run.underline.then_some(UnderlineStyle {
-                        thickness: px(1.0),
-                        color: Some(text_color),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                };
+                let underline = run.underline.then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(text_color),
+                    wavy: false,
+                });
+                let text_runs = split_nerd_font_runs(
+                    &run.text,
+                    &font,
+                    bundled_symbol_font.as_ref(),
+                    text_color,
+                    underline,
+                );
                 let shaped = window.text_system().shape_line(
                     SharedString::from(run.text.clone()),
                     font_size_px,
-                    &[text_run],
+                    &text_runs,
                     None,
                 );
                 drop(shaped.paint(
@@ -1084,5 +1171,44 @@ mod tests {
             plan_terminal_resize(true, (103, 34), (103, 34), None),
             ResizeAction::None
         );
+    }
+
+    #[test]
+    fn nerd_font_run_splitter_routes_pua_icons_to_bundled_symbols_without_altering_ascii() {
+        let primary = Font {
+            family: "JetBrains Mono".into(),
+            ..Default::default()
+        };
+        let symbols = Font {
+            family: SYMBOLS_NERD_FONT_FAMILY.into(),
+            ..Default::default()
+        };
+        let color = UiPalette::dark().terminal_fg;
+
+        // Pure ASCII + Vietnamese takes the single-run fast path on the primary font.
+        let plain = "Xin chào Torii 123";
+        let plain_runs = split_nerd_font_runs(plain, &primary, Some(&symbols), color, None);
+        assert_eq!(plain_runs.len(), 1);
+        assert_eq!(plain_runs[0].len, plain.len());
+        assert_eq!(plain_runs[0].font.family.as_ref(), "JetBrains Mono");
+
+        // Mixed Oh My Posh / Starship prompt splits cleanly on exact UTF-8 byte boundaries.
+        let prompt = "in \u{e5ff} Nora \u{f024b} 16:13";
+        let split_runs = split_nerd_font_runs(prompt, &primary, Some(&symbols), color, None);
+        assert_eq!(split_runs.len(), 5);
+        assert_eq!(
+            split_runs.iter().map(|run| run.len).sum::<usize>(),
+            prompt.len()
+        );
+        assert_eq!(split_runs[0].font.family.as_ref(), "JetBrains Mono");
+        assert_eq!(split_runs[1].font.family.as_ref(), SYMBOLS_NERD_FONT_FAMILY);
+        assert_eq!(split_runs[2].font.family.as_ref(), "JetBrains Mono");
+        assert_eq!(split_runs[3].font.family.as_ref(), SYMBOLS_NERD_FONT_FAMILY);
+        assert_eq!(split_runs[4].font.family.as_ref(), "JetBrains Mono");
+
+        // When primary font is already a Nerd Font (`symbol_font = None`), keep a single run.
+        let native_nf = split_nerd_font_runs(prompt, &primary, None, color, None);
+        assert_eq!(native_nf.len(), 1);
+        assert_eq!(native_nf[0].len, prompt.len());
     }
 }

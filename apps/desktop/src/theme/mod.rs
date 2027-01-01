@@ -13,21 +13,56 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, BoxShadow, Hsla, Rgba, Window, WindowAppearance, hsla, point, px, rgb};
 
-/// Bundled built-in monospace typeface family registered into GPUI's text system at startup.
+/// Default bundled monospace typeface family registered into GPUI's text system at startup.
 pub const MONO_FONT_FAMILY: &str = "JetBrains Mono";
 
-const BUNDLED_MONO_FONTS: [&[u8]; 6] = [
+/// Bundled Nerd Font v3 icon symbol typeface powering Powerline, Devicons, Octicons,
+/// Font Awesome, and Material Design icons out of the box across every terminal font.
+pub const SYMBOLS_NERD_FONT_FAMILY: &str = "Symbols Nerd Font Mono";
+
+/// Complete list of coding monospace families bundled directly inside Torii.
+pub const BUNDLED_TERMINAL_FAMILIES: &[&str] = &[
+    MONO_FONT_FAMILY,
+    "Maple Mono",
+    "Fira Code",
+    "Hack",
+    "IBM Plex Mono",
+];
+
+const BUNDLED_MONO_FONTS: [&[u8]; 21] = [
+    // JetBrains Mono (SIL OFL 1.1)
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Medium.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Bold.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Italic.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
+    // Maple Mono (SIL OFL 1.1)
+    include_bytes!("../../../../assets/fonts/MapleMono-Regular.ttf"),
+    include_bytes!("../../../../assets/fonts/MapleMono-Bold.ttf"),
+    include_bytes!("../../../../assets/fonts/MapleMono-Italic.ttf"),
+    include_bytes!("../../../../assets/fonts/MapleMono-BoldItalic.ttf"),
+    // Fira Code (SIL OFL 1.1)
+    include_bytes!("../../../../assets/fonts/FiraCode-Regular.ttf"),
+    include_bytes!("../../../../assets/fonts/FiraCode-Bold.ttf"),
+    // Hack (MIT / Bitstream Vera)
+    include_bytes!("../../../../assets/fonts/Hack-Regular.ttf"),
+    include_bytes!("../../../../assets/fonts/Hack-Bold.ttf"),
+    include_bytes!("../../../../assets/fonts/Hack-Italic.ttf"),
+    include_bytes!("../../../../assets/fonts/Hack-BoldItalic.ttf"),
+    // IBM Plex Mono (SIL OFL 1.1)
+    include_bytes!("../../../../assets/fonts/IBMPlexMono-Regular.ttf"),
+    include_bytes!("../../../../assets/fonts/IBMPlexMono-Bold.ttf"),
+    include_bytes!("../../../../assets/fonts/IBMPlexMono-Italic.ttf"),
+    include_bytes!("../../../../assets/fonts/IBMPlexMono-BoldItalic.ttf"),
+    // Symbols Nerd Font Mono (MIT — Nerd Font v3 PUA glyphs for every terminal font)
+    include_bytes!("../../../../assets/fonts/SymbolsNerdFontMono-Regular.ttf"),
 ];
 
-/// Register Torii's bundled JetBrains Mono font weights (Regular, Medium, SemiBold, Bold,
-/// Italic, BoldItalic) into GPUI's platform text system so Windows and Linux render crisp
-/// built-in monospace text identically without requiring manual OS font installation.
+/// Register Torii's bundled monospace families (`JetBrains Mono`, `Maple Mono`, `Fira Code`,
+/// `Hack`, `IBM Plex Mono`) and `Symbols Nerd Font Mono` into GPUI's platform text system so
+/// Windows, Linux, and macOS render crisp coding typography and Nerd Font icons out of the box
+/// without requiring manual OS font installation.
 pub fn register_bundled_fonts(cx: &App) {
     let fonts: Vec<Cow<'static, [u8]>> =
         BUNDLED_MONO_FONTS.into_iter().map(Cow::Borrowed).collect();
@@ -35,7 +70,7 @@ pub fn register_bundled_fonts(cx: &App) {
         tracing::warn!(
             error = %err,
             family = MONO_FONT_FAMILY,
-            "failed to register bundled JetBrains Mono fonts; falling back to system fonts"
+            "failed to register bundled terminal fonts; falling back to system fonts"
         );
     }
 }
@@ -595,8 +630,8 @@ mod tests {
     }
 
     #[test]
-    fn bundled_jetbrains_mono_fonts_and_ofl_license_are_valid() {
-        assert_eq!(BUNDLED_MONO_FONTS.len(), 6);
+    fn bundled_terminal_fonts_and_licenses_are_valid() {
+        assert_eq!(BUNDLED_MONO_FONTS.len(), 21);
         for (idx, bytes) in BUNDLED_MONO_FONTS.iter().enumerate() {
             assert!(
                 bytes.len() > 100_000,
@@ -609,12 +644,20 @@ mod tests {
                 "bundled font #{idx} must start with valid TrueType sfnt header"
             );
         }
-        let ofl_path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/OFL.txt");
-        assert!(
-            ofl_path.is_file(),
-            "SIL OFL license must ship alongside bundled JetBrains Mono fonts"
-        );
+        let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        for license_file in [
+            "OFL.txt",
+            "OFL-MapleMono.txt",
+            "OFL-FiraCode.txt",
+            "LICENSE-Hack.txt",
+            "OFL-IBMPlexMono.txt",
+            "LICENSE-SymbolsNerdFont.txt",
+        ] {
+            assert!(
+                fonts_dir.join(license_file).is_file(),
+                "upstream license '{license_file}' must ship alongside bundled terminal fonts"
+            );
+        }
     }
 
     #[test]

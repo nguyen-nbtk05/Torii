@@ -37,7 +37,8 @@ use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
     FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG,
     RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette, rgb_u8_to_hsla,
+    SPACE_SM, SPACE_XS, SPACE_XXL, SYMBOLS_NERD_FONT_FAMILY, TOP_BAR_HEIGHT_PX, UiPalette,
+    rgb_u8_to_hsla,
 };
 
 pub use security_sync_cards::{
@@ -241,6 +242,7 @@ pub struct SettingsCallbacks {
 fn settings_card(eyebrow: &str, body: AnyElement, palette: UiPalette) -> AnyElement {
     v_flex()
         .w_full()
+        .min_w(px(0.0))
         .gap(px(6.0))
         .child(
             div()
@@ -253,6 +255,7 @@ fn settings_card(eyebrow: &str, body: AnyElement, palette: UiPalette) -> AnyElem
         .child(
             v_flex()
                 .w_full()
+                .min_w(px(0.0))
                 .rounded(px(RADIUS_CARD))
                 .bg(palette.surface)
                 .border(px(1.0))
@@ -271,16 +274,23 @@ fn settings_row(
     show_help_badge: bool,
     palette: UiPalette,
 ) -> AnyElement {
-    let mut left = v_flex().flex_grow(1.0).flex_shrink(1.0).gap(px(2.0)).child(
-        div()
-            .text_size(px(FONT_BODY_PX))
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .text_color(palette.ink_primary)
-            .child(title.to_string()),
-    );
+    let mut left = v_flex()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(FONT_BODY_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_primary)
+                .child(title.to_string()),
+        );
     if let Some(help) = subtitle {
         left = left.child(
             div()
+                .w_full()
                 .text_size(px(FONT_HELP_PX))
                 .text_color(palette.ink_secondary)
                 .child(help.to_string()),
@@ -289,12 +299,14 @@ fn settings_row(
 
     h_flex()
         .w_full()
+        .min_w(px(0.0))
         .min_h(px(54.0))
         .px(px(18.0))
         .py(px(10.0))
         .gap(px(SPACE_MD))
         .items_center()
         .justify_between()
+        .overflow_hidden()
         .child(left)
         .child(
             h_flex()
@@ -342,6 +354,19 @@ fn render_terminal_playground_card(
         family: resolved_font.primary_family.clone().into(),
         fallbacks: resolved_font.fallbacks.clone(),
         ..Default::default()
+    };
+    let icon_font_family: gpui_kit::SharedString = if resolved_font.is_nerd_font {
+        resolved_font.primary_family.clone().into()
+    } else {
+        SYMBOLS_NERD_FONT_FAMILY.into()
+    };
+    let nf_segment = |icon: &'static str, label: &'static str, color: gpui_kit::Hsla| {
+        h_flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_color(color)
+            .child(div().font_family(icon_font_family.clone()).child(icon))
+            .child(label)
     };
     let term_bg = rgb_u8_to_hsla(
         scheme.background.r,
@@ -527,17 +552,13 @@ fn render_terminal_playground_card(
                         )
                         .child(
                             h_flex()
-                                .gap(px(10.0))
+                                .gap(px(12.0))
                                 .items_center()
                                 .flex_wrap()
-                                .child(div().text_color(term_cyan).child("\u{f17a} ops@torii"))
-                                .child(div().text_color(term_yellow).child("\u{e5ff} ~/torii"))
-                                .child(div().text_color(term_green).child("\u{e0a0} main"))
-                                .child(
-                                    div()
-                                        .text_color(term_fg.opacity(0.75))
-                                        .child("\u{f017} 16:13"),
-                                ),
+                                .child(nf_segment("\u{f17a}", "ops@torii", term_cyan))
+                                .child(nf_segment("\u{e5ff}", "~/torii", term_yellow))
+                                .child(nf_segment("\u{e0a0}", "main", term_green))
+                                .child(nf_segment("\u{f017}", "16:13", term_fg.opacity(0.75))),
                         )
                         .child(
                             h_flex()
@@ -901,6 +922,7 @@ pub fn render_settings_view(
 
     let mut content = v_flex()
         .w_full()
+        .min_w(px(0.0))
         .px(px(PAGE_PADDING_X_PX))
         .pt(px(SPACE_XS))
         .pb(px(SPACE_XXL))
@@ -1065,7 +1087,7 @@ pub fn render_settings_view(
                 let save_cb = callbacks.on_save_terminal.clone();
                 let rescan_cb = callbacks.on_rescan_fonts.clone();
 
-                let base_status = if !resolved_font.matched_installed {
+                let font_subtitle = if !resolved_font.matched_installed {
                     i18n.format(
                         "settings",
                         "font_status_missing_fallback",
@@ -1079,26 +1101,15 @@ pub fn render_settings_view(
                 } else {
                     i18n.text("settings", "font_status_installed").to_string()
                 };
-                let font_subtitle = match &resolved_font.nerd_font_fallback {
-                    Some(nerd_fb) => format!(
-                        "{base_status} · {}",
-                        i18n.format(
-                            "settings",
-                            "font_nerd_fallback_active",
-                            &[("font", nerd_fb)],
-                        )
-                    ),
-                    None => base_status,
-                };
 
                 let font_control = h_flex()
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div().w(px(260.0)).child(
+                        div().w(px(216.0)).child(
                             Select::new(&form.font_family)
-                                .menu_width(px(280.0))
-                                .menu_max_h(px(320.0))
+                                .menu_width(px(250.0))
+                                .menu_max_h(px(300.0))
                                 .search_placeholder(
                                     i18n.text("settings", "font_search_placeholder").to_string(),
                                 ),
@@ -1107,7 +1118,7 @@ pub fn render_settings_view(
                     .child(
                         h_flex()
                             .id("rescan-terminal-fonts")
-                            .size(px(30.0))
+                            .size(px(28.0))
                             .items_center()
                             .justify_center()
                             .rounded(px(RADIUS_SM))
@@ -1212,13 +1223,20 @@ pub fn render_settings_view(
                         _ => scheme.name,
                     };
 
+                    let card_icon_font: gpui_kit::SharedString = if resolved_font.is_nerd_font {
+                        resolved_font.primary_family.clone().into()
+                    } else {
+                        SYMBOLS_NERD_FONT_FAMILY.into()
+                    };
+
                     v_flex()
                         .id(ElementId::Name(format!("term-scheme-{slug}").into()))
                         .flex_grow(1.0)
                         .flex_shrink(1.0)
-                        .flex_basis(px(164.0))
-                        .min_w(px(154.0))
+                        .flex_basis(px(168.0))
+                        .min_w(px(158.0))
                         .max_w(px(260.0))
+                        .overflow_hidden()
                         .p(px(10.0))
                         .gap(px(6.0))
                         .rounded(px(RADIUS_LG))
@@ -1234,15 +1252,21 @@ pub fn render_settings_view(
                         .child(
                             h_flex()
                                 .w_full()
+                                .min_w(px(0.0))
                                 .items_center()
                                 .justify_between()
                                 .gap(px(4.0))
                                 .child(
                                     div()
+                                        .flex_grow(1.0)
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
                                         .text_size(px(FONT_HELP_PX))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(fg)
-                                        .whitespace_nowrap()
                                         .child(display_label),
                                 )
                                 .when(active, |row| {
@@ -1251,23 +1275,25 @@ pub fn render_settings_view(
                         )
                         .child(mini_swatches)
                         .child(
-                            div()
-                                .font(Font {
-                                    family: resolved_font.primary_family.clone().into(),
-                                    fallbacks: resolved_font.fallbacks.clone(),
-                                    ..Default::default()
-                                })
+                            h_flex()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .items_center()
+                                .gap(px(4.0))
                                 .text_size(px(FONT_AXIS_PX))
                                 .text_color(prompt_color)
-                                .whitespace_nowrap()
+                                .child(div().font_family(card_icon_font).child("\u{e0a0}"))
                                 .child(
-                                    if resolved_font.is_nerd_font
-                                        || resolved_font.nerd_font_fallback.is_some()
-                                    {
-                                        "\u{e0a0} main · torii"
-                                    } else {
-                                        "> torii ~/project"
-                                    },
+                                    div()
+                                        .font(Font {
+                                            family: resolved_font.primary_family.clone().into(),
+                                            fallbacks: resolved_font.fallbacks.clone(),
+                                            ..Default::default()
+                                        })
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child("main · torii"),
                                 ),
                         )
                 };
@@ -1613,6 +1639,7 @@ pub fn render_settings_view(
         .flex_grow(1.0)
         .flex_shrink(1.0)
         .flex_basis(relative(0.0))
+        .min_w(px(0.0))
         .w_full()
         .h_full()
         .child(detail_body)
