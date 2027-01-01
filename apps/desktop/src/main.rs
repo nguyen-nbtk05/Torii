@@ -1,5 +1,7 @@
 //! Native GPU desktop application composition root (GPUI + `gpui-kit`).
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use {editor as _, monitor as _, remote as _, sync as _};
 
 mod app;

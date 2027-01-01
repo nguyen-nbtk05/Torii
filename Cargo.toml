@@ -103,3 +103,7 @@ url = "2"
 uuid = { version = "1", features = ["serde"] }
 vnc-rs = "0.6"
 zeroize = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

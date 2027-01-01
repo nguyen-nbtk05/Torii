@@ -1,0 +1,319 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: Optional tag label for dry-run artifacts (defaults to Cargo.toml version)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      deb_version: ${{ steps.meta.outputs.deb_version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Extract and verify workspace version
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(awk -F '"' '/^\[workspace\.package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && /^version *=/{print $2; exit}' Cargo.toml)"
+          if [[ -z "$CARGO_VERSION" ]]; then
+            echo "Failed to resolve [workspace.package].version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            if [[ "$VERSION" != "$CARGO_VERSION" && "$VERSION" != "${CARGO_VERSION}-"* ]]; then
+              echo "Tag ${TAG} does not match Cargo.toml workspace version ${CARGO_VERSION}" >&2
+              exit 1
+            fi
+            IS_TAG="true"
+          else
+            RAW_TAG="${INPUT_VERSION_TAG}"
+            if [[ -n "$RAW_TAG" ]]; then
+              TAG="${RAW_TAG#v}"
+              TAG="v${TAG}"
+            else
+              TAG="v${CARGO_VERSION}-dev"
+            fi
+            VERSION="${TAG#v}"
+            IS_TAG="false"
+          fi
+
+          DEB_VERSION="${VERSION//-/\~}"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "deb_version=${DEB_VERSION}"
+            echo "is_tag=${IS_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: resolve-version
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p desktop --locked
+
+      - name: Package Windows ZIP archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgName = "torii-$env:VERSION-x86_64-pc-windows-msvc"
+          $stage = Join-Path "dist" $pkgName
+          $fontLicenses = Join-Path $stage "licenses/fonts"
+          New-Item -ItemType Directory -Force -Path $fontLicenses | Out-Null
+
+          Copy-Item "target/release/torii.exe" (Join-Path $stage "torii.exe")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+          Copy-Item "README.md" (Join-Path $stage "README.md")
+          Copy-Item "SECURITY.md" (Join-Path $stage "SECURITY.md")
+          Copy-Item "assets/fonts/OFL*.txt" $fontLicenses
+          Copy-Item "assets/fonts/LICENSE-*.txt" $fontLicenses
+
+          $archive = Join-Path "dist" "$pkgName.zip"
+          Compress-Archive -Path $stage -DestinationPath $archive -Force
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config rpm libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1 libasound2-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p desktop --locked
+
+      - name: Package Linux tar.gz, Debian .deb, and RPM .rpm
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          DEB_VERSION: ${{ needs.resolve-version.outputs.deb_version }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="torii-${VERSION}-x86_64-unknown-linux-gnu"
+          STAGE="dist/${PKG_NAME}"
+          mkdir -p "${STAGE}/icons" "${STAGE}/licenses/fonts"
+
+          install -m 0755 target/release/torii "${STAGE}/torii"
+          install -m 0755 packaging/linux/install.sh "${STAGE}/install.sh"
+          install -m 0644 packaging/linux/torii.desktop "${STAGE}/torii.desktop"
+          install -m 0644 assets/icons/app-icon.png "${STAGE}/icons/torii.png"
+          install -m 0644 assets/icons/app-icon.svg "${STAGE}/icons/torii.svg"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+          install -m 0644 README.md "${STAGE}/README.md"
+          install -m 0644 SECURITY.md "${STAGE}/SECURITY.md"
+          install -m 0644 assets/fonts/OFL*.txt assets/fonts/LICENSE-*.txt "${STAGE}/licenses/fonts/"
+
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+
+          DEB_ROOT="dist/deb-root"
+          mkdir -p \
+            "${DEB_ROOT}/DEBIAN" \
+            "${DEB_ROOT}/usr/bin" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+            "${DEB_ROOT}/usr/share/doc/torii/licenses/fonts"
+
+          install -m 0755 target/release/torii "${DEB_ROOT}/usr/bin/torii"
+          install -m 0644 packaging/linux/torii.desktop "${DEB_ROOT}/usr/share/applications/torii.desktop"
+          install -m 0644 assets/icons/app-icon.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/torii.png"
+          install -m 0644 assets/icons/app-icon.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/torii.svg"
+          install -m 0644 LICENSE "${DEB_ROOT}/usr/share/doc/torii/LICENSE"
+          install -m 0644 SECURITY.md "${DEB_ROOT}/usr/share/doc/torii/SECURITY.md"
+          install -m 0644 assets/fonts/OFL*.txt assets/fonts/LICENSE-*.txt "${DEB_ROOT}/usr/share/doc/torii/licenses/fonts/"
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: torii
+          Version: ${DEB_VERSION}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Torii Contributors <https://github.com/nguyen-nbtk05/Torii>
+          Homepage: https://github.com/nguyen-nbtk05/Torii
+          Depends: libc6, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libx11-xcb1, libwayland-client0, libvulkan1, libasound2t64 | libasound2, libssl3t64 | libssl3, libzstd1
+          Description: Native GPU-accelerated SSH and server management workspace
+           Torii combines an SSH/SFTP client, built-in remote code editor,
+           agentless server monitor, local PTY terminal, and VNC/RDP viewer
+           in a native Rust desktop application without an embedded WebView.
+          EOF
+
+          dpkg-deb --root-owner-group --build "${DEB_ROOT}" "dist/torii_${DEB_VERSION}_amd64.deb"
+
+          RPM_VERSION="${DEB_VERSION}"
+          RPM_TOPDIR="${PWD}/dist/rpmbuild"
+          mkdir -p "${RPM_TOPDIR}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+          cat > "${RPM_TOPDIR}/SPECS/torii.spec" <<EOF
+          Name:           torii
+          Version:        ${RPM_VERSION}
+          Release:        1
+          Summary:        Native GPU-accelerated SSH and server management workspace
+          License:        MIT
+          URL:            https://github.com/nguyen-nbtk05/Torii
+          AutoReqProv:    no
+          Requires:       libfontconfig.so.1()(64bit)
+          Requires:       libxkbcommon.so.0()(64bit)
+          Requires:       libxkbcommon-x11.so.0()(64bit)
+          Requires:       libxcb.so.1()(64bit)
+          Requires:       libX11-xcb.so.1()(64bit)
+          Requires:       libwayland-client.so.0()(64bit)
+          Requires:       libvulkan.so.1()(64bit)
+          Requires:       libasound.so.2()(64bit)
+          Requires:       libzstd.so.1()(64bit)
+
+          %define debug_package %{nil}
+          %define _build_id_links none
+
+          %description
+          Torii combines an SSH/SFTP client, built-in remote code editor,
+          agentless server monitor, local PTY terminal, and VNC/RDP viewer
+          in a native Rust desktop application without an embedded WebView.
+
+          %install
+          install -Dm0755 "${PWD}/target/release/torii" "%{buildroot}/usr/bin/torii"
+          install -Dm0644 "${PWD}/packaging/linux/torii.desktop" "%{buildroot}/usr/share/applications/torii.desktop"
+          install -Dm0644 "${PWD}/assets/icons/app-icon.png" "%{buildroot}/usr/share/icons/hicolor/256x256/apps/torii.png"
+          install -Dm0644 "${PWD}/assets/icons/app-icon.svg" "%{buildroot}/usr/share/icons/hicolor/scalable/apps/torii.svg"
+          install -Dm0644 "${PWD}/LICENSE" "%{buildroot}/usr/share/doc/torii/LICENSE"
+          install -Dm0644 "${PWD}/SECURITY.md" "%{buildroot}/usr/share/doc/torii/SECURITY.md"
+          install -dm0755 "%{buildroot}/usr/share/doc/torii/licenses/fonts"
+          install -m0644 "${PWD}"/assets/fonts/OFL*.txt "${PWD}"/assets/fonts/LICENSE-*.txt "%{buildroot}/usr/share/doc/torii/licenses/fonts/"
+
+          %files
+          %attr(0755,root,root) /usr/bin/torii
+          /usr/share/applications/torii.desktop
+          /usr/share/icons/hicolor/256x256/apps/torii.png
+          /usr/share/icons/hicolor/scalable/apps/torii.svg
+          /usr/share/doc/torii/LICENSE
+          /usr/share/doc/torii/SECURITY.md
+          /usr/share/doc/torii/licenses/fonts/*
+          EOF
+
+          rpmbuild -bb \
+            --define "_topdir ${RPM_TOPDIR}" \
+            --target x86_64 \
+            "${RPM_TOPDIR}/SPECS/torii.spec"
+
+          cp "${RPM_TOPDIR}/RPMS/x86_64/torii-${RPM_VERSION}-1.x86_64.rpm" "dist/"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+          if-no-files-found: error
+
+  publish-release:
+    name: Checksums and GitHub Release
+    needs:
+      - resolve-version
+      - build-windows
+      - build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C ls -1 | sort | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ needs.resolve-version.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ needs.resolve-version.outputs.is_tag == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: Torii ${{ needs.resolve-version.outputs.tag }}
+          prerelease: ${{ needs.resolve-version.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*
