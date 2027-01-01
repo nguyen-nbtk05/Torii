@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use gpui_kit::assets::{Assets, IconName, icon_assets};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     AnimationExt, AnyElement, AssetSource, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -335,11 +336,19 @@ pub fn render_modal_overlay(
                 .w_full()
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
-                .min_h(px(0.0))
-                .p(px(SPACE_LG))
-                .gap(px(SPACE_MD))
+                .flex_basis(relative(0.0))
                 .overflow_hidden()
-                .child(body),
+                .child(
+                    v_flex()
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .id(gpui_kit::ElementId::Name(
+                            format!("{id_prefix}-scroll").into(),
+                        ))
+                        .p(px(SPACE_LG))
+                        .gap(px(SPACE_MD))
+                        .child(body),
+                ),
         )
         .with_animation(
             gpui_kit::ElementId::Name(format!("{id_prefix}-panel-reveal").into()),

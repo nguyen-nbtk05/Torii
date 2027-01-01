@@ -1734,7 +1734,7 @@ pub fn render_server_editor_modal(
         "server-editor-modal",
         title,
         640.0,
-        body.overflow_y_scrollbar().into_any_element(),
+        body.into_any_element(),
         palette,
         callbacks.on_cancel_edit.clone(),
     )

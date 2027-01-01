@@ -430,7 +430,7 @@ pub fn render_identity_editor_modal(
         "identity-editor-modal",
         i18n.text("identities", "add_identity").to_string(),
         540.0,
-        body.overflow_y_scrollbar().into_any_element(),
+        body.into_any_element(),
         palette,
         on_close_editor,
     )

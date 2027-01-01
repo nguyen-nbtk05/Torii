@@ -1020,7 +1020,7 @@ pub fn render_remote_desktop_editor_modal(
         "rd-editor-modal",
         modal_title,
         640.0,
-        form_body.overflow_y_scrollbar().into_any_element(),
+        form_body.into_any_element(),
         palette,
         modal_cancel,
     )
