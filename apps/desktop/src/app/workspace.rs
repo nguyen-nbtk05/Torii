@@ -140,6 +140,33 @@ impl PaneNode {
         }
     }
 
+    fn last_pane(&self) -> PaneId {
+        match self {
+            Self::Leaf(pane) => pane.id,
+            Self::Split { second, .. } => second.last_pane(),
+        }
+    }
+
+    /// Resolve the immediate neighboring pane in the nearest enclosing split before removing `target`.
+    fn sibling_of(&self, target: PaneId) -> Option<PaneId> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Split { first, second, .. } => {
+                if first.pane(target).is_some() {
+                    first
+                        .sibling_of(target)
+                        .or_else(|| Some(second.first_pane()))
+                } else if second.pane(target).is_some() {
+                    second
+                        .sibling_of(target)
+                        .or_else(|| Some(first.last_pane()))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     fn first_terminal(&self) -> Option<u64> {
         match self {
             Self::Leaf(pane) => (pane.tool == PaneTool::Terminal)
@@ -305,10 +332,13 @@ impl WorkspaceLayout {
 
     pub fn close(&mut self, id: PaneId) -> Option<WorkspacePane> {
         let removed = self.root.pane(id)?.clone();
+        let next_active = (self.active == id)
+            .then(|| self.root.sibling_of(id))
+            .flatten();
         let remaining = self.root.clone().without(id)?;
         self.root = remaining;
         if self.active == id {
-            self.active = self.root.first_pane();
+            self.active = next_active.unwrap_or_else(|| self.root.first_pane());
         }
         self.select(self.active);
         Some(removed)
@@ -498,5 +528,28 @@ mod tests {
         assert_eq!(left_layout.root_axis(), Some(SplitAxis::Vertical));
         assert!(left_layout.toggle_root_axis());
         assert_eq!(left_layout.root_axis(), Some(SplitAxis::Horizontal));
+    }
+
+    #[test]
+    fn closing_active_pane_selects_immediate_split_sibling_before_fallback() {
+        let mut layout = WorkspaceLayout::new_with_kind(1, false);
+        let right = layout
+            .split(1, SplitAxis::Horizontal, PaneTool::Sftp)
+            .unwrap();
+        let bottom = layout
+            .split(right, SplitAxis::Vertical, PaneTool::Editor)
+            .unwrap();
+        // Tree is Split(1, Split(right, bottom)); closing `bottom` must focus `right`, not pane `1`.
+        assert_eq!(layout.active, bottom);
+        assert!(layout.close(bottom).is_some());
+        assert_eq!(layout.active, right);
+
+        // Closing a background pane keeps active focus unchanged.
+        let third = layout
+            .split(right, SplitAxis::Vertical, PaneTool::Monitor)
+            .unwrap();
+        assert_eq!(layout.active, third);
+        assert!(layout.close(1).is_some());
+        assert_eq!(layout.active, third);
     }
 }

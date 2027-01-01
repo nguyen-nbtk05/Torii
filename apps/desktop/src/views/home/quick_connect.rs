@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 
 use domain::model::ServerProfile;
 
+use crate::components::privacy::PrivacyRedactionLevel;
+
 /// Parsed SSH Quick Connect target extracted from a command or endpoint string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedQuickConnect {
@@ -186,6 +188,53 @@ pub fn compute_grid_columns(container_width_px: f32, min_card_width_px: f32, gap
     cols.max(1)
 }
 
+/// Parse an optional port field shared by both Quick Connect command tokens and the expanded form.
+///
+/// Only an empty input defaults to port `22`; `0`, values above `65535`, or non-numeric strings
+/// are rejected explicitly rather than silently falling back to `22`.
+pub fn parse_optional_port(raw: &str) -> Result<u16, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(22);
+    }
+    parse_port(trimmed).ok_or("invalid_port")
+}
+
+/// Resolve the effective SSH username deterministically for a Quick Connect request.
+pub fn resolve_effective_username(
+    parsed_user: Option<&str>,
+    form_user: Option<&str>,
+    env_user: Option<&str>,
+) -> String {
+    parsed_user
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .or_else(|| form_user.map(str::trim).filter(|u| !u.is_empty()))
+        .or_else(|| env_user.map(str::trim).filter(|u| !u.is_empty()))
+        .unwrap_or("root")
+        .to_string()
+}
+
+/// Redact a Quick Connect suggestion when Privacy Redaction hides addresses so saved server IPs
+/// or recent hostnames never leak beyond the prefix the user already typed.
+pub fn format_redacted_suggestion(
+    typed_query: &str,
+    suggestion: &str,
+    redaction: PrivacyRedactionLevel,
+) -> String {
+    if !redaction.hides_addresses() {
+        return suggestion.to_string();
+    }
+    let trimmed = typed_query.trim();
+    let lower_query = trimmed.to_ascii_lowercase();
+    let lower_suggestion = suggestion.to_ascii_lowercase();
+    if !trimmed.is_empty() && lower_suggestion.starts_with(&lower_query) {
+        format!("{trimmed}••••••")
+    } else {
+        "ssh ••••••".to_string()
+    }
+}
+
 fn parse_port(raw: &str) -> Option<u16> {
     let port: u16 = raw.parse().ok()?;
     (port > 0).then_some(port)
@@ -365,5 +414,55 @@ mod tests {
             suggest_quick_connect("deploy@", &recent, &servers).as_deref(),
             Some("ssh deploy@203.0.113.10 -p 2222")
         );
+    }
+
+    #[test]
+    fn optional_port_validation_defaults_only_blank_and_rejects_invalid_values() {
+        assert_eq!(parse_optional_port(""), Ok(22));
+        assert_eq!(parse_optional_port("   "), Ok(22));
+        assert_eq!(parse_optional_port("22"), Ok(22));
+        assert_eq!(parse_optional_port("2222"), Ok(2222));
+        assert_eq!(parse_optional_port("65535"), Ok(65535));
+        assert!(parse_optional_port("0").is_err());
+        assert!(parse_optional_port("65536").is_err());
+        assert!(parse_optional_port("abc").is_err());
+        assert!(parse_optional_port("-22").is_err());
+    }
+
+    #[test]
+    fn redacted_quick_connect_suggestions_never_leak_saved_addresses() {
+        let full = "ssh deploy@203.0.113.10 -p 2222";
+        assert_eq!(
+            format_redacted_suggestion("ssh dep", full, PrivacyRedactionLevel::Off),
+            full
+        );
+        let prefix_masked =
+            format_redacted_suggestion("ssh dep", full, PrivacyRedactionLevel::HideAddresses);
+        assert!(prefix_masked.starts_with("ssh dep"));
+        assert!(!prefix_masked.contains("203.0.113.10"));
+        assert!(!prefix_masked.contains("2222"));
+
+        let alias_masked =
+            format_redacted_suggestion("prod", full, PrivacyRedactionLevel::HideNamesAndAddresses);
+        assert!(!alias_masked.contains("203.0.113.10"));
+        assert!(!alias_masked.contains("deploy"));
+    }
+
+    #[test]
+    fn effective_username_isolates_form_when_omitted() {
+        assert_eq!(
+            resolve_effective_username(Some("ops"), Some("homeuser"), Some("envuser")),
+            "ops"
+        );
+        assert_eq!(
+            resolve_effective_username(None, Some("homeuser"), Some("envuser")),
+            "homeuser"
+        );
+        // Isolated callers pass None for form_user so Home's draft never bleeds across.
+        assert_eq!(
+            resolve_effective_username(None, None, Some("envuser")),
+            "envuser"
+        );
+        assert_eq!(resolve_effective_username(None, None, None), "root");
     }
 }

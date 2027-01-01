@@ -206,10 +206,13 @@ pub struct SyncUiState {
 #[derive(Debug, Clone)]
 pub struct PendingPasteDialog {
     pub tab_id: u64,
+    pub target_title: String,
+    pub is_local_target: bool,
     pub text: String,
     pub line_count: usize,
     pub preview: String,
     pub contains_control_chars: bool,
+    pub has_trailing_newline: bool,
 }
 
 /// Filter applied to the server list on the Servers view.
@@ -333,6 +336,7 @@ pub fn infer_toast_tone(message: &str) -> ToastTone {
 #[derive(Default)]
 pub struct AppState {
     pub active_section: NavSection,
+    pub last_library_section: NavSection,
     pub sidebar_collapsed: bool,
     pub sidebar_width_override: Option<f32>,
     pub sidebar_resizing: bool,
@@ -405,8 +409,19 @@ impl AppState {
     pub fn navigate_to(&mut self, section: NavSection) {
         self.active_section = section;
         if section != NavSection::Workspace {
+            self.last_library_section = section;
             self.split_overlay_pane = None;
         }
+    }
+
+    /// Return true when a blocking security or destructive confirmation modal is active.
+    pub fn has_blocking_modal(&self) -> bool {
+        !self.pending_host_keys.is_empty()
+            || !self.pending_tls_verify.is_empty()
+            || !self.pending_root_shares.is_empty()
+            || self.pending_replace_backup.is_some()
+            || self.pending_rebootstrap_sync.is_some()
+            || !self.pending_pastes.is_empty()
     }
 
     /// Active expanded Main Sidebar width in pixels, clamped to `[SIDEBAR_MIN_PX, SIDEBAR_MAX_PX]`.
@@ -526,6 +541,8 @@ impl AppState {
     pub fn close_terminal(&mut self, terminal_id: u64) -> Option<TerminalTab> {
         let index = self.tabs.iter().position(|tab| tab.id == terminal_id)?;
         let removed = self.tabs.remove(index);
+        self.pending_pastes
+            .retain(|paste| paste.tab_id != terminal_id);
         if removed.input_tx.send(TerminalInputCommand::Close).is_err() {
             tracing::debug!("terminal channel already closed");
         }
@@ -535,11 +552,43 @@ impl AppState {
     }
 
     /// Close an entire workspace tab without disconnecting sibling tabs on the same server pool.
+    ///
+    /// When closing the active tab, focus moves deterministically to:
+    /// 1. Another open tab targeting the same remote server (closest neighbor first),
+    /// 2. The next tab in the visible list (`index`),
+    /// 3. The previous tab (`index - 1`),
+    /// 4. Returning to [`Self::last_library_section`] when no workspace tabs remain.
     pub fn close_tab(&mut self, tab_id: u64) -> Option<WorkspaceTabEntry> {
         let index = self
             .workspace_tabs
             .iter()
             .position(|entry| entry.id == tab_id)?;
+        let closing_active = self.active_tab_id == Some(tab_id);
+        let closed_server_id = self.workspace_tabs[index].target.remote_server_id();
+        let next_active_id = if closing_active {
+            let same_server_next = closed_server_id.and_then(|sid| {
+                self.workspace_tabs[index + 1..]
+                    .iter()
+                    .find(|entry| entry.target.remote_server_id() == Some(sid))
+                    .or_else(|| {
+                        self.workspace_tabs[..index]
+                            .iter()
+                            .rev()
+                            .find(|entry| entry.target.remote_server_id() == Some(sid))
+                    })
+                    .map(|entry| entry.id)
+            });
+            same_server_next
+                .or_else(|| self.workspace_tabs.get(index + 1).map(|entry| entry.id))
+                .or_else(|| {
+                    index
+                        .checked_sub(1)
+                        .and_then(|prev| self.workspace_tabs.get(prev).map(|entry| entry.id))
+                })
+        } else {
+            self.active_tab_id
+        };
+
         let removed = self.workspace_tabs.remove(index);
         self.workspace_layouts.remove(&tab_id);
         if self
@@ -548,8 +597,10 @@ impl AppState {
         {
             self.split_overlay_pane = None;
         }
+        let mut closed_terminal_ids = Vec::new();
         self.tabs.retain(|tab| {
             if tab.workspace_id == tab_id {
+                closed_terminal_ids.push(tab.id);
                 if tab.input_tx.send(TerminalInputCommand::Close).is_err() {
                     tracing::debug!("workspace terminal channel already closed");
                 }
@@ -559,9 +610,16 @@ impl AppState {
                 true
             }
         });
+        if !closed_terminal_ids.is_empty() {
+            self.pending_pastes
+                .retain(|paste| !closed_terminal_ids.contains(&paste.tab_id));
+        }
 
-        if self.active_tab_id == Some(tab_id) {
-            self.active_tab_id = self.workspace_tabs.last().map(|entry| entry.id);
+        if closing_active {
+            self.active_tab_id = next_active_id;
+            if self.active_tab_id.is_none() && self.active_section == NavSection::Workspace {
+                self.active_section = self.last_library_section;
+            }
         }
         if !removed.target.is_ephemeral() {
             self.push_closed_tab_undo(ClosedWorkspaceEntry {
@@ -1198,5 +1256,79 @@ mod tests {
 
         state.reset_sidebar_width();
         assert_eq!(state.sidebar_width_px(), crate::theme::SIDEBAR_DEFAULT_PX);
+    }
+
+    #[test]
+    fn closing_tabs_prefers_same_host_then_adjacent_neighbor_and_prunes_stale_pastes() {
+        let shared_server = ServerId::generate();
+        let other_server = ServerId::generate();
+
+        let mut tab_a = make_dummy_tab(1);
+        tab_a.target = WorkspaceTabTarget::Remote {
+            server_id: shared_server,
+            is_ephemeral: false,
+        };
+        let mut tab_b = make_dummy_tab(2);
+        tab_b.target = WorkspaceTabTarget::Remote {
+            server_id: other_server,
+            is_ephemeral: false,
+        };
+        let mut tab_c = make_dummy_tab(3);
+        tab_c.target = WorkspaceTabTarget::Remote {
+            server_id: shared_server,
+            is_ephemeral: false,
+        };
+
+        let mut state = AppState::default();
+        state.navigate_to(NavSection::Servers);
+        state.open_tab(tab_a);
+        state.open_tab(tab_b);
+        state.open_tab(tab_c);
+
+        // Queue a pending paste on tab_a and focus tab_a.
+        state.active_tab_id = Some(1);
+        state.pending_pastes.push_back(PendingPasteDialog {
+            tab_id: 1,
+            target_title: "Tab 1".into(),
+            is_local_target: false,
+            text: "echo 1\necho 2\n".into(),
+            line_count: 2,
+            preview: "echo 1\necho 2".into(),
+            contains_control_chars: false,
+            has_trailing_newline: true,
+        });
+        assert!(state.has_blocking_modal());
+
+        // Closing background tab 2 preserves focus on tab 1.
+        state.close_tab(2).expect("close background tab");
+        assert_eq!(state.active_tab_id, Some(1));
+        assert_eq!(state.pending_pastes.len(), 1);
+
+        // Closing active tab 1 selects same-host tab 3 and prunes tab 1's pending paste.
+        state.close_tab(1).expect("close active tab");
+        assert_eq!(state.active_tab_id, Some(3));
+        assert!(state.pending_pastes.is_empty());
+        assert!(!state.has_blocking_modal());
+
+        // Closing the final workspace tab returns cleanly to last visited library section.
+        state.close_tab(3).expect("close final tab");
+        assert_eq!(state.active_tab_id, None);
+        assert_eq!(state.active_section, NavSection::Servers);
+    }
+
+    #[test]
+    fn closing_first_tab_among_distinct_hosts_selects_next_neighbor_not_last() {
+        let mut state = AppState::default();
+        state.open_tab(make_dummy_tab(10));
+        state.open_tab(make_dummy_tab(20));
+        state.open_tab(make_dummy_tab(30));
+        state.active_tab_id = Some(10);
+
+        state.close_tab(10).expect("close first tab");
+        assert_eq!(
+            state.active_tab_id,
+            Some(20),
+            "closing first tab must select adjacent next tab rather than jumping to last"
+        );
     }
 }

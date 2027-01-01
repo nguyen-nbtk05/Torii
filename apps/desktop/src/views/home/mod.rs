@@ -25,7 +25,10 @@ use gpui_kit::{
     ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, div, px, relative,
 };
 
-use self::quick_connect::{compute_grid_columns, parse_quick_connect_input, suggest_quick_connect};
+use self::quick_connect::{
+    compute_grid_columns, format_redacted_suggestion, parse_quick_connect_input,
+    suggest_quick_connect,
+};
 use crate::app::i18n::I18n;
 use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
@@ -578,10 +581,15 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
                 palette,
             ));
         }
+        let host_display = if redaction.hides_addresses() {
+            "••••••"
+        } else {
+            parsed.host.as_str()
+        };
         feedback_slot = feedback_slot
             .child(token_pill(
                 i18n.text("home", "pill_host"),
-                &parsed.host,
+                host_display,
                 palette.series_secondary,
                 palette,
             ))
@@ -591,12 +599,44 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
                 palette.ink_secondary,
                 palette,
             ));
+        match form.mode {
+            QuickTransportMode::DirectTcp => {}
+            QuickTransportMode::ProxyJump => {
+                let bastion_name = form
+                    .selected_jump_server
+                    .and_then(|id| servers.iter().find(|s| s.id == id))
+                    .map(|s| {
+                        if redaction.hides_names() {
+                            "••••••"
+                        } else {
+                            s.name.as_str()
+                        }
+                    })
+                    .unwrap_or("?");
+                let route_label = i18n.format("home", "route_via", &[("bastion", bastion_name)]);
+                feedback_slot = feedback_slot.child(token_pill(
+                    i18n.text("home", "pill_route"),
+                    &route_label,
+                    palette.warning,
+                    palette,
+                ));
+            }
+            QuickTransportMode::CloudflareAccessWs => {
+                feedback_slot = feedback_slot.child(token_pill(
+                    i18n.text("home", "pill_route"),
+                    i18n.text("home", "transport_cloudflare"),
+                    palette.warning,
+                    palette,
+                ));
+            }
+        }
     }
 
     if let Some(suggested) = &suggestion {
         let apply_cb = on_apply_suggestion;
         let suggested_val = suggested.clone();
-        let prompt_text = i18n.format("home", "did_you_mean", &[("command", suggested)]);
+        let display_suggestion = format_redacted_suggestion(&cmd_value, suggested, redaction);
+        let prompt_text = i18n.format("home", "did_you_mean", &[("command", &display_suggestion)]);
         feedback_slot = feedback_slot.child(
             h_flex()
                 .id("qc-did-you-mean-chip")

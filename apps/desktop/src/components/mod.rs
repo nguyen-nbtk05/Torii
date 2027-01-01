@@ -21,7 +21,7 @@ pub type ValueCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App) + 'static>;
 
 pub use command_palette::{
     CommandPaletteProps, PaletteAction, PaletteMode, build_palette_entries, render_command_palette,
-    wrap_selection,
+    resolve_palette_enter_action, wrap_selection,
 };
 pub use confirm_dialog::{ConfirmDialogProps, render_confirm_dialog};
 pub use host_key_dialog::render_host_key_dialog;

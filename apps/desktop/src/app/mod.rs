@@ -80,14 +80,16 @@ use crate::components::{
     PrivacyRedactionLevel, SidebarProps, build_palette_entries, render_closed_tab_undo,
     render_command_palette, render_confirm_dialog, render_host_key_dialog,
     render_paste_confirm_dialog, render_redaction_banner, render_sidebar, render_tls_verify_dialog,
-    wrap_selection,
+    resolve_palette_enter_action, wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
 use crate::theme::motion::page_arrival_animation;
 use crate::theme::{SIDEBAR_COLLAPSED_PX, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
-use crate::views::home::quick_connect::{ParsedQuickConnect, parse_quick_connect_input};
+use crate::views::home::quick_connect::{
+    ParsedQuickConnect, parse_optional_port, parse_quick_connect_input, resolve_effective_username,
+};
 use crate::views::home::{HomeViewProps, QuickConnectForm, QuickTransportMode, render_home_view};
 use crate::views::identities::{
     IdentityEditorForm, render_identities_view, render_identity_editor_modal,
@@ -2013,59 +2015,74 @@ impl ToriiApp {
     fn spawn_quick_connect_parsed(
         &mut self,
         parsed: ParsedQuickConnect,
+        source: QuickConnectSource,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let username = parsed
-            .username
-            .filter(|u| !u.trim().is_empty())
-            .or_else(|| {
-                let typed = self
-                    .quick_connect
-                    .username
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string();
-                (!typed.is_empty()).then_some(typed)
-            })
-            .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
-            .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()))
-            .unwrap_or_else(|| "root".to_string());
-        let password = self.quick_connect.password.read(cx).value().to_string();
-        let cf_hostname = self
-            .quick_connect
-            .cf_hostname
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+    ) -> bool {
+        let form_user = (source == QuickConnectSource::HomeForm).then(|| {
+            self.quick_connect
+                .username
+                .read(cx)
+                .value()
+                .trim()
+                .to_string()
+        });
+        let env_user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()));
+        let username = resolve_effective_username(
+            parsed.username.as_deref(),
+            form_user.as_deref(),
+            env_user.as_deref(),
+        );
+        let password = if source == QuickConnectSource::HomeForm {
+            self.quick_connect.password.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let cf_hostname = if source == QuickConnectSource::HomeForm {
+            self.quick_connect
+                .cf_hostname
+                .read(cx)
+                .value()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
 
-        let transport = match self.quick_connect.mode {
-            QuickTransportMode::DirectTcp => TransportKind::DirectTcp,
-            QuickTransportMode::ProxyJump => {
-                if let Some(jump_id) = self.quick_connect.selected_jump_server {
-                    TransportKind::ProxyJump {
-                        jump_server_id: jump_id,
+        let transport = if source == QuickConnectSource::Isolated {
+            TransportKind::DirectTcp
+        } else {
+            match self.quick_connect.mode {
+                QuickTransportMode::DirectTcp => TransportKind::DirectTcp,
+                QuickTransportMode::ProxyJump => {
+                    if let Some(jump_id) = self.quick_connect.selected_jump_server {
+                        TransportKind::ProxyJump {
+                            jump_server_id: jump_id,
+                        }
+                    } else {
+                        self.state.set_toast(
+                            ToastTone::Warning,
+                            self.i18n.text("home", "validation_bastion").into(),
+                        );
+                        cx.notify();
+                        return false;
                     }
-                } else {
-                    self.state.toast_message =
-                        Some(self.i18n.text("home", "validation_bastion").into());
-                    cx.notify();
-                    return;
                 }
+                QuickTransportMode::CloudflareAccessWs => TransportKind::CloudflareAccessWs {
+                    hostname: if cf_hostname.is_empty() {
+                        parsed.host.clone()
+                    } else {
+                        cf_hostname
+                    },
+                    auth: CloudflareAuthMode::InteractiveSso {
+                        jwt_ref: None,
+                        jwt_expires_at_ms: None,
+                    },
+                },
             }
-            QuickTransportMode::CloudflareAccessWs => TransportKind::CloudflareAccessWs {
-                hostname: if cf_hostname.is_empty() {
-                    parsed.host.clone()
-                } else {
-                    cf_hostname
-                },
-                auth: CloudflareAuthMode::InteractiveSso {
-                    jwt_ref: None,
-                    jwt_expires_at_ms: None,
-                },
-            },
         };
 
         self.state.record_quick_connect(parsed.raw);
@@ -2099,9 +2116,11 @@ impl ToriiApp {
             },
         };
         let title = profile.name.clone();
-        self.quick_connect
-            .password
-            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        if source == QuickConnectSource::HomeForm {
+            self.quick_connect
+                .password
+                .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        }
         self.spawn_terminal_tab(
             server_id,
             title,
@@ -2110,6 +2129,7 @@ impl ToriiApp {
             window,
             cx,
         );
+        true
     }
 
     fn set_privacy_redaction(&mut self, level: PrivacyRedactionLevel, cx: &mut Context<Self>) {
@@ -2188,7 +2208,7 @@ impl ToriiApp {
                 self.open_local_shell(Some(idx), window, cx);
             }
             PaletteAction::QuickConnect(parsed) => {
-                self.spawn_quick_connect_parsed(parsed, window, cx);
+                self.spawn_quick_connect_parsed(parsed, QuickConnectSource::Isolated, window, cx);
             }
             PaletteAction::Navigate(section) => {
                 self.state.navigate_to(section);
@@ -2282,6 +2302,34 @@ impl ToriiApp {
         let mods = event.keystroke.modifiers;
         let primary = mods.control || mods.platform;
 
+        // Blocking security/destructive modals own keyboard focus: `Esc` always rejects/cancels
+        // the front prompt, key-repeat is ignored, and global launchers are blocked behind them.
+        if self.state.has_blocking_modal() {
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            if key == "escape" {
+                if self.state.pending_pastes.pop_front().is_some() {
+                    self.focus_active_terminal_if_workspace(window, cx);
+                } else if !self.state.pending_host_keys.is_empty() {
+                    self.state.resolve_host_key(HostKeyDecision::Reject);
+                } else if let Some(dialog) = self.state.pending_tls_verify.front() {
+                    let id = dialog.id;
+                    self.state.resolve_tls_verify(id, TlsTrustDecision::Reject);
+                } else if !self.state.pending_root_shares.is_empty() {
+                    self.confirm_root_share_connect(false, cx);
+                } else if self.state.pending_replace_backup.is_some() {
+                    self.confirm_replace_backup(false, cx);
+                } else if self.state.pending_rebootstrap_sync.is_some() {
+                    self.confirm_rebootstrap_sync(false, cx);
+                }
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if key == "escape" && self.state.palette_mode.is_none() {
             if self.state.open_terminals_menu_open {
                 self.state.open_terminals_menu_open = false;
@@ -2363,22 +2411,10 @@ impl ToriiApp {
                     return;
                 }
                 "enter" => {
-                    if let Some(entry) = entries.get(self.state.palette_selected) {
-                        let action = if primary && let Some(server_id) = entry.server_id {
-                            PaletteAction::ConnectServer {
-                                server_id,
-                                tool: PaneTool::Sftp,
-                            }
-                        } else if mods.alt
-                            && let Some(server_id) = entry.server_id
-                        {
-                            PaletteAction::ConnectServer {
-                                server_id,
-                                tool: PaneTool::Monitor,
-                            }
-                        } else {
-                            entry.action.clone()
-                        };
+                    if !event.is_held
+                        && let Some(entry) = entries.get(self.state.palette_selected)
+                        && let Some(action) = resolve_palette_enter_action(entry, primary, mods.alt)
+                    {
                         self.execute_palette_action(action, window, cx);
                     }
                     cx.stop_propagation();
@@ -2458,25 +2494,34 @@ impl ToriiApp {
             .to_string();
         if !raw_cmd.is_empty() {
             if let Some(parsed) = parse_quick_connect_input(&raw_cmd) {
-                self.quick_connect
-                    .command
-                    .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-                self.spawn_quick_connect_parsed(parsed, window, cx);
+                if self.spawn_quick_connect_parsed(parsed, QuickConnectSource::HomeForm, window, cx)
+                {
+                    self.quick_connect
+                        .command
+                        .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+                }
             } else {
-                self.state.toast_message = Some(self.i18n.text("home", "invalid_command").into());
+                self.state.set_toast(
+                    ToastTone::Warning,
+                    self.i18n.text("home", "invalid_command").into(),
+                );
                 cx.notify();
             }
             return;
         }
         let host = self.quick_connect.host.read(cx).value().trim().to_string();
-        let port: u16 = self
-            .quick_connect
-            .port
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .unwrap_or(22);
+        let raw_port = self.quick_connect.port.read(cx).value().to_string();
+        let port = match parse_optional_port(&raw_port) {
+            Ok(port) => port,
+            Err(_) => {
+                self.state.set_toast(
+                    ToastTone::Warning,
+                    self.i18n.text("home", "invalid_port").into(),
+                );
+                cx.notify();
+                return;
+            }
+        };
         let username = self
             .quick_connect
             .username
@@ -2494,7 +2539,10 @@ impl ToriiApp {
             .to_string();
 
         if host.is_empty() || username.is_empty() {
-            self.state.toast_message = Some(self.i18n.text("home", "validation_required").into());
+            self.state.set_toast(
+                ToastTone::Warning,
+                self.i18n.text("home", "validation_required").into(),
+            );
             cx.notify();
             return;
         }
@@ -2507,8 +2555,10 @@ impl ToriiApp {
                         jump_server_id: jump_id,
                     }
                 } else {
-                    self.state.toast_message =
-                        Some(self.i18n.text("home", "validation_bastion").into());
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        self.i18n.text("home", "validation_bastion").into(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -3147,24 +3197,46 @@ impl ToriiApp {
                 preview,
                 contains_control_chars,
             } => {
+                let (target_title, is_local_target) = self
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .map(|tab| (tab.title.clone(), tab.target.is_local()))
+                    .unwrap_or_else(|| (self.i18n.text("nav", "workspace").to_string(), false));
+                let has_trailing_newline = text.ends_with('\n') || text.ends_with('\r');
                 self.state.pending_pastes.push_back(PendingPasteDialog {
                     tab_id,
+                    target_title,
+                    is_local_target,
                     text,
                     line_count,
                     preview,
                     contains_control_chars,
+                    has_trailing_newline,
                 });
                 cx.notify();
             }
         }
     }
 
-    fn send_encoded_paste(&self, tab_id: u64, text: &str) {
-        if let Some(tab) = self.state.tabs.iter().find(|item| item.id == tab_id)
+    fn send_encoded_paste(&mut self, tab_id: u64, text: &str) {
+        if let Some(tab) = self
+            .state
+            .tabs
+            .iter()
+            .find(|item| item.id == tab_id && item.status == TabStatus::Connected)
             && let Ok(guard) = tab.engine.lock()
         {
             let encoded = guard.encode_paste(text);
             drop(tab.input_tx.send(TerminalInputCommand::Bytes(encoded)));
+        } else {
+            self.state.set_toast(
+                ToastTone::Warning,
+                self.i18n
+                    .text("terminal", "paste_target_closed")
+                    .to_string(),
+            );
         }
     }
 
@@ -4318,7 +4390,12 @@ impl Render for ToriiApp {
                     Rc::new(move |cmd: String, window: &mut Window, cx: &mut App| {
                         drop(weak.update(cx, |app, app_cx| {
                             if let Some(parsed) = parse_quick_connect_input(&cmd) {
-                                app.spawn_quick_connect_parsed(parsed, window, app_cx);
+                                app.spawn_quick_connect_parsed(
+                                    parsed,
+                                    QuickConnectSource::Isolated,
+                                    window,
+                                    app_cx,
+                                );
                             }
                         }));
                     })
@@ -5797,6 +5874,7 @@ impl Render for ToriiApp {
             let cancel_weak = app_weak.clone();
             shell = shell.child(render_paste_confirm_dialog(
                 dialog,
+                self.state.privacy_redaction,
                 &self.i18n,
                 Rc::new(move |_window, cx| {
                     drop(confirm_weak.update(cx, |app, app_cx| {
@@ -5840,6 +5918,15 @@ impl Render for ToriiApp {
 
         shell
     }
+}
+
+/// Identifies where a Quick Connect command originated so drafts remain strictly isolated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickConnectSource {
+    /// Initiated from the Home Quick Connect pill, opting into Home's expanded options.
+    HomeForm,
+    /// Initiated from Command Palette or a Recent chip; never inherits Home password/route.
+    Isolated,
 }
 
 /// Identifies which independent save family produced an asynchronous `SettingsSaved` acknowledgement.

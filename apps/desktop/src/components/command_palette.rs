@@ -101,6 +101,46 @@ pub struct PaletteEntry {
     pub action: PaletteAction,
 }
 
+impl PaletteEntry {
+    /// Return whether `Ctrl+Enter` (open SFTP) is valid for this row.
+    pub fn supports_sftp(&self) -> bool {
+        self.server_id.is_some()
+    }
+
+    /// Return whether `Alt+Enter` (open Monitor) is valid for this row.
+    pub fn supports_monitor(&self) -> bool {
+        self.server_id.is_some()
+    }
+}
+
+/// Resolve an Enter / Ctrl+Enter / Alt+Enter keypress strictly from the active row's capabilities.
+///
+/// Modifier shortcuts on rows that do not support SFTP or Monitor return `None` so they never
+/// silently fall through to executing the default row action.
+pub fn resolve_palette_enter_action(
+    entry: &PaletteEntry,
+    primary: bool,
+    alt: bool,
+) -> Option<PaletteAction> {
+    if primary {
+        return entry
+            .server_id
+            .map(|server_id| PaletteAction::ConnectServer {
+                server_id,
+                tool: PaneTool::Sftp,
+            });
+    }
+    if alt {
+        return entry
+            .server_id
+            .map(|server_id| PaletteAction::ConnectServer {
+                server_id,
+                tool: PaneTool::Monitor,
+            });
+    }
+    Some(entry.action.clone())
+}
+
 /// Score a case-insensitive query against a candidate text (`Some(score)` higher is better).
 pub fn fuzzy_match_score(query: &str, haystack: &str) -> Option<i32> {
     let q = query.trim().to_ascii_lowercase();
@@ -291,7 +331,7 @@ pub fn build_palette_entries(
                 title,
                 subtitle: parsed.raw.clone(),
                 redact_title: false,
-                redact_subtitle: false,
+                redact_subtitle: true,
                 server_id: None,
                 action: PaletteAction::QuickConnect(parsed),
             },
@@ -436,8 +476,26 @@ pub fn build_palette_entries(
         }
     }
 
+    let empty_new_session = mode == PaletteMode::NewSession && trimmed.is_empty();
+    let group_rank = |group: PaletteGroup| -> u8 {
+        if empty_new_session {
+            match group {
+                PaletteGroup::LocalShells => 0,
+                PaletteGroup::SavedServers => 1,
+                PaletteGroup::RemoteDesktops => 2,
+                PaletteGroup::OpenSessions => 3,
+                PaletteGroup::QuickConnect => 4,
+                PaletteGroup::Snippets => 5,
+                PaletteGroup::Commands => 6,
+            }
+        } else {
+            group as u8
+        }
+    };
+
     scored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
+        group_rank(a.0)
+            .cmp(&group_rank(b.0))
             .then_with(|| b.1.cmp(&a.1))
             .then(a.2.cmp(&b.2))
     });
@@ -520,8 +578,14 @@ pub fn render_command_palette(
             let action = entry.action.clone();
             let activate_row = on_activate.clone();
 
+            let display_title =
+                if entry.group == PaletteGroup::QuickConnect && redaction.hides_addresses() {
+                    i18n.text("palette", "quick_connect_redacted").to_string()
+                } else {
+                    entry.title.clone()
+                };
             let title_el = render_redactable_text(
-                &entry.title,
+                &display_title,
                 entry.redact_title && redaction.hides_names(),
                 FONT_BODY_PX,
                 palette.ink_primary,
@@ -620,6 +684,27 @@ pub fn render_command_palette(
         }
     }
 
+    let active_entry = entries.get(selected_index);
+    let mut left_hints = h_flex().gap(px(SPACE_MD)).items_center().child(key_hint(
+        "Enter",
+        i18n.text("palette", "hint_run"),
+        palette,
+    ));
+    if active_entry.is_some_and(PaletteEntry::supports_sftp) {
+        left_hints = left_hints.child(key_hint(
+            "Ctrl+Enter",
+            i18n.text("workspace", "tool_sftp"),
+            palette,
+        ));
+    }
+    if active_entry.is_some_and(PaletteEntry::supports_monitor) {
+        left_hints = left_hints.child(key_hint(
+            "Alt+Enter",
+            i18n.text("workspace", "tool_monitor"),
+            palette,
+        ));
+    }
+
     let footer = h_flex()
         .w_full()
         .h(px(32.0))
@@ -629,22 +714,7 @@ pub fn render_command_palette(
         .justify_between()
         .border_t(px(1.0))
         .border_color(palette.hairline)
-        .child(
-            h_flex()
-                .gap(px(SPACE_MD))
-                .items_center()
-                .child(key_hint("Enter", i18n.text("palette", "hint_run"), palette))
-                .child(key_hint(
-                    "Ctrl+Enter",
-                    i18n.text("workspace", "tool_sftp"),
-                    palette,
-                ))
-                .child(key_hint(
-                    "Alt+Enter",
-                    i18n.text("workspace", "tool_monitor"),
-                    palette,
-                )),
-        )
+        .child(left_hints)
         .child(key_hint("Esc", i18n.text("common", "close"), palette));
 
     let panel = v_flex()
@@ -816,11 +886,95 @@ mod tests {
         );
         assert_eq!(qc.len(), 1);
         assert_eq!(qc[0].group, PaletteGroup::QuickConnect);
+        assert!(qc[0].redact_subtitle);
         assert!(matches!(
             qc[0].action,
             PaletteAction::QuickConnect(ref parsed)
                 if parsed.host == "192.168.1.50" && parsed.port == 2222
         ));
+
+        // Empty NewSession prioritizes local shells ahead of saved servers.
+        let empty_new = build_palette_entries(
+            PaletteMode::NewSession,
+            "",
+            &servers,
+            &[],
+            &shells,
+            &[],
+            &[],
+            false,
+            false,
+            &i18n,
+        );
+        assert_eq!(empty_new[0].group, PaletteGroup::LocalShells);
+    }
+
+    #[test]
+    fn capability_shortcuts_never_fall_through_on_unsupported_rows() {
+        let i18n = I18n::default();
+        let server = sample_server("Prod API", "10.0.0.10");
+        let server_id = server.id;
+        let shells = vec![LocalShellProfile {
+            kind: LocalShellKind::Bash,
+            display_name: "Bash".into(),
+            program: "/bin/bash".into(),
+            args: Vec::new(),
+        }];
+
+        let entries = build_palette_entries(
+            PaletteMode::CommandPalette,
+            "",
+            &[server],
+            &[],
+            &shells,
+            &[],
+            &[],
+            false,
+            false,
+            &i18n,
+        );
+        let ssh_row = entries
+            .iter()
+            .find(|e| e.group == PaletteGroup::SavedServers)
+            .expect("ssh row");
+        let local_row = entries
+            .iter()
+            .find(|e| e.group == PaletteGroup::LocalShells)
+            .expect("local row");
+        let cmd_row = entries
+            .iter()
+            .find(|e| e.group == PaletteGroup::Commands)
+            .expect("command row");
+
+        assert!(ssh_row.supports_sftp());
+        assert!(ssh_row.supports_monitor());
+        assert_eq!(
+            resolve_palette_enter_action(ssh_row, true, false),
+            Some(PaletteAction::ConnectServer {
+                server_id,
+                tool: PaneTool::Sftp
+            })
+        );
+        assert_eq!(
+            resolve_palette_enter_action(ssh_row, false, true),
+            Some(PaletteAction::ConnectServer {
+                server_id,
+                tool: PaneTool::Monitor
+            })
+        );
+
+        assert!(!local_row.supports_sftp());
+        assert!(!local_row.supports_monitor());
+        assert_eq!(resolve_palette_enter_action(local_row, true, false), None);
+        assert_eq!(resolve_palette_enter_action(local_row, false, true), None);
+        assert_eq!(
+            resolve_palette_enter_action(local_row, false, false),
+            Some(PaletteAction::OpenLocalShell(0))
+        );
+
+        assert_eq!(resolve_palette_enter_action(cmd_row, true, false), None);
+        assert_eq!(resolve_palette_enter_action(cmd_row, false, true), None);
+        assert!(resolve_palette_enter_action(cmd_row, false, false).is_some());
     }
 
     #[test]
