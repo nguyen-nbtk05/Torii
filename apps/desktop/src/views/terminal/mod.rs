@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, Task, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, fill, point, px, size,
+    EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, Task, TextAlign,
+    TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px, size,
 };
 use terminal::{
     RgbColor, SearchQuery, TerminalCursorShape, TerminalEngine, TerminalFrameSnapshot, TerminalKey,
@@ -89,6 +89,7 @@ pub struct TerminalView {
     _resize_listener_task: Task<()>,
     pending_resize_task: Option<Task<()>>,
     font_family: SharedString,
+    font_fallbacks: Option<FontFallbacks>,
     font_size: f32,
     focus_handle: FocusHandle,
     marked_text: Option<String>,
@@ -114,6 +115,7 @@ impl TerminalView {
         engine: Arc<Mutex<TerminalEngine>>,
         input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
         font_family: String,
+        font_fallbacks: Option<FontFallbacks>,
         font_size: f32,
         scrolled_up_template: String,
         on_paste: PasteHandler,
@@ -143,6 +145,7 @@ impl TerminalView {
             _resize_listener_task: resize_listener_task,
             pending_resize_task: None,
             font_family: SharedString::from(font_family),
+            font_fallbacks,
             font_size,
             focus_handle: cx.focus_handle(),
             marked_text: None,
@@ -238,9 +241,17 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Update terminal font settings live without dropping the SSH session.
-    pub fn update_font(&mut self, font_family: String, font_size: f32, cx: &mut Context<Self>) {
+    /// Update terminal font family, Nerd Font / monospace fallback stack, and point size live
+    /// without dropping the active SSH or local shell session.
+    pub fn update_font(
+        &mut self,
+        font_family: String,
+        font_fallbacks: Option<FontFallbacks>,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) {
         self.font_family = SharedString::from(font_family);
+        self.font_fallbacks = font_fallbacks;
         self.font_size = font_size;
         cx.notify();
     }
@@ -579,6 +590,7 @@ impl Render for TerminalView {
         let input_tx = self.input_tx.clone();
         let focus_handle = self.focus_handle.clone();
         let font_family = self.font_family.clone();
+        let font_fallbacks = self.font_fallbacks.clone();
         let font_size = self.font_size;
         let marked_text = self.marked_text.clone();
         let active_search_match = self.active_search_match.clone();
@@ -614,6 +626,7 @@ impl Render for TerminalView {
             resize_tx: self.resize_tx.clone(),
             focus_handle,
             font_family,
+            font_fallbacks,
             font_size,
             marked_text,
             active_search_match,
@@ -648,6 +661,7 @@ struct TerminalCanvasElement {
     resize_tx: mpsc::UnboundedSender<Option<(u16, u16)>>,
     focus_handle: FocusHandle,
     font_family: SharedString,
+    font_fallbacks: Option<FontFallbacks>,
     font_size: f32,
     marked_text: Option<String>,
     active_search_match: Option<terminal::SearchMatch>,
@@ -698,6 +712,7 @@ impl Element for TerminalCanvasElement {
     ) -> Self::PrepaintState {
         let font = Font {
             family: self.font_family.clone(),
+            fallbacks: self.font_fallbacks.clone(),
             ..Default::default()
         };
         let font_size_px = px(self.font_size);
@@ -888,6 +903,7 @@ impl Element for TerminalCanvasElement {
                 };
                 let font = Font {
                     family: self.font_family.clone(),
+                    fallbacks: self.font_fallbacks.clone(),
                     weight: if run.bold {
                         FontWeight::BOLD
                     } else {
@@ -991,6 +1007,7 @@ impl Element for TerminalCanvasElement {
                     len: preedit.len(),
                     font: Font {
                         family: self.font_family.clone(),
+                        fallbacks: self.font_fallbacks.clone(),
                         ..Default::default()
                     },
                     color: hsla_from_rgb(snapshot.foreground),

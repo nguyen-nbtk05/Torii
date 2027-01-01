@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod fonts;
 pub mod motion;
 
 use std::borrow::Cow;

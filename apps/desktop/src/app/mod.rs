@@ -84,6 +84,9 @@ use crate::components::{
     resolve_palette_enter_action, wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
+use crate::theme::fonts::{
+    ResolvedTerminalFont, resolve_installed_font_family, resolve_terminal_font_spec,
+};
 use crate::theme::motion::page_arrival_animation;
 use crate::theme::{SIDEBAR_COLLAPSED_PX, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
@@ -516,6 +519,7 @@ pub struct ToriiApp {
     vault_autolock_save_seq: u64,
     last_toast_seq: u64,
     last_toast_text: Option<String>,
+    installed_fonts: Vec<String>,
 }
 
 impl Drop for ToriiApp {
@@ -830,6 +834,34 @@ impl ToriiApp {
                 cx.notify();
             }
         });
+        let font_family_sub = cx.subscribe_in(
+            &settings_form.font_family,
+            window,
+            |app, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.handle_save_terminal_settings(window, cx);
+                }
+            },
+        );
+        let font_size_sub = cx.subscribe_in(
+            &settings_form.font_size,
+            window,
+            |app, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.handle_save_terminal_settings(window, cx);
+                }
+            },
+        );
+        let scrollback_sub = cx.subscribe_in(
+            &settings_form.scrollback_lines,
+            window,
+            |app, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.handle_save_terminal_settings(window, cx);
+                }
+            },
+        );
+        let installed_fonts = cx.text_system().all_font_names();
         let window_activation_sub = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 gpui_kit::base::apply_system_reduce_motion(cx);
@@ -856,6 +888,9 @@ impl ToriiApp {
                 qc_cmd_sub,
                 srv_search_sub,
                 settings_search_sub,
+                font_family_sub,
+                font_size_sub,
+                scrollback_sub,
                 port_forward_obs,
                 snippets_obs,
                 window_activation_sub,
@@ -881,6 +916,7 @@ impl ToriiApp {
             vault_autolock_save_seq: 0,
             last_toast_seq: 0,
             last_toast_text: None,
+            installed_fonts,
         };
         app.services.sync_scheduler.reconfigure(
             &app.services.runtime,
@@ -1854,10 +1890,115 @@ impl ToriiApp {
         cx.notify();
     }
 
+    fn resolve_terminal_font(&self) -> ResolvedTerminalFont {
+        resolve_terminal_font_spec(
+            &self.state.settings.terminal.font_family,
+            &self.installed_fonts,
+        )
+    }
+
+    fn handle_select_terminal_font(
+        &mut self,
+        family: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = family.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let canonical = resolve_installed_font_family(trimmed, &self.installed_fonts)
+            .unwrap_or_else(|| trimmed.to_string());
+        self.settings_form.font_family.update(cx, |input, cx| {
+            input.set_value(canonical.clone(), window, cx)
+        });
+        self.state.settings.terminal.font_family = canonical;
+        self.save_settings(window, cx);
+    }
+
+    fn handle_rescan_fonts(&mut self, cx: &mut Context<Self>) {
+        self.installed_fonts = cx.text_system().all_font_names();
+        self.apply_live_terminal_settings(cx);
+        cx.notify();
+    }
+
+    fn handle_save_terminal_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let local_shell = self
+            .settings_form
+            .local_shell_program
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let raw_family = self
+            .settings_form
+            .font_family
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let size_raw = self
+            .settings_form
+            .font_size
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let scrollback_raw = self
+            .settings_form
+            .scrollback_lines
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Ok(size_val) = size_raw.parse::<f32>() else {
+            self.state.set_toast(
+                ToastTone::Error,
+                self.i18n.text("settings", "invalid_font_size").to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Ok(scrollback) = scrollback_raw.parse::<usize>() else {
+            self.state.set_toast(
+                ToastTone::Error,
+                self.i18n.text("settings", "invalid_scrollback").to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let mut candidate = self.state.settings.clone();
+        candidate.terminal.local_shell_program = if local_shell.is_empty() {
+            None
+        } else {
+            Some(local_shell)
+        };
+        if !raw_family.is_empty() {
+            let normalized = resolve_installed_font_family(&raw_family, &self.installed_fonts)
+                .unwrap_or(raw_family);
+            if normalized != self.settings_form.font_family.read(cx).value().as_str() {
+                self.settings_form.font_family.update(cx, |input, cx| {
+                    input.set_value(normalized.clone(), window, cx)
+                });
+            }
+            candidate.terminal.font_family = normalized;
+        }
+        candidate.terminal.font_size = size_val;
+        candidate.terminal.scrollback_lines = scrollback;
+        if let Err(error) = candidate.validate() {
+            self.state.set_toast(ToastTone::Error, error.to_string());
+            cx.notify();
+            return;
+        }
+        self.state.settings = candidate;
+        self.save_settings(window, cx);
+    }
+
     fn apply_live_terminal_settings(&self, cx: &mut Context<Self>) {
-        // Update live terminal engines with new theme and OSC 52 policy.
+        // Update live terminal engines with new theme, OSC 52 policy, and resolved font stack.
         let scheme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
         let osc52 = self.state.settings.terminal.osc52_policy;
+        let resolved_font = self.resolve_terminal_font();
         for tab in &self.state.tabs {
             if let Ok(mut guard) = tab.engine.lock() {
                 guard.set_theme(scheme.clone());
@@ -1866,7 +2007,8 @@ impl ToriiApp {
             if let Some(view) = self.terminal_views.get(&tab.id) {
                 view.update(cx, |term_view, term_cx| {
                     term_view.update_font(
-                        self.state.settings.terminal.font_family.clone(),
+                        resolved_font.primary_family.clone(),
+                        resolved_font.fallbacks.clone(),
                         self.state.settings.terminal.font_size,
                         term_cx,
                     );
@@ -2826,7 +2968,9 @@ impl ToriiApp {
                 }));
             });
 
-        let font_family = self.state.settings.terminal.font_family.clone();
+        let resolved_font = self.resolve_terminal_font();
+        let font_family = resolved_font.primary_family;
+        let font_fallbacks = resolved_font.fallbacks;
         let font_size = self.state.settings.terminal.font_size;
         let scrolled_up_template = self
             .i18n
@@ -2840,6 +2984,7 @@ impl ToriiApp {
                 term_engine,
                 term_input_tx,
                 font_family,
+                font_fallbacks,
                 font_size,
                 scrolled_up_template,
                 on_paste,
@@ -3085,7 +3230,9 @@ impl ToriiApp {
                 }));
             });
 
-        let font_family = self.state.settings.terminal.font_family.clone();
+        let resolved_font = self.resolve_terminal_font();
+        let font_family = resolved_font.primary_family;
+        let font_fallbacks = resolved_font.fallbacks;
         let font_size = self.state.settings.terminal.font_size;
         let scrolled_up_template = self
             .i18n
@@ -3099,6 +3246,7 @@ impl ToriiApp {
                 term_engine,
                 term_input_tx,
                 font_family,
+                font_fallbacks,
                 font_size,
                 scrolled_up_template,
                 on_paste,
@@ -5391,70 +5539,27 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_select_font_family: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |family: String, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_select_terminal_font(family, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_rescan_fonts: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_rescan_fonts(app_cx);
+                            }));
+                        })
+                    },
                     on_save_terminal: {
                         let weak = app_weak.clone();
                         Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                let local_shell = app
-                                    .settings_form
-                                    .local_shell_program
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let family = app
-                                    .settings_form
-                                    .font_family
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let size_raw = app
-                                    .settings_form
-                                    .font_size
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let scrollback_raw = app
-                                    .settings_form
-                                    .scrollback_lines
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let Ok(size_val) = size_raw.parse::<f32>() else {
-                                    app.state.toast_message = Some(
-                                        app.i18n.text("settings", "invalid_font_size").to_string(),
-                                    );
-                                    app_cx.notify();
-                                    return;
-                                };
-                                let Ok(scrollback) = scrollback_raw.parse::<usize>() else {
-                                    app.state.toast_message = Some(
-                                        app.i18n.text("settings", "invalid_scrollback").to_string(),
-                                    );
-                                    app_cx.notify();
-                                    return;
-                                };
-                                let mut candidate = app.state.settings.clone();
-                                candidate.terminal.local_shell_program = if local_shell.is_empty() {
-                                    None
-                                } else {
-                                    Some(local_shell)
-                                };
-                                if !family.is_empty() {
-                                    candidate.terminal.font_family = family;
-                                }
-                                candidate.terminal.font_size = size_val;
-                                candidate.terminal.scrollback_lines = scrollback;
-                                if let Err(error) = candidate.validate() {
-                                    app.state.toast_message = Some(error.to_string());
-                                    app_cx.notify();
-                                    return;
-                                }
-                                app.state.settings = candidate;
-                                app.save_settings(window, app_cx);
+                                app.handle_save_terminal_settings(window, app_cx);
                             }));
                         })
                     },
@@ -5610,6 +5715,7 @@ impl Render for ToriiApp {
                 };
                 let settings_available_w =
                     (f32::from(window.viewport_size().width) - effective_sidebar_w).max(320.0);
+                let resolved_font = self.resolve_terminal_font();
                 render_settings_view(
                     self.state.settings_category,
                     self.state.can_settings_back(),
@@ -5619,6 +5725,8 @@ impl Render for ToriiApp {
                     self.state.always_show_session_tabs,
                     self.state.privacy_redaction,
                     settings_available_w,
+                    &self.installed_fonts,
+                    &resolved_font,
                     &self.state.settings,
                     &self.settings_form,
                     &self.state.backup_ui,
