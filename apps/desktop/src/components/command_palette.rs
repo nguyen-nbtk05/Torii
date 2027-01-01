@@ -747,10 +747,21 @@ pub fn render_command_palette(
         )
         .child(list.overflow_y_scrollbar())
         .child(footer)
+        .relative()
         .with_animation(
             "command-palette-panel-reveal",
             modal_reveal_animation(),
-            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 8.0)),
+            |el, delta| el.opacity(delta),
+        );
+
+    let scrim = div()
+        .absolute()
+        .inset(px(0.0))
+        .bg(palette.modal_scrim)
+        .with_animation(
+            "command-palette-scrim-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
         );
 
     div()
@@ -758,19 +769,14 @@ pub fn render_command_palette(
         .absolute()
         .inset(px(0.0))
         .pt(px(8.0))
-        .bg(palette.modal_scrim)
         .flex()
         .items_start()
         .justify_center()
         .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
             close_backdrop(window, cx);
         })
+        .child(scrim)
         .child(panel)
-        .with_animation(
-            "command-palette-scrim-reveal",
-            modal_reveal_animation(),
-            |el, delta| el.opacity(delta),
-        )
 }
 
 fn key_hint(keys: &str, label: &str, palette: UiPalette) -> impl IntoElement {

@@ -589,6 +589,7 @@ pub fn render_settings_view(
     selected_category: SettingsCategory,
     can_back: bool,
     can_forward: bool,
+    animate_detail: bool,
     preview_visible: bool,
     always_show_session_tabs: bool,
     privacy_redaction: PrivacyRedactionLevel,
@@ -1451,14 +1452,9 @@ pub fn render_settings_view(
         }
     }
 
-    let detail_scroll = div()
-        .flex_grow(1.0)
-        .flex_shrink(1.0)
-        .flex_basis(relative(0.0))
-        .w_full()
-        .h_full()
-        .child(
-            content.with_animation(
+    let detail_body = if animate_detail {
+        content
+            .with_animation(
                 ElementId::Name(
                     format!(
                         "settings-detail-arrival-{}",
@@ -1471,9 +1467,20 @@ pub fn render_settings_view(
                     .into(),
                 ),
                 page_arrival_animation(),
-                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 5.0)),
-            ),
-        )
+                |el, delta| el.opacity(delta),
+            )
+            .into_any_element()
+    } else {
+        content.into_any_element()
+    };
+
+    let detail_scroll = div()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .flex_basis(relative(0.0))
+        .w_full()
+        .h_full()
+        .child(detail_body)
         .overflow_y_scrollbar();
 
     let body_section = if compact_layout {

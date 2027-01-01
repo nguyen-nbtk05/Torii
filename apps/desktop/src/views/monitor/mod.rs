@@ -890,6 +890,8 @@ impl Render for MonitorView {
                 };
                 let used_color = palette.threshold_color(used_pct);
 
+                let (used_frac, cache_frac) = clamp_memory_bar_fractions(used_pct, cache_pct);
+
                 body = body
                     .child(metric_xl(
                         format_kib(mem.used_kib),
@@ -901,6 +903,8 @@ impl Render for MonitorView {
                         palette,
                     ))
                     // 14px SplitBar (Used / Cache / Free track) with critically-damped springs.
+                    // `cache` allows flex-shrink so opposite-direction spring retargeting never
+                    // pushes the combined used+cache width past 100% of the track.
                     .child(
                         h_flex()
                             .w_full()
@@ -909,22 +913,29 @@ impl Render for MonitorView {
                             .bg(palette.surface_sunken)
                             .overflow_hidden()
                             .child(
-                                div().h_full().bg(used_color).with_spring(
+                                div().h_full().flex_none().bg(used_color).with_spring(
                                     ElementId::Name(format!("{id_prefix}-mem-used-bar").into()),
                                     SpringAnimation::new(spring_meter())
-                                        .to((used_pct / 100.0).clamp(0.0, 1.0) as f32)
+                                        .to(used_frac)
                                         .with_epsilon(0.002),
                                     |el, value| el.w(relative(value.clamp(0.0, 1.0))),
                                 ),
                             )
                             .child(
-                                div().h_full().bg(palette.series_secondary).with_spring(
-                                    ElementId::Name(format!("{id_prefix}-mem-cache-bar").into()),
-                                    SpringAnimation::new(spring_meter())
-                                        .to((cache_pct / 100.0).clamp(0.0, 1.0) as f32)
-                                        .with_epsilon(0.002),
-                                    |el, value| el.w(relative(value.clamp(0.0, 1.0))),
-                                ),
+                                div()
+                                    .h_full()
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
+                                    .bg(palette.series_secondary)
+                                    .with_spring(
+                                        ElementId::Name(
+                                            format!("{id_prefix}-mem-cache-bar").into(),
+                                        ),
+                                        SpringAnimation::new(spring_meter())
+                                            .to(cache_frac)
+                                            .with_epsilon(0.002),
+                                        |el, value| el.w(relative(value.clamp(0.0, 1.0))),
+                                    ),
                             ),
                     )
                     .child(
@@ -1669,6 +1680,14 @@ impl Render for MonitorView {
     }
 }
 
+/// Clamp `(used_pct, cache_pct)` into `[0.0, 1.0]` bar fractions such that `used + cache <= 1.0`.
+pub fn clamp_memory_bar_fractions(used_pct: f64, cache_pct: f64) -> (f32, f32) {
+    let used = (used_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let remaining = (1.0 - used).max(0.0);
+    let cache = ((cache_pct / 100.0).clamp(0.0, 1.0) as f32).min(remaining);
+    (used, cache)
+}
+
 #[cfg(test)]
 mod tests {
     use domain::model::MonitorHistoryPoint;
@@ -1808,5 +1827,23 @@ mod tests {
         assert_eq!(points.len(), 2);
         assert_eq!(points[1].cpu, 30.0);
         assert_eq!(points[1].rx, 200.0);
+    }
+
+    #[test]
+    fn memory_bar_fractions_clamp_used_and_bound_cache_to_remaining_track() {
+        let (used, cache) = clamp_memory_bar_fractions(45.0, 30.0);
+        assert!((used - 0.45).abs() < 1e-6);
+        assert!((cache - 0.30).abs() < 1e-6);
+        assert!(used + cache <= 1.0);
+
+        // If reported used + cache exceeds 100%, cache is bounded to remaining track width.
+        let (used_hi, cache_hi) = clamp_memory_bar_fractions(85.0, 40.0);
+        assert!((used_hi - 0.85).abs() < 1e-6);
+        assert!((cache_hi - 0.15).abs() < 1e-6);
+        assert!((used_hi + cache_hi - 1.0).abs() < 1e-6);
+
+        // Negative / out-of-range inputs are safely clamped.
+        assert_eq!(clamp_memory_bar_fractions(-10.0, 150.0), (0.0, 1.0));
+        assert_eq!(clamp_memory_bar_fractions(120.0, 20.0), (1.0, 0.0));
     }
 }

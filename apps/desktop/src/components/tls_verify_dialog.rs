@@ -94,25 +94,31 @@ pub fn render_tls_verify_dialog(
                         }),
                 ),
         )
+        .relative()
         .with_animation(
             "rdp-tls-panel-reveal",
             modal_reveal_animation(),
-            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+            |el, delta| el.opacity(delta),
+        );
+
+    let scrim = div()
+        .absolute()
+        .inset(px(0.0))
+        .bg(palette.modal_scrim)
+        .with_animation(
+            "rdp-tls-scrim-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
         );
 
     div()
         .absolute()
         .inset(px(0.0))
-        .bg(palette.modal_scrim)
         .flex()
         .items_center()
         .justify_center()
+        .child(scrim)
         .child(panel)
-        .with_animation(
-            "rdp-tls-scrim-reveal",
-            modal_reveal_animation(),
-            |el, delta| el.opacity(delta),
-        )
 }
 
 fn detail_row(label: &str, value: String, palette: UiPalette) -> impl IntoElement {

@@ -27,9 +27,14 @@ pub const MAX_CLOSED_TAB_UNDO: usize = 10;
 /// Maximum number of recent Quick Connect commands retained in the Home hero chip bar.
 pub const MAX_RECENT_QUICK_CONNECTS: usize = 6;
 
+/// Hold duration before revealing `Ctrl+1..9` session shortcut badges in the Sidebar so quick
+/// `Ctrl+C` / `Ctrl+V` / `Ctrl+L` chord presses never flash shortcut chrome.
+pub const CTRL_HINT_DELAY_MS: u64 = 350;
+
 /// Metadata for a closed workspace eligible for one-click undo reopen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedWorkspaceEntry {
+    pub id: u64,
     pub title: String,
     pub target: WorkspaceTabTarget,
 }
@@ -353,10 +358,13 @@ pub struct AppState {
     pub split_overlay_pane: Option<(u64, PaneId)>,
     pub open_terminals_menu_open: bool,
     pub ctrl_held: bool,
+    pub ctrl_hint_generation: u64,
+    pub hovered_server_id: Option<ServerId>,
     pub privacy_redaction: PrivacyRedactionLevel,
     pub palette_mode: Option<PaletteMode>,
     pub palette_selected: usize,
     pub closed_tabs_undo: VecDeque<ClosedWorkspaceEntry>,
+    pub next_closed_tab_id: u64,
     pub undo_banner_visible: bool,
     pub recent_quick_connects: VecDeque<String>,
     pub latest_monitor_samples: HashMap<ServerId, MonitorSample>,
@@ -397,6 +405,7 @@ pub struct AppState {
     pub settings_category: SettingsCategory,
     pub settings_history: Vec<SettingsCategory>,
     pub settings_history_index: usize,
+    pub settings_animate_detail: bool,
     pub settings_preview_visible: bool,
     pub server_editor_open: bool,
     pub folder_modal_open: bool,
@@ -418,7 +427,16 @@ pub struct AppState {
 impl AppState {
     /// Switch the visible detail page without closing or tearing down any active workspace sessions.
     pub fn navigate_to(&mut self, section: NavSection) {
+        let changed = self.active_section != section;
         self.active_section = section;
+        if changed {
+            self.hovered_server_id = None;
+        }
+        if changed && section == NavSection::Settings {
+            // Entering Settings from another section animates the outer page once; suppress the
+            // nested detail reveal to prevent `p²` alpha attenuation.
+            self.settings_animate_detail = false;
+        }
         if section != NavSection::Workspace {
             self.last_library_section = section;
             self.split_overlay_pane = None;
@@ -635,6 +653,7 @@ impl AppState {
         }
         if !removed.target.is_ephemeral() {
             self.push_closed_tab_undo(ClosedWorkspaceEntry {
+                id: 0,
                 title: removed.title.clone(),
                 target: removed.target.clone(),
             });
@@ -643,7 +662,11 @@ impl AppState {
     }
 
     /// Push a closed workspace onto the bounded undo stack and reveal the undo notice.
-    pub fn push_closed_tab_undo(&mut self, entry: ClosedWorkspaceEntry) {
+    pub fn push_closed_tab_undo(&mut self, mut entry: ClosedWorkspaceEntry) {
+        if entry.id == 0 {
+            self.next_closed_tab_id = self.next_closed_tab_id.wrapping_add(1);
+            entry.id = self.next_closed_tab_id;
+        }
         while self.closed_tabs_undo.len() >= MAX_CLOSED_TAB_UNDO {
             self.closed_tabs_undo.pop_front();
         }
@@ -692,6 +715,7 @@ impl AppState {
         self.settings_history.push(category);
         self.settings_history_index = self.settings_history.len() - 1;
         self.settings_category = category;
+        self.settings_animate_detail = true;
     }
 
     pub fn can_settings_back(&self) -> bool {
@@ -707,6 +731,7 @@ impl AppState {
             self.settings_history_index -= 1;
             if let Some(&cat) = self.settings_history.get(self.settings_history_index) {
                 self.settings_category = cat;
+                self.settings_animate_detail = true;
             }
         }
     }
@@ -716,6 +741,7 @@ impl AppState {
             self.settings_history_index += 1;
             if let Some(&cat) = self.settings_history.get(self.settings_history_index) {
                 self.settings_category = cat;
+                self.settings_animate_detail = true;
             }
         }
     }
@@ -1117,17 +1143,25 @@ mod tests {
         let mut state = AppState::default();
         assert!(!state.can_settings_back());
         assert!(!state.can_settings_forward());
+        state.navigate_to(NavSection::Settings);
+        assert!(!state.settings_animate_detail);
         state.select_settings_category(SettingsCategory::Monitor);
+        assert!(state.settings_animate_detail);
         assert!(state.can_settings_back());
         assert!(!state.can_settings_forward());
         state.settings_back();
         assert_eq!(state.settings_category, SettingsCategory::General);
+        assert!(state.settings_animate_detail);
         assert!(state.can_settings_forward());
         state.settings_forward();
         assert_eq!(state.settings_category, SettingsCategory::Monitor);
+        state.navigate_to(NavSection::Home);
+        state.navigate_to(NavSection::Settings);
+        assert!(!state.settings_animate_detail);
 
         for i in 0..(MAX_CLOSED_TAB_UNDO + 3) {
             state.push_closed_tab_undo(ClosedWorkspaceEntry {
+                id: 0,
                 title: format!("Host {i}"),
                 target: WorkspaceTabTarget::Remote {
                     server_id: ServerId::generate(),
@@ -1139,6 +1173,29 @@ mod tests {
         assert!(state.undo_banner_visible);
         let latest = state.pop_closed_tab_undo().expect("latest closed tab");
         assert_eq!(latest.title, format!("Host {}", MAX_CLOSED_TAB_UNDO + 2));
+        let prev = state.pop_closed_tab_undo().expect("previous closed tab");
+        assert_ne!(latest.id, prev.id);
+
+        // Two consecutive closures with identical titles still receive distinct monotonic IDs.
+        state.push_closed_tab_undo(ClosedWorkspaceEntry {
+            id: 0,
+            title: "PowerShell".into(),
+            target: WorkspaceTabTarget::Remote {
+                server_id: ServerId::generate(),
+                is_ephemeral: false,
+            },
+        });
+        state.push_closed_tab_undo(ClosedWorkspaceEntry {
+            id: 0,
+            title: "PowerShell".into(),
+            target: WorkspaceTabTarget::Remote {
+                server_id: ServerId::generate(),
+                is_ephemeral: false,
+            },
+        });
+        let second_ps = state.pop_closed_tab_undo().expect("second PowerShell");
+        let first_ps = state.pop_closed_tab_undo().expect("first PowerShell");
+        assert!(second_ps.id > first_ps.id);
 
         state.dismiss_closed_tab_undo();
         assert!(!state.undo_banner_visible);

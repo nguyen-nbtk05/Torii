@@ -240,7 +240,7 @@ pub fn render_status_toast(
         .with_animation(
             gpui_kit::ElementId::Name(format!("status-toast-anim-{}", toast.id).into()),
             toast_rise_animation(),
-            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+            |el, delta| el.opacity(delta),
         )
         .into_any_element()
 }
@@ -371,12 +371,26 @@ pub fn render_modal_overlay(
         );
     }
 
-    let panel = panel.with_animation(
+    let panel = panel.relative().with_animation(
         gpui_kit::ElementId::Name(format!("{id_prefix}-panel-reveal").into()),
         modal_reveal_animation(),
-        |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+        |el, delta| el.opacity(delta),
     );
 
+    let scrim = div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .bg(palette.modal_scrim)
+        .with_animation(
+            gpui_kit::ElementId::Name(format!("{id_prefix}-scrim-reveal").into()),
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
+        );
+
+    // Keep the outer overlay container at opacity 1.0 with `scrim` and `panel` as siblings so
+    // modal text never suffers nested `p²` alpha attenuation or layout-thrashing margin shifts.
     div()
         .id(gpui_kit::ElementId::Name(
             format!("{id_prefix}-scrim").into(),
@@ -389,16 +403,11 @@ pub fn render_modal_overlay(
         .items_center()
         .justify_center()
         .p(px(24.0))
-        .bg(palette.modal_scrim)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             backdrop_close(window, cx);
         })
+        .child(scrim)
         .child(panel)
-        .with_animation(
-            gpui_kit::ElementId::Name(format!("{id_prefix}-scrim-reveal").into()),
-            modal_reveal_animation(),
-            |el, delta| el.opacity(delta),
-        )
         .into_any_element()
 }
 

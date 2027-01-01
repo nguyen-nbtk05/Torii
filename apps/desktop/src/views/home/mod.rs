@@ -22,7 +22,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnimationExt, AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement,
-    ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, div, px, relative,
+    ParentElement, SpringAnimation, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
 use self::quick_connect::{
@@ -34,7 +34,7 @@ use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{primary_pill_button, torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::motion::{page_arrival_animation, spring_meter};
+use crate::theme::motion::{hover_mix, mix_hsla, page_arrival_animation, spring_meter};
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_TITLE_PX,
     PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
@@ -74,6 +74,7 @@ pub struct HomeViewProps<'a> {
     pub recent_commands: &'a VecDeque<String>,
     pub local_shells: &'a [LocalShellProfile],
     pub has_local_tab: bool,
+    pub hovered_server_id: Option<ServerId>,
     pub redaction: PrivacyRedactionLevel,
     pub container_width_px: f32,
     pub i18n: &'a I18n,
@@ -85,6 +86,7 @@ pub struct HomeViewProps<'a> {
     pub on_run_recent_command: ValueCallback<String>,
     pub on_connect_server_tool: ValueCallback<(ServerId, PaneTool)>,
     pub on_edit_server: ValueCallback<ServerId>,
+    pub on_hover_server: ValueCallback<(ServerId, bool)>,
     pub on_new_server: ActionCallback,
     pub on_show_all_servers: ActionCallback,
     pub on_open_local: ValueCallback<usize>,
@@ -100,15 +102,21 @@ pub fn render_server_card(
     identity_label: &str,
     missing_identity: bool,
     connected: bool,
+    hovered: bool,
     sample: Option<&MonitorSample>,
     redaction: PrivacyRedactionLevel,
     i18n: &I18n,
     on_connect_tool: ValueCallback<(ServerId, PaneTool)>,
     on_edit_server: ValueCallback<ServerId>,
-    cx: &App,
+    on_hover_server: ValueCallback<(ServerId, bool)>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let palette = UiPalette::of(cx);
     let sid = server.id;
+    let hover_t = hover_mix(format!("{id_prefix}-card-hover-{sid}"), hovered, window, cx);
+    let card_bg = mix_hsla(palette.surface, palette.surface_elevated, hover_t);
+    let card_border = mix_hsla(palette.hairline, palette.accent.opacity(0.42), hover_t);
     let endpoint = match &server.username {
         Some(user) if !user.is_empty() => format!("{user}@{}:{}", server.host, server.port),
         _ => format!("{}:{}", server.host, server.port),
@@ -185,13 +193,16 @@ pub fn render_server_card(
         .p(px(14.0))
         .justify_between()
         .rounded(px(RADIUS_CARD))
-        .bg(palette.surface)
+        .bg(card_bg)
         .border(px(1.0))
-        .border_color(palette.hairline)
-        .shadow(palette.card_shadow())
-        .hover(move |s| {
-            s.border_color(palette.accent.opacity(0.42))
-                .shadow(palette.card_hover_shadow())
+        .border_color(card_border)
+        .shadow(if hovered {
+            palette.card_hover_shadow()
+        } else {
+            palette.card_shadow()
+        })
+        .on_hover(move |is_hovered, window, cx| {
+            on_hover_server((sid, *is_hovered), window, cx);
         })
         .child(
             // Header: Server name + connected dot + `···` edit menu + monospace address.
@@ -456,7 +467,11 @@ fn render_new_server_ghost_card(
 }
 
 /// Render the redesigned Home view (centered Empty State vs populated 3-column `ServerCard` grid).
-pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement + use<> {
+pub fn render_home_view(
+    props: HomeViewProps<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
     let HomeViewProps {
         form,
         servers,
@@ -467,6 +482,7 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
         recent_commands,
         local_shells,
         has_local_tab,
+        hovered_server_id,
         redaction,
         container_width_px,
         i18n,
@@ -478,6 +494,7 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
         on_run_recent_command,
         on_connect_server_tool,
         on_edit_server,
+        on_hover_server,
         on_new_server,
         on_show_all_servers,
         on_open_local,
@@ -1053,11 +1070,14 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
                 identity_label,
                 missing_id,
                 connected_servers.contains(&server.id),
+                hovered_server_id == Some(server.id),
                 latest_samples.get(&server.id),
                 redaction,
                 i18n,
                 on_connect_server_tool.clone(),
                 on_edit_server.clone(),
+                on_hover_server.clone(),
+                window,
                 cx,
             )
         })

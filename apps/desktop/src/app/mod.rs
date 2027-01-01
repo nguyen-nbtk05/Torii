@@ -70,9 +70,10 @@ use self::workspace::{PaneId, PaneTool};
 use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
-    AppState, FolderFilter, NavSection, PendingDeleteIdentityDialog, PendingHostKeyDialog,
-    PendingPasteDialog, PendingRebootstrapSyncDialog, PendingTlsVerifyDialog, StatusToast,
-    TabStatus, TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget, infer_toast_tone,
+    AppState, CTRL_HINT_DELAY_MS, FolderFilter, NavSection, PendingDeleteIdentityDialog,
+    PendingHostKeyDialog, PendingPasteDialog, PendingRebootstrapSyncDialog, PendingTlsVerifyDialog,
+    StatusToast, TabStatus, TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget,
+    infer_toast_tone,
 };
 use crate::components::ui::{render_floating_overlay_stack, render_status_toast};
 use crate::components::{
@@ -829,6 +830,13 @@ impl ToriiApp {
                 cx.notify();
             }
         });
+        let window_activation_sub = cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+            } else {
+                app.cancel_ctrl_hint(cx);
+            }
+        });
         let root_focus_handle = cx.focus_handle();
         let app = Self {
             services,
@@ -850,6 +858,7 @@ impl ToriiApp {
                 settings_search_sub,
                 port_forward_obs,
                 snippets_obs,
+                window_activation_sub,
             ],
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
@@ -2310,16 +2319,62 @@ impl ToriiApp {
         }
     }
 
+    fn cancel_ctrl_hint(&mut self, cx: &mut Context<Self>) {
+        self.state.ctrl_hint_generation = self.state.ctrl_hint_generation.wrapping_add(1);
+        if self.state.ctrl_held {
+            self.state.ctrl_held = false;
+            cx.notify();
+        }
+    }
+
     fn handle_root_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ctrl = event.modifiers.control || event.modifiers.platform;
-        if self.state.ctrl_held != ctrl {
-            self.state.ctrl_held = ctrl;
-            cx.notify();
+        let has_overlay = self.state.has_blocking_modal()
+            || self.state.palette_mode.is_some()
+            || self.state.server_editor_open
+            || self.state.folder_modal_open
+            || self.state.identity_editor_open
+            || self.state.remote_desktop_editor_open;
+        let arm = window.is_window_active()
+            && should_arm_ctrl_hint(
+                event.modifiers.control,
+                event.modifiers.platform,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                has_overlay,
+            );
+        if arm {
+            if !self.state.ctrl_held {
+                self.state.ctrl_hint_generation = self.state.ctrl_hint_generation.wrapping_add(1);
+                let expected_gen = self.state.ctrl_hint_generation;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(CTRL_HINT_DELAY_MS))
+                        .await;
+                    drop(this.update(cx, |app, app_cx| {
+                        let blocked = app.state.has_blocking_modal()
+                            || app.state.palette_mode.is_some()
+                            || app.state.server_editor_open
+                            || app.state.folder_modal_open
+                            || app.state.identity_editor_open
+                            || app.state.remote_desktop_editor_open;
+                        if app.state.ctrl_hint_generation == expected_gen
+                            && !blocked
+                            && !app.state.ctrl_held
+                        {
+                            app.state.ctrl_held = true;
+                            app_cx.notify();
+                        }
+                    }));
+                })
+                .detach();
+            }
+        } else {
+            self.cancel_ctrl_hint(cx);
         }
     }
 
@@ -2332,6 +2387,12 @@ impl ToriiApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let primary = mods.control || mods.platform;
+
+        // Any actual keystroke cancels the delayed `Ctrl+1..9` hint timer so quick Ctrl chords
+        // (`Ctrl+C`, `Ctrl+V`, `Ctrl+1`) never flash shortcut chrome afterward.
+        if !matches!(key, "control" | "meta" | "super") {
+            self.cancel_ctrl_hint(cx);
+        }
 
         // Blocking security/destructive modals own keyboard focus: `Esc` always rejects/cancels
         // the front prompt, key-repeat is ignored, and global launchers are blocked behind them.
@@ -4628,6 +4689,24 @@ impl Render for ToriiApp {
                         }));
                     })
                 };
+                let on_hover_server = {
+                    let weak = app_weak.clone();
+                    Rc::new(
+                        move |(server_id, is_hovered), _window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                if is_hovered {
+                                    if app.state.hovered_server_id != Some(server_id) {
+                                        app.state.hovered_server_id = Some(server_id);
+                                        app_cx.notify();
+                                    }
+                                } else if app.state.hovered_server_id == Some(server_id) {
+                                    app.state.hovered_server_id = None;
+                                    app_cx.notify();
+                                }
+                            }));
+                        },
+                    )
+                };
                 render_home_view(
                     HomeViewProps {
                         form: &self.quick_connect,
@@ -4639,6 +4718,7 @@ impl Render for ToriiApp {
                         recent_commands: &self.state.recent_quick_connects,
                         local_shells: &self.local_shells,
                         has_local_tab: self.state.has_local_tab(),
+                        hovered_server_id: self.state.hovered_server_id,
                         redaction: self.state.privacy_redaction,
                         container_width_px: detail_width_px,
                         i18n: &self.i18n,
@@ -4650,10 +4730,12 @@ impl Render for ToriiApp {
                         on_run_recent_command,
                         on_connect_server_tool,
                         on_edit_server,
+                        on_hover_server,
                         on_new_server,
                         on_show_all_servers,
                         on_open_local,
                     },
+                    window,
                     cx,
                 )
                 .into_any_element()
@@ -4804,6 +4886,24 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_hover_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(
+                            move |(server_id, is_hovered), _window: &mut Window, cx: &mut App| {
+                                drop(weak.update(cx, |app, app_cx| {
+                                    if is_hovered {
+                                        if app.state.hovered_server_id != Some(server_id) {
+                                            app.state.hovered_server_id = Some(server_id);
+                                            app_cx.notify();
+                                        }
+                                    } else if app.state.hovered_server_id == Some(server_id) {
+                                        app.state.hovered_server_id = None;
+                                        app_cx.notify();
+                                    }
+                                }));
+                            },
+                        )
+                    },
                     on_connect_server: {
                         let weak = app_weak.clone();
                         Rc::new(move |server_id, window, cx| {
@@ -4920,6 +5020,7 @@ impl Render for ToriiApp {
                     self.state.folder_filter,
                     self.state.servers_protocol_filter,
                     self.state.servers_view_mode,
+                    self.state.hovered_server_id,
                     self.state.privacy_redaction,
                     &self.servers_search_input,
                     self.state.open_terminals_menu_open,
@@ -4927,6 +5028,7 @@ impl Render for ToriiApp {
                     detail_width_px,
                     &self.i18n,
                     &callbacks,
+                    window,
                     cx,
                 )
                 .into_any_element()
@@ -5512,6 +5614,7 @@ impl Render for ToriiApp {
                     self.state.settings_category,
                     self.state.can_settings_back(),
                     self.state.can_settings_forward(),
+                    self.state.settings_animate_detail,
                     self.state.settings_preview_visible,
                     self.state.always_show_session_tabs,
                     self.state.privacy_redaction,
@@ -5621,11 +5724,21 @@ impl Render for ToriiApp {
             NavSection::Settings => "settings",
             NavSection::Workspace => "workspace",
         };
-        let animated_content = div().size_full().child(content).with_animation(
-            ElementId::Name(format!("page-arrival-{section_key}").into()),
-            page_arrival_animation(),
-            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 5.0)),
-        );
+        let animated_content = if self.state.active_section == NavSection::Workspace {
+            // Keep Terminal/RDP workspace bounds completely stationary (0px margin, no fade
+            // over live terminal glyphs) so switching to Workspace never triggers extra PTY resizes.
+            div().size_full().child(content).into_any_element()
+        } else {
+            div()
+                .size_full()
+                .child(content)
+                .with_animation(
+                    ElementId::Name(format!("page-arrival-{section_key}").into()),
+                    page_arrival_animation(),
+                    |el, delta| el.opacity(delta),
+                )
+                .into_any_element()
+        };
 
         main_area = main_area.child(
             div()
@@ -6181,6 +6294,20 @@ fn is_terminal_visible(
         .any(|pane| pane.tool == PaneTool::Terminal && pane.terminal_id == Some(tab_id))
 }
 
+/// Decide whether a lone primary modifier hold should arm the `350ms` `Ctrl+1..9` hint timer.
+///
+/// Requires `Ctrl` (or macOS `Cmd`) without `Shift`/`Alt` (so `AltGr` and `Ctrl+Shift+...`
+/// never arm hints) and no modal/palette overlay open above the sidebar.
+pub(crate) fn should_arm_ctrl_hint(
+    ctrl: bool,
+    platform: bool,
+    shift: bool,
+    alt: bool,
+    has_overlay: bool,
+) -> bool {
+    (ctrl || platform) && !shift && !alt && !has_overlay
+}
+
 /// Decide whether a plain (non-Shift) primary shortcut (`Ctrl+B`, `Ctrl+K`, `Ctrl+N`) may be
 /// handled globally by `ToriiApp`.
 ///
@@ -6395,5 +6522,16 @@ mod settings_ack_tests {
             // macOS Cmd (without Ctrl) never collides with Bash/tmux Ctrl bytes.
             assert!(should_intercept_plain_ctrl_shortcut(key, false, true, true));
         }
+    }
+
+    #[test]
+    fn ctrl_hint_arms_only_for_clean_lone_modifier_without_overlays() {
+        assert!(should_arm_ctrl_hint(true, false, false, false, false));
+        assert!(should_arm_ctrl_hint(false, true, false, false, false));
+        // AltGr (Ctrl+Alt), Ctrl+Shift, or an open modal/palette must never arm sidebar hints.
+        assert!(!should_arm_ctrl_hint(true, false, false, true, false));
+        assert!(!should_arm_ctrl_hint(true, false, true, false, false));
+        assert!(!should_arm_ctrl_hint(true, false, false, false, true));
+        assert!(!should_arm_ctrl_hint(false, false, false, false, false));
     }
 }

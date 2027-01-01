@@ -12,6 +12,13 @@ use gpui_kit::{Animation, SpringConfig};
 /// Tactile micro-interaction duration (`160ms` — focus rings, quick reveals, snap zones).
 pub const DURATION_QUICK_MS: u64 = 160;
 
+/// Fast modal and launcher opacity reveal duration (`140ms` — sibling scrim + panel, no `p²`).
+pub const DURATION_MODAL_MS: u64 = 140;
+
+/// Interactive hover enter / leave transition durations (`100ms` enter, `80ms` leave).
+pub const DURATION_HOVER_ENTER_MS: u64 = 100;
+pub const DURATION_HOVER_LEAVE_MS: u64 = 80;
+
 /// Interactive structural shift duration (`280ms` — sidebar collapse, toast arrival, meter glide).
 pub const DURATION_MOVE_MS: u64 = 280;
 
@@ -107,14 +114,53 @@ pub fn page_arrival_animation() -> Animation {
     Animation::new(Duration::from_millis(DURATION_REVEAL_MS)).with_easing(ease_arrival)
 }
 
-/// One-shot `160ms` entrance animation for floating modals, security dialogs, and Command Palette.
+/// One-shot `140ms` opacity entrance animation for floating modals, security dialogs, and Command Palette.
 pub fn modal_reveal_animation() -> Animation {
-    Animation::new(Duration::from_millis(DURATION_QUICK_MS)).with_easing(ease_arrival)
+    Animation::new(Duration::from_millis(DURATION_MODAL_MS)).with_easing(ease_arrival)
 }
 
-/// One-shot `260ms` upward glide for floating bottom toasts.
+/// One-shot `260ms` fade for floating bottom toasts.
 pub fn toast_rise_animation() -> Animation {
     Animation::new(Duration::from_millis(260)).with_easing(ease_arrival)
+}
+
+/// Sample a smooth `100ms` enter / `80ms` leave hover mix factor in `[0.0, 1.0]` backed by
+/// `gpui_kit::base::motion::transition`. Automatically snaps under reduced-motion preferences
+/// and remains idle (zero timers) until `hovered` changes.
+pub fn hover_mix(
+    id: impl Into<gpui_kit::base::motion::TransitionId>,
+    hovered: bool,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> f32 {
+    let ms = if hovered {
+        DURATION_HOVER_ENTER_MS
+    } else {
+        DURATION_HOVER_LEAVE_MS
+    };
+    gpui_kit::base::motion::transition(
+        id,
+        if hovered { 1.0_f32 } else { 0.0_f32 },
+        gpui_kit::base::motion::Transition::new(Duration::from_millis(ms)),
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0)
+}
+
+/// Linearly interpolate two [`gpui_kit::Hsla`] colors in RGBA space for smooth hover border
+/// and surface tint transitions without hue wrap-around artifacts.
+pub fn mix_hsla(base: gpui_kit::Hsla, target: gpui_kit::Hsla, t: f32) -> gpui_kit::Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let a = gpui_kit::Rgba::from(base);
+    let b = gpui_kit::Rgba::from(target);
+    gpui_kit::Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+    .into()
 }
 
 #[cfg(test)]
@@ -128,6 +174,18 @@ mod tests {
         let expected_omega = TAU / 0.28;
         assert!((omega - expected_omega).abs() < 1e-3);
         assert!((zeta - 0.86).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mix_hsla_interpolates_endpoints_and_clamps_ratio() {
+        let a = gpui_kit::hsla(0.0, 0.0, 0.0, 0.0);
+        let b = gpui_kit::hsla(0.0, 0.0, 1.0, 1.0);
+        let start = gpui_kit::Rgba::from(mix_hsla(a, b, -0.5));
+        let mid = gpui_kit::Rgba::from(mix_hsla(a, b, 0.5));
+        let end = gpui_kit::Rgba::from(mix_hsla(a, b, 1.5));
+        assert!(start.r.abs() < 1e-4 && start.a.abs() < 1e-4);
+        assert!((mid.r - 0.5).abs() < 1e-4 && (mid.a - 0.5).abs() < 1e-4);
+        assert!((end.r - 1.0).abs() < 1e-4 && (end.a - 1.0).abs() < 1e-4);
 
         let meter = spring_meter();
         let (_, meter_zeta) = meter.canonical();

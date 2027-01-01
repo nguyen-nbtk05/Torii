@@ -76,19 +76,25 @@ pub fn render_confirm_dialog(
                 )
                 .child(confirm_btn.on_click(move |_event, window, cx| on_confirm(window, cx))),
         )
+        .relative()
         .with_animation(panel_anim_id, modal_reveal_animation(), |el, delta| {
-            el.opacity(delta).mt(px((1.0 - delta) * 10.0))
+            el.opacity(delta)
+        });
+
+    let scrim = div()
+        .absolute()
+        .inset(px(0.0))
+        .bg(palette.modal_scrim)
+        .with_animation(scrim_anim_id, modal_reveal_animation(), |el, delta| {
+            el.opacity(delta)
         });
 
     div()
         .absolute()
         .inset(px(0.0))
-        .bg(palette.modal_scrim)
         .flex()
         .items_center()
         .justify_center()
+        .child(scrim)
         .child(panel)
-        .with_animation(scrim_anim_id, modal_reveal_animation(), |el, delta| {
-            el.opacity(delta)
-        })
 }

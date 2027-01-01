@@ -132,23 +132,29 @@ pub fn render_paste_confirm_dialog(
                         .on_click(move |_event, window, cx| on_confirm(window, cx)),
                 ),
         )
+        .relative()
         .with_animation(
             "paste-confirm-panel-reveal",
             modal_reveal_animation(),
-            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+            |el, delta| el.opacity(delta),
+        );
+
+    let scrim = div()
+        .absolute()
+        .inset(px(0.0))
+        .bg(palette.modal_scrim)
+        .with_animation(
+            "paste-confirm-scrim-reveal",
+            modal_reveal_animation(),
+            |el, delta| el.opacity(delta),
         );
 
     div()
         .absolute()
         .inset(px(0.0))
-        .bg(palette.modal_scrim)
         .flex()
         .items_center()
         .justify_center()
+        .child(scrim)
         .child(panel)
-        .with_animation(
-            "paste-confirm-scrim-reveal",
-            modal_reveal_animation(),
-            |el, delta| el.opacity(delta),
-        )
 }

@@ -69,6 +69,16 @@ pub struct SidebarWorkspaceItem {
     pub split_panes: Vec<(PaneId, PaneTool)>,
 }
 
+/// Choose sidebar width spring playback mode: snap layout width immediately while dragging or
+/// while a Terminal/RDP workspace is visible so collapsing the rail sends at most one PTY resize.
+pub fn sidebar_spring_playback(active: NavSection, resizing: bool) -> SpringPlayback {
+    if resizing || active == NavSection::Workspace {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    }
+}
+
 /// Return whether a tab status warrants a visible row-end indicator (quiet when healthy connected).
 pub fn is_notable_tab_status(status: &TabStatus) -> bool {
     !matches!(status, TabStatus::Connected)
@@ -369,9 +379,9 @@ pub fn render_closed_tab_undo(
                 ),
         )
         .with_animation(
-            ElementId::Name(format!("closed-tab-undo-reveal-{}", entry.title).into()),
+            ElementId::Name(format!("closed-tab-undo-reveal-{}", entry.id).into()),
             toast_rise_animation(),
-            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+            |el, delta| el.opacity(delta),
         )
         .into_any_element()
 }
@@ -1060,11 +1070,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         SpringAnimation::new(spring_move())
             .to(target_width_px)
             .with_epsilon(0.5)
-            .playback(if resizing {
-                SpringPlayback::Completed
-            } else {
-                SpringPlayback::Running
-            }),
+            .playback(sidebar_spring_playback(active, resizing)),
         |el, width_val| el.w(px(width_val.max(SIDEBAR_COLLAPSED_PX))),
     )
 }
@@ -1175,5 +1181,29 @@ mod tests {
         assert_eq!(compact_session_title("/usr/bin/zsh"), "zsh");
         assert_eq!(compact_session_title("ops@prod: ~/app"), "ops@prod: ~/app");
         assert_eq!(compact_session_title("Prod API"), "Prod API");
+    }
+
+    #[test]
+    fn sidebar_snaps_width_on_workspace_and_during_drag_to_avoid_pty_resize_storms() {
+        assert_eq!(
+            sidebar_spring_playback(NavSection::Workspace, false),
+            SpringPlayback::Completed
+        );
+        assert_eq!(
+            sidebar_spring_playback(NavSection::Home, true),
+            SpringPlayback::Completed
+        );
+        assert_eq!(
+            sidebar_spring_playback(NavSection::Home, false),
+            SpringPlayback::Running
+        );
+        assert_eq!(
+            sidebar_spring_playback(NavSection::Servers, false),
+            SpringPlayback::Running
+        );
+        assert_eq!(
+            sidebar_spring_playback(NavSection::Settings, false),
+            SpringPlayback::Running
+        );
     }
 }

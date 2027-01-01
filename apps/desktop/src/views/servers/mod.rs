@@ -23,7 +23,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, px, relative,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
 use crate::app::i18n::I18n;
@@ -147,6 +147,7 @@ pub struct ServersViewCallbacks {
     pub on_rename_folder: ValueCallback<FolderId>,
     pub on_delete_folder: ValueCallback<FolderId>,
     pub on_edit_server: ValueCallback<ServerId>,
+    pub on_hover_server: ValueCallback<(ServerId, bool)>,
     pub on_connect_server: ValueCallback<ServerId>,
     pub on_connect_server_tool: ValueCallback<(ServerId, PaneTool)>,
     pub on_connect_remote_desktop: ValueCallback<RemoteDesktopId>,
@@ -181,6 +182,7 @@ pub fn render_servers_view(
     folder_filter: FolderFilter,
     protocol_filter: ServersProtocolFilter,
     view_mode: ServersViewMode,
+    hovered_server_id: Option<ServerId>,
     redaction: PrivacyRedactionLevel,
     search_input: &Entity<InputState>,
     open_terminals_menu_open: bool,
@@ -188,7 +190,8 @@ pub fn render_servers_view(
     container_width_px: f32,
     i18n: &I18n,
     callbacks: &ServersViewCallbacks,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let palette = UiPalette::of(cx);
     let search_query = search_input.read(cx).value().to_string();
@@ -582,11 +585,14 @@ pub fn render_servers_view(
                     identity_label,
                     missing_id,
                     connected_servers.contains(&server.id),
+                    hovered_server_id == Some(server.id),
                     latest_samples.get(&server.id),
                     redaction,
                     i18n,
                     callbacks.on_connect_server_tool.clone(),
                     callbacks.on_edit_server.clone(),
+                    callbacks.on_hover_server.clone(),
+                    window,
                     cx,
                 ));
             }

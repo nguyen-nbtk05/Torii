@@ -28,6 +28,7 @@ use crate::app::i18n::I18n;
 use crate::app::state::ToastTone;
 use crate::app::{AppServices, UiEvent};
 use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
+use crate::theme::motion::{hover_mix, mix_hsla};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
     FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
@@ -85,6 +86,7 @@ pub struct SnippetsView {
     snippets: Vec<Snippet>,
     selected_targets: HashSet<ServerId>,
     folder_filter: Option<Option<FolderId>>,
+    hovered_snippet: Option<SnippetId>,
     search: Entity<InputState>,
     _search_sub: Subscription,
     form: SnippetForm,
@@ -158,6 +160,7 @@ impl SnippetsView {
             snippets: Vec::new(),
             selected_targets: HashSet::new(),
             folder_filter: None,
+            hovered_snippet: None,
             search,
             _search_sub: search_sub,
             form,
@@ -946,6 +949,12 @@ impl Render for SnippetsView {
                         ));
                     }
 
+                    let is_hovered = self.hovered_snippet == Some(id);
+                    let hover_t =
+                        hover_mix(format!("snippet-card-hover-{id}"), is_hovered, window, cx);
+                    let card_bg = mix_hsla(palette.surface, palette.surface_elevated, hover_t);
+                    let card_border =
+                        mix_hsla(palette.hairline, palette.accent.opacity(0.42), hover_t);
                     let mut card = v_flex()
                         .id(ElementId::Name(format!("snippet-card-{id}").into()))
                         .flex_grow(1.0)
@@ -955,11 +964,25 @@ impl Render for SnippetsView {
                         .p(px(14.0))
                         .gap(px(10.0))
                         .rounded(px(RADIUS_CARD))
-                        .bg(palette.surface)
+                        .bg(card_bg)
                         .border(px(1.0))
-                        .border_color(palette.hairline)
-                        .shadow(palette.card_shadow())
-                        .hover(move |s| s.border_color(palette.accent.opacity(0.42)))
+                        .border_color(card_border)
+                        .shadow(if is_hovered {
+                            palette.card_hover_shadow()
+                        } else {
+                            palette.card_shadow()
+                        })
+                        .on_hover(cx.listener(move |view, hovered, _, cx| {
+                            if *hovered {
+                                if view.hovered_snippet != Some(id) {
+                                    view.hovered_snippet = Some(id);
+                                    cx.notify();
+                                }
+                            } else if view.hovered_snippet == Some(id) {
+                                view.hovered_snippet = None;
+                                cx.notify();
+                            }
+                        }))
                         .child(header);
 
                     if !snippet.description.is_empty() {

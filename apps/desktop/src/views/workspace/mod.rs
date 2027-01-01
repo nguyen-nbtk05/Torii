@@ -726,6 +726,11 @@ fn render_pane_node(
                 );
             }
 
+            let inactive_veil_color = if pane.tool == PaneTool::Terminal {
+                palette.terminal_bg.opacity(0.24)
+            } else {
+                palette.window.opacity(0.18)
+            };
             let pane_body = div()
                 .relative()
                 .flex_grow(1.0)
@@ -733,8 +738,12 @@ fn render_pane_node(
                 .flex_basis(relative(0.0))
                 .size_full()
                 .overflow_hidden()
-                .when(is_split && !is_active, |container| container.opacity(0.82))
                 .child(content(pane))
+                .when(is_split && !is_active, |container| {
+                    // Non-interactive surface-matched veil preserves solid terminal backgrounds
+                    // across both Light and Dark themes while calming inactive split panes.
+                    container.child(div().absolute().inset(px(0.0)).bg(inactive_veil_color))
+                })
                 .when(show_overlay, |container| {
                     container.child(render_split_snap_overlay(
                         workspace_id,
