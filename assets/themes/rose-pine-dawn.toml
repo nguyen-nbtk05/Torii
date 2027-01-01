@@ -1,0 +1,28 @@
+name = "Rosé Pine Dawn"
+appearance = "light"
+foreground = "#575279"
+background = "#FAF4ED"
+cursor = "#D7827E"
+cursor_text = "#FAF4ED"
+selection_foreground = "#575279"
+selection_background = "#DFDAD9"
+
+[normal]
+black = "#F2E9E1"
+red = "#B4637A"
+green = "#286983"
+yellow = "#EA9D34"
+blue = "#56949F"
+magenta = "#907AA9"
+cyan = "#D7827E"
+white = "#575279"
+
+[bright]
+black = "#9893A5"
+red = "#B4637A"
+green = "#286983"
+yellow = "#EA9D34"
+blue = "#56949F"
+magenta = "#907AA9"
+cyan = "#D7827E"
+white = "#575279"

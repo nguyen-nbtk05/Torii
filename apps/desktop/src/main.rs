@@ -79,18 +79,29 @@ fn main() {
     let shutdown_settings_lock = services.settings_lock.clone();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(components::ui::ToriiAssets)
         .run(move |cx| {
+            theme::register_bundled_fonts(cx);
             gpui_kit::init(cx);
 
-            let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
+            let bounds = Bounds::centered(
+                None,
+                size(
+                    px(theme::WINDOW_DEFAULT_WIDTH_PX),
+                    px(theme::WINDOW_DEFAULT_HEIGHT_PX),
+                ),
+                cx,
+            );
             let options = WindowOptions {
                 titlebar: Some(gpui_kit::TitlebarOptions {
                     title: Some("Torii".into()),
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(Size::new(px(860.0), px(540.0))),
+                window_min_size: Some(Size::new(
+                    px(theme::WINDOW_MIN_WIDTH_PX),
+                    px(theme::WINDOW_MIN_HEIGHT_PX),
+                )),
                 ..Default::default()
             };
 

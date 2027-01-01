@@ -34,11 +34,66 @@ mod tests {
     #[test]
     fn loads_all_bundled_themes() {
         let themes = load_bundled_themes().expect("parse bundled themes");
-        assert_eq!(themes.len(), 4);
-        assert!(themes.iter().any(|theme| theme.slug == "torii-dark"));
-        assert!(themes.iter().any(|theme| theme.slug == "torii-light"));
-        assert!(themes.iter().any(|theme| theme.slug == "tokyo-night"));
-        assert!(themes.iter().any(|theme| theme.slug == "catppuccin-mocha"));
+        assert_eq!(themes.len(), 16);
+
+        let dark_count = themes.iter().filter(|theme| theme.is_dark).count();
+        let light_count = themes.iter().filter(|theme| !theme.is_dark).count();
+        assert_eq!(dark_count, 12);
+        assert_eq!(light_count, 4);
+
+        let mut slugs = std::collections::HashSet::new();
+        for theme in &themes {
+            assert!(
+                slugs.insert(theme.slug.as_str()),
+                "duplicate slug {}",
+                theme.slug
+            );
+            assert!(!theme.name.trim().is_empty());
+            let bg_luma = 0.299 * theme.background.r as f32
+                + 0.587 * theme.background.g as f32
+                + 0.114 * theme.background.b as f32;
+            let fg_luma = 0.299 * theme.foreground.r as f32
+                + 0.587 * theme.foreground.g as f32
+                + 0.114 * theme.foreground.b as f32;
+            if theme.is_dark {
+                assert!(
+                    bg_luma < fg_luma,
+                    "dark theme '{}' must have darker bg than fg",
+                    theme.slug
+                );
+            } else {
+                assert!(
+                    bg_luma > fg_luma,
+                    "light theme '{}' must have lighter bg than fg",
+                    theme.slug
+                );
+            }
+            assert_eq!(resolve_bundled_theme(&theme.slug).slug, theme.slug);
+        }
+
+        for expected in [
+            "torii-dark",
+            "torii-light",
+            "tokyo-night",
+            "catppuccin-mocha",
+            "catppuccin-macchiato",
+            "catppuccin-latte",
+            "dracula",
+            "nord",
+            "gruvbox-dark",
+            "one-dark",
+            "rose-pine",
+            "rose-pine-dawn",
+            "kanagawa",
+            "solarized-dark",
+            "solarized-light",
+            "github-dark",
+        ] {
+            assert!(
+                themes.iter().any(|theme| theme.slug == expected),
+                "missing bundled theme '{expected}'"
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ pub mod runtime;
 mod security_actions;
 pub mod state;
 pub mod sync_coordinator;
-mod transfers;
+pub mod transfers;
 pub mod vault_store;
 mod workflow;
 pub mod workspace;
@@ -22,23 +22,24 @@ use bytes::Bytes;
 use domain::model::{
     AppSettings, AuthMethod, BackupRestoreMode, BackupSummary, CloudflareAuthMode, Folder,
     FolderId, HostKeyDecision, HostKeyPrompt, Identity, IdentityId, KeepalivePolicy,
-    KnownHostsImportSummary, LocalShellKind, LocalShellProfile, Osc52Policy, RemoteDesktopId,
-    RemoteDesktopProfile, RemoteDesktopTransport, RemotePath, SecretKeyRef, SecretKind, ServerId,
-    ServerProfile, SyncBackendKind, SyncReport, SyncSettings, TlsCertificateInfo, TlsTrustDecision,
-    TransportKind, UiLocale, UiThemeMode,
+    KnownHostsImportSummary, LocalShellKind, LocalShellProfile, Osc52Policy, PortForwardRule,
+    RemoteDesktopId, RemoteDesktopProfile, RemoteDesktopTransport, RemotePath, SecretKeyRef,
+    SecretKind, ServerId, ServerProfile, Snippet, SyncBackendKind, SyncReport, SyncSettings,
+    TlsCertificateInfo, TlsTrustDecision, TransportKind, UiLocale, UiThemeMode,
 };
 use domain::traits::{
-    BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, RemoteDesktopRepository,
-    SecretStore, ServerRepository, SettingsRepository,
+    BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, PortForwardRepository,
+    RemoteDesktopRepository, SecretStore, ServerRepository, SettingsRepository, SnippetRepository,
 };
 use domain::{DomainError, DomainResult, SecretString};
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
+use gpui_kit::component::{ActiveTheme, IndexPath, v_flex};
 use gpui_kit::{
-    App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Window, div, px, relative, rems, rgb,
+    AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle, Styled, Subscription,
+    WeakEntity, Window, div, px, relative,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -66,36 +67,54 @@ use self::remote_desktop_registry::RemoteDesktopRegistry;
 use self::sync_coordinator::AutoSyncScheduler;
 use self::transfers::TransferDrawer;
 use self::vault_store::{SwitchablePersistentStore, VaultUiStatus};
-use self::workspace::PaneId;
+use self::workspace::{PaneId, PaneTool};
 use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
-    AppState, FolderFilter, NavSection, PendingHostKeyDialog, PendingPasteDialog,
-    PendingRebootstrapSyncDialog, PendingTlsVerifyDialog, TabStatus, TerminalInputCommand,
-    TerminalTab, WorkspaceTabTarget,
+    AppState, CTRL_HINT_DELAY_MS, FolderFilter, NavSection, PendingDeleteIdentityDialog,
+    PendingHostKeyDialog, PendingPasteDialog, PendingRebootstrapSyncDialog, PendingTlsVerifyDialog,
+    StatusToast, TabStatus, TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget,
+    infer_toast_tone,
 };
+use crate::components::ui::{render_floating_overlay_stack, render_status_toast};
 use crate::components::{
-    ConfirmDialogProps, SidebarProps, render_confirm_dialog, render_host_key_dialog,
-    render_paste_confirm_dialog, render_sidebar, render_tls_verify_dialog,
+    CommandPaletteProps, ConfirmDialogProps, LibraryCounts, PaletteAction, PaletteMode,
+    PrivacyRedactionLevel, SidebarProps, build_palette_entries, ordered_sidebar_workspace_ids,
+    palette_scroll_child_index, render_closed_tab_undo, render_command_palette,
+    render_confirm_dialog, render_host_key_dialog, render_paste_confirm_dialog,
+    render_redaction_banner, render_sidebar, render_tls_verify_dialog,
+    resolve_palette_enter_action, wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
-use crate::theme::apply_ui_theme;
+use crate::theme::fonts::{
+    ResolvedTerminalFont, build_terminal_font_dropdown_list, resolve_installed_font_family,
+    resolve_terminal_font_spec,
+};
+use crate::theme::motion::page_arrival_animation;
+use crate::theme::{SIDEBAR_COLLAPSED_PX, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
-use crate::views::home::{QuickConnectForm, QuickTransportMode, render_home_view};
-use crate::views::identities::{IdentityEditorForm, render_identities_view};
+use crate::views::home::quick_connect::{
+    ParsedQuickConnect, parse_optional_port, parse_quick_connect_input, resolve_effective_username,
+    resolve_quick_connect_port,
+};
+use crate::views::home::{HomeViewProps, QuickConnectForm, QuickTransportMode, render_home_view};
+use crate::views::identities::{
+    IdentityEditorForm, render_identities_view, render_identity_editor_modal,
+};
 use crate::views::monitor::MonitorView;
 use crate::views::port_forward::PortForwardView;
 use crate::views::remote_desktop::{
     RemoteDesktopEditorCallbacks, RemoteDesktopForm, RemoteDesktopView,
-    render_remote_desktop_manager,
+    render_remote_desktop_editor_modal, render_remote_desktop_manager,
 };
 use crate::views::servers::{
-    ServerEditorForm, ServerTransportChoice, ServersViewCallbacks, render_servers_view,
+    ServerEditorForm, ServerEditorModalCallbacks, ServerTransportChoice, ServersProtocolFilter,
+    ServersViewCallbacks, render_folder_modal, render_server_editor_modal, render_servers_view,
 };
 use crate::views::settings::{
-    BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsForm, SyncForm, VaultForm,
-    render_settings_view,
+    BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsCategory, SettingsForm, SyncForm,
+    VaultForm, render_settings_view,
 };
 use crate::views::snippets::SnippetsView;
 use crate::views::terminal::TerminalView;
@@ -108,6 +127,8 @@ pub enum UiEvent {
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
         remote_desktops: Vec<RemoteDesktopProfile>,
+        snippets: Vec<Snippet>,
+        port_forwards: Vec<PortForwardRule>,
         // None when the settings load failed; handlers must keep the current
         // settings and vault routing instead of falling back to defaults.
         settings: Option<AppSettings>,
@@ -120,6 +141,7 @@ pub enum UiEvent {
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
         settings: Option<AppSettings>,
+        connect_after_save: Option<ServerId>,
     },
     IdentitySaved {
         folders: Vec<Folder>,
@@ -156,6 +178,10 @@ pub enum UiEvent {
     KeyringStatus(bool),
     KeyringUnavailable(String),
     Toast(String),
+    StatusToast {
+        tone: ToastTone,
+        message: String,
+    },
     SendSnippetToTerminal(String),
     OpenRemoteEditor {
         workspace_id: u64,
@@ -188,6 +214,7 @@ pub enum UiEvent {
         profiles: Vec<RemoteDesktopProfile>,
         saved_id: RemoteDesktopId,
         toast: String,
+        connect_after_save: bool,
     },
     RemoteDesktopTlsVerifyRequested {
         prompt: TlsCertificateInfo,
@@ -471,6 +498,11 @@ pub struct ToriiApp {
     remote_desktop_form: RemoteDesktopForm,
     settings_form: SettingsForm,
     search_input: Entity<InputState>,
+    servers_search_input: Entity<InputState>,
+    palette_input: Entity<InputState>,
+    palette_scroll_handle: ScrollHandle,
+    root_focus_handle: FocusHandle,
+    _input_subs: Vec<Subscription>,
     terminal_views: HashMap<u64, Entity<TerminalView>>,
     file_views: HashMap<(u64, PaneId), Entity<FileTransferView>>,
     editor_views: HashMap<(u64, PaneId), Entity<RemoteEditorView>>,
@@ -490,6 +522,9 @@ pub struct ToriiApp {
     snippets_view: Entity<SnippetsView>,
     appearance_save_seq: u64,
     vault_autolock_save_seq: u64,
+    last_toast_seq: u64,
+    last_toast_text: Option<String>,
+    installed_fonts: Vec<String>,
 }
 
 impl Drop for ToriiApp {
@@ -526,6 +561,10 @@ impl ToriiApp {
         let i18n = I18n::new(initial_settings.ui_locale);
 
         let quick_connect = QuickConnectForm {
+            command: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("home", "command_placeholder").to_string())
+            }),
             host: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(i18n.text("home", "host_placeholder").to_string())
@@ -550,6 +589,7 @@ impl ToriiApp {
             }),
             mode: QuickTransportMode::DirectTcp,
             selected_jump_server: None,
+            options_expanded: false,
         };
 
         let server_form = ServerEditorForm {
@@ -601,6 +641,7 @@ impl ToriiApp {
                     .masked(true)
                     .placeholder(i18n.text("servers", "cf_client_secret").to_string())
             }),
+            selected_folder_id: None,
             selected_identity_id: None,
             auth_method: AuthMethod::Password,
             transport_choice: ServerTransportChoice::DirectTcp,
@@ -636,10 +677,32 @@ impl ToriiApp {
         };
 
         let remote_desktop_form = RemoteDesktopForm::new(&i18n, window, cx);
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("settings", "search_placeholder").to_string())
+        });
+        let settings_search_sub = cx.subscribe(&settings_search, |_app, _input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let installed_fonts = cx.text_system().all_font_names();
+        let (font_options, font_selected_row) = build_terminal_font_dropdown_list(
+            &installed_fonts,
+            &initial_settings.terminal.font_family,
+            i18n.text("settings", "font_badge_builtin"),
+        );
+        let font_selected_ix = font_selected_row.map(|row| IndexPath::default().row(row));
         let settings_form = SettingsForm {
+            search: settings_search,
             font_family: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(initial_settings.terminal.font_family.clone())
+                SelectState::new(
+                    SearchableVec::new(font_options),
+                    font_selected_ix,
+                    window,
+                    cx,
+                )
+                .searchable(true)
             }),
             font_size: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -678,7 +741,7 @@ impl ToriiApp {
         let initial_local_shell = initial_settings.terminal.local_shell_program.clone();
         let discovered_local_shells = vec![fallback_local_profile()];
         let initial_sync_settings = initial_settings.sync.clone();
-        let state = AppState {
+        let mut state = AppState {
             settings: initial_settings,
             db_recovery_path: services
                 .recovery_notice
@@ -692,6 +755,12 @@ impl ToriiApp {
             },
             ..AppState::default()
         };
+        if let Some(backup_path) = state.db_recovery_path.clone() {
+            state.set_toast(
+                ToastTone::Warning,
+                i18n.format("app", "db_recovered_banner", &[("path", &backup_path)]),
+            );
+        }
 
         let vault_store = services.persistent_store.clone();
         let vault_updates = services.ui_tx.clone();
@@ -752,6 +821,81 @@ impl ToriiApp {
             cx.new(|cx| PortForwardView::new(services.clone(), i18n.clone(), window, cx));
         let snippets_view =
             cx.new(|cx| SnippetsView::new(services.clone(), i18n.clone(), window, cx));
+        let port_forward_obs = cx.observe(&port_forward_view, |_app, _view, cx| cx.notify());
+        let snippets_obs = cx.observe(&snippets_view, |_app, _view, cx| cx.notify());
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("palette", "placeholder_command").to_string())
+        });
+        let servers_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("servers", "search_placeholder").to_string())
+        });
+        let palette_sub = cx.subscribe(&palette_input, |app, _input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                app.state.palette_selected = 0;
+                app.palette_scroll_handle.scroll_to_item(0);
+                cx.notify();
+            }
+        });
+        let qc_cmd_sub = cx.subscribe_in(
+            &quick_connect.command,
+            window,
+            |app, _input, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => app.handle_quick_connect(window, cx),
+                _ => {}
+            },
+        );
+        let qc_port_sub = cx.subscribe_in(
+            &quick_connect.port,
+            window,
+            |app, _input, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => app.handle_quick_connect(window, cx),
+                _ => {}
+            },
+        );
+        let srv_search_sub = cx.subscribe(&servers_search_input, |_app, _input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let font_family_sub = cx.subscribe_in(
+            &settings_form.font_family,
+            window,
+            |app, _select, event, window, cx| {
+                if let SelectEvent::Confirm(Some(family)) = event {
+                    app.handle_select_terminal_font(family.clone(), window, cx);
+                }
+            },
+        );
+        let font_size_sub = cx.subscribe_in(
+            &settings_form.font_size,
+            window,
+            |app, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.handle_save_terminal_settings(window, cx);
+                }
+            },
+        );
+        let scrollback_sub = cx.subscribe_in(
+            &settings_form.scrollback_lines,
+            window,
+            |app, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.handle_save_terminal_settings(window, cx);
+                }
+            },
+        );
+        let window_activation_sub = cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+            } else {
+                app.cancel_ctrl_hint(cx);
+            }
+        });
+        let root_focus_handle = cx.focus_handle();
         let app = Self {
             services,
             state,
@@ -762,6 +906,23 @@ impl ToriiApp {
             remote_desktop_form,
             settings_form,
             search_input,
+            servers_search_input,
+            palette_input,
+            palette_scroll_handle: ScrollHandle::new(),
+            root_focus_handle,
+            _input_subs: vec![
+                palette_sub,
+                qc_cmd_sub,
+                qc_port_sub,
+                srv_search_sub,
+                settings_search_sub,
+                font_family_sub,
+                font_size_sub,
+                scrollback_sub,
+                port_forward_obs,
+                snippets_obs,
+                window_activation_sub,
+            ],
             terminal_views: HashMap::new(),
             file_views: HashMap::new(),
             editor_views: HashMap::new(),
@@ -781,6 +942,9 @@ impl ToriiApp {
             snippets_view,
             appearance_save_seq: 0,
             vault_autolock_save_seq: 0,
+            last_toast_seq: 0,
+            last_toast_text: None,
+            installed_fonts,
         };
         app.services.sync_scheduler.reconfigure(
             &app.services.runtime,
@@ -853,6 +1017,20 @@ impl ToriiApp {
                     Vec::new()
                 }
             };
+            let snippets = match services.snippets.list().await {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load snippets");
+                    Vec::new()
+                }
+            };
+            let port_forwards = match services.forwards.list().await {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load port forwards");
+                    Vec::new()
+                }
+            };
             let vault_status = services
                 .persistent_store
                 .status()
@@ -868,6 +1046,8 @@ impl ToriiApp {
                 servers,
                 identities,
                 remote_desktops,
+                snippets,
+                port_forwards,
                 settings,
                 vault_status,
                 vault_initialized,
@@ -883,6 +1063,8 @@ impl ToriiApp {
                 servers,
                 identities,
                 remote_desktops,
+                snippets,
+                port_forwards,
                 settings,
                 vault_status,
                 vault_initialized,
@@ -892,6 +1074,8 @@ impl ToriiApp {
                 self.state.servers = servers;
                 self.state.identities = identities;
                 self.state.remote_desktops = remote_desktops;
+                self.state.snippets = snippets;
+                self.state.port_forwards = port_forwards;
                 self.state.vault_status = vault_status;
                 self.state.local_vault_initialized = vault_initialized;
                 self.state.local_vault_unlocked = vault_unlocked;
@@ -959,6 +1143,7 @@ impl ToriiApp {
                 servers,
                 identities,
                 settings,
+                connect_after_save,
             } => {
                 self.state.folders = folders;
                 self.state.servers = servers;
@@ -968,6 +1153,11 @@ impl ToriiApp {
                     self.i18n.set_locale(self.state.settings.ui_locale);
                 }
                 self.state.clear_server_form = true;
+                self.state.server_editor_open = false;
+                self.state.editing_server_id = None;
+                if let Some(server_id) = connect_after_save {
+                    self.state.pending_connect_server_id = Some(server_id);
+                }
                 self.refresh_workflow_context(cx);
             }
             UiEvent::IdentitySaved {
@@ -984,6 +1174,7 @@ impl ToriiApp {
                     self.i18n.set_locale(self.state.settings.ui_locale);
                 }
                 self.state.clear_identity_form = true;
+                self.state.identity_editor_open = false;
                 self.refresh_workflow_context(cx);
             }
             UiEvent::FolderSaved {
@@ -1000,6 +1191,7 @@ impl ToriiApp {
                     self.i18n.set_locale(self.state.settings.ui_locale);
                 }
                 self.state.renaming_folder_id = None;
+                self.state.folder_modal_open = false;
                 self.state.clear_folder_form = true;
                 self.refresh_workflow_context(cx);
             }
@@ -1028,9 +1220,18 @@ impl ToriiApp {
                 self.state.set_tab_title(tab_id, title);
             }
             UiEvent::TerminalDirty { tab_id } => {
-                if let Some(view) = self.terminal_views.get(&tab_id) {
+                // Only repaint the dirty terminal pane when it is actually mounted on screen;
+                // never trigger a full root `ToriiApp::render` rebuild on PTY output bursts.
+                if is_terminal_visible(
+                    self.state.active_section,
+                    self.state.active_tab_id,
+                    &self.state.workspace_layouts,
+                    tab_id,
+                ) && let Some(view) = self.terminal_views.get(&tab_id)
+                {
                     view.update(cx, |_, view_cx| view_cx.notify());
                 }
+                return;
             }
             UiEvent::WriteClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1054,14 +1255,32 @@ impl ToriiApp {
                 }
             }
             UiEvent::KnownHostsImported(summary) => {
+                let imported = summary.imported.to_string();
+                let revoked = summary.revoked.to_string();
+                let existing = summary.skipped_existing.to_string();
+                let comments = summary.skipped_comments.to_string();
+                let unsupported = summary.skipped_unsupported.to_string();
+                let message = self.i18n.format(
+                    "identities",
+                    "import_summary",
+                    &[
+                        ("imported", &imported),
+                        ("revoked", &revoked),
+                        ("existing", &existing),
+                        ("comments", &comments),
+                        ("unsupported", &unsupported),
+                    ],
+                );
                 self.state.last_import_summary = Some(summary);
+                self.state.set_toast(ToastTone::Success, message);
             }
             UiEvent::KeyringStatus(available) => {
                 self.state.keyring_unavailable_notice = !available;
                 if !available {
                     self.server_form.session_only_secret = true;
                     if self.state.toast_message.is_none() {
-                        self.state.toast_message = Some(
+                        self.state.set_toast(
+                            ToastTone::Warning,
                             self.i18n
                                 .text("app", "keyring_unavailable_notice")
                                 .to_string(),
@@ -1072,10 +1291,14 @@ impl ToriiApp {
             UiEvent::KeyringUnavailable(message) => {
                 self.state.keyring_unavailable_notice = true;
                 self.server_form.session_only_secret = true;
-                self.state.toast_message = Some(message);
+                self.state.set_toast(ToastTone::Warning, message);
             }
             UiEvent::Toast(message) => {
-                self.state.toast_message = Some(message);
+                let tone = infer_toast_tone(&message);
+                self.state.set_toast(tone, message);
+            }
+            UiEvent::StatusToast { tone, message } => {
+                self.state.set_toast(tone, message);
             }
             UiEvent::OpenRemoteEditor {
                 workspace_id,
@@ -1130,7 +1353,39 @@ impl ToriiApp {
                     self.monitor_pending.remove(&key);
                     self.monitor_acquire_cancels.remove(&key);
                 }
+                if let Some(sample) = event.sample.clone()
+                    && let Some(server_id) = self
+                        .state
+                        .workspace_tabs
+                        .iter()
+                        .find(|tab| tab.id == workspace_id)
+                        .and_then(|tab| tab.target.remote_server_id())
+                {
+                    self.state.latest_monitor_samples.insert(server_id, sample);
+                }
                 if let Some(view) = self.monitor_views.get(&key).cloned() {
+                    let prev_phase = view.read(cx).phase().clone();
+                    if prev_phase != event.phase {
+                        match &event.phase {
+                            domain::model::MonitorPhase::Failed { message } => {
+                                self.state.set_toast(
+                                    ToastTone::Error,
+                                    self.i18n.format(
+                                        "monitor",
+                                        "failed_message",
+                                        &[("message", message)],
+                                    ),
+                                );
+                            }
+                            domain::model::MonitorPhase::Unavailable { .. } => {
+                                self.state.set_toast(
+                                    ToastTone::Warning,
+                                    self.i18n.text("monitor", "unavailable_message").to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     view.update(cx, |view, cx| view.apply_event(*event, cx));
                 }
             }
@@ -1148,11 +1403,14 @@ impl ToriiApp {
                     discovery.profiles
                 };
                 if show_fallback_toast && let Some(program) = discovery.fallback_override {
-                    self.state.toast_message = Some(self.i18n.format(
-                        "local",
-                        "shell_fallback_notice",
-                        &[("program", &program)],
-                    ));
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        self.i18n.format(
+                            "local",
+                            "shell_fallback_notice",
+                            &[("program", &program)],
+                        ),
+                    );
                 }
             }
             UiEvent::SendSnippetToTerminal(text) => {
@@ -1167,8 +1425,10 @@ impl ToriiApp {
                     self.sync_monitor_visibility(cx);
                     self.handle_paste_request(id, text, cx);
                 } else {
-                    self.state.toast_message =
-                        Some(self.i18n.text("snippets", "no_active_terminal").to_string());
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        self.i18n.text("snippets", "no_active_terminal").to_string(),
+                    );
                 }
             }
             UiEvent::RemoteDesktopProfilesUpdated(profiles) => {
@@ -1179,14 +1439,19 @@ impl ToriiApp {
                 profiles,
                 saved_id,
                 toast,
+                connect_after_save,
             } => {
                 self.state.remote_desktops = profiles;
-                self.state.toast_message = Some(toast);
+                self.state.set_toast(ToastTone::Success, toast);
                 if self.state.editing_remote_desktop_id.is_none()
                     || self.state.editing_remote_desktop_id == Some(saved_id)
                 {
                     self.state.editing_remote_desktop_id = None;
+                    self.state.remote_desktop_editor_open = false;
                     self.state.clear_remote_desktop_form = true;
+                }
+                if connect_after_save {
+                    self.state.pending_connect_remote_desktop_id = Some(saved_id);
                 }
                 self.refresh_workflow_context(cx);
             }
@@ -1228,22 +1493,25 @@ impl ToriiApp {
                 } else {
                     "export_success"
                 };
-                self.state.toast_message = Some(self.i18n.format(
-                    "backup",
-                    key,
-                    &[
-                        ("servers", &s),
-                        ("identities", &i),
-                        ("remote_desktops", &rd),
-                        ("secrets", &sec),
-                    ],
-                ));
+                self.state.set_toast(
+                    ToastTone::Success,
+                    self.i18n.format(
+                        "backup",
+                        key,
+                        &[
+                            ("servers", &s),
+                            ("identities", &i),
+                            ("remote_desktops", &rd),
+                            ("secrets", &sec),
+                        ],
+                    ),
+                );
                 self.state.backup_ui.last_summary = Some(summary);
             }
             UiEvent::BackupFailed(message) => {
                 self.state.backup_ui.in_progress = false;
                 self.state.backup_ui.last_error = Some(message.clone());
-                self.state.toast_message = Some(message);
+                self.state.set_toast(ToastTone::Error, message);
             }
             UiEvent::VaultStatusChanged {
                 status,
@@ -1255,7 +1523,8 @@ impl ToriiApp {
                 self.state.local_vault_initialized = initialized;
                 self.state.local_vault_unlocked = unlocked;
                 if let Some(msg) = toast {
-                    self.state.toast_message = Some(msg);
+                    let tone = infer_toast_tone(&msg);
+                    self.state.set_toast(tone, msg);
                 }
             }
             UiEvent::VaultSwitchSucceeded {
@@ -1269,7 +1538,7 @@ impl ToriiApp {
                 self.state.vault_status = status;
                 self.state.local_vault_initialized = initialized;
                 self.state.local_vault_unlocked = unlocked;
-                self.state.toast_message = Some(toast);
+                self.state.set_toast(ToastTone::Success, toast);
                 self.refresh_workflow_context(cx);
             }
             UiEvent::SyncTestFinished(result) => {
@@ -1278,8 +1547,10 @@ impl ToriiApp {
                 match result {
                     Ok(()) => {
                         self.state.sync_ui.last_error = None;
-                        self.state.toast_message =
-                            Some(self.i18n.text("sync", "test_success").to_string());
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            self.i18n.text("sync", "test_success").to_string(),
+                        );
                     }
                     Err(err) => {
                         if matches!(err, DomainError::VaultLocked) {
@@ -1288,7 +1559,7 @@ impl ToriiApp {
                         }
                         let msg = err.to_string();
                         self.state.sync_ui.last_error = Some(msg.clone());
-                        self.state.toast_message = Some(msg);
+                        self.state.set_toast(ToastTone::Error, msg);
                     }
                 }
             }
@@ -1301,7 +1572,7 @@ impl ToriiApp {
                 if refresh_form {
                     self.state.sync_refresh_form = true;
                 }
-                self.state.toast_message = Some(toast);
+                self.state.set_toast(ToastTone::Success, toast);
                 self.refresh_workflow_context(cx);
             }
             UiEvent::SettingsSaved { kind, settings } => {
@@ -1328,17 +1599,20 @@ impl ToriiApp {
                 let pr = report.pruned_tombstones.to_string();
                 self.state.sync_ui.last_report = Some(report);
                 if !silent {
-                    self.state.toast_message = Some(self.i18n.format(
-                        "sync",
-                        "last_report",
-                        &[
-                            ("uploaded", &up),
-                            ("downloaded", &down),
-                            ("deleted", &del),
-                            ("conflicts", &conf),
-                            ("pruned", &pr),
-                        ],
-                    ));
+                    self.state.set_toast(
+                        ToastTone::Success,
+                        self.i18n.format(
+                            "sync",
+                            "last_report",
+                            &[
+                                ("uploaded", &up),
+                                ("downloaded", &down),
+                                ("deleted", &del),
+                                ("conflicts", &conf),
+                                ("pruned", &pr),
+                            ],
+                        ),
+                    );
                 }
                 Self::spawn_reload_data(self.services.clone());
             }
@@ -1364,7 +1638,7 @@ impl ToriiApp {
                 let msg = error.to_string();
                 self.state.sync_ui.last_error = Some(msg.clone());
                 if !silent {
-                    self.state.toast_message = Some(msg);
+                    self.state.set_toast(ToastTone::Error, msg);
                 }
             }
         }
@@ -1518,9 +1792,30 @@ impl ToriiApp {
                 input_cx,
             );
         });
+        self.settings_form.search.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("settings", "search_placeholder").to_string(),
+                window,
+                input_cx,
+            );
+        });
         self.search_input.update(cx, |input, input_cx| {
             input.set_placeholder(
                 i18n.text("terminal", "search_placeholder").to_string(),
+                window,
+                input_cx,
+            );
+        });
+        self.quick_connect.command.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("home", "command_placeholder").to_string(),
+                window,
+                input_cx,
+            );
+        });
+        self.servers_search_input.update(cx, |input, input_cx| {
+            input.set_placeholder(
+                i18n.text("servers", "search_placeholder").to_string(),
                 window,
                 input_cx,
             );
@@ -1555,7 +1850,11 @@ impl ToriiApp {
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         apply_ui_theme(self.state.settings.ui_theme, window, cx);
+        let locale_changed = self.i18n.locale() != self.state.settings.ui_locale;
         self.i18n.set_locale(self.state.settings.ui_locale);
+        if locale_changed {
+            self.refresh_font_dropdown(window, cx);
+        }
         self.refresh_input_placeholders(window, cx);
         self.refresh_workflow_context(cx);
         let settings = self.state.settings.clone();
@@ -1623,10 +1922,126 @@ impl ToriiApp {
         cx.notify();
     }
 
+    fn resolve_terminal_font(&self) -> ResolvedTerminalFont {
+        resolve_terminal_font_spec(
+            &self.state.settings.terminal.font_family,
+            &self.installed_fonts,
+        )
+    }
+
+    fn refresh_font_dropdown(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (options, selected_row) = build_terminal_font_dropdown_list(
+            &self.installed_fonts,
+            &self.state.settings.terminal.font_family,
+            self.i18n.text("settings", "font_badge_builtin"),
+        );
+        let selected_ix = selected_row.map(|row| IndexPath::default().row(row));
+        self.settings_form.font_family.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(options), window, cx);
+            select.set_selected_index(selected_ix, window, cx);
+        });
+    }
+
+    fn handle_select_terminal_font(
+        &mut self,
+        family: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = family.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let canonical = resolve_installed_font_family(trimmed, &self.installed_fonts)
+            .unwrap_or_else(|| trimmed.to_string());
+        if self.state.settings.terminal.font_family == canonical {
+            return;
+        }
+        self.state.settings.terminal.font_family = canonical;
+        self.save_settings(window, cx);
+    }
+
+    fn handle_rescan_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.installed_fonts = cx.text_system().all_font_names();
+        self.refresh_font_dropdown(window, cx);
+        self.apply_live_terminal_settings(cx);
+        cx.notify();
+    }
+
+    fn handle_save_terminal_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let local_shell = self
+            .settings_form
+            .local_shell_program
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let size_raw = self
+            .settings_form
+            .font_size
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let scrollback_raw = self
+            .settings_form
+            .scrollback_lines
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Ok(size_val) = size_raw.parse::<f32>() else {
+            self.state.set_toast(
+                ToastTone::Error,
+                self.i18n.text("settings", "invalid_font_size").to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Ok(scrollback) = scrollback_raw.parse::<usize>() else {
+            self.state.set_toast(
+                ToastTone::Error,
+                self.i18n.text("settings", "invalid_scrollback").to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let mut candidate = self.state.settings.clone();
+        candidate.terminal.local_shell_program = if local_shell.is_empty() {
+            None
+        } else {
+            Some(local_shell)
+        };
+        if let Some(selected_family) = self
+            .settings_form
+            .font_family
+            .read(cx)
+            .selected_value()
+            .cloned()
+        {
+            let trimmed = selected_family.trim();
+            if !trimmed.is_empty() {
+                candidate.terminal.font_family =
+                    resolve_installed_font_family(trimmed, &self.installed_fonts)
+                        .unwrap_or(selected_family);
+            }
+        }
+        candidate.terminal.font_size = size_val;
+        candidate.terminal.scrollback_lines = scrollback;
+        if let Err(error) = candidate.validate() {
+            self.state.set_toast(ToastTone::Error, error.to_string());
+            cx.notify();
+            return;
+        }
+        self.state.settings = candidate;
+        self.save_settings(window, cx);
+    }
+
     fn apply_live_terminal_settings(&self, cx: &mut Context<Self>) {
-        // Update live terminal engines with new theme and OSC 52 policy.
+        // Update live terminal engines with new theme, OSC 52 policy, and resolved font stack.
         let scheme = resolve_bundled_theme(&self.state.settings.terminal.theme_name);
         let osc52 = self.state.settings.terminal.osc52_policy;
+        let resolved_font = self.resolve_terminal_font();
         for tab in &self.state.tabs {
             if let Ok(mut guard) = tab.engine.lock() {
                 guard.set_theme(scheme.clone());
@@ -1635,7 +2050,8 @@ impl ToriiApp {
             if let Some(view) = self.terminal_views.get(&tab.id) {
                 view.update(cx, |term_view, term_cx| {
                     term_view.update_font(
-                        self.state.settings.terminal.font_family.clone(),
+                        resolved_font.primary_family.clone(),
+                        resolved_font.fallbacks.clone(),
                         self.state.settings.terminal.font_size,
                         term_cx,
                     );
@@ -1650,6 +2066,16 @@ impl ToriiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_saved_server_with_tool(server_id, PaneTool::Terminal, window, cx);
+    }
+
+    fn open_saved_server_with_tool(
+        &mut self,
+        server_id: ServerId,
+        tool: PaneTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(server) = self
             .state
             .servers
@@ -1659,20 +2085,823 @@ impl ToriiApp {
         else {
             return;
         };
-        let title = server.name.clone();
-        self.spawn_terminal_tab(server_id, title, Some((server, None)), None, window, cx);
+        if tool == PaneTool::Terminal {
+            let title = server.name.clone();
+            self.spawn_terminal_tab(server_id, title, Some((server, None)), None, window, cx);
+            return;
+        }
+        // Reuse an open workspace for this server when available; otherwise create one.
+        let workspace_id = if let Some(existing) = self
+            .state
+            .workspace_tabs
+            .iter()
+            .find(|tab| tab.target.remote_server_id() == Some(server_id))
+            .map(|tab| tab.id)
+        {
+            existing
+        } else {
+            let title = server.name.clone();
+            self.spawn_terminal_tab(server_id, title, Some((server, None)), None, window, cx);
+            match self.state.active_tab_id {
+                Some(id) => id,
+                None => return,
+            }
+        };
+        self.switch_workspace_to_tool(workspace_id, tool, window, cx);
+    }
+
+    fn switch_workspace_to_tool(
+        &mut self,
+        workspace_id: u64,
+        tool: PaneTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .state
+            .workspace_tabs
+            .iter()
+            .any(|tab| tab.id == workspace_id)
+        {
+            return;
+        }
+        self.state.active_tab_id = Some(workspace_id);
+        self.state.active_section = NavSection::Workspace;
+        if let Some(layout) = self.state.workspace_layouts.get_mut(&workspace_id) {
+            let target_pane = layout.root.first_tool(tool).unwrap_or(layout.active);
+            layout.select(target_pane);
+            layout.switch(target_pane, tool);
+            self.ensure_pane(workspace_id, target_pane, tool, window, cx);
+        }
+        self.sync_monitor_visibility(cx);
+        self.focus_active_terminal_if_workspace(window, cx);
+        cx.notify();
+    }
+
+    fn is_active_terminal_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if self.state.active_section != NavSection::Workspace {
+            return false;
+        }
+        self.state
+            .active_terminal_id()
+            .and_then(|term_id| self.terminal_views.get(&term_id))
+            .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn focus_active_terminal_if_workspace(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.active_section != NavSection::Workspace {
+            return;
+        }
+        if let Some(term_id) = self.state.active_terminal_id()
+            && let Some(view) = self.terminal_views.get(&term_id).cloned()
+        {
+            view.update(cx, |term_view, term_cx| {
+                term_view.focus(window, term_cx);
+            });
+        }
+    }
+
+    fn close_workspace_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if self.workspace_has_dirty(tab_id, cx) {
+            self.state.set_toast(
+                ToastTone::Warning,
+                self.i18n.text("editor", "close_dirty_pane").to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(removed) = self.state.close_tab(tab_id)
+            && removed.target.is_ephemeral()
+            && let Some(server_id) = removed.target.remote_server_id()
+            && !self
+                .state
+                .workspace_tabs
+                .iter()
+                .any(|item| item.target.remote_server_id() == Some(server_id))
+        {
+            let pool = self.services.pool.clone();
+            self.services.runtime.spawn(async move {
+                pool.disconnect(server_id).await;
+            });
+        }
+        self.remove_workspace_views(tab_id, cx);
+        self.sync_monitor_visibility(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reconnect_workspace_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .state
+            .workspace_tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.target.clone());
+        match target {
+            Some(WorkspaceTabTarget::Remote {
+                server_id,
+                is_ephemeral: false,
+            }) => {
+                if self.workspace_has_dirty(tab_id, cx) {
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        self.i18n.text("editor", "close_dirty_pane").to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.state.close_tab(tab_id);
+                self.remove_workspace_views(tab_id, cx);
+                self.sync_monitor_visibility(cx);
+                self.open_saved_server(server_id, window, cx);
+            }
+            Some(WorkspaceTabTarget::Local { profile }) => {
+                self.state.close_tab(tab_id);
+                self.remove_workspace_views(tab_id, cx);
+                self.sync_monitor_visibility(cx);
+                self.spawn_local_terminal_tab(profile, None, window, cx);
+            }
+            Some(WorkspaceTabTarget::RemoteDesktop { profile_id }) => {
+                self.state.close_tab(tab_id);
+                self.remove_workspace_views(tab_id, cx);
+                self.sync_monitor_visibility(cx);
+                self.open_remote_desktop_tab(profile_id, true, window, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.state.pop_closed_tab_undo() else {
+            return;
+        };
+        match entry.target {
+            WorkspaceTabTarget::Remote { server_id, .. } => {
+                self.open_saved_server(server_id, window, cx);
+            }
+            WorkspaceTabTarget::RemoteDesktop { profile_id } => {
+                self.open_remote_desktop_tab(profile_id, true, window, cx);
+            }
+            WorkspaceTabTarget::Local { profile } => {
+                self.spawn_local_terminal_tab(profile, None, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn spawn_quick_connect_parsed(
+        &mut self,
+        parsed: ParsedQuickConnect,
+        source: QuickConnectSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let form_port_raw = (source == QuickConnectSource::HomeForm)
+            .then(|| self.quick_connect.port.read(cx).value().to_string());
+        let port = match resolve_quick_connect_port(&parsed, form_port_raw.as_deref()) {
+            Ok(port) => port,
+            Err(_) => {
+                self.state.set_toast(
+                    ToastTone::Warning,
+                    self.i18n.text("home", "invalid_port").into(),
+                );
+                cx.notify();
+                return false;
+            }
+        };
+        let form_user = (source == QuickConnectSource::HomeForm).then(|| {
+            self.quick_connect
+                .username
+                .read(cx)
+                .value()
+                .trim()
+                .to_string()
+        });
+        let env_user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()));
+        let username = resolve_effective_username(
+            parsed.username.as_deref(),
+            form_user.as_deref(),
+            env_user.as_deref(),
+        );
+        let password = if source == QuickConnectSource::HomeForm {
+            self.quick_connect.password.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let cf_hostname = if source == QuickConnectSource::HomeForm {
+            self.quick_connect
+                .cf_hostname
+                .read(cx)
+                .value()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+
+        let transport = if source == QuickConnectSource::Isolated {
+            TransportKind::DirectTcp
+        } else {
+            match self.quick_connect.mode {
+                QuickTransportMode::DirectTcp => TransportKind::DirectTcp,
+                QuickTransportMode::ProxyJump => {
+                    if let Some(jump_id) = self.quick_connect.selected_jump_server {
+                        TransportKind::ProxyJump {
+                            jump_server_id: jump_id,
+                        }
+                    } else {
+                        self.state.set_toast(
+                            ToastTone::Warning,
+                            self.i18n.text("home", "validation_bastion").into(),
+                        );
+                        cx.notify();
+                        return false;
+                    }
+                }
+                QuickTransportMode::CloudflareAccessWs => TransportKind::CloudflareAccessWs {
+                    hostname: if cf_hostname.is_empty() {
+                        parsed.host.clone()
+                    } else {
+                        cf_hostname
+                    },
+                    auth: CloudflareAuthMode::InteractiveSso {
+                        jwt_ref: None,
+                        jwt_expires_at_ms: None,
+                    },
+                },
+            }
+        };
+
+        self.state.record_quick_connect(parsed.raw);
+        let server_id = ServerId::generate();
+        let profile = ServerProfile {
+            id: server_id,
+            folder_id: None,
+            name: format!("{username}@{}", parsed.host),
+            host: parsed.host,
+            port,
+            username: Some(username.clone()),
+            identity_id: None,
+            auth_method: Some(if password.is_empty() {
+                AuthMethod::SshAgent
+            } else {
+                AuthMethod::Password
+            }),
+            secret_ref: None,
+            passphrase_ref: None,
+            transport,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: current_epoch_ms(),
+            updated_at_ms: current_epoch_ms(),
+        };
+        let creds = ResolvedCredentials {
+            username,
+            auth: if password.is_empty() {
+                ResolvedAuth::SshAgent
+            } else {
+                ResolvedAuth::Password(SecretString::new(password))
+            },
+        };
+        let title = profile.name.clone();
+        if source == QuickConnectSource::HomeForm {
+            self.quick_connect
+                .password
+                .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        }
+        self.spawn_terminal_tab(
+            server_id,
+            title,
+            Some((profile, Some(creds))),
+            None,
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn set_privacy_redaction(&mut self, level: PrivacyRedactionLevel, cx: &mut Context<Self>) {
+        self.state.privacy_redaction = level;
+        self.port_forward_view
+            .update(cx, |view, cx| view.set_privacy_redaction(level, cx));
+        for view in self.monitor_views.values() {
+            view.update(cx, |view, cx| view.set_privacy_redaction(level, cx));
+        }
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = match mode {
+            PaletteMode::CommandPalette => self.i18n.text("palette", "placeholder_command"),
+            PaletteMode::NewSession => self.i18n.text("palette", "placeholder_new_session"),
+        }
+        .to_string();
+        self.state.palette_mode = Some(mode);
+        self.state.palette_selected = 0;
+        self.palette_scroll_handle.scroll_to_item(0);
+        self.palette_input.update(cx, |input, input_cx| {
+            input.set_value("", window, input_cx);
+            input.set_placeholder(placeholder, window, input_cx);
+            input.focus(window, input_cx);
+        });
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.palette_mode.take().is_some() {
+            self.state.palette_selected = 0;
+            self.focus_active_terminal_if_workspace(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn current_palette_entries(
+        &self,
+        mode: PaletteMode,
+        cx: &gpui_kit::App,
+    ) -> Vec<crate::components::command_palette::PaletteEntry> {
+        let query = self.palette_input.read(cx).value();
+        build_palette_entries(
+            mode,
+            &query,
+            &self.state.servers,
+            &self.state.remote_desktops,
+            &self.local_shells,
+            &self.state.workspace_tabs,
+            &self.state.snippets,
+            self.state.settings.use_local_vault,
+            self.state.local_vault_unlocked,
+            &self.i18n,
+        )
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.palette_mode = None;
+        self.state.palette_selected = 0;
+        match action {
+            PaletteAction::FocusWorkspace(ws_id) => {
+                self.state.active_tab_id = Some(ws_id);
+                self.state.active_section = NavSection::Workspace;
+                self.sync_monitor_visibility(cx);
+                self.focus_active_terminal_if_workspace(window, cx);
+            }
+            PaletteAction::SwitchWorkspaceTool { workspace_id, tool } => {
+                self.switch_workspace_to_tool(workspace_id, tool, window, cx);
+            }
+            PaletteAction::ConnectServer { server_id, tool } => {
+                self.open_saved_server_with_tool(server_id, tool, window, cx);
+            }
+            PaletteAction::ConnectRemoteDesktop(profile_id) => {
+                self.open_remote_desktop_tab(profile_id, true, window, cx);
+            }
+            PaletteAction::OpenLocalShell(idx) => {
+                self.open_local_shell(Some(idx), window, cx);
+            }
+            PaletteAction::QuickConnect(parsed) => {
+                self.spawn_quick_connect_parsed(parsed, QuickConnectSource::Isolated, window, cx);
+            }
+            PaletteAction::Navigate(section) => {
+                self.state.navigate_to(section);
+                self.sync_monitor_visibility(cx);
+                self.focus_active_terminal_if_workspace(window, cx);
+            }
+            PaletteAction::OpenSnippet(_snippet_id) => {
+                self.state.navigate_to(NavSection::Snippets);
+                self.sync_monitor_visibility(cx);
+            }
+            PaletteAction::ToggleTheme => {
+                let next_mode = if cx.theme().is_dark() {
+                    UiThemeMode::Light
+                } else {
+                    UiThemeMode::Dark
+                };
+                self.state.settings.ui_theme = next_mode;
+                self.save_settings(window, cx);
+            }
+            PaletteAction::CyclePrivacyRedaction => {
+                let next = self.state.privacy_redaction.next();
+                self.set_privacy_redaction(next, cx);
+            }
+            PaletteAction::ToggleSidebar => {
+                self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
+            }
+            PaletteAction::TriggerSyncNow => {
+                self.handle_sync_now(false, cx);
+            }
+            PaletteAction::ToggleVaultLock => {
+                self.handle_sidebar_vault_action(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.sidebar_resizing {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.state.sidebar_resizing = false;
+            cx.notify();
+            return;
+        }
+        let target = f32::from(event.position.x) - self.state.sidebar_resize_grab_offset_px;
+        let previous = self.state.sidebar_width_px();
+        self.state.set_sidebar_width_px(target);
+        if (self.state.sidebar_width_px() - previous).abs() >= 0.5 {
+            cx.notify();
+        }
+    }
+
+    fn handle_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.sidebar_resizing {
+            self.state.sidebar_resizing = false;
+            cx.notify();
+        }
+    }
+
+    fn cancel_ctrl_hint(&mut self, cx: &mut Context<Self>) {
+        self.state.ctrl_hint_generation = self.state.ctrl_hint_generation.wrapping_add(1);
+        if self.state.ctrl_held {
+            self.state.ctrl_held = false;
+            cx.notify();
+        }
+    }
+
+    fn handle_root_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_overlay = self.state.has_blocking_modal()
+            || self.state.palette_mode.is_some()
+            || self.state.server_editor_open
+            || self.state.folder_modal_open
+            || self.state.identity_editor_open
+            || self.state.remote_desktop_editor_open;
+        let arm = window.is_window_active()
+            && should_arm_ctrl_hint(
+                event.modifiers.control,
+                event.modifiers.platform,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                has_overlay,
+            );
+        if arm {
+            if !self.state.ctrl_held {
+                self.state.ctrl_hint_generation = self.state.ctrl_hint_generation.wrapping_add(1);
+                let expected_gen = self.state.ctrl_hint_generation;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(CTRL_HINT_DELAY_MS))
+                        .await;
+                    drop(this.update(cx, |app, app_cx| {
+                        let blocked = app.state.has_blocking_modal()
+                            || app.state.palette_mode.is_some()
+                            || app.state.server_editor_open
+                            || app.state.folder_modal_open
+                            || app.state.identity_editor_open
+                            || app.state.remote_desktop_editor_open;
+                        if app.state.ctrl_hint_generation == expected_gen
+                            && !blocked
+                            && !app.state.ctrl_held
+                        {
+                            app.state.ctrl_held = true;
+                            app_cx.notify();
+                        }
+                    }));
+                })
+                .detach();
+            }
+        } else {
+            self.cancel_ctrl_hint(cx);
+        }
+    }
+
+    fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let primary = mods.control || mods.platform;
+
+        // Any actual keystroke cancels the delayed `Ctrl+1..9` hint timer so quick Ctrl chords
+        // (`Ctrl+C`, `Ctrl+V`, `Ctrl+1`) never flash shortcut chrome afterward.
+        if !matches!(key, "control" | "meta" | "super") {
+            self.cancel_ctrl_hint(cx);
+        }
+
+        // Blocking security/destructive modals own keyboard focus: `Esc` always rejects/cancels
+        // the front prompt, key-repeat is ignored, and global launchers are blocked behind them.
+        if self.state.has_blocking_modal() {
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            if key == "escape" {
+                if self.state.pending_pastes.pop_front().is_some() {
+                    // Cancelled multi-line paste confirmation.
+                } else if !self.state.pending_host_keys.is_empty() {
+                    self.state.resolve_host_key(HostKeyDecision::Reject);
+                } else if let Some(dialog) = self.state.pending_tls_verify.front() {
+                    let id = dialog.id;
+                    self.state.resolve_tls_verify(id, TlsTrustDecision::Reject);
+                } else if !self.state.pending_root_shares.is_empty() {
+                    self.confirm_root_share_connect(false, cx);
+                } else if self.state.pending_replace_backup.is_some() {
+                    self.confirm_replace_backup(false, cx);
+                } else if self.state.pending_rebootstrap_sync.is_some() {
+                    self.confirm_rebootstrap_sync(false, cx);
+                } else if self.state.pending_delete_identity.take().is_some() {
+                    // Dismissed referenced-identity delete confirmation without deleting.
+                }
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "escape" && self.state.palette_mode.is_none() {
+            if self.state.open_terminals_menu_open {
+                self.state.open_terminals_menu_open = false;
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.server_editor_open || self.state.editing_server_id.is_some() {
+                self.cancel_edit_server(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.folder_modal_open {
+                self.state.folder_modal_open = false;
+                self.state.renaming_folder_id = None;
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.identity_editor_open {
+                self.state.identity_editor_open = false;
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.remote_desktop_editor_open
+                || self.remote_desktop_form.editing_id.is_some()
+            {
+                self.cancel_edit_remote_desktop(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.active_section == NavSection::Snippets
+                && self
+                    .snippets_view
+                    .update(cx, |view, view_cx| view.dismiss_modals(view_cx))
+            {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.active_section == NavSection::PortForwards
+                && self
+                    .port_forward_view
+                    .update(cx, |view, view_cx| view.dismiss_modals(view_cx))
+            {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.active_section == NavSection::Workspace
+                && self
+                    .state
+                    .active_tab_mut()
+                    .is_some_and(|tab| tab.search_open)
+            {
+                let active_id = self.state.active_terminal_id();
+                if let Some(tab) = self.state.active_tab_mut() {
+                    tab.search_open = false;
+                }
+                if let Some(id) = active_id
+                    && let Some(view) = self.terminal_views.get(&id).cloned()
+                {
+                    view.update(cx, |term_view, term_cx| {
+                        term_view.focus_search_match(None, term_cx);
+                    });
+                }
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.state.split_overlay_pane.is_some() {
+                self.state.split_overlay_pane = None;
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // If Escape bubbled all the way to the root while viewing a Workspace (meaning the
+            // terminal did not already consume Esc for Vim/shell), return keyboard focus to the
+            // active terminal pane.
+            if self.state.active_section == NavSection::Workspace {
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if let Some(mode) = self.state.palette_mode {
+            let entries = self.current_palette_entries(mode, cx);
+            match key {
+                "escape" => {
+                    self.close_palette(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.state.palette_selected =
+                        wrap_selection(self.state.palette_selected, 1, entries.len());
+                    let scroll_idx =
+                        palette_scroll_child_index(&entries, self.state.palette_selected);
+                    self.palette_scroll_handle.scroll_to_item(scroll_idx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    self.state.palette_selected =
+                        wrap_selection(self.state.palette_selected, -1, entries.len());
+                    let scroll_idx =
+                        palette_scroll_child_index(&entries, self.state.palette_selected);
+                    self.palette_scroll_handle.scroll_to_item(scroll_idx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    if !event.is_held
+                        && let Some(entry) = entries.get(self.state.palette_selected)
+                        && let Some(action) = resolve_palette_enter_action(entry, primary, mods.alt)
+                    {
+                        self.execute_palette_action(action, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if primary && mods.shift {
+            match key {
+                "p" | "P" | "k" | "K" => {
+                    self.open_palette(PaletteMode::CommandPalette, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "n" | "N" => {
+                    self.open_palette(PaletteMode::NewSession, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "b" | "B" => {
+                    self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let terminal_focused = self.is_active_terminal_focused(window, cx);
+        if primary && !mods.shift && !mods.alt {
+            match key {
+                "k" | "K"
+                    if should_intercept_plain_ctrl_shortcut(
+                        key,
+                        mods.control,
+                        mods.platform,
+                        terminal_focused,
+                    ) =>
+                {
+                    self.open_palette(PaletteMode::CommandPalette, window, cx);
+                    cx.stop_propagation();
+                }
+                "n" | "N"
+                    if should_intercept_plain_ctrl_shortcut(
+                        key,
+                        mods.control,
+                        mods.platform,
+                        terminal_focused,
+                    ) =>
+                {
+                    self.open_palette(PaletteMode::NewSession, window, cx);
+                    cx.stop_propagation();
+                }
+                "b" | "B"
+                    if should_intercept_plain_ctrl_shortcut(
+                        key,
+                        mods.control,
+                        mods.platform,
+                        terminal_focused,
+                    ) =>
+                {
+                    self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                digit
+                    if digit.len() == 1
+                        && digit
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| (b'1'..=b'9').contains(b)) =>
+                {
+                    let slot = (digit.as_bytes()[0] - b'1') as usize;
+                    if let Some(ws_id) = ordered_sidebar_workspace_ids(&self.state.workspace_tabs)
+                        .get(slot)
+                        .copied()
+                    {
+                        self.state.active_tab_id = Some(ws_id);
+                        self.state.active_section = NavSection::Workspace;
+                        self.sync_monitor_visibility(cx);
+                        self.focus_active_terminal_if_workspace(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn handle_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = self.quick_connect.host.read(cx).value().trim().to_string();
-        let port: u16 = self
+        let raw_cmd = self
             .quick_connect
-            .port
+            .command
             .read(cx)
             .value()
             .trim()
-            .parse()
-            .unwrap_or(22);
+            .to_string();
+        if !raw_cmd.is_empty() {
+            if let Some(parsed) = parse_quick_connect_input(&raw_cmd) {
+                if self.spawn_quick_connect_parsed(parsed, QuickConnectSource::HomeForm, window, cx)
+                {
+                    self.quick_connect
+                        .command
+                        .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+                }
+            } else {
+                self.state.set_toast(
+                    ToastTone::Warning,
+                    self.i18n.text("home", "invalid_command").into(),
+                );
+                cx.notify();
+            }
+            return;
+        }
+        let host = self.quick_connect.host.read(cx).value().trim().to_string();
+        let raw_port = self.quick_connect.port.read(cx).value().to_string();
+        let port = match parse_optional_port(&raw_port) {
+            Ok(port) => port,
+            Err(_) => {
+                self.state.set_toast(
+                    ToastTone::Warning,
+                    self.i18n.text("home", "invalid_port").into(),
+                );
+                cx.notify();
+                return;
+            }
+        };
         let username = self
             .quick_connect
             .username
@@ -1690,7 +2919,10 @@ impl ToriiApp {
             .to_string();
 
         if host.is_empty() || username.is_empty() {
-            self.state.toast_message = Some(self.i18n.text("home", "validation_required").into());
+            self.state.set_toast(
+                ToastTone::Warning,
+                self.i18n.text("home", "validation_required").into(),
+            );
             cx.notify();
             return;
         }
@@ -1703,8 +2935,10 @@ impl ToriiApp {
                         jump_server_id: jump_id,
                     }
                 } else {
-                    self.state.toast_message =
-                        Some(self.i18n.text("home", "validation_bastion").into());
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        self.i18n.text("home", "validation_bastion").into(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -1819,7 +3053,9 @@ impl ToriiApp {
                 }));
             });
 
-        let font_family = self.state.settings.terminal.font_family.clone();
+        let resolved_font = self.resolve_terminal_font();
+        let font_family = resolved_font.primary_family;
+        let font_fallbacks = resolved_font.fallbacks;
         let font_size = self.state.settings.terminal.font_size;
         let scrolled_up_template = self
             .i18n
@@ -1833,6 +3069,7 @@ impl ToriiApp {
                 term_engine,
                 term_input_tx,
                 font_family,
+                font_fallbacks,
                 font_size,
                 scrolled_up_template,
                 on_paste,
@@ -1895,7 +3132,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
             };
@@ -1917,7 +3157,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
             };
@@ -2072,7 +3315,9 @@ impl ToriiApp {
                 }));
             });
 
-        let font_family = self.state.settings.terminal.font_family.clone();
+        let resolved_font = self.resolve_terminal_font();
+        let font_family = resolved_font.primary_family;
+        let font_fallbacks = resolved_font.fallbacks;
         let font_size = self.state.settings.terminal.font_size;
         let scrolled_up_template = self
             .i18n
@@ -2086,6 +3331,7 @@ impl ToriiApp {
                 term_engine,
                 term_input_tx,
                 font_family,
+                font_fallbacks,
                 font_size,
                 scrolled_up_template,
                 on_paste,
@@ -2144,7 +3390,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
                 Err(join_error) => {
@@ -2153,7 +3402,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
             };
@@ -2210,7 +3462,10 @@ impl ToriiApp {
             drop(reader);
             let final_status = match reader_error {
                 Some(message) => {
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message.clone())));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message: message.clone(),
+                    }));
                     TabStatus::Error(message)
                 }
                 None => TabStatus::Disconnected,
@@ -2328,24 +3583,46 @@ impl ToriiApp {
                 preview,
                 contains_control_chars,
             } => {
+                let (target_title, is_local_target) = self
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .map(|tab| (tab.title.clone(), tab.target.is_local()))
+                    .unwrap_or_else(|| (self.i18n.text("nav", "workspace").to_string(), false));
+                let has_trailing_newline = text.ends_with('\n') || text.ends_with('\r');
                 self.state.pending_pastes.push_back(PendingPasteDialog {
                     tab_id,
+                    target_title,
+                    is_local_target,
                     text,
                     line_count,
                     preview,
                     contains_control_chars,
+                    has_trailing_newline,
                 });
                 cx.notify();
             }
         }
     }
 
-    fn send_encoded_paste(&self, tab_id: u64, text: &str) {
-        if let Some(tab) = self.state.tabs.iter().find(|item| item.id == tab_id)
+    fn send_encoded_paste(&mut self, tab_id: u64, text: &str) {
+        if let Some(tab) = self
+            .state
+            .tabs
+            .iter()
+            .find(|item| item.id == tab_id && item.status == TabStatus::Connected)
             && let Ok(guard) = tab.engine.lock()
         {
             let encoded = guard.encode_paste(text);
             drop(tab.input_tx.send(TerminalInputCommand::Bytes(encoded)));
+        } else {
+            self.state.set_toast(
+                ToastTone::Warning,
+                self.i18n
+                    .text("terminal", "paste_target_closed")
+                    .to_string(),
+            );
         }
     }
 
@@ -2407,6 +3684,37 @@ impl ToriiApp {
         });
     }
 
+    fn delete_identity_now(&self, identity_id: IdentityId) {
+        let removed = self
+            .state
+            .identities
+            .iter()
+            .find(|item| item.id == identity_id)
+            .cloned();
+        let services = self.services.clone();
+        let runtime = services.runtime.clone();
+        runtime.spawn(async move {
+            if let Err(err) = services.identities.delete(identity_id).await {
+                drop(services.ui_tx.send(UiEvent::StatusToast {
+                    tone: ToastTone::Error,
+                    message: err.to_string(),
+                }));
+                return;
+            }
+            if let Some(identity) = removed {
+                for secret_ref in [identity.secret_ref, identity.passphrase_ref]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Err(err) = services.secrets.delete(&secret_ref).await {
+                        tracing::debug!(error = %err, "failed to delete orphaned identity secret");
+                    }
+                }
+            }
+            Self::spawn_reload_data(services);
+        });
+    }
+
     fn clear_identity_form_fields(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.identity_form
             .name
@@ -2441,6 +3749,8 @@ impl ToriiApp {
             return;
         };
         self.state.editing_server_id = Some(server_id);
+        self.state.server_editor_open = true;
+        self.server_form.selected_folder_id = server.folder_id;
         self.server_form
             .name
             .update(cx, |i, cx| i.set_value(server.name, window, cx));
@@ -2525,7 +3835,9 @@ impl ToriiApp {
     }
 
     fn cancel_edit_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.server_editor_open = false;
         self.state.editing_server_id = None;
+        self.server_form.selected_folder_id = None;
         self.server_form
             .name
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -2559,10 +3871,16 @@ impl ToriiApp {
         self.server_form.selected_identity_id = None;
         self.server_form.jump_server_id = None;
         self.server_form.transport_choice = ServerTransportChoice::DirectTcp;
+        self.focus_active_terminal_if_workspace(window, cx);
         cx.notify();
     }
 
-    fn handle_save_server(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_save_server(
+        &mut self,
+        connect_after_save: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = self.server_form.name.read(cx).value().trim().to_string();
         let host = self.server_form.host.read(cx).value().trim().to_string();
         let port: u16 = self
@@ -2804,11 +4122,7 @@ impl ToriiApp {
             .collect();
 
         let now_ms = current_epoch_ms();
-        let folder_id = match self.state.folder_filter {
-            FolderFilter::Folder(id) => Some(id),
-            FolderFilter::Ungrouped => None,
-            FolderFilter::All => existing.as_ref().and_then(|item| item.folder_id),
-        };
+        let folder_id = self.server_form.selected_folder_id;
         let profile = ServerProfile {
             id: existing
                 .as_ref()
@@ -2891,6 +4205,7 @@ impl ToriiApp {
                         servers,
                         identities,
                         settings,
+                        connect_after_save: connect_after_save.then_some(profile.id),
                     }));
                 }
                 Err(err) => {
@@ -3028,6 +4343,174 @@ impl ToriiApp {
             }
         });
     }
+
+    fn build_remote_desktop_callbacks(app_weak: &WeakEntity<Self>) -> RemoteDesktopEditorCallbacks {
+        RemoteDesktopEditorCallbacks {
+            on_open_new: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.cancel_edit_remote_desktop(window, app_cx);
+                        app.state.remote_desktop_editor_open = true;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_set_protocol: {
+                let weak = app_weak.clone();
+                Rc::new(move |protocol, window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.set_remote_desktop_protocol(protocol, window, app_cx);
+                    }));
+                })
+            },
+            on_set_ssh_tunnel: {
+                let weak = app_weak.clone();
+                Rc::new(move |tunnel, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.use_ssh_tunnel = tunnel;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_select_server: {
+                let weak = app_weak.clone();
+                Rc::new(move |server_id, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.selected_server_id = server_id;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_clipboard: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.enable_clipboard =
+                            !app.remote_desktop_form.enable_clipboard;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_audio: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.enable_audio =
+                            !app.remote_desktop_form.enable_audio;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_dynamic_resize: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.enable_dynamic_resize =
+                            !app.remote_desktop_form.enable_dynamic_resize;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_clear_certificate: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.preserved_tls_fingerprint = None;
+                        app.remote_desktop_form.shared_folders.clear();
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_toggle_share_read_only: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.share_read_only =
+                            !app.remote_desktop_form.share_read_only;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_add_share: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.add_remote_desktop_share(window, app_cx);
+                    }));
+                })
+            },
+            on_remove_share: {
+                let weak = app_weak.clone();
+                Rc::new(move |index, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        if index < app.remote_desktop_form.shared_folders.len() {
+                            app.remote_desktop_form.shared_folders.remove(index);
+                            app_cx.notify();
+                        }
+                    }));
+                })
+            },
+            on_toggle_session_only: {
+                let weak = app_weak.clone();
+                Rc::new(move |_window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.remote_desktop_form.session_only_password =
+                            !app.remote_desktop_form.session_only_password;
+                        app_cx.notify();
+                    }));
+                })
+            },
+            on_save_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.handle_save_remote_desktop(false, window, app_cx);
+                    }));
+                })
+            },
+            on_save_and_connect: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.handle_save_remote_desktop(true, window, app_cx);
+                    }));
+                })
+            },
+            on_cancel_edit: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.cancel_edit_remote_desktop(window, app_cx);
+                    }));
+                })
+            },
+            on_edit_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |profile_id, window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.begin_edit_remote_desktop(profile_id, window, app_cx);
+                    }));
+                })
+            },
+            on_connect_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |profile_id, window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.open_remote_desktop_tab(profile_id, true, window, app_cx);
+                    }));
+                })
+            },
+            on_delete_profile: {
+                let weak = app_weak.clone();
+                Rc::new(move |profile_id, _window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.handle_delete_remote_desktop(profile_id, app_cx);
+                    }));
+                })
+            },
+        }
+    }
 }
 
 impl Render for ToriiApp {
@@ -3070,6 +4553,22 @@ impl Render for ToriiApp {
                 }));
             });
         }
+        if let Some(server_id) = self.state.pending_connect_server_id.take() {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.open_saved_server(server_id, window, app_cx);
+                }));
+            });
+        }
+        if let Some(profile_id) = self.state.pending_connect_remote_desktop_id.take() {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.open_remote_desktop_tab(profile_id, true, window, app_cx);
+                }));
+            });
+        }
         if self.state.settings_refresh_form {
             self.state.settings_refresh_form = false;
             let weak = cx.entity().downgrade();
@@ -3077,8 +4576,8 @@ impl Render for ToriiApp {
                 drop(weak.update(cx, |app, app_cx| {
                     let settings = app.state.settings.clone();
                     let terminal = settings.terminal;
+                    app.refresh_font_dropdown(window, app_cx);
                     for (input, value) in [
-                        (&app.settings_form.font_family, terminal.font_family),
                         (
                             &app.settings_form.font_size,
                             format!("{:.1}", terminal.font_size),
@@ -3129,16 +4628,16 @@ impl Render for ToriiApp {
                 }));
             });
         }
-        let is_dark = cx.theme().is_dark();
         let app_weak = cx.entity().downgrade();
 
         let on_select_section = {
             let weak = app_weak.clone();
             Rc::new(
-                move |section: NavSection, _window: &mut Window, cx: &mut App| {
+                move |section: NavSection, window: &mut Window, cx: &mut App| {
                     drop(weak.update(cx, |app, app_cx| {
-                        app.state.active_section = section;
+                        app.state.navigate_to(section);
                         app.sync_monitor_visibility(app_cx);
+                        app.focus_active_terminal_if_workspace(window, app_cx);
                         app_cx.notify();
                     }));
                 },
@@ -3154,22 +4653,112 @@ impl Render for ToriiApp {
             })
         };
 
+        let closed_tab_undo = if self.state.undo_banner_visible {
+            self.state.closed_tabs_undo.back()
+        } else {
+            None
+        };
+        let on_reopen_closed_tab: crate::components::ActionCallback = {
+            let weak = app_weak.clone();
+            Rc::new(move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.reopen_closed_tab(window, app_cx);
+                }));
+            })
+        };
+        let on_dismiss_closed_tab: crate::components::ActionCallback = {
+            let weak = app_weak.clone();
+            Rc::new(move |_window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.state.dismiss_closed_tab_undo();
+                    app_cx.notify();
+                }));
+            })
+        };
+
         let sidebar = render_sidebar(
             SidebarProps {
                 active: self.state.active_section,
                 collapsed: self.state.sidebar_collapsed,
-                active_tab_count: self.state.workspace_tab_count(),
+                width_px: self.state.sidebar_width_px(),
+                resizing: self.state.sidebar_resizing,
+                ctrl_held: self.state.ctrl_held,
+                redaction: self.state.privacy_redaction,
+                workspace_tabs: &self.state.workspace_tabs,
+                workspace_layouts: &self.state.workspace_layouts,
+                active_tab_id: self.state.active_tab_id,
+                servers: &self.state.servers,
+                remote_desktops: &self.state.remote_desktops,
+                library_counts: LibraryCounts {
+                    servers: self.state.servers.len(),
+                    identities: self.state.identities.len(),
+                    snippets: self.state.snippets.len(),
+                    port_forwards: self.state.port_forwards.len(),
+                    remote_desktops: self.state.remote_desktops.len(),
+                },
+                closed_tab_undo,
+                sync_enabled: self.state.settings.sync.enabled,
+                sync_ui: &self.state.sync_ui,
                 i18n: &self.i18n,
-                is_dark,
-                has_local_tab: self.state.has_local_tab(),
                 vault_status: self.state.vault_status,
                 on_select: on_select_section,
-                on_toggle_collapse,
-                on_open_local_shell: {
+                on_select_workspace: {
                     let weak = app_weak.clone();
-                    Rc::new(move |window, cx| {
+                    Rc::new(move |ws_id: u64, window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
-                            app.open_local_shell(None, window, app_cx);
+                            app.state.active_tab_id = Some(ws_id);
+                            app.state.active_section = NavSection::Workspace;
+                            app.sync_monitor_visibility(app_cx);
+                            app.focus_active_terminal_if_workspace(window, app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_select_pane: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |(ws_id, pane_id): (u64, PaneId), window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.active_tab_id = Some(ws_id);
+                            app.state.active_section = NavSection::Workspace;
+                            if let Some(layout) = app.state.workspace_layouts.get_mut(&ws_id) {
+                                layout.select(pane_id);
+                            }
+                            app.state.sync_workspace_status(ws_id);
+                            app.sync_monitor_visibility(app_cx);
+                            app.focus_active_terminal_if_workspace(window, app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_close_workspace: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |ws_id: u64, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.close_workspace_tab(ws_id, app_cx);
+                        }));
+                    })
+                },
+                on_reopen_closed_tab: on_reopen_closed_tab.clone(),
+                on_dismiss_closed_tab: on_dismiss_closed_tab.clone(),
+                on_toggle_collapse,
+                on_start_resize: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |mouse_x: f32, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            let current = app.state.sidebar_width_px();
+                            app.state.sidebar_resizing = true;
+                            app.state.sidebar_resize_grab_offset_px = mouse_x - current;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_reset_width: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.sidebar_resizing = false;
+                            app.state.reset_sidebar_width();
+                            app_cx.notify();
                         }));
                     })
                 },
@@ -3181,9 +4770,37 @@ impl Render for ToriiApp {
                         }));
                     })
                 },
+                on_sync_action: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            if app.state.settings.sync.enabled {
+                                app.handle_sync_now(false, app_cx);
+                            } else {
+                                app.state.active_section = NavSection::Settings;
+                                app.sync_monitor_visibility(app_cx);
+                                app_cx.notify();
+                            }
+                        }));
+                    })
+                },
             },
             cx,
         );
+
+        let connected_servers: HashSet<ServerId> = self
+            .state
+            .workspace_tabs
+            .iter()
+            .filter(|tab| matches!(tab.status, TabStatus::Connected))
+            .filter_map(|tab| tab.target.remote_server_id())
+            .collect();
+        let sidebar_width = if self.state.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_PX
+        } else {
+            self.state.sidebar_width_px()
+        };
+        let detail_width_px = (f32::from(window.viewport_size().width) - sidebar_width).max(320.0);
 
         let content = match self.state.active_section {
             NavSection::Home => {
@@ -3198,6 +4815,16 @@ impl Render for ToriiApp {
                         },
                     )
                 };
+                let on_toggle_options = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.quick_connect.options_expanded =
+                                !app.quick_connect.options_expanded;
+                            app_cx.notify();
+                        }));
+                    })
+                };
                 let on_quick_connect = {
                     let weak = app_weak.clone();
                     Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -3206,12 +4833,29 @@ impl Render for ToriiApp {
                         }));
                     })
                 };
-                let on_connect_server = {
+                let on_run_recent_command = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |cmd: String, window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            if let Some(parsed) = parse_quick_connect_input(&cmd) {
+                                app.spawn_quick_connect_parsed(
+                                    parsed,
+                                    QuickConnectSource::Isolated,
+                                    window,
+                                    app_cx,
+                                );
+                            }
+                        }));
+                    })
+                };
+                let on_connect_server_tool = {
                     let weak = app_weak.clone();
                     Rc::new(
-                        move |server_id: ServerId, window: &mut Window, cx: &mut App| {
+                        move |(server_id, tool): (ServerId, PaneTool),
+                              window: &mut Window,
+                              cx: &mut App| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.open_saved_server(server_id, window, app_cx);
+                                app.open_saved_server_with_tool(server_id, tool, window, app_cx);
                             }));
                         },
                     )
@@ -3227,6 +4871,57 @@ impl Render for ToriiApp {
                         },
                     )
                 };
+                let on_apply_suggestion = {
+                    let weak = app_weak.clone();
+                    Rc::new(
+                        move |suggested: String, window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                let explicit_port = parse_quick_connect_input(&suggested)
+                                    .filter(|parsed| parsed.port_explicit)
+                                    .map(|parsed| parsed.port.to_string());
+                                app.quick_connect.command.update(app_cx, |input, cx| {
+                                    input.set_value(suggested, window, cx);
+                                });
+                                if let Some(port_text) = explicit_port {
+                                    app.quick_connect.port.update(app_cx, |input, cx| {
+                                        input.set_value(port_text, window, cx);
+                                    });
+                                }
+                                app_cx.notify();
+                            }));
+                        },
+                    )
+                };
+                let on_edit_server = {
+                    let weak = app_weak.clone();
+                    Rc::new(
+                        move |server_id: ServerId, window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.begin_edit_server(server_id, window, app_cx);
+                            }));
+                        },
+                    )
+                };
+                let on_new_server = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.cancel_edit_server(window, app_cx);
+                            app.state.server_editor_open = true;
+                            app_cx.notify();
+                        }));
+                    })
+                };
+                let on_show_all_servers = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.navigate_to(NavSection::Servers);
+                            app.sync_monitor_visibility(app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                };
                 let on_open_local = {
                     let weak = app_weak.clone();
                     Rc::new(move |index: usize, window: &mut Window, cx: &mut App| {
@@ -3235,38 +4930,151 @@ impl Render for ToriiApp {
                         }));
                     })
                 };
+                let on_hover_server = {
+                    let weak = app_weak.clone();
+                    Rc::new(
+                        move |(server_id, is_hovered), _window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                if is_hovered {
+                                    if app.state.hovered_server_id != Some(server_id) {
+                                        app.state.hovered_server_id = Some(server_id);
+                                        app_cx.notify();
+                                    }
+                                } else if app.state.hovered_server_id == Some(server_id) {
+                                    app.state.hovered_server_id = None;
+                                    app_cx.notify();
+                                }
+                            }));
+                        },
+                    )
+                };
                 render_home_view(
-                    &self.quick_connect,
-                    &self.state.servers,
-                    &self.i18n,
-                    is_dark,
-                    on_select_mode,
-                    on_select_jump,
-                    on_quick_connect,
-                    on_connect_server,
-                    &self.local_shells,
-                    self.state.has_local_tab(),
-                    on_open_local,
+                    HomeViewProps {
+                        form: &self.quick_connect,
+                        servers: &self.state.servers,
+                        folders: &self.state.folders,
+                        identities: &self.state.identities,
+                        connected_servers: &connected_servers,
+                        latest_samples: &self.state.latest_monitor_samples,
+                        recent_commands: &self.state.recent_quick_connects,
+                        local_shells: &self.local_shells,
+                        has_local_tab: self.state.has_local_tab(),
+                        hovered_server_id: self.state.hovered_server_id,
+                        redaction: self.state.privacy_redaction,
+                        container_width_px: detail_width_px,
+                        i18n: &self.i18n,
+                        on_select_mode,
+                        on_select_jump,
+                        on_toggle_options,
+                        on_quick_connect,
+                        on_apply_suggestion,
+                        on_run_recent_command,
+                        on_connect_server_tool,
+                        on_edit_server,
+                        on_hover_server,
+                        on_new_server,
+                        on_show_all_servers,
+                        on_open_local,
+                    },
+                    window,
                     cx,
                 )
                 .into_any_element()
             }
             NavSection::Servers => {
                 let callbacks = ServersViewCallbacks {
-                    on_select_filter: {
+                    on_select_protocol: {
                         let weak = app_weak.clone();
-                        Rc::new(move |filter, _window, cx| {
+                        Rc::new(move |proto, _window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.state.folder_filter = filter;
+                                app.state.servers_protocol_filter = proto;
                                 app_cx.notify();
                             }));
                         })
                     },
-                    on_add_folder: {
+                    on_select_view_mode: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |mode, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.servers_view_mode = mode;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_clear_filters: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.folder_filter = FolderFilter::All;
+                                app.state.servers_protocol_filter = ServersProtocolFilter::All;
+                                app.servers_search_input.update(app_cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_cycle_privacy: {
                         let weak = app_weak.clone();
                         Rc::new(move |_window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.handle_save_folder(app_cx);
+                                let next = app.state.privacy_redaction.next();
+                                app.set_privacy_redaction(next, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_open_terminals_menu: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.open_terminals_menu_open =
+                                    !app.state.open_terminals_menu_open;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_close_open_terminals_menu: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.open_terminals_menu_open = false;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_focus_workspace: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |ws_id: u64, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.active_tab_id = Some(ws_id);
+                                app.state.active_section = NavSection::Workspace;
+                                app.sync_monitor_visibility(app_cx);
+                                app.focus_active_terminal_if_workspace(window, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_open_new_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.cancel_edit_server(window, app_cx);
+                                app.state.server_editor_open = true;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_open_new_folder: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.renaming_folder_id = None;
+                                app.server_form.folder_name.update(app_cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
+                                app.state.folder_modal_open = true;
+                                app_cx.notify();
                             }));
                         })
                     },
@@ -3282,20 +5090,9 @@ impl Render for ToriiApp {
                                     app.server_form.folder_name.update(app_cx, |input, cx| {
                                         input.set_value(existing_name, window, cx);
                                     });
+                                    app.state.folder_modal_open = true;
                                     app_cx.notify();
                                 }
-                            }));
-                        })
-                    },
-                    on_cancel_rename_folder: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.state.renaming_folder_id = None;
-                                app.server_form.folder_name.update(app_cx, |input, cx| {
-                                    input.set_value("", window, cx);
-                                });
-                                app_cx.notify();
                             }));
                         })
                     },
@@ -3305,6 +5102,7 @@ impl Render for ToriiApp {
                             drop(weak.update(cx, |app, _app_cx| {
                                 if app.state.renaming_folder_id == Some(folder_id) {
                                     app.state.renaming_folder_id = None;
+                                    app.state.folder_modal_open = false;
                                     app.state.clear_folder_form = true;
                                 }
                                 if app.state.folder_filter == FolderFilter::Folder(folder_id) {
@@ -3321,76 +5119,6 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
-                    on_set_identity: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |identity_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.selected_identity_id = identity_id;
-                                if let Some(id) = identity_id
-                                    && let Some(identity) =
-                                        app.state.identities.iter().find(|item| item.id == id)
-                                {
-                                    app.server_form.auth_method = identity.auth_method;
-                                }
-                                app.refresh_input_placeholders(window, app_cx);
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_set_auth: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |method, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.auth_method = method;
-                                app.refresh_input_placeholders(window, app_cx);
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_set_transport: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |choice, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.transport_choice = choice;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_set_jump_server: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |jump_id, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.jump_server_id = jump_id;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_session_only: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.server_form.session_only_secret =
-                                    !app.server_form.session_only_secret;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_save_server: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.handle_save_server(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_cancel_edit: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.cancel_edit_server(window, app_cx);
-                            }));
-                        })
-                    },
                     on_edit_server: {
                         let weak = app_weak.clone();
                         Rc::new(move |server_id, window, cx| {
@@ -3399,11 +5127,45 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_hover_server: {
+                        let weak = app_weak.clone();
+                        Rc::new(
+                            move |(server_id, is_hovered), _window: &mut Window, cx: &mut App| {
+                                drop(weak.update(cx, |app, app_cx| {
+                                    if is_hovered {
+                                        if app.state.hovered_server_id != Some(server_id) {
+                                            app.state.hovered_server_id = Some(server_id);
+                                            app_cx.notify();
+                                        }
+                                    } else if app.state.hovered_server_id == Some(server_id) {
+                                        app.state.hovered_server_id = None;
+                                        app_cx.notify();
+                                    }
+                                }));
+                            },
+                        )
+                    },
                     on_connect_server: {
                         let weak = app_weak.clone();
                         Rc::new(move |server_id, window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.open_saved_server(server_id, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_connect_server_tool: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |(server_id, tool), window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_saved_server_with_tool(server_id, tool, window, app_cx);
+                            }));
+                        })
+                    },
+                    on_connect_remote_desktop: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |profile_id, window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.open_remote_desktop_tab(profile_id, true, window, app_cx);
                             }));
                         })
                     },
@@ -3491,74 +5253,69 @@ impl Render for ToriiApp {
                 render_servers_view(
                     &self.state.folders,
                     &self.state.servers,
+                    &self.state.remote_desktops,
                     &self.state.identities,
+                    &connected_servers,
+                    &self.state.latest_monitor_samples,
+                    &self.state.workspace_tabs,
                     self.state.folder_filter,
-                    self.state.editing_server_id,
-                    self.state.renaming_folder_id,
-                    &self.server_form,
-                    self.state.keyring_unavailable_notice,
+                    self.state.servers_protocol_filter,
+                    self.state.servers_view_mode,
+                    self.state.hovered_server_id,
+                    self.state.privacy_redaction,
+                    &self.servers_search_input,
+                    self.state.open_terminals_menu_open,
                     &self.local_shells,
-                    self.state.has_local_tab(),
+                    detail_width_px,
                     &self.i18n,
                     &callbacks,
+                    window,
                     cx,
                 )
                 .into_any_element()
             }
             NavSection::Identities => render_identities_view(
                 &self.state.identities,
-                &self.identity_form,
-                self.state.last_import_summary.as_ref(),
+                &self.state.servers,
                 &self.i18n,
                 {
                     let weak = app_weak.clone();
-                    Rc::new(move |method, window, cx| {
+                    Rc::new(move |_window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
-                            app.identity_form.auth_method = method;
-                            app.refresh_input_placeholders(window, app_cx);
+                            app.state.identity_editor_open = true;
                             app_cx.notify();
                         }));
                     })
                 },
                 {
                     let weak = app_weak.clone();
-                    Rc::new(move |window, cx| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.handle_save_identity(window, app_cx);
-                        }));
-                    })
-                },
-                {
-                    let weak = app_weak.clone();
                     Rc::new(move |identity_id, _window, cx| {
-                        drop(weak.update(cx, |app, _app_cx| {
-                            let removed = app
+                        drop(weak.update(cx, |app, app_cx| {
+                            let affected: Vec<String> = app
                                 .state
-                                .identities
+                                .servers
                                 .iter()
-                                .find(|item| item.id == identity_id)
-                                .cloned();
-                            let services = app.services.clone();
-                            let runtime = services.runtime.clone();
-                            runtime.spawn(async move {
-                                if let Err(err) = services.identities.delete(identity_id).await {
-                                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
-                                    return;
-                                }
-                                if let Some(identity) = removed {
-                                    for secret_ref in
-                                        [identity.secret_ref, identity.passphrase_ref]
-                                            .into_iter()
-                                            .flatten()
-                                    {
-                                        if let Err(err) = services.secrets.delete(&secret_ref).await
-                                        {
-                                            tracing::debug!(error = %err, "failed to delete orphaned identity secret");
-                                        }
-                                    }
-                                }
-                                Self::spawn_reload_data(services);
-                            });
+                                .filter(|server| server.identity_id == Some(identity_id))
+                                .map(|server| server.name.clone())
+                                .collect();
+                            if affected.is_empty() {
+                                app.delete_identity_now(identity_id);
+                            } else {
+                                let identity_name = app
+                                    .state
+                                    .identities
+                                    .iter()
+                                    .find(|item| item.id == identity_id)
+                                    .map(|item| item.name.clone())
+                                    .unwrap_or_default();
+                                app.state.pending_delete_identity =
+                                    Some(PendingDeleteIdentityDialog {
+                                        identity_id,
+                                        identity_name,
+                                        affected_servers: affected,
+                                    });
+                                app_cx.notify();
+                            }
                         }));
                     })
                 },
@@ -3581,12 +5338,32 @@ impl Render for ToriiApp {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.active_tab_id = Some(tab_id);
                                 app.sync_monitor_visibility(app_cx);
-                                if let Some(term_id) = app.state.active_terminal_id()
-                                    && let Some(view) = app.terminal_views.get(&term_id).cloned()
-                                {
-                                    view.update(app_cx, |term_view, term_cx| {
-                                        term_view.focus(window, term_cx);
-                                    });
+                                app.focus_active_terminal_if_workspace(window, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_select_pane: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |(ws_id, pane_id), window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.active_tab_id = Some(ws_id);
+                                if let Some(layout) = app.state.workspace_layouts.get_mut(&ws_id) {
+                                    layout.select(pane_id);
+                                }
+                                app.state.sync_workspace_status(ws_id);
+                                app.sync_monitor_visibility(app_cx);
+                                app.focus_active_terminal_if_workspace(window, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_split_axis: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |ws_id, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                if let Some(layout) = app.state.workspace_layouts.get_mut(&ws_id) {
+                                    layout.toggle_root_axis();
                                 }
                                 app_cx.notify();
                             }));
@@ -3596,78 +5373,7 @@ impl Render for ToriiApp {
                         let weak = app_weak.clone();
                         Rc::new(move |tab_id, _window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                if app.workspace_has_dirty(tab_id, app_cx) {
-                                    app.state.toast_message = Some(
-                                        app.i18n.text("editor", "close_dirty_pane").to_string(),
-                                    );
-                                    app_cx.notify();
-                                    return;
-                                }
-                                if let Some(removed) = app.state.close_tab(tab_id)
-                                    && removed.target.is_ephemeral()
-                                    && let Some(server_id) = removed.target.remote_server_id()
-                                    && !app
-                                        .state
-                                        .workspace_tabs
-                                        .iter()
-                                        .any(|item| item.target.remote_server_id() == Some(server_id))
-                                {
-                                    let pool = app.services.pool.clone();
-                                    app.services.runtime.spawn(async move {
-                                        pool.disconnect(server_id).await;
-                                    });
-                                }
-                                app.remove_workspace_views(tab_id, app_cx);
-                                app.sync_monitor_visibility(app_cx);
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_reconnect_tab: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |tab_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                let target = app
-                                    .state
-                                    .workspace_tabs
-                                    .iter()
-                                    .find(|tab| tab.id == tab_id)
-                                    .map(|tab| tab.target.clone());
-                                match target {
-                                    Some(WorkspaceTabTarget::Remote {
-                                        server_id,
-                                        is_ephemeral: false,
-                                    }) => {
-                                        if app.workspace_has_dirty(tab_id, app_cx) {
-                                            app.state.toast_message = Some(
-                                                app.i18n
-                                                    .text("editor", "close_dirty_pane")
-                                                    .to_string(),
-                                            );
-                                            app_cx.notify();
-                                            return;
-                                        }
-                                        app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id, app_cx);
-                                        app.sync_monitor_visibility(app_cx);
-                                        app.open_saved_server(server_id, window, app_cx);
-                                    }
-                                    Some(WorkspaceTabTarget::Local { profile }) => {
-                                        app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id, app_cx);
-                                        app.sync_monitor_visibility(app_cx);
-                                        app.spawn_local_terminal_tab(profile, None, window, app_cx);
-                                    }
-                                    Some(WorkspaceTabTarget::RemoteDesktop { profile_id }) => {
-                                        app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id, app_cx);
-                                        app.sync_monitor_visibility(app_cx);
-                                        app.open_remote_desktop_tab(
-                                            profile_id, true, window, app_cx,
-                                        );
-                                    }
-                                    _ => {}
-                                }
+                                app.close_workspace_tab(tab_id, app_cx);
                             }));
                         })
                     },
@@ -3746,7 +5452,7 @@ impl Render for ToriiApp {
                     },
                     on_close_search: {
                         let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
+                        Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 let active_id = app.state.active_terminal_id();
                                 if let Some(tab) = app.state.active_tab_mut() {
@@ -3759,6 +5465,7 @@ impl Render for ToriiApp {
                                         term_view.focus_search_match(None, term_cx);
                                     });
                                 }
+                                app.focus_active_terminal_if_workspace(window, app_cx);
                                 app_cx.notify();
                             }));
                         })
@@ -3766,11 +5473,18 @@ impl Render for ToriiApp {
                 };
                 let pane_content = self.render_workspace_panes(cx);
                 let transfer_drawer = self.render_transfer_drawer(cx);
+                let show_session_tabs =
+                    self.state.sidebar_collapsed || self.state.always_show_session_tabs;
                 render_workspace_view(
                     &self.state.workspace_tabs,
+                    &self.state.workspace_layouts,
                     &self.state.tabs,
                     self.state.active_tab_id,
                     self.state.active_terminal_id(),
+                    show_session_tabs,
+                    self.state.privacy_redaction,
+                    &self.state.servers,
+                    &self.state.remote_desktops,
                     pane_content,
                     transfer_drawer,
                     &self.search_input,
@@ -3783,169 +5497,66 @@ impl Render for ToriiApp {
             NavSection::PortForwards => self.port_forward_view.clone().into_any_element(),
             NavSection::Snippets => self.snippets_view.clone().into_any_element(),
             NavSection::RemoteDesktop => {
-                let callbacks = RemoteDesktopEditorCallbacks {
-                    on_set_protocol: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |protocol, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.set_remote_desktop_protocol(protocol, window, app_cx);
-                            }));
-                        })
-                    },
-                    on_set_ssh_tunnel: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |tunnel, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.use_ssh_tunnel = tunnel;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_select_server: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |server_id, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.selected_server_id = server_id;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_clipboard: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.enable_clipboard =
-                                    !app.remote_desktop_form.enable_clipboard;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_audio: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.enable_audio =
-                                    !app.remote_desktop_form.enable_audio;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_dynamic_resize: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.enable_dynamic_resize =
-                                    !app.remote_desktop_form.enable_dynamic_resize;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_clear_certificate: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.preserved_tls_fingerprint = None;
-                                app.remote_desktop_form.shared_folders.clear();
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_toggle_share_read_only: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.share_read_only =
-                                    !app.remote_desktop_form.share_read_only;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_add_share: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.add_remote_desktop_share(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_remove_share: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |index, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                if index < app.remote_desktop_form.shared_folders.len() {
-                                    app.remote_desktop_form.shared_folders.remove(index);
-                                    app_cx.notify();
-                                }
-                            }));
-                        })
-                    },
-                    on_toggle_session_only: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.remote_desktop_form.session_only_password =
-                                    !app.remote_desktop_form.session_only_password;
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_save_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.handle_save_remote_desktop(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_cancel_edit: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.cancel_edit_remote_desktop(window, app_cx);
-                            }));
-                        })
-                    },
-                    on_edit_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |profile_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.begin_edit_remote_desktop(profile_id, window, app_cx);
-                            }));
-                        })
-                    },
-                    on_connect_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |profile_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.open_remote_desktop_tab(profile_id, true, window, app_cx);
-                            }));
-                        })
-                    },
-                    on_delete_profile: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |profile_id, _window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.handle_delete_remote_desktop(profile_id, app_cx);
-                            }));
-                        })
-                    },
-                };
-                v_flex()
-                    .size_full()
-                    .child(render_remote_desktop_manager(
-                        &self.state.remote_desktops,
-                        &self.state.servers,
-                        &self.remote_desktop_form,
-                        self.state.keyring_unavailable_notice,
-                        &self.i18n,
-                        &callbacks,
-                        cx,
-                    ))
-                    .overflow_y_scrollbar()
-                    .into_any_element()
+                let callbacks = Self::build_remote_desktop_callbacks(&app_weak);
+                render_remote_desktop_manager(
+                    &self.state.remote_desktops,
+                    self.state.privacy_redaction,
+                    &self.i18n,
+                    &callbacks,
+                    cx,
+                )
+                .into_any_element()
             }
             NavSection::Settings => {
                 let callbacks = SettingsCallbacks {
+                    on_select_category: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |category: SettingsCategory, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.select_settings_category(category);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_back: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings_back();
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_forward: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings_forward();
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_preview: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings_preview_visible =
+                                    !app.state.settings_preview_visible;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_reset_terminal: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.settings.terminal =
+                                    domain::model::TerminalSettings::default();
+                                app.state.settings_refresh_form = true;
+                                app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
                     on_set_locale: {
                         let weak = app_weak.clone();
                         Rc::new(move |locale: UiLocale, window, cx| {
@@ -3961,6 +5572,25 @@ impl Render for ToriiApp {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.settings.ui_theme = mode;
                                 app.save_settings(window, app_cx);
+                            }));
+                        })
+                    },
+                    on_set_privacy_redaction: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |level: PrivacyRedactionLevel, _window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.set_privacy_redaction(level, app_cx);
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_toggle_always_show_session_tabs: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |_window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.always_show_session_tabs =
+                                    !app.state.always_show_session_tabs;
+                                app_cx.notify();
                             }));
                         })
                     },
@@ -4002,74 +5632,19 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
+                    on_rescan_fonts: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.handle_rescan_fonts(window, app_cx);
+                            }));
+                        })
+                    },
                     on_save_terminal: {
                         let weak = app_weak.clone();
                         Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                let local_shell = app
-                                    .settings_form
-                                    .local_shell_program
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let family = app
-                                    .settings_form
-                                    .font_family
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let size_raw = app
-                                    .settings_form
-                                    .font_size
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let scrollback_raw = app
-                                    .settings_form
-                                    .scrollback_lines
-                                    .read(app_cx)
-                                    .value()
-                                    .trim()
-                                    .to_string();
-                                let Ok(size_val) = size_raw.parse::<f32>() else {
-                                    app.state.toast_message = Some(
-                                        app.i18n
-                                            .text("settings", "invalid_font_size")
-                                            .to_string(),
-                                    );
-                                    app_cx.notify();
-                                    return;
-                                };
-                                let Ok(scrollback) = scrollback_raw.parse::<usize>() else {
-                                    app.state.toast_message = Some(
-                                        app.i18n
-                                            .text("settings", "invalid_scrollback")
-                                            .to_string(),
-                                    );
-                                    app_cx.notify();
-                                    return;
-                                };
-                                let mut candidate = app.state.settings.clone();
-                                candidate.terminal.local_shell_program = if local_shell.is_empty() {
-                                    None
-                                } else {
-                                    Some(local_shell)
-                                };
-                                if !family.is_empty() {
-                                    candidate.terminal.font_family = family;
-                                }
-                                candidate.terminal.font_size = size_val;
-                                candidate.terminal.scrollback_lines = scrollback;
-                                if let Err(error) = candidate.validate() {
-                                    app.state.toast_message = Some(error.to_string());
-                                    app_cx.notify();
-                                    return;
-                                }
-                                app.state.settings = candidate;
-                                app.save_settings(window, app_cx);
+                                app.handle_save_terminal_settings(window, app_cx);
                             }));
                         })
                     },
@@ -4218,7 +5793,24 @@ impl Render for ToriiApp {
                         })
                     },
                 };
+                let effective_sidebar_w = if self.state.sidebar_collapsed {
+                    SIDEBAR_COLLAPSED_PX
+                } else {
+                    self.state.sidebar_width_px()
+                };
+                let settings_available_w =
+                    (f32::from(window.viewport_size().width) - effective_sidebar_w).max(320.0);
+                let resolved_font = self.resolve_terminal_font();
                 render_settings_view(
+                    self.state.settings_category,
+                    self.state.can_settings_back(),
+                    self.state.can_settings_forward(),
+                    self.state.settings_animate_detail,
+                    self.state.settings_preview_visible,
+                    self.state.always_show_session_tabs,
+                    self.state.privacy_redaction,
+                    settings_available_w,
+                    &resolved_font,
                     &self.state.settings,
                     &self.settings_form,
                     &self.state.backup_ui,
@@ -4235,7 +5827,6 @@ impl Render for ToriiApp {
             }
         };
 
-        let theme = cx.theme();
         let mut main_area = v_flex()
             .flex_grow(1.0)
             .flex_shrink(1.0)
@@ -4243,62 +5834,144 @@ impl Render for ToriiApp {
             .h_full()
             .overflow_hidden();
 
-        if let Some(backup_path) = &self.state.db_recovery_path {
-            let banner = self
-                .i18n
-                .format("app", "db_recovered_banner", &[("path", backup_path)]);
-            main_area = main_area.child(
-                div()
-                    .w_full()
-                    .px(rems(1.0))
-                    .py(rems(0.5))
-                    .bg(rgb(0xC23320))
-                    .text_xs()
-                    .text_color(rgb(0xFFFFFF))
-                    .child(banner),
-            );
-        }
+        // Sync any newly arrived toast (explicit or direct field write) and schedule
+        // severity-matched auto-dismiss without shifting page layout.
+        let active_toast = if let Some(msg) = self.state.toast_message.clone() {
+            let changed_by_seq = self.state.toast_seq != self.last_toast_seq;
+            let changed_by_text = self.last_toast_text.as_deref() != Some(msg.as_str());
+            if changed_by_seq || changed_by_text {
+                if !changed_by_seq {
+                    self.state.toast_seq = self.state.toast_seq.wrapping_add(1);
+                }
+                let seq = self.state.toast_seq;
+                let tone = self
+                    .state
+                    .toast_tone
+                    .unwrap_or_else(|| infer_toast_tone(&msg));
+                self.state.toast_tone = Some(tone);
+                self.last_toast_seq = seq;
+                self.last_toast_text = Some(msg.clone());
+                let delay = std::time::Duration::from_millis(tone.auto_dismiss_ms());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    drop(this.update(cx, |app, app_cx| {
+                        if app.state.toast_seq == seq {
+                            app.state.clear_toast();
+                            app.last_toast_text = None;
+                            app_cx.notify();
+                        }
+                    }));
+                })
+                .detach();
+            }
+            let tone = self
+                .state
+                .toast_tone
+                .unwrap_or_else(|| infer_toast_tone(&msg));
+            Some(StatusToast {
+                id: self.state.toast_seq,
+                tone,
+                message: msg,
+            })
+        } else {
+            if self.last_toast_text.is_some() {
+                self.last_toast_text = None;
+                self.state.toast_tone = None;
+            }
+            None
+        };
 
-        if let Some(toast) = self.state.toast_message.clone() {
-            let dismiss_weak = app_weak.clone();
-            main_area = main_area.child(
-                h_flex()
-                    .w_full()
-                    .px(rems(1.0))
-                    .py(rems(0.5))
-                    .items_center()
-                    .justify_between()
-                    .bg(theme.muted)
-                    .border_b(px(1.0))
-                    .border_color(theme.border)
-                    .child(div().text_xs().text_color(theme.foreground).child(toast))
-                    .child(Button::new("dismiss-toast").ghost().label("×").on_click(
-                        move |_event, _window, cx| {
-                            drop(dismiss_weak.update(cx, |app, app_cx| {
-                                app.state.toast_message = None;
-                                app_cx.notify();
-                            }));
-                        },
-                    )),
-            );
-        }
+        let floating_redaction_pill = render_redaction_banner(
+            self.state.privacy_redaction,
+            &self.i18n,
+            {
+                let weak = app_weak.clone();
+                Rc::new(move |_w, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        let next = app.state.privacy_redaction.next();
+                        app.set_privacy_redaction(next, app_cx);
+                        app_cx.notify();
+                    }));
+                })
+            },
+            {
+                let weak = app_weak.clone();
+                Rc::new(move |_w, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.set_privacy_redaction(PrivacyRedactionLevel::Off, app_cx);
+                        app_cx.notify();
+                    }));
+                })
+            },
+            cx,
+        );
+
+        let section_key = match self.state.active_section {
+            NavSection::Home => "home",
+            NavSection::Servers => "servers",
+            NavSection::Identities => "identities",
+            NavSection::Snippets => "snippets",
+            NavSection::PortForwards => "port-forwards",
+            NavSection::RemoteDesktop => "remote-desktop",
+            NavSection::Settings => "settings",
+            NavSection::Workspace => "workspace",
+        };
+        let animated_content = if self.state.active_section == NavSection::Workspace {
+            // Keep Terminal/RDP workspace bounds completely stationary (0px margin, no fade
+            // over live terminal glyphs) so switching to Workspace never triggers extra PTY resizes.
+            div().size_full().child(content).into_any_element()
+        } else {
+            div()
+                .size_full()
+                .child(content)
+                .with_animation(
+                    ElementId::Name(format!("page-arrival-{section_key}").into()),
+                    page_arrival_animation(),
+                    |el, delta| el.opacity(delta),
+                )
+                .into_any_element()
+        };
 
         main_area = main_area.child(
             div()
+                .relative()
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
                 .size_full()
-                .child(content),
+                .child(animated_content)
+                .children((self.state.sidebar_collapsed).then_some(()).and_then(|_| {
+                    closed_tab_undo.map(|entry| {
+                        div()
+                            .absolute()
+                            .bottom(px(12.0))
+                            .left(px(12.0))
+                            .w(px(280.0))
+                            .child(render_closed_tab_undo(
+                                entry,
+                                self.state.privacy_redaction,
+                                &self.i18n,
+                                on_reopen_closed_tab.clone(),
+                                on_dismiss_closed_tab.clone(),
+                                cx,
+                            ))
+                    })
+                })),
         );
 
+        let shell_palette = UiPalette::of(cx);
         let mut shell = div()
             .relative()
             .size_full()
             .flex()
             .flex_row()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .track_focus(&self.root_focus_handle)
+            .on_key_down(cx.listener(Self::handle_root_key_down))
+            .on_modifiers_changed(cx.listener(Self::handle_root_modifiers_changed))
+            .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
+            .bg(shell_palette.window)
+            .text_color(shell_palette.ink_primary)
             .child(sidebar)
             .child(main_area);
 
@@ -4467,11 +6140,283 @@ impl Render for ToriiApp {
             ));
         }
 
+        if let Some(delete_dialog) = &self.state.pending_delete_identity {
+            let server_list = if self.state.privacy_redaction.hides_names() {
+                "••••••".to_string()
+            } else {
+                delete_dialog.affected_servers.join(", ")
+            };
+            let count_text = delete_dialog.affected_servers.len().to_string();
+            let message = self.i18n.format(
+                "identities",
+                "delete_confirm_message",
+                &[
+                    ("name", &delete_dialog.identity_name),
+                    ("count", &count_text),
+                    ("servers", &server_list),
+                ],
+            );
+            let confirm_weak = app_weak.clone();
+            let cancel_weak = app_weak.clone();
+            shell = shell.child(render_confirm_dialog(
+                ConfirmDialogProps {
+                    id_prefix: "identity-delete",
+                    title: self
+                        .i18n
+                        .text("identities", "delete_confirm_title")
+                        .to_string(),
+                    message,
+                    confirm_label: self
+                        .i18n
+                        .text("identities", "delete_confirm_button")
+                        .to_string(),
+                    cancel_label: self.i18n.text("common", "cancel").to_string(),
+                    danger: true,
+                },
+                Rc::new(move |_w, cx| {
+                    drop(confirm_weak.update(cx, |app, app_cx| {
+                        if let Some(pending) = app.state.pending_delete_identity.take() {
+                            app.delete_identity_now(pending.identity_id);
+                        }
+                        app_cx.notify();
+                    }));
+                }),
+                Rc::new(move |_w, cx| {
+                    drop(cancel_weak.update(cx, |app, app_cx| {
+                        app.state.pending_delete_identity = None;
+                        app_cx.notify();
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if self.state.server_editor_open || self.state.editing_server_id.is_some() {
+            let modal_callbacks = ServerEditorModalCallbacks {
+                on_set_folder: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |folder_id, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.selected_folder_id = folder_id;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_identity: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |identity_id, window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.selected_identity_id = identity_id;
+                            if let Some(id) = identity_id
+                                && let Some(identity) =
+                                    app.state.identities.iter().find(|item| item.id == id)
+                            {
+                                app.server_form.auth_method = identity.auth_method;
+                            }
+                            app.refresh_input_placeholders(window, app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_auth: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |method, window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.auth_method = method;
+                            app.refresh_input_placeholders(window, app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_transport: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |choice, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.transport_choice = choice;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_set_jump_server: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |jump_id, _window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.jump_server_id = jump_id;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_toggle_session_only: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.server_form.session_only_secret =
+                                !app.server_form.session_only_secret;
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_save_server: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.handle_save_server(false, window, app_cx);
+                        }));
+                    })
+                },
+                on_save_and_connect: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.handle_save_server(true, window, app_cx);
+                        }));
+                    })
+                },
+                on_cancel_edit: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.cancel_edit_server(window, app_cx);
+                        }));
+                    })
+                },
+            };
+            shell = shell.child(render_server_editor_modal(
+                &self.state.folders,
+                &self.state.servers,
+                &self.state.identities,
+                self.state.editing_server_id,
+                &self.server_form,
+                self.state.keyring_unavailable_notice,
+                &self.i18n,
+                &modal_callbacks,
+                cx,
+            ));
+        }
+
+        if self.state.folder_modal_open {
+            let save_weak = app_weak.clone();
+            let close_weak = app_weak.clone();
+            shell = shell.child(render_folder_modal(
+                &self.server_form.folder_name,
+                self.state.renaming_folder_id.is_some(),
+                &self.i18n,
+                Rc::new(move |_window, cx| {
+                    drop(save_weak.update(cx, |app, app_cx| {
+                        app.handle_save_folder(app_cx);
+                    }));
+                }),
+                Rc::new(move |window, cx| {
+                    drop(close_weak.update(cx, |app, app_cx| {
+                        app.state.folder_modal_open = false;
+                        app.state.renaming_folder_id = None;
+                        app.server_form.folder_name.update(app_cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        app.focus_active_terminal_if_workspace(window, app_cx);
+                        app_cx.notify();
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if self.state.identity_editor_open {
+            let auth_weak = app_weak.clone();
+            let save_weak = app_weak.clone();
+            let close_weak = app_weak.clone();
+            shell = shell.child(render_identity_editor_modal(
+                &self.identity_form,
+                &self.i18n,
+                Rc::new(move |method, window, cx| {
+                    drop(auth_weak.update(cx, |app, app_cx| {
+                        app.identity_form.auth_method = method;
+                        app.refresh_input_placeholders(window, app_cx);
+                        app_cx.notify();
+                    }));
+                }),
+                Rc::new(move |window, cx| {
+                    drop(save_weak.update(cx, |app, app_cx| {
+                        app.handle_save_identity(window, app_cx);
+                    }));
+                }),
+                Rc::new(move |window, cx| {
+                    drop(close_weak.update(cx, |app, app_cx| {
+                        app.state.identity_editor_open = false;
+                        app.focus_active_terminal_if_workspace(window, app_cx);
+                        app_cx.notify();
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if self.state.remote_desktop_editor_open || self.remote_desktop_form.editing_id.is_some() {
+            let rd_callbacks = Self::build_remote_desktop_callbacks(&app_weak);
+            shell = shell.child(render_remote_desktop_editor_modal(
+                &self.state.servers,
+                &self.remote_desktop_form,
+                self.state.keyring_unavailable_notice,
+                &self.i18n,
+                &rd_callbacks,
+                cx,
+            ));
+        }
+
+        if self.state.active_section == NavSection::Snippets
+            && let Some(modal) = self
+                .snippets_view
+                .update(cx, |view, view_cx| view.render_modals(view_cx))
+        {
+            shell = shell.child(modal);
+        }
+
+        if self.state.active_section == NavSection::PortForwards
+            && let Some(modal) = self
+                .port_forward_view
+                .update(cx, |view, view_cx| view.render_modals(view_cx))
+        {
+            shell = shell.child(modal);
+        }
+
+        if let Some(mode) = self.state.palette_mode {
+            let entries = self.current_palette_entries(mode, cx);
+            let clamped = self
+                .state
+                .palette_selected
+                .min(entries.len().saturating_sub(1));
+            let activate_weak = app_weak.clone();
+            let close_weak = app_weak.clone();
+            shell = shell.child(render_command_palette(
+                CommandPaletteProps {
+                    mode,
+                    input: &self.palette_input,
+                    scroll_handle: &self.palette_scroll_handle,
+                    entries: &entries,
+                    selected_index: clamped,
+                    redaction: self.state.privacy_redaction,
+                    i18n: &self.i18n,
+                    on_activate: Rc::new(move |action, window, cx| {
+                        drop(activate_weak.update(cx, |app, app_cx| {
+                            app.execute_palette_action(action, window, app_cx);
+                        }));
+                    }),
+                    on_close: Rc::new(move |window, cx| {
+                        drop(close_weak.update(cx, |app, app_cx| {
+                            app.close_palette(window, app_cx);
+                        }));
+                    }),
+                },
+                cx,
+            ));
+        }
+
         if let Some(dialog) = self.state.pending_pastes.front() {
             let confirm_weak = app_weak.clone();
-            let cancel_weak = app_weak;
+            let cancel_weak = app_weak.clone();
             shell = shell.child(render_paste_confirm_dialog(
                 dialog,
+                self.state.privacy_redaction,
                 &self.i18n,
                 Rc::new(move |_window, cx| {
                     drop(confirm_weak.update(cx, |app, app_cx| {
@@ -4491,8 +6436,95 @@ impl Render for ToriiApp {
             ));
         }
 
+        // Mount floating bottom-right chrome (privacy redaction pill + status toast) last so
+        // validation/action toasts triggered inside open modals appear crisply above modal scrims.
+        let rendered_toast = active_toast.map(|toast| {
+            let dismiss_weak = app_weak;
+            render_status_toast(
+                &toast,
+                shell_palette,
+                Rc::new(move |_window, cx| {
+                    drop(dismiss_weak.update(cx, |app, app_cx| {
+                        app.state.clear_toast();
+                        app.last_toast_text = None;
+                        app_cx.notify();
+                    }));
+                }),
+            )
+        });
+        if let Some(overlay_stack) =
+            render_floating_overlay_stack(floating_redaction_pill, rendered_toast)
+        {
+            shell = shell.child(overlay_stack);
+        }
+
         shell
     }
+}
+
+/// Return whether terminal `tab_id` is currently mounted in a visible pane of the active workspace.
+///
+/// Off-screen terminals continue ingesting PTY output in background tasks without scheduling
+/// redundant GPUI repaints; switching back paints the latest `TerminalEngine` state immediately.
+fn is_terminal_visible(
+    active_section: NavSection,
+    active_tab_id: Option<u64>,
+    layouts: &HashMap<u64, workspace::WorkspaceLayout>,
+    tab_id: u64,
+) -> bool {
+    if active_section != NavSection::Workspace {
+        return false;
+    }
+    let Some(ws_id) = active_tab_id else {
+        return false;
+    };
+    let Some(layout) = layouts.get(&ws_id) else {
+        return false;
+    };
+    layout
+        .leaf_panes()
+        .into_iter()
+        .any(|pane| pane.tool == PaneTool::Terminal && pane.terminal_id == Some(tab_id))
+}
+
+/// Decide whether a lone primary modifier hold should arm the `350ms` `Ctrl+1..9` hint timer.
+///
+/// Requires `Ctrl` (or macOS `Cmd`) without `Shift`/`Alt` (so `AltGr` and `Ctrl+Shift+...`
+/// never arm hints) and no modal/palette overlay open above the sidebar.
+pub(crate) fn should_arm_ctrl_hint(
+    ctrl: bool,
+    platform: bool,
+    shift: bool,
+    alt: bool,
+    has_overlay: bool,
+) -> bool {
+    (ctrl || platform) && !shift && !alt && !has_overlay
+}
+
+/// Decide whether a plain (non-Shift) primary shortcut (`Ctrl+B`, `Ctrl+K`, `Ctrl+N`) may be
+/// handled globally by `ToriiApp`.
+///
+/// Inside a focused terminal pane, plain `Ctrl+B` (tmux prefix / Bash backward-char), `Ctrl+K`
+/// (Bash kill-line), and `Ctrl+N` (Bash next-history) must always flow to the remote shell or
+/// local PTY untouched; users trigger Torii's global launchers with `Ctrl+Shift+P/N/B` instead.
+/// On macOS, `Cmd+B/K/N` (`platform && !ctrl`) never collides with Bash/tmux control bytes.
+pub(crate) fn should_intercept_plain_ctrl_shortcut(
+    key: &str,
+    ctrl: bool,
+    platform: bool,
+    terminal_focused: bool,
+) -> bool {
+    let collides_with_shell = matches!(key, "b" | "B" | "k" | "K" | "n" | "N");
+    !(terminal_focused && ctrl && !platform && collides_with_shell)
+}
+
+/// Identifies where a Quick Connect command originated so drafts remain strictly isolated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickConnectSource {
+    /// Initiated from the Home Quick Connect pill, opting into Home's expanded options.
+    HomeForm,
+    /// Initiated from Command Palette or a Recent chip; never inherits Home password/route.
+    Isolated,
 }
 
 /// Identifies which independent save family produced an asynchronous `SettingsSaved` acknowledgement.
@@ -4603,5 +6635,96 @@ mod settings_ack_tests {
         );
         assert_eq!(current.local_vault_auto_lock_mins, 15);
         assert_eq!(current.ui_locale, UiLocale::En);
+    }
+
+    #[test]
+    fn terminal_visibility_isolates_redraws_to_mounted_workspace_panes() {
+        let mut layouts = HashMap::new();
+        let mut ws_one = workspace::WorkspaceLayout::new_with_kind(101, false);
+        let split_pane = ws_one
+            .split(1, workspace::SplitAxis::Horizontal, PaneTool::Terminal)
+            .expect("split terminal pane");
+        assert!(ws_one.attach_terminal(split_pane, 102));
+        layouts.insert(1, ws_one);
+        layouts.insert(2, workspace::WorkspaceLayout::new_with_kind(201, false));
+
+        // Both split terminal panes in active workspace 1 are visible.
+        assert!(is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            101
+        ));
+        assert!(is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            102
+        ));
+        // Background workspace 2 terminal is hidden.
+        assert!(!is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            201
+        ));
+        // Leaving Workspace hides all terminal panes from UI redraws.
+        assert!(!is_terminal_visible(
+            NavSection::Home,
+            Some(1),
+            &layouts,
+            101
+        ));
+        assert!(!is_terminal_visible(
+            NavSection::Settings,
+            Some(1),
+            &layouts,
+            102
+        ));
+
+        // Switching pane 1 to SFTP hides terminal 101 while keeping split terminal 102 visible.
+        layouts
+            .get_mut(&1)
+            .expect("workspace 1")
+            .switch(1, PaneTool::Sftp);
+        assert!(!is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            101
+        ));
+        assert!(is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            102
+        ));
+    }
+
+    #[test]
+    fn plain_ctrl_shell_shortcuts_never_hijack_focused_terminal() {
+        for key in ["b", "B", "k", "K", "n", "N"] {
+            // Focused terminal + Ctrl on Windows/Linux/macOS must pass through to Bash/tmux.
+            assert!(!should_intercept_plain_ctrl_shortcut(
+                key, true, false, true
+            ));
+            // Outside a focused terminal (Home/Servers/Settings), plain Ctrl shortcuts remain usable.
+            assert!(should_intercept_plain_ctrl_shortcut(
+                key, true, false, false
+            ));
+            // macOS Cmd (without Ctrl) never collides with Bash/tmux Ctrl bytes.
+            assert!(should_intercept_plain_ctrl_shortcut(key, false, true, true));
+        }
+    }
+
+    #[test]
+    fn ctrl_hint_arms_only_for_clean_lone_modifier_without_overlays() {
+        assert!(should_arm_ctrl_hint(true, false, false, false, false));
+        assert!(should_arm_ctrl_hint(false, true, false, false, false));
+        // AltGr (Ctrl+Alt), Ctrl+Shift, or an open modal/palette must never arm sidebar hints.
+        assert!(!should_arm_ctrl_hint(true, false, false, true, false));
+        assert!(!should_arm_ctrl_hint(true, false, true, false, false));
+        assert!(!should_arm_ctrl_hint(true, false, false, false, true));
+        assert!(!should_arm_ctrl_hint(false, false, false, false, false));
     }
 }

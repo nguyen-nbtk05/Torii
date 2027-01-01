@@ -8,19 +8,94 @@ use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, ExternalPaths, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
-    rgb,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use ssh::sftp::{SftpCancellation, TransferEvent, TransferRequest};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::i18n::I18n;
+use crate::app::state::ToastTone;
+use crate::app::transfers::format_transfer_bytes;
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
+use crate::theme::{
+    FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    SPACE_MD, SPACE_SM, SPACE_XS, TABLE_ROW_HEIGHT_PX, UiPalette,
+};
+
+/// One clickable segment inside the SFTP `FolderBreadcrumb` bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BreadcrumbSegment {
+    Folder {
+        label: String,
+        path: RemotePath,
+        is_current: bool,
+    },
+    Ellipsis,
+}
+
+const BREADCRUMB_MAX_UNCOLLAPSED_SEGMENTS: usize = 5;
+
+/// Split a remote path into clickable breadcrumb segments, collapsing middle directories
+/// into a single `…` segment whenever total depth exceeds 5 segments (`DESIGN.md`).
+pub fn build_breadcrumb_segments(path: &RemotePath) -> Vec<BreadcrumbSegment> {
+    let raw = path.as_str();
+    let is_absolute = path.is_absolute();
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let mut full: Vec<(String, RemotePath)> = Vec::with_capacity(parts.len() + 1);
+    let mut acc = if is_absolute {
+        full.push(("/".to_string(), RemotePath::root()));
+        RemotePath::root()
+    } else {
+        let relative_base = RemotePath::new(".").unwrap_or_else(|_| path.clone());
+        full.push((".".to_string(), relative_base.clone()));
+        relative_base
+    };
+    for part in parts {
+        if let Ok(next) = acc.join(part) {
+            full.push((part.to_string(), next.clone()));
+            acc = next;
+        }
+    }
+    let total = full.len();
+    if total <= BREADCRUMB_MAX_UNCOLLAPSED_SEGMENTS {
+        return full
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (label, seg_path))| BreadcrumbSegment::Folder {
+                label,
+                path: seg_path,
+                is_current: idx + 1 == total,
+            })
+            .collect();
+    }
+
+    let mut collapsed = Vec::with_capacity(5);
+    if let Some((root_label, root_path)) = full.first().cloned() {
+        collapsed.push(BreadcrumbSegment::Folder {
+            label: root_label,
+            path: root_path,
+            is_current: false,
+        });
+    }
+    collapsed.push(BreadcrumbSegment::Ellipsis);
+    let tail_start = total.saturating_sub(3);
+    for (offset, (label, seg_path)) in full[tail_start..].iter().cloned().enumerate() {
+        collapsed.push(BreadcrumbSegment::Folder {
+            label,
+            path: seg_path,
+            is_current: tail_start + offset + 1 == total,
+        });
+    }
+    collapsed
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
@@ -57,7 +132,6 @@ pub struct FileTransferView {
     sort_by: SortColumn,
     sort_asc: bool,
     loading: bool,
-    error: Option<String>,
     pending_delete: Option<RemoteEntry>,
     generation: u64,
     active_cancel: Option<CancellationToken>,
@@ -119,7 +193,6 @@ impl FileTransferView {
             sort_by: SortColumn::Name,
             sort_asc: true,
             loading: false,
-            error: None,
             pending_delete: None,
             generation: 0,
             active_cancel: None,
@@ -135,6 +208,17 @@ impl FileTransferView {
         cx.notify();
     }
 
+    fn emit_toast(&self, tone: ToastTone, message: String) {
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast { tone, message })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before SFTP status toast was delivered");
+        }
+    }
+
     fn handle_event(&mut self, event: ViewEvent, cx: &mut Context<Self>) {
         match event {
             ViewEvent::Listed {
@@ -148,20 +232,18 @@ impl FileTransferView {
                         self.current_path = path;
                         self.entries = entries;
                         self.sort_entries();
-                        self.error = None;
                     }
-                    Err(err) => self.error = Some(err.to_string()),
+                    Err(err) => self.emit_toast(ToastTone::Error, err.to_string()),
                 }
             }
             ViewEvent::Listed { .. } => {}
             ViewEvent::OpDone { refresh, result } => match result {
                 Ok(()) => {
-                    self.error = None;
                     if refresh {
                         self.navigate(self.current_path.clone(), cx);
                     }
                 }
-                Err(err) => self.error = Some(err.to_string()),
+                Err(err) => self.emit_toast(ToastTone::Error, err.to_string()),
             },
         }
         cx.notify();
@@ -324,14 +406,17 @@ impl FileTransferView {
     fn create_folder(&mut self, cx: &mut Context<Self>) {
         let name = self.name_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "name_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "name_required").into(),
+            );
             cx.notify();
             return;
         }
         let target = match self.current_path.join(&name) {
             Ok(path) => path,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -367,14 +452,17 @@ impl FileTransferView {
         };
         let new_name = self.name_input.read(cx).value().trim().to_owned();
         if new_name.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "name_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "name_required").into(),
+            );
             cx.notify();
             return;
         }
         let destination = match self.current_path.join(&new_name) {
             Ok(path) => path,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -451,12 +539,14 @@ impl FileTransferView {
 
     fn enqueue_local_upload(&mut self, local: PathBuf, cx: &mut Context<Self>) {
         if let Err(err) = validate_upload_leaf(&self.current_path, &local) {
-            self.error = Some(match err {
-                DomainError::Validation(_) => {
-                    self.i18n.text("sftp", "local_path_required").to_string()
-                }
-                other => other.to_string(),
-            });
+            let (tone, message) = match err {
+                DomainError::Validation(_) => (
+                    ToastTone::Warning,
+                    self.i18n.text("sftp", "local_path_required").to_string(),
+                ),
+                other => (ToastTone::Error, other.to_string()),
+            };
+            self.emit_toast(tone, message);
             cx.notify();
             return;
         }
@@ -520,7 +610,10 @@ impl FileTransferView {
     fn trigger_upload(&mut self, cx: &mut Context<Self>) {
         let local_raw = self.local_path_input.read(cx).value().trim().to_owned();
         if local_raw.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "local_path_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "local_path_required").into(),
+            );
             cx.notify();
             return;
         }
@@ -536,7 +629,10 @@ impl FileTransferView {
     fn trigger_download(&mut self, entry: &RemoteEntry, cx: &mut Context<Self>) {
         let local_raw = self.local_path_input.read(cx).value().trim().to_owned();
         if local_raw.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "local_path_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "local_path_required").into(),
+            );
             cx.notify();
             return;
         }
@@ -557,24 +653,101 @@ impl FileTransferView {
 
 impl Render for FileTransferView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         let can_up = self.current_path.parent().is_some();
+
+        // Clickable `FolderBreadcrumb` (`h=24px` segments, collapsing middle segments past 5 levels).
+        let segments = build_breadcrumb_segments(&self.current_path);
+        let mut breadcrumb = h_flex()
+            .w_full()
+            .min_h(px(28.0))
+            .px(px(SPACE_SM))
+            .py(px(2.0))
+            .gap(px(SPACE_XS))
+            .items_center()
+            .flex_wrap()
+            .rounded(px(RADIUS_MD))
+            .bg(palette.surface)
+            .border(px(1.0))
+            .border_color(palette.hairline);
+
+        for (idx, seg) in segments.into_iter().enumerate() {
+            if idx > 0 {
+                breadcrumb = breadcrumb.child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_tertiary)
+                        .child("/"),
+                );
+            }
+            match seg {
+                BreadcrumbSegment::Ellipsis => {
+                    breadcrumb = breadcrumb.child(
+                        div()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(FONT_BODY_PX))
+                            .text_color(palette.ink_tertiary)
+                            .child("…"),
+                    );
+                }
+                BreadcrumbSegment::Folder {
+                    label,
+                    path,
+                    is_current,
+                } => {
+                    breadcrumb = breadcrumb.child(
+                        div()
+                            .id(ElementId::Name(format!("sftp-crumb-{idx}").into()))
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(RADIUS_SM))
+                            .cursor_pointer()
+                            .text_size(px(FONT_BODY_PX))
+                            .font_weight(if is_current {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(if is_current {
+                                palette.ink_primary
+                            } else {
+                                palette.ink_secondary
+                            })
+                            .hover(move |s| s.bg(palette.row_hover).text_color(palette.ink_primary))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.path_input.update(cx, |input, cx| {
+                                    input.set_value(path.as_str(), window, cx);
+                                });
+                                view.navigate(path.clone(), cx);
+                            }))
+                            .child(label),
+                    );
+                }
+            }
+        }
 
         let mut root = v_flex()
             .id("sftp-drop-zone")
             .size_full()
-            .p(rems(0.75))
-            .gap(rems(0.5))
+            .p(px(SPACE_MD))
+            .gap(px(SPACE_SM))
+            .bg(palette.window)
             .border(px(1.0))
-            .border_color(theme.border)
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(0xFF7645)))
+            .border_color(palette.hairline)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(palette.accent))
             .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
                 view.handle_dropped_paths(paths.paths(), cx);
             }))
+            .child(breadcrumb)
             .child(
                 h_flex()
                     .w_full()
-                    .gap(rems(0.35))
+                    .gap(px(6.0))
                     .items_center()
                     .child(
                         Button::new("sftp-up")
@@ -606,7 +779,7 @@ impl Render for FileTransferView {
                                 match RemotePath::new(raw) {
                                     Ok(path) => view.navigate(path, cx),
                                     Err(err) => {
-                                        view.error = Some(err.to_string());
+                                        view.emit_toast(ToastTone::Error, err.to_string());
                                         cx.notify();
                                     }
                                 }
@@ -624,7 +797,7 @@ impl Render for FileTransferView {
             .child(
                 h_flex()
                     .w_full()
-                    .gap(rems(0.35))
+                    .gap(px(6.0))
                     .items_center()
                     .child(
                         div()
@@ -654,37 +827,30 @@ impl Render for FileTransferView {
                     ),
             );
 
-        if let Some(error) = &self.error {
-            root = root.child(
-                div()
-                    .p(rems(0.5))
-                    .rounded(px(6.0))
-                    .border(px(1.0))
-                    .border_color(rgb(0xC23320))
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(error.clone()),
-            );
-        }
-
         if let Some(pending) = self.pending_delete.clone() {
             let prompt = self
                 .i18n
                 .format("sftp", "confirm_delete", &[("name", &pending.name)]);
             root = root.child(
                 h_flex()
-                    .p(rems(0.5))
-                    .gap(rems(0.5))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .gap(px(8.0))
                     .items_center()
                     .justify_between()
-                    .rounded(px(6.0))
+                    .rounded(px(RADIUS_MD))
                     .border(px(1.0))
-                    .border_color(rgb(0xCC7A00))
-                    .bg(theme.muted)
-                    .child(div().text_xs().child(prompt))
+                    .border_color(palette.warning)
+                    .bg(palette.surface_elevated)
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_primary)
+                            .child(prompt),
+                    )
                     .child(
                         h_flex()
-                            .gap(rems(0.25))
+                            .gap(px(6.0))
                             .child(
                                 Button::new("sftp-del-cancel")
                                     .ghost()
@@ -706,86 +872,130 @@ impl Render for FileTransferView {
             );
         }
 
-        // Column headers with sort controls.
-        root = root.child(
-            h_flex()
-                .w_full()
-                .px(rems(0.5))
-                .py(rems(0.25))
-                .gap(rems(0.5))
-                .border_b(px(1.0))
-                .border_color(theme.border)
-                .child(
-                    Button::new("sftp-sort-name")
-                        .ghost()
-                        .label(self.i18n.text("sftp", "col_name"))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.toggle_sort(SortColumn::Name, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0)),
-                )
-                .child(
-                    Button::new("sftp-sort-size")
-                        .ghost()
-                        .label(self.i18n.text("sftp", "col_size"))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.toggle_sort(SortColumn::Size, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(self.i18n.text("sftp", "col_mode").to_string()),
-                )
-                .child(
-                    Button::new("sftp-sort-mtime")
-                        .ghost()
-                        .label(self.i18n.text("sftp", "col_modified"))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.toggle_sort(SortColumn::Modified, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .w(px(190.0))
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(self.i18n.text("sftp", "col_actions").to_string()),
-                ),
-        );
+        // Stripe-free `r=10px` `surface` table with `40px` rows and `1px` `hairline` dividers.
+        let header_row = h_flex()
+            .w_full()
+            .h(px(34.0))
+            .px(px(SPACE_MD))
+            .gap(px(SPACE_SM))
+            .items_center()
+            .border_b(px(1.0))
+            .border_color(palette.hairline)
+            .child(
+                div()
+                    .id("sftp-sort-name")
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .cursor_pointer()
+                    .text_size(px(FONT_LABEL_PX))
+                    .font_weight(if self.sort_by == SortColumn::Name {
+                        gpui_kit::FontWeight::BOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .text_color(if self.sort_by == SortColumn::Name {
+                        palette.ink_primary
+                    } else {
+                        palette.ink_tertiary
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_sort(SortColumn::Name, cx);
+                    }))
+                    .child(self.i18n.text("sftp", "col_name").to_uppercase()),
+            )
+            .child(
+                div()
+                    .id("sftp-sort-size")
+                    .w(px(78.0))
+                    .flex()
+                    .justify_end()
+                    .cursor_pointer()
+                    .text_size(px(FONT_LABEL_PX))
+                    .font_weight(if self.sort_by == SortColumn::Size {
+                        gpui_kit::FontWeight::BOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .text_color(if self.sort_by == SortColumn::Size {
+                        palette.ink_primary
+                    } else {
+                        palette.ink_tertiary
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_sort(SortColumn::Size, cx);
+                    }))
+                    .child(self.i18n.text("sftp", "col_size").to_uppercase()),
+            )
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(FONT_LABEL_PX))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.ink_tertiary)
+                    .child(self.i18n.text("sftp", "col_mode").to_uppercase()),
+            )
+            .child(
+                div()
+                    .id("sftp-sort-mtime")
+                    .w(px(90.0))
+                    .flex()
+                    .justify_end()
+                    .cursor_pointer()
+                    .text_size(px(FONT_LABEL_PX))
+                    .font_weight(if self.sort_by == SortColumn::Modified {
+                        gpui_kit::FontWeight::BOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .text_color(if self.sort_by == SortColumn::Modified {
+                        palette.ink_primary
+                    } else {
+                        palette.ink_tertiary
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_sort(SortColumn::Modified, cx);
+                    }))
+                    .child(self.i18n.text("sftp", "col_modified").to_uppercase()),
+            )
+            .child(
+                div()
+                    .w(px(190.0))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(FONT_LABEL_PX))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.ink_tertiary)
+                    .child(self.i18n.text("sftp", "col_actions").to_uppercase()),
+            );
 
-        let mut list = v_flex().w_full().gap(px(2.0));
+        let mut list = v_flex().w_full();
         if self.loading {
             list = list.child(
                 div()
-                    .p(rems(0.75))
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .p(px(SPACE_MD))
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
                     .child(self.i18n.text("sftp", "loading").to_string()),
             );
         } else if self.entries.is_empty() {
             list = list.child(
                 div()
-                    .p(rems(0.75))
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .p(px(SPACE_MD))
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
                     .child(self.i18n.text("sftp", "empty_dir").to_string()),
             );
         } else {
             for entry in &self.entries {
                 let is_selected = self.selected.as_ref() == Some(&entry.path);
                 let prefix = match entry.kind {
-                    RemoteEntryKind::Directory => "[D]",
-                    RemoteEntryKind::Symlink { .. } => "[L]",
-                    RemoteEntryKind::File => "[F]",
-                    RemoteEntryKind::Other => "[?]",
+                    RemoteEntryKind::Directory => "▸",
+                    RemoteEntryKind::Symlink { .. } => "↗",
+                    RemoteEntryKind::File => "·",
+                    RemoteEntryKind::Other => "?",
                 };
                 let symlink_badge = match &entry.kind {
                     RemoteEntryKind::Symlink {
@@ -799,38 +1009,53 @@ impl Render for FileTransferView {
                 let mode_text = entry
                     .metadata
                     .posix_mode
-                    .map_or_else(|| "-".into(), |mode| format!("{:04o}", mode & 0o7777));
+                    .map_or_else(|| "—".into(), |mode| format!("{:04o}", mode & 0o7777));
                 let mtime_text = entry
                     .metadata
                     .mtime_secs
-                    .map_or_else(|| "-".into(), |ts| ts.to_string());
+                    .map_or_else(|| "—".into(), |ts| ts.to_string());
+                let size_text = if matches!(entry.kind, RemoteEntryKind::Directory) {
+                    "—".to_string()
+                } else {
+                    format_transfer_bytes(entry.metadata.size)
+                };
                 let entry_select = entry.clone();
                 let entry_open = entry.clone();
                 let entry_dl = entry.clone();
                 let entry_del = entry.clone();
                 let row_id = ElementId::Name(format!("sftp-row-{}", entry.path).into());
 
-                let mut name_block = h_flex().gap(rems(0.35)).items_center().child(
+                let mut name_block = h_flex().gap(px(6.0)).items_center().child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .w(px(14.0))
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(if matches!(entry.kind, RemoteEntryKind::Directory) {
+                            palette.accent
+                        } else {
+                            palette.ink_tertiary
+                        })
                         .child(prefix),
                 );
                 name_block = name_block.child(
                     div()
-                        .text_sm()
-                        .text_color(theme.foreground)
+                        .text_size(px(FONT_BODY_PX))
+                        .font_weight(if matches!(entry.kind, RemoteEntryKind::Directory) {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(palette.ink_primary)
                         .child(entry.name.clone()),
                 );
                 if let Some(badge) = symlink_badge {
                     name_block = name_block.child(
                         div()
-                            .px(px(4.0))
+                            .px(px(5.0))
                             .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(theme.accent)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .rounded(px(RADIUS_SM))
+                            .bg(palette.accent_fill)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.accent)
                             .child(badge),
                     );
                 }
@@ -839,15 +1064,23 @@ impl Render for FileTransferView {
                     h_flex()
                         .id(row_id)
                         .w_full()
-                        .px(rems(0.5))
-                        .py(rems(0.35))
-                        .gap(rems(0.5))
+                        .h(px(TABLE_ROW_HEIGHT_PX))
+                        .px(px(SPACE_MD))
+                        .gap(px(SPACE_SM))
                         .items_center()
-                        .rounded(px(4.0))
+                        .border_b(px(1.0))
+                        .border_color(palette.hairline)
                         .bg(if is_selected {
-                            theme.accent
+                            palette.row_selected
                         } else {
-                            theme.background
+                            palette.surface
+                        })
+                        .hover(move |s| {
+                            if is_selected {
+                                s
+                            } else {
+                                s.bg(palette.row_hover)
+                            }
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(
@@ -865,33 +1098,44 @@ impl Render for FileTransferView {
                                 .flex_grow(1.0)
                                 .flex_shrink(1.0)
                                 .flex_basis(relative(0.0))
+                                .overflow_hidden()
                                 .child(name_block),
                         )
                         .child(
                             div()
-                                .w(px(72.0))
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(entry.metadata.size.to_string()),
+                                .w(px(78.0))
+                                .flex()
+                                .justify_end()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(FONT_CODE_PX))
+                                .text_color(palette.ink_secondary)
+                                .child(size_text),
                         )
                         .child(
                             div()
                                 .w(px(64.0))
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .flex()
+                                .justify_end()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(FONT_CODE_PX))
+                                .text_color(palette.ink_tertiary)
                                 .child(mode_text),
                         )
                         .child(
                             div()
                                 .w(px(90.0))
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .flex()
+                                .justify_end()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(FONT_CODE_PX))
+                                .text_color(palette.ink_tertiary)
                                 .child(mtime_text),
                         )
                         .child(
                             h_flex()
                                 .w(px(190.0))
-                                .gap(rems(0.25))
+                                .justify_end()
+                                .gap(px(SPACE_XS))
                                 .child(
                                     Button::new(ElementId::Name(
                                         format!("sftp-open-{}", entry.path).into(),
@@ -934,19 +1178,31 @@ impl Render for FileTransferView {
             }
         }
 
-        root.child(
+        let table_card = v_flex()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .flex_basis(relative(0.0))
+            .w_full()
+            .rounded(px(RADIUS_LG))
+            .bg(palette.surface)
+            .border(px(1.0))
+            .border_color(palette.hairline)
+            .overflow_hidden()
+            .child(header_row)
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .w_full()
+                    .child(list)
+                    .overflow_y_scrollbar(),
+            );
+
+        root.child(table_card).child(
             div()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .flex_basis(relative(0.0))
-                .w_full()
-                .child(list)
-                .overflow_y_scrollbar(),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_tertiary)
                 .child(self.i18n.text("sftp", "drop_hint").to_string()),
         )
     }
@@ -1026,5 +1282,78 @@ mod tests {
                 "expected error for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn breadcrumb_segments_preserve_up_to_five_and_collapse_middle_beyond_five() {
+        let root_segs = build_breadcrumb_segments(&RemotePath::root());
+        assert_eq!(
+            root_segs,
+            vec![BreadcrumbSegment::Folder {
+                label: "/".into(),
+                path: RemotePath::root(),
+                is_current: true,
+            }]
+        );
+
+        let shallow = build_breadcrumb_segments(&RemotePath::new("/var/log/nginx/sites").unwrap());
+        assert_eq!(shallow.len(), 5);
+        assert!(!shallow.contains(&BreadcrumbSegment::Ellipsis));
+        assert!(matches!(
+            shallow.last(),
+            Some(BreadcrumbSegment::Folder {
+                label,
+                is_current: true,
+                ..
+            }) if label == "sites"
+        ));
+
+        let deep = build_breadcrumb_segments(
+            &RemotePath::new("/srv/apps/torii/releases/current/config").unwrap(),
+        );
+        assert_eq!(deep.len(), 5);
+        assert_eq!(deep[1], BreadcrumbSegment::Ellipsis);
+        assert!(matches!(
+            &deep[0],
+            BreadcrumbSegment::Folder {
+                label,
+                is_current: false,
+                ..
+            } if label == "/"
+        ));
+        assert!(matches!(
+            &deep[2],
+            BreadcrumbSegment::Folder { label, .. } if label == "releases"
+        ));
+        assert!(matches!(
+            &deep[4],
+            BreadcrumbSegment::Folder {
+                label,
+                is_current: true,
+                ..
+            } if label == "config"
+        ));
+
+        let rel = build_breadcrumb_segments(&RemotePath::new("logs/app").unwrap());
+        assert_eq!(
+            rel,
+            vec![
+                BreadcrumbSegment::Folder {
+                    label: ".".into(),
+                    path: RemotePath::new(".").unwrap(),
+                    is_current: false,
+                },
+                BreadcrumbSegment::Folder {
+                    label: "logs".into(),
+                    path: RemotePath::new("logs").unwrap(),
+                    is_current: false,
+                },
+                BreadcrumbSegment::Folder {
+                    label: "app".into(),
+                    path: RemotePath::new("logs/app").unwrap(),
+                    is_current: true,
+                },
+            ]
+        );
     }
 }

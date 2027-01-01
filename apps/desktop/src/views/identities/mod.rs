@@ -1,16 +1,29 @@
-//! Reusable SSH identities CRUD and one-way `~/.ssh/known_hosts` import view.
+//! Reusable SSH identities manager with floating `+ Add Identity` modal and `known_hosts` import.
 
-use domain::model::{AuthMethod, Identity, IdentityId, KnownHostsImportSummary};
+use domain::model::{AuthMethod, Identity, IdentityId, ServerProfile};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
-use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px, relative, rems};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px, relative,
+};
 
 use crate::app::i18n::I18n;
+use crate::components::ui::{
+    inset_hairline, primary_pill_button, render_modal_overlay, soft_badge, ui_icon,
+};
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::{
+    FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
+    FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_PILL, RADIUS_SM, SPACE_MD,
+    SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+};
 
-/// Form inputs owned by the Identities view.
+/// Form inputs owned by the Identities modal editor.
 pub struct IdentityEditorForm {
     pub name: Entity<InputState>,
     pub username: Entity<InputState>,
@@ -20,22 +33,278 @@ pub struct IdentityEditorForm {
     pub auth_method: AuthMethod,
 }
 
-/// Render reusable identities, Add Identity form, and `known_hosts` importer action.
+/// Render reusable identities paper table and top floating pill bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_identities_view(
     identities: &[Identity],
-    form: &IdentityEditorForm,
-    import_summary: Option<&KnownHostsImportSummary>,
+    servers: &[ServerProfile],
     i18n: &I18n,
-    on_set_auth: ValueCallback<AuthMethod>,
-    on_save_identity: ActionCallback,
+    on_open_editor: ActionCallback,
     on_delete_identity: ValueCallback<IdentityId>,
     on_import_known_hosts: ActionCallback,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
+    let palette = UiPalette::of(cx);
+    let import_cb = on_import_known_hosts;
 
-    let mut auth_row = h_flex().gap(rems(0.5));
+    // 1. Top floating pill bar (`Import ~/.ssh/known_hosts` + Indigo `+ Add Identity`).
+    let top_bar = h_flex()
+        .w_full()
+        .h(px(TOP_BAR_HEIGHT_PX))
+        .px(px(PAGE_PADDING_X_PX))
+        .gap(px(10.0))
+        .items_center()
+        .justify_end()
+        .flex_none()
+        .child(
+            h_flex()
+                .id("import-known-hosts-btn")
+                .h(px(FLOATING_PILL_HEIGHT_PX))
+                .px(px(14.0))
+                .gap(px(6.0))
+                .items_center()
+                .rounded(px(RADIUS_PILL))
+                .bg(palette.pill)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .shadow(palette.pill_shadow())
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.surface_elevated))
+                .on_click(move |_ev, window, cx| import_cb(window, cx))
+                .child(ui_icon(IconName::KeyRound, 14.0, palette.ink_secondary))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX - 0.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .whitespace_nowrap()
+                        .child(i18n.text("identities", "import_known_hosts").to_string()),
+                ),
+        )
+        .child(primary_pill_button(
+            "id-open-add-modal",
+            IconName::Plus,
+            i18n.text("identities", "add_identity").to_string(),
+            palette,
+            on_open_editor.clone(),
+        ));
+
+    // 2. Single elevated paper table card (`r=16px`, `shadow(card_shadow)`).
+    let mut table_card = v_flex()
+        .w_full()
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
+        .overflow_hidden();
+
+    if identities.is_empty() {
+        table_card = table_card.child(
+            v_flex()
+                .w_full()
+                .p(px(SPACE_XXL))
+                .gap(px(SPACE_MD))
+                .items_center()
+                .justify_center()
+                .child(ui_icon(IconName::UserRoundKey, 28.0, palette.ink_tertiary))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("identities", "empty_state").to_string()),
+                )
+                .child(primary_pill_button(
+                    "id-empty-add",
+                    IconName::Plus,
+                    i18n.text("identities", "add_identity").to_string(),
+                    palette,
+                    on_open_editor,
+                )),
+        );
+    } else {
+        table_card = table_card.child(
+            h_flex()
+                .w_full()
+                .h(px(38.0))
+                .px(px(18.0))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .border_b(px(1.0))
+                .border_color(palette.hairline)
+                .child(
+                    div()
+                        .flex_grow(1.2)
+                        .flex_basis(relative(0.0))
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(i18n.text("servers", "col_name").to_uppercase()),
+                )
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_basis(relative(0.0))
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(i18n.text("identities", "username").to_uppercase()),
+                )
+                .child(
+                    div()
+                        .w(px(140.0))
+                        .flex_none()
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(i18n.text("servers", "auth_method").to_uppercase()),
+                )
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(i18n.text("identities", "col_servers").to_uppercase()),
+                )
+                .child(div().w(px(44.0)).flex_none()),
+        );
+
+        for (idx, identity) in identities.iter().enumerate() {
+            if idx > 0 {
+                table_card = table_card.child(inset_hairline(palette));
+            }
+            let id = identity.id;
+            let used_count = servers
+                .iter()
+                .filter(|server| server.identity_id == Some(id))
+                .count();
+            let delete_cb = on_delete_identity.clone();
+            let auth_label = match identity.auth_method {
+                AuthMethod::Password => i18n.text("servers", "auth_password"),
+                AuthMethod::PrivateKey => i18n.text("servers", "auth_private_key"),
+                AuthMethod::SshAgent => i18n.text("servers", "auth_ssh_agent"),
+            };
+            table_card = table_card.child(
+                h_flex()
+                    .id(ElementId::Name(format!("id-row-{id}").into()))
+                    .w_full()
+                    .min_h(px(54.0))
+                    .px(px(18.0))
+                    .py(px(8.0))
+                    .gap(px(SPACE_SM))
+                    .items_center()
+                    .hover(move |s| s.bg(palette.row_hover))
+                    .child(
+                        h_flex()
+                            .flex_grow(1.2)
+                            .flex_basis(relative(0.0))
+                            .gap(px(10.0))
+                            .items_center()
+                            .child(ui_icon(IconName::UserRoundKey, 15.0, palette.accent))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_TITLE_PX + 0.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.ink_primary)
+                                    .child(identity.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .flex_basis(relative(0.0))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(FONT_CODE_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(identity.username.clone()),
+                    )
+                    .child(h_flex().w(px(140.0)).flex_none().child(soft_badge(
+                        auth_label.to_string(),
+                        palette.accent,
+                        palette.accent_fill,
+                    )))
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(FONT_CODE_PX))
+                            .text_color(if used_count > 0 {
+                                palette.ink_primary
+                            } else {
+                                palette.ink_tertiary
+                            })
+                            .child(used_count.to_string()),
+                    )
+                    .child(
+                        h_flex().w(px(44.0)).flex_none().justify_end().child(
+                            div()
+                                .id(ElementId::Name(format!("id-del-{id}").into()))
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RADIUS_SM))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(palette.control_fill))
+                                .on_click(move |_ev, window, cx| delete_cb(id, window, cx))
+                                .child(ui_icon(IconName::Trash, 14.0, palette.danger)),
+                        ),
+                    ),
+            );
+        }
+    }
+
+    let scroll_body = v_flex()
+        .w_full()
+        .px(px(PAGE_PADDING_X_PX))
+        .pt(px(SPACE_XS))
+        .pb(px(SPACE_XXL))
+        .gap(px(SPACE_MD))
+        .child(
+            div()
+                .text_size(px(FONT_DISPLAY_PX))
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(palette.ink_primary)
+                .child(i18n.text("identities", "title").to_string()),
+        )
+        .child(table_card);
+
+    v_flex()
+        .relative()
+        .size_full()
+        .bg(palette.window)
+        .overflow_hidden()
+        .child(top_bar)
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .w_full()
+                .child(scroll_body)
+                .overflow_y_scrollbar(),
+        )
+}
+
+/// Render the floating Add Identity modal overlay across the full window shell.
+pub fn render_identity_editor_modal(
+    form: &IdentityEditorForm,
+    i18n: &I18n,
+    on_set_auth: ValueCallback<AuthMethod>,
+    on_save_identity: ActionCallback,
+    on_close_editor: ActionCallback,
+    cx: &App,
+) -> AnyElement {
+    let palette = UiPalette::of(cx);
+    let mut auth_row = h_flex().gap(px(SPACE_XS)).flex_wrap();
     for (method, id, label) in [
         (
             AuthMethod::Password,
@@ -55,195 +324,113 @@ pub fn render_identities_view(
     ] {
         let cb = on_set_auth.clone();
         let active = form.auth_method == method;
-        let btn = Button::new(id).label(label);
-        let btn = if active { btn.primary() } else { btn.ghost() };
-        auth_row = auth_row.child(btn.on_click(move |_event, window, cx| cb(method, window, cx)));
-    }
-
-    let save_cb = on_save_identity;
-    let import_cb = on_import_known_hosts;
-
-    let mut list_view = v_flex().gap(rems(0.5)).w_full();
-    if identities.is_empty() {
-        list_view = list_view.child(
-            div()
-                .p(rems(1.0))
-                .rounded(px(8.0))
-                .border(px(1.0))
-                .border_color(theme.border)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(i18n.text("identities", "empty_state").to_string()),
-        );
-    } else {
-        for identity in identities {
-            let id = identity.id;
-            let delete_cb = on_delete_identity.clone();
-            list_view = list_view.child(
-                h_flex()
-                    .w_full()
-                    .p(rems(0.75))
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(8.0))
-                    .bg(theme.background)
-                    .border(px(1.0))
-                    .border_color(theme.border)
-                    .child(
-                        v_flex()
-                            .gap(rems(0.25))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(identity.name.clone()),
-                            )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!("{} · {}", identity.username, identity.auth_method),
-                            )),
-                    )
-                    .child(
-                        Button::new(gpui_kit::ElementId::Name(format!("id-del-{id}").into()))
-                            .danger()
-                            .label(i18n.text("common", "delete"))
-                            .on_click(move |_event, window, cx| delete_cb(id, window, cx)),
-                    ),
-            );
-        }
-    }
-
-    let mut root = v_flex().size_full().p(rems(1.5)).gap(rems(1.0)).child(
-        h_flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui_kit::FontWeight::BOLD)
-                    .text_color(theme.foreground)
-                    .child(i18n.text("identities", "title").to_string()),
-            )
-            .child(
-                Button::new("import-known-hosts-btn")
-                    .label(i18n.text("identities", "import_known_hosts"))
-                    .on_click(move |_event, window, cx| import_cb(window, cx)),
-            ),
-    );
-
-    if let Some(summary) = import_summary {
-        let imported = summary.imported.to_string();
-        let revoked = summary.revoked.to_string();
-        let existing = summary.skipped_existing.to_string();
-        let comments = summary.skipped_comments.to_string();
-        let unsupported = summary.skipped_unsupported.to_string();
-        let message = i18n.format(
-            "identities",
-            "import_summary",
-            &[
-                ("imported", &imported),
-                ("revoked", &revoked),
-                ("existing", &existing),
-                ("comments", &comments),
-                ("unsupported", &unsupported),
-            ],
-        );
-        root = root.child(
-            div()
-                .p(rems(0.75))
-                .rounded(px(6.0))
-                .bg(theme.muted)
-                .border(px(1.0))
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(theme.foreground)
-                .child(message),
+        auth_row = auth_row.child(
+            Button::new(id)
+                .label(label)
+                .when(active, ButtonVariants::primary)
+                .when(!active, ButtonVariants::ghost)
+                .on_click(move |_ev, window, cx| cb(method, window, cx)),
         );
     }
 
-    let mut form_card = v_flex()
+    let mut body = v_flex()
         .w_full()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
-        .border(px(1.0))
-        .border_color(theme.border)
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(i18n.text("identities", "add_identity").to_string()),
-        )
+        .gap(px(SPACE_MD))
         .child(
             h_flex()
-                .gap(rems(0.5))
+                .gap(px(SPACE_SM))
                 .child(
-                    div()
+                    v_flex()
                         .flex_grow(1.0)
-                        .flex_shrink(1.0)
                         .flex_basis(relative(0.0))
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
+                                .child(i18n.text("identities", "identity_name").to_string()),
+                        )
                         .child(Input::new(&form.name)),
                 )
                 .child(
-                    div()
+                    v_flex()
                         .flex_grow(1.0)
-                        .flex_shrink(1.0)
                         .flex_basis(relative(0.0))
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
+                                .child(i18n.text("identities", "username").to_string()),
+                        )
                         .child(Input::new(&form.username)),
                 ),
         )
         .child(auth_row);
 
     if form.auth_method == AuthMethod::Password {
-        form_card = form_card.child(
+        body = body.child(
             v_flex()
-                .gap(rems(0.25))
+                .gap(px(4.0))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
                         .child(i18n.text("servers", "password_label").to_string()),
                 )
                 .child(Input::new(&form.secret).mask_toggle()),
         );
     } else if form.auth_method == AuthMethod::PrivateKey {
-        form_card = form_card
+        body = body
             .child(
                 v_flex()
-                    .gap(rems(0.25))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
                             .child(i18n.text("servers", "private_key_label").to_string()),
                     )
                     .child(Textarea::new(&form.private_key)),
             )
             .child(
                 v_flex()
-                    .gap(rems(0.25))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
                             .child(i18n.text("servers", "passphrase_label").to_string()),
                     )
                     .child(Input::new(&form.passphrase).mask_toggle()),
             );
     }
 
-    form_card = form_card.child(
-        h_flex().justify_end().child(
+    let cancel_cb = on_close_editor.clone();
+    let footer = h_flex()
+        .gap(px(SPACE_SM))
+        .justify_end()
+        .child(
+            Button::new("id-modal-cancel")
+                .ghost()
+                .label(i18n.text("common", "cancel"))
+                .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
+        )
+        .child(
             Button::new("id-save-btn")
                 .primary()
                 .label(i18n.text("common", "save"))
-                .on_click(move |_event, window, cx| save_cb(window, cx)),
-        ),
-    );
+                .on_click(move |_ev, window, cx| on_save_identity(window, cx)),
+        )
+        .into_any_element();
 
-    root.child(form_card)
-        .child(list_view)
-        .overflow_y_scrollbar()
+    render_modal_overlay(
+        "identity-editor-modal",
+        i18n.text("identities", "add_identity").to_string(),
+        540.0,
+        body.into_any_element(),
+        Some(footer),
+        palette,
+        on_close_editor,
+    )
 }

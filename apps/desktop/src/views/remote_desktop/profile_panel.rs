@@ -5,19 +5,30 @@ use domain::model::{
     RemoteDesktopTransport, SecretKeyRef, SecretKind, ServerId, ServerProfile, SharedFolderRule,
 };
 use domain::{DomainError, DomainResult};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext, Context, ElementId, Entity, IntoElement, ParentElement, Styled, Window, div,
-    px, relative, rems, rgb,
+    AnyElement, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
 };
 #[cfg(test)]
 use remote::rdp::drives::is_root_shared_path_str;
 
 use crate::app::i18n::I18n;
+use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::ui::{
+    inset_hairline, primary_pill_button, render_modal_overlay, soft_badge, ui_icon,
+};
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::{
+    FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX,
+    RADIUS_CARD, RADIUS_PILL, RADIUS_SM, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL,
+    TOP_BAR_HEIGHT_PX, UiPalette,
+};
 
 /// Return the default protocol port when toggling between VNC (`5900`) and RDP (`3389`).
 pub const fn default_port_for_protocol(protocol: RemoteDesktopProtocol) -> u16 {
@@ -409,6 +420,7 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
 
 /// Callbacks for the Remote Desktop management page (create/edit/delete/connect profiles).
 pub struct RemoteDesktopEditorCallbacks {
+    pub on_open_new: ActionCallback,
     pub on_set_protocol: ValueCallback<RemoteDesktopProtocol>,
     pub on_set_ssh_tunnel: ValueCallback<bool>,
     pub on_select_server: ValueCallback<Option<ServerId>>,
@@ -421,23 +433,244 @@ pub struct RemoteDesktopEditorCallbacks {
     pub on_remove_share: ValueCallback<usize>,
     pub on_toggle_session_only: ActionCallback,
     pub on_save_profile: ActionCallback,
+    pub on_save_and_connect: ActionCallback,
     pub on_cancel_edit: ActionCallback,
     pub on_edit_profile: ValueCallback<RemoteDesktopId>,
     pub on_connect_profile: ValueCallback<RemoteDesktopId>,
     pub on_delete_profile: ValueCallback<RemoteDesktopId>,
 }
 
-/// Render the Remote Desktop profile editor card and saved profiles list.
+/// Render the Remote Desktop profiles paper card and floating top CTA (editor modal is
+/// rendered on the top-level window shell via [`render_remote_desktop_editor_modal`]).
+#[allow(clippy::too_many_arguments)]
 pub fn render_remote_desktop_manager(
     profiles: &[RemoteDesktopProfile],
+    redaction: PrivacyRedactionLevel,
+    i18n: &I18n,
+    callbacks: &RemoteDesktopEditorCallbacks,
+    cx: &App,
+) -> impl IntoElement {
+    let palette = UiPalette::of(cx);
+    let open_new_cb = callbacks.on_open_new.clone();
+    let top_bar = h_flex()
+        .w_full()
+        .h(px(TOP_BAR_HEIGHT_PX))
+        .px(px(PAGE_PADDING_X_PX))
+        .items_center()
+        .justify_end()
+        .flex_none()
+        .child(primary_pill_button(
+            "rd-open-add-modal",
+            IconName::Plus,
+            i18n.text("remote_desktop", "add_profile").to_string(),
+            palette,
+            open_new_cb.clone(),
+        ));
+
+    let mut list = v_flex()
+        .w_full()
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
+        .overflow_hidden();
+    if profiles.is_empty() {
+        list = list.child(
+            v_flex()
+                .w_full()
+                .p(px(SPACE_XXL))
+                .gap(px(SPACE_MD))
+                .items_center()
+                .justify_center()
+                .child(ui_icon(IconName::Monitor, 28.0, palette.ink_tertiary))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("remote_desktop", "empty_state").to_string()),
+                )
+                .child(primary_pill_button(
+                    "rd-empty-add",
+                    IconName::Plus,
+                    i18n.text("remote_desktop", "add_profile").to_string(),
+                    palette,
+                    open_new_cb,
+                )),
+        );
+    } else {
+        for (idx, profile) in profiles.iter().enumerate() {
+            if idx > 0 {
+                list = list.child(inset_hairline(palette));
+            }
+            let pid = profile.id;
+            let conn_cb = callbacks.on_connect_profile.clone();
+            let edit_cb = callbacks.on_edit_profile.clone();
+            let del_cb = callbacks.on_delete_profile.clone();
+            let proto = match profile.protocol {
+                RemoteDesktopProtocol::Rdp => i18n.text("remote_desktop", "rdp"),
+                RemoteDesktopProtocol::Vnc => i18n.text("remote_desktop", "vnc"),
+            };
+            let transport_label = match profile.transport {
+                RemoteDesktopTransport::DirectTcp => {
+                    i18n.text("remote_desktop", "transport_direct")
+                }
+                RemoteDesktopTransport::SshTunnel { .. } => {
+                    i18n.text("remote_desktop", "transport_ssh_tunnel")
+                }
+            };
+            let endpoint = format!("{}:{}", profile.host, profile.port);
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .min_h(px(60.0))
+                    .px(px(18.0))
+                    .py(px(10.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_MD))
+                    .hover(move |s| s.bg(palette.row_hover))
+                    .child(
+                        v_flex()
+                            .gap(px(3.0))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.0))
+                                    .items_center()
+                                    .child(ui_icon(IconName::Monitor, 15.0, palette.accent))
+                                    .child(render_redactable_text(
+                                        &profile.name,
+                                        redaction.hides_names(),
+                                        FONT_TITLE_PX + 0.5,
+                                        palette.ink_primary,
+                                        true,
+                                        palette,
+                                    ))
+                                    .child(soft_badge(
+                                        proto.to_string(),
+                                        palette.accent,
+                                        palette.accent_fill,
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(SPACE_XS + 2.0))
+                                    .items_center()
+                                    .child(div().font_family("JetBrains Mono").child(
+                                        render_redactable_text(
+                                            &endpoint,
+                                            redaction.hides_addresses(),
+                                            FONT_CODE_PX,
+                                            palette.ink_secondary,
+                                            false,
+                                            palette,
+                                        ),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_HELP_PX))
+                                            .text_color(palette.ink_tertiary)
+                                            .child(format!("· {transport_label}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .id(ElementId::Name(format!("rd-connect-{pid}").into()))
+                                    .h(px(26.0))
+                                    .px(px(12.0))
+                                    .items_center()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(palette.control_fill)
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_HELP_PX + 1.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.ink_primary)
+                                    .hover(move |s| {
+                                        s.bg(palette.accent).text_color(palette.on_accent)
+                                    })
+                                    .on_click(move |_e, w, cx| conn_cb(pid, w, cx))
+                                    .child(i18n.text("remote_desktop", "connect").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("rd-edit-{pid}").into()))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.control_fill))
+                                    .on_click(move |_e, w, cx| edit_cb(pid, w, cx))
+                                    .child(ui_icon(IconName::Pencil, 13.0, palette.ink_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("rd-delete-{pid}").into()))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.control_fill))
+                                    .on_click(move |_e, w, cx| del_cb(pid, w, cx))
+                                    .child(ui_icon(IconName::Trash, 13.0, palette.danger)),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let scroll_body = v_flex()
+        .w_full()
+        .px(px(PAGE_PADDING_X_PX))
+        .pt(px(SPACE_XS))
+        .pb(px(SPACE_XXL))
+        .gap(px(SPACE_MD))
+        .child(
+            div()
+                .text_size(px(FONT_DISPLAY_PX))
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(palette.ink_primary)
+                .child(i18n.text("remote_desktop", "title").to_string()),
+        )
+        .child(list);
+
+    v_flex()
+        .relative()
+        .size_full()
+        .bg(palette.window)
+        .overflow_hidden()
+        .child(top_bar)
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .w_full()
+                .child(scroll_body)
+                .overflow_y_scrollbar(),
+        )
+}
+
+/// Render the floating Add/Edit Remote Desktop profile modal across the full window shell.
+pub fn render_remote_desktop_editor_modal(
     servers: &[ServerProfile],
     form: &RemoteDesktopForm,
     keyring_unavailable: bool,
     i18n: &I18n,
     callbacks: &RemoteDesktopEditorCallbacks,
     cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
+) -> AnyElement {
+    let palette = UiPalette::of(cx);
     let vnc_cb = callbacks.on_set_protocol.clone();
     let rdp_cb = callbacks.on_set_protocol.clone();
     let direct_cb = callbacks.on_set_ssh_tunnel.clone();
@@ -545,31 +778,20 @@ pub fn render_remote_desktop_manager(
                 .on_click(move |_e, w, cx| toggle_resize(w, cx)),
         );
 
-    let mut form_card = v_flex()
-        .w_full()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
-        .border(px(1.0))
-        .border_color(theme.border)
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(
-                    i18n.text(
-                        "remote_desktop",
-                        if form.editing_id.is_some() {
-                            "edit_profile"
-                        } else {
-                            "add_profile"
-                        },
-                    )
-                    .to_string(),
-                ),
+    let modal_title = i18n
+        .text(
+            "remote_desktop",
+            if form.editing_id.is_some() {
+                "edit_profile"
+            } else {
+                "add_profile"
+            },
         )
+        .to_string();
+
+    let mut form_body = v_flex()
+        .w_full()
+        .gap(px(SPACE_MD))
         .child(protocol_row)
         .child(
             h_flex()
@@ -624,7 +846,7 @@ pub fn render_remote_desktop_manager(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_color(palette.ink_secondary)
                         .child(i18n.text("remote_desktop", "tunnel_server").to_string()),
                 )
                 .child(server_row),
@@ -634,16 +856,21 @@ pub fn render_remote_desktop_manager(
     if form.protocol == RemoteDesktopProtocol::Rdp {
         if let Some(fingerprint) = &form.preserved_tls_fingerprint {
             let clear = callbacks.on_clear_certificate.clone();
-            form_card = form_card.child(
+            form_body = form_body.child(
                 v_flex()
                     .gap(rems(0.25))
                     .child(
-                        div().text_xs().text_color(theme.muted_foreground).child(
+                        div().text_xs().text_color(palette.ink_secondary).child(
                             i18n.text("remote_desktop", "tls_expected_fingerprint")
                                 .to_string(),
                         ),
                     )
-                    .child(div().text_xs().child(fingerprint.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.ink_primary)
+                            .child(fingerprint.clone()),
+                    )
                     .child(
                         Button::new("rd-clear-certificate")
                             .ghost()
@@ -653,6 +880,7 @@ pub fn render_remote_desktop_manager(
                     .child(
                         div()
                             .text_xs()
+                            .text_color(palette.ink_secondary)
                             .child(i18n.text("remote_desktop", "tls_clear_warning").to_string()),
                     ),
             );
@@ -661,9 +889,10 @@ pub fn render_remote_desktop_manager(
             .as_ref()
             .is_some_and(|profile| profile.tls_fingerprint_sha256.is_some())
         {
-            form_card = form_card.child(
+            form_body = form_body.child(
                 div()
                     .text_xs()
+                    .text_color(palette.ink_secondary)
                     .child(i18n.text("remote_desktop", "tls_clear_pending").to_string()),
             );
         }
@@ -672,7 +901,7 @@ pub fn render_remote_desktop_manager(
             shares_list = shares_list.child(
                 div()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(palette.ink_secondary)
                     .child(i18n.text("remote_desktop", "share_empty").to_string()),
             );
         } else {
@@ -685,14 +914,14 @@ pub fn render_remote_desktop_manager(
                         .justify_between()
                         .px(rems(0.5))
                         .py(rems(0.25))
-                        .rounded(px(4.0))
-                        .bg(theme.background)
+                        .rounded(px(RADIUS_SM))
+                        .bg(palette.surface_elevated)
                         .border(px(1.0))
-                        .border_color(theme.border)
+                        .border_color(palette.hairline)
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme.foreground)
+                                .text_color(palette.ink_primary)
                                 .child(format!("{} -> {} ({ro_text})", rule.name, rule.local_path)),
                         )
                         .child(
@@ -704,19 +933,19 @@ pub fn render_remote_desktop_manager(
                 );
             }
         }
-        form_card = form_card.child(
+        form_body = form_body.child(
             v_flex()
                 .gap(rems(0.5))
                 .p(rems(0.6))
-                .rounded(px(6.0))
-                .bg(theme.background)
+                .rounded(px(RADIUS_SM + 2.0))
+                .bg(palette.surface)
                 .border(px(1.0))
-                .border_color(theme.border)
+                .border_color(palette.hairline)
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
+                        .text_color(palette.ink_primary)
                         .child(i18n.text("remote_desktop", "shared_folders").to_string()),
                 )
                 .child(shares_list)
@@ -748,14 +977,14 @@ pub fn render_remote_desktop_manager(
     }
 
     if keyring_unavailable || form.session_only_password {
-        form_card = form_card.child(
+        form_body = form_body.child(
             h_flex()
                 .gap(rems(0.5))
                 .items_center()
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xFF7645))
+                        .text_color(UiPalette::of(cx).warning)
                         .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
                 )
                 .child(
@@ -768,122 +997,40 @@ pub fn render_remote_desktop_manager(
         );
     }
 
-    form_card = form_card.child(
-        h_flex()
-            .gap(rems(0.5))
-            .justify_end()
-            .when(form.editing_id.is_some(), |row| {
-                row.child(
-                    Button::new("rd-cancel-edit")
-                        .ghost()
-                        .label(i18n.text("common", "cancel"))
-                        .on_click(move |_e, w, cx| cancel_cb(w, cx)),
-                )
-            })
-            .child(
-                Button::new("rd-save-profile")
-                    .primary()
-                    .label(i18n.text("common", "save"))
-                    .on_click(move |_e, w, cx| save_cb(w, cx)),
-            ),
-    );
-
-    let mut list = v_flex().w_full().gap(rems(0.5));
-    if profiles.is_empty() {
-        list = list.child(
-            div()
-                .p(rems(1.0))
-                .rounded(px(8.0))
-                .border(px(1.0))
-                .border_color(theme.border)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(i18n.text("remote_desktop", "empty_state").to_string()),
-        );
-    } else {
-        for profile in profiles {
-            let pid = profile.id;
-            let conn_cb = callbacks.on_connect_profile.clone();
-            let edit_cb = callbacks.on_edit_profile.clone();
-            let del_cb = callbacks.on_delete_profile.clone();
-            let proto = match profile.protocol {
-                RemoteDesktopProtocol::Rdp => i18n.text("remote_desktop", "rdp"),
-                RemoteDesktopProtocol::Vnc => i18n.text("remote_desktop", "vnc"),
-            };
-            let transport_label = match profile.transport {
-                RemoteDesktopTransport::DirectTcp => {
-                    i18n.text("remote_desktop", "transport_direct")
-                }
-                RemoteDesktopTransport::SshTunnel { .. } => {
-                    i18n.text("remote_desktop", "transport_ssh_tunnel")
-                }
-            };
-            list = list.child(
-                h_flex()
-                    .w_full()
-                    .p(rems(0.75))
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(8.0))
-                    .bg(theme.background)
-                    .border(px(1.0))
-                    .border_color(theme.border)
-                    .child(
-                        v_flex()
-                            .gap(rems(0.2))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(profile.name.clone()),
-                            )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!(
-                                    "{proto} · {}:{} · {transport_label}",
-                                    profile.host, profile.port
-                                ),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(rems(0.5))
-                            .child(
-                                Button::new(ElementId::Name(format!("rd-connect-{pid}").into()))
-                                    .primary()
-                                    .label(i18n.text("remote_desktop", "connect"))
-                                    .on_click(move |_e, w, cx| conn_cb(pid, w, cx)),
-                            )
-                            .child(
-                                Button::new(ElementId::Name(format!("rd-edit-{pid}").into()))
-                                    .ghost()
-                                    .label(i18n.text("common", "edit"))
-                                    .on_click(move |_e, w, cx| edit_cb(pid, w, cx)),
-                            )
-                            .child(
-                                Button::new(ElementId::Name(format!("rd-delete-{pid}").into()))
-                                    .danger()
-                                    .label(i18n.text("common", "delete"))
-                                    .on_click(move |_e, w, cx| del_cb(pid, w, cx)),
-                            ),
-                    ),
-            );
-        }
-    }
-
-    v_flex()
-        .size_full()
-        .p(rems(1.5))
-        .gap(rems(1.0))
+    let modal_cancel = cancel_cb.clone();
+    let save_connect_cb = callbacks.on_save_and_connect.clone();
+    let footer = h_flex()
+        .gap(px(SPACE_SM))
+        .items_center()
+        .justify_end()
         .child(
-            div()
-                .text_xl()
-                .font_weight(gpui_kit::FontWeight::BOLD)
-                .text_color(theme.foreground)
-                .child(i18n.text("remote_desktop", "title").to_string()),
+            Button::new("rd-cancel-edit")
+                .ghost()
+                .label(i18n.text("common", "cancel"))
+                .on_click(move |_e, w, cx| cancel_cb(w, cx)),
         )
-        .child(form_card)
-        .child(list)
+        .child(
+            Button::new("rd-save-profile")
+                .label(i18n.text("common", "save"))
+                .on_click(move |_e, w, cx| save_cb(w, cx)),
+        )
+        .child(
+            Button::new("rd-save-connect-profile")
+                .primary()
+                .label(i18n.text("common", "save_and_connect"))
+                .on_click(move |_e, w, cx| save_connect_cb(w, cx)),
+        )
+        .into_any_element();
+
+    render_modal_overlay(
+        "rd-editor-modal",
+        modal_title,
+        640.0,
+        form_body.into_any_element(),
+        Some(footer),
+        palette,
+        modal_cancel,
+    )
 }
 
 #[cfg(test)]

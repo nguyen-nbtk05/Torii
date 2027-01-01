@@ -21,7 +21,7 @@ use domain::{DomainError, DomainResult};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler,
@@ -29,7 +29,7 @@ use gpui_kit::{
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
     ScrollHandle, StatefulInteractiveElement, Styled, Subscription, UTF16Selection, Window,
-    canvas as input_canvas, div, img, px, relative, rgb,
+    canvas as input_canvas, div, img, px, relative,
 };
 use remote::rdp::drives::{is_root_shared_path, is_root_shared_path_str};
 use remote::{
@@ -45,12 +45,16 @@ use self::canvas::{
     map_gpui_mouse_button, map_native_scrolled_pointer,
 };
 use crate::app::i18n::I18n;
-use crate::app::state::TabStatus;
+use crate::app::state::{TabStatus, ToastTone};
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
+use crate::theme::{
+    CONTROL_HEIGHT_PX, FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_XS, UiPalette,
+};
 
 pub use profile_panel::{
-    RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_manager,
+    RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_editor_modal,
+    render_remote_desktop_manager,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -114,7 +118,6 @@ pub struct RemoteDesktopView {
     phase: RemoteDesktopPhase,
     audio_status: Option<AudioStatus>,
     last_error: Option<String>,
-    last_warning: Option<String>,
     scale_mode: CanvasScaleMode,
     audio_muted: bool,
     dynamic_resize: bool,
@@ -200,7 +203,6 @@ impl RemoteDesktopView {
             phase: RemoteDesktopPhase::Closed,
             audio_status: None,
             last_error: None,
-            last_warning: None,
             scale_mode: CanvasScaleMode::Fit,
             audio_muted: false,
             dynamic_resize,
@@ -267,18 +269,18 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
-    pub fn select_profile(&mut self, profile_id: RemoteDesktopId, cx: &mut Context<Self>) {
-        if self.selected_profile_id == Some(profile_id) {
-            return;
+    pub fn select_profile(&mut self, profile_id: RemoteDesktopId, cx: &mut Context<Self>) -> bool {
+        let active_id = self.active_session_identity.as_ref().map(|(id, ..)| *id);
+        if !can_select_profile(
+            self.locked_profile_id,
+            active_id,
+            self.session_is_active(),
+            profile_id,
+        ) {
+            return false;
         }
-        // Never let the toolbar/protocol controls point at B while a session for
-        // A is live (connecting/connected/reconnecting): keep selection pinned to
-        // the session's profile until it ends.
-        if self.session_is_active()
-            && let Some((active_id, ..)) = self.active_session_identity
-            && active_id != profile_id
-        {
-            return;
+        if self.selected_profile_id == Some(profile_id) {
+            return true;
         }
         self.selected_profile_id = Some(profile_id);
         // Invalidate any in-flight share check for the previously selected
@@ -288,6 +290,7 @@ impl RemoteDesktopView {
             self.dynamic_resize = profile.options.enable_dynamic_resize;
         }
         cx.notify();
+        true
     }
 
     fn session_is_active(&self) -> bool {
@@ -378,7 +381,8 @@ impl RemoteDesktopView {
                 && current.tls_fingerprint_sha256 == approved_profile.tls_fingerprint_sha256
         });
         if !still_matches {
-            self.last_warning = Some(
+            self.emit_toast(
+                ToastTone::Warning,
                 self.i18n
                     .text("remote_desktop", "share_profile_changed")
                     .to_string(),
@@ -386,7 +390,16 @@ impl RemoteDesktopView {
             cx.notify();
             return;
         }
-        self.select_profile(approved_profile.id, cx);
+        if !self.select_profile(approved_profile.id, cx) {
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n
+                    .text("remote_desktop", "share_profile_changed")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         self.start_session(approved_profile, cx);
     }
 
@@ -463,7 +476,6 @@ impl RemoteDesktopView {
         self.session_cancel = Some(cancel.clone());
         self.phase = RemoteDesktopPhase::Connecting;
         self.last_error = None;
-        self.last_warning = None;
         self.audio_status = None;
         self.dynamic_resize = profile.options.enable_dynamic_resize;
         self.session_dynamic_resize_supported =
@@ -678,10 +690,18 @@ impl RemoteDesktopView {
                         self.audio_status = Some(status);
                     }
                     RemoteDesktopEvent::Warning(warning) => {
-                        self.last_warning = Some(warning);
+                        self.emit_toast(ToastTone::Warning, warning);
                     }
                     RemoteDesktopEvent::Failed(message) => {
                         self.last_error = Some(message.clone());
+                        self.emit_toast(
+                            ToastTone::Error,
+                            self.i18n.format(
+                                "remote_desktop",
+                                "failed_banner",
+                                &[("message", &message)],
+                            ),
+                        );
                         self.phase = RemoteDesktopPhase::Failed;
                         self.handle = None;
                         self.mailbox = None;
@@ -752,6 +772,7 @@ impl RemoteDesktopView {
                     self.i18n.text("remote_desktop", "tls_reset_help")
                 );
                 self.last_error = Some(message.clone());
+                self.emit_toast(ToastTone::Error, message.clone());
                 self.phase = RemoteDesktopPhase::Failed;
                 self.handle = None;
                 self.mailbox = None;
@@ -768,7 +789,8 @@ impl RemoteDesktopView {
                 }
                 let mut profile = *profile;
                 if !self.profiles.iter().any(|current| current == &profile) {
-                    self.last_warning = Some(
+                    self.emit_toast(
+                        ToastTone::Warning,
                         self.i18n
                             .text("remote_desktop", "share_profile_changed")
                             .to_string(),
@@ -782,7 +804,7 @@ impl RemoteDesktopView {
                 } else {
                     self.start_session(profile, cx);
                     if !resolved.warnings.is_empty() {
-                        self.last_warning = Some(resolved.warnings.join("; "));
+                        self.emit_toast(ToastTone::Warning, resolved.warnings.join("; "));
                         cx.notify();
                     }
                 }
@@ -800,10 +822,22 @@ impl RemoteDesktopView {
                     &[("reason", &error)],
                 );
                 self.last_error = Some(message.clone());
+                self.emit_toast(ToastTone::Error, message.clone());
                 self.phase = RemoteDesktopPhase::Failed;
                 self.notify_tab_status(TabStatus::Error(message));
                 cx.notify();
             }
+        }
+    }
+
+    fn emit_toast(&self, tone: ToastTone, message: String) {
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast { tone, message })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before remote desktop status toast was delivered");
         }
     }
 
@@ -1377,7 +1411,7 @@ impl Render for RemoteDesktopView {
             }
         }
 
-        let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         let i18n = &self.i18n;
         let active_profile = self
             .selected_profile_id
@@ -1392,12 +1426,12 @@ impl Render for RemoteDesktopView {
         let mut profile_bar = h_flex()
             .w_full()
             .flex_wrap()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .bg(theme.sidebar)
+            .gap(px(SPACE_XS))
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS))
+            .bg(palette.window)
             .border_b(px(1.0))
-            .border_color(theme.border);
+            .border_color(palette.hairline);
 
         for profile in &self.profiles {
             if let Some(locked) = self.locked_profile_id
@@ -1434,23 +1468,49 @@ impl Render for RemoteDesktopView {
             .is_some_and(|p| p.protocol == RemoteDesktopProtocol::Rdp);
 
         let fullscreen_active = window.is_fullscreen();
+        let phase_dot_color = match self.phase {
+            RemoteDesktopPhase::Connected => palette.success,
+            RemoteDesktopPhase::Connecting
+            | RemoteDesktopPhase::Authenticating
+            | RemoteDesktopPhase::Reconnecting => palette.warning,
+            RemoteDesktopPhase::Failed => palette.danger,
+            RemoteDesktopPhase::Closed => palette.ink_tertiary,
+        };
         let mut toolbar = h_flex()
             .w_full()
+            .min_h(px(CONTROL_HEIGHT_PX + 8.0))
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .bg(theme.muted)
+            .gap(px(SPACE_XS))
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS))
+            .bg(palette.surface)
             .border_b(px(1.0))
-            .border_color(theme.border)
+            .border_color(palette.hairline)
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .px(px(4.0))
-                    .child(self.phase_label()),
+                h_flex()
+                    .h(px(CONTROL_HEIGHT_PX))
+                    .px(px(8.0))
+                    .gap(px(5.0))
+                    .items_center()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(palette.pill)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(phase_dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.ink_primary)
+                            .child(self.phase_label()),
+                    ),
             )
             .child(
                 Button::new(ElementId::Name(format!("{id_base}-connect").into()))
@@ -1595,14 +1655,14 @@ impl Render for RemoteDesktopView {
                 let count_text = shared_count.to_string();
                 toolbar = toolbar.child(
                     div()
-                        .px(px(6.0))
+                        .px(px(8.0))
                         .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(theme.background)
+                        .rounded(px(RADIUS_PILL))
+                        .bg(palette.pill)
                         .border(px(1.0))
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(theme.foreground)
+                        .border_color(palette.hairline)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_primary)
                         .child(i18n.format(
                             "remote_desktop",
                             "shared_badge",
@@ -1613,41 +1673,24 @@ impl Render for RemoteDesktopView {
         }
 
         if let Some(AudioStatus::Unavailable { reason }) = &self.audio_status {
-            toolbar =
-                toolbar.child(div().text_xs().text_color(theme.muted_foreground).child(
-                    i18n.format("remote_desktop", "audio_unavailable", &[("reason", reason)]),
-                ));
+            toolbar = toolbar.child(
+                div()
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
+                    .child(i18n.format(
+                        "remote_desktop",
+                        "audio_unavailable",
+                        &[("reason", reason)],
+                    )),
+            );
         }
 
-        let mut root = v_flex()
+        let root = v_flex()
             .size_full()
             .overflow_hidden()
+            .bg(palette.window)
             .child(profile_bar)
             .child(toolbar);
-
-        if let Some(error) = &self.last_error {
-            root = root.child(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .bg(rgb(0xC23320))
-                    .text_xs()
-                    .text_color(rgb(0xFFFFFF))
-                    .child(i18n.format("remote_desktop", "failed_banner", &[("message", error)])),
-            );
-        } else if let Some(warning) = &self.last_warning {
-            root = root.child(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .bg(rgb(0xE5B567))
-                    .text_xs()
-                    .text_color(rgb(0x1F1A12))
-                    .child(warning.clone()),
-            );
-        }
 
         let viewport_cell = self.viewport_bounds.clone();
         let measured = self.viewport_bounds.get();
@@ -1687,7 +1730,7 @@ impl Render for RemoteDesktopView {
                 .child(input_handler)
                 .key_context("RemoteDesktop")
                 .size_full()
-                .bg(rgb(0x0E1116))
+                .bg(palette.terminal_bg)
                 .on_key_down(cx.listener(Self::handle_key_down))
                 .on_key_up(cx.listener(Self::handle_key_up))
                 .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
@@ -1723,9 +1766,9 @@ impl Render for RemoteDesktopView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(0x0E1116))
+                .bg(palette.terminal_bg)
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(palette.terminal_fg)
                 .child(empty_text.to_string())
                 .into_any_element()
         };
@@ -1743,52 +1786,84 @@ impl Render for RemoteDesktopView {
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
                 .size_full()
-                .overflow_hidden()
-                .on_children_prepainted(move |children_bounds, window, _cx| {
-                    if let Some(bounds) = children_bounds.first().copied() {
-                        if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0
-                        {
-                            return;
-                        }
-                        let prev = viewport_cell.replace(Some(bounds));
-                        let size_changed = prev.is_none_or(|b| {
-                            (f32::from(b.size.width) - f32::from(bounds.size.width)).abs() > 1.0
-                                || (f32::from(b.size.height) - f32::from(bounds.size.height)).abs()
-                                    > 1.0
-                        });
-                        if size_changed || dyn_resize_enabled {
-                            let target_w = (f32::from(bounds.size.width).round() as u32)
-                                .max(MIN_DYNAMIC_RESIZE_PX);
-                            let target_h = (f32::from(bounds.size.height).round() as u32)
-                                .max(MIN_DYNAMIC_RESIZE_PX);
-                            let needs_resize =
-                                dyn_resize_enabled && last_sent != Some((target_w, target_h));
-                            if size_changed || needs_resize {
-                                let weak = view_weak.clone();
-                                window.on_next_frame(move |_window, cx| {
-                                    drop(weak.update(cx, |view, view_cx| {
-                                        if dyn_resize_enabled
-                                            && view.dynamic_resize
-                                            && view.scale_mode == CanvasScaleMode::Fit
-                                            && view.phase == RemoteDesktopPhase::Connected
-                                            && view.last_resize_sent != Some((target_w, target_h))
-                                            && let Some(handle) = &view.handle
-                                            && handle.request_resize(target_w, target_h).is_ok()
-                                        {
-                                            view.last_resize_sent = Some((target_w, target_h));
-                                        }
-                                        if size_changed {
-                                            view_cx.notify();
-                                        }
-                                    }));
+                .p(px(SPACE_SM))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(RADIUS_MD))
+                        .border(px(1.0))
+                        .border_color(palette.hairline)
+                        .overflow_hidden()
+                        .on_children_prepainted(move |children_bounds, window, _cx| {
+                            if let Some(bounds) = children_bounds.first().copied() {
+                                if f32::from(bounds.size.width) < 2.0
+                                    || f32::from(bounds.size.height) < 2.0
+                                {
+                                    return;
+                                }
+                                let prev = viewport_cell.replace(Some(bounds));
+                                let size_changed = prev.is_none_or(|b| {
+                                    (f32::from(b.size.width) - f32::from(bounds.size.width)).abs()
+                                        > 1.0
+                                        || (f32::from(b.size.height)
+                                            - f32::from(bounds.size.height))
+                                        .abs()
+                                            > 1.0
                                 });
+                                if size_changed || dyn_resize_enabled {
+                                    let target_w = (f32::from(bounds.size.width).round() as u32)
+                                        .max(MIN_DYNAMIC_RESIZE_PX);
+                                    let target_h = (f32::from(bounds.size.height).round() as u32)
+                                        .max(MIN_DYNAMIC_RESIZE_PX);
+                                    let needs_resize = dyn_resize_enabled
+                                        && last_sent != Some((target_w, target_h));
+                                    if size_changed || needs_resize {
+                                        let weak = view_weak.clone();
+                                        window.on_next_frame(move |_window, cx| {
+                                            drop(weak.update(cx, |view, view_cx| {
+                                                if dyn_resize_enabled
+                                                    && view.dynamic_resize
+                                                    && view.scale_mode == CanvasScaleMode::Fit
+                                                    && view.phase == RemoteDesktopPhase::Connected
+                                                    && view.last_resize_sent
+                                                        != Some((target_w, target_h))
+                                                    && let Some(handle) = &view.handle
+                                                    && handle
+                                                        .request_resize(target_w, target_h)
+                                                        .is_ok()
+                                                {
+                                                    view.last_resize_sent =
+                                                        Some((target_w, target_h));
+                                                }
+                                                if size_changed {
+                                                    view_cx.notify();
+                                                }
+                                            }));
+                                        });
+                                    }
+                                }
                             }
-                        }
-                    }
-                })
-                .child(body),
+                        })
+                        .child(body),
+                ),
         )
     }
+}
+
+/// Pure eligibility guard for selecting a remote desktop profile inside a pane.
+pub(crate) fn can_select_profile(
+    locked_profile_id: Option<RemoteDesktopId>,
+    active_session_id: Option<RemoteDesktopId>,
+    session_active: bool,
+    target_id: RemoteDesktopId,
+) -> bool {
+    if locked_profile_id.is_some_and(|locked| locked != target_id) {
+        return false;
+    }
+    if session_active && active_session_id.is_some_and(|active| active != target_id) {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1954,5 +2029,17 @@ mod tests {
             modifiers: Modifiers::default()
         }));
         assert!(is_modifier_key("alt"));
+    }
+
+    #[test]
+    fn can_select_profile_respects_locked_pane_and_active_session() {
+        let a = RemoteDesktopId::generate();
+        let b = RemoteDesktopId::generate();
+        assert!(can_select_profile(None, None, false, a));
+        assert!(can_select_profile(Some(a), None, false, a));
+        assert!(!can_select_profile(Some(a), None, false, b));
+        assert!(!can_select_profile(None, Some(a), true, b));
+        assert!(can_select_profile(None, Some(a), true, a));
+        assert!(can_select_profile(None, Some(a), false, b));
     }
 }

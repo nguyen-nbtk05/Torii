@@ -8,20 +8,50 @@ use editor::sync_back::{ConflictPolicy, RemoteDocumentSession, WriteMode};
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
-    relative, rems, rgb,
+    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px, relative, rems,
 };
 use ssh::sftp::{SftpCancellation, TransferRequest};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::i18n::I18n;
+use crate::app::state::{ToastTone, WorkspaceTabTarget};
 use crate::app::{AppServices, UiEvent};
+use crate::components::ActionCallback;
 use crate::platform::downloads_dir;
+use crate::theme::{
+    CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, SPACE_SM,
+    SPACE_XS, UiPalette,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SftpWarmupState {
+    Connecting,
+    Ready,
+    Failed(String),
+}
+
+/// Pure helper determining whether switching directly to `PaneTool::Editor` should auto-initialize
+/// the pooled SFTP context for a remote server without requiring a prior `PaneTool::Sftp` tab.
+pub fn should_auto_init_sftp_context(
+    has_existing_editor: bool,
+    target: &WorkspaceTabTarget,
+) -> Option<ServerId> {
+    if has_existing_editor {
+        return None;
+    }
+    target.remote_server_id()
+}
+
+/// Parse a user-entered remote file path for direct Editor open.
+pub fn parse_editor_open_path(raw: &str) -> DomainResult<RemotePath> {
+    RemotePath::new(raw.trim())
+}
 
 struct OpenDocument {
     id: u64,
@@ -83,7 +113,12 @@ enum ViewEvent {
         started_text: String,
         result: DomainResult<RemoteDocumentSession>,
     },
+    SftpReady(Result<(), String>),
     DownloadError(String),
+}
+
+fn event_clears_busy(event: &ViewEvent) -> bool {
+    !matches!(event, ViewEvent::SftpReady(_))
 }
 
 /// Multi-document remote editor pane using verified SFTP save-back.
@@ -95,24 +130,29 @@ pub struct RemoteEditorView {
     next_doc_id: u64,
     active_index: Option<usize>,
     focus_handle: FocusHandle,
+    open_path_input: Entity<InputState>,
+    _open_path_sub: Subscription,
     save_as_input: Entity<InputState>,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
     find_cursor: usize,
+    sftp_state: SftpWarmupState,
+    on_browse_sftp: Option<ActionCallback>,
     busy: bool,
     status: Option<String>,
-    error: Option<String>,
     modal: Option<EditorModal>,
     pending_events: Vec<ViewEvent>,
     events: mpsc::UnboundedSender<ViewEvent>,
 }
 
 impl RemoteEditorView {
-    /// Construct a new remote editor pane bound to `server_id`.
+    /// Construct a new remote editor pane bound to `server_id` and automatically warm up the
+    /// pooled `SftpFileStore` context so files can be opened/saved without visiting SFTP first.
     pub fn new(
         services: AppServices,
         server_id: ServerId,
         i18n: I18n,
+        on_browse_sftp: Option<ActionCallback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -132,7 +172,21 @@ impl RemoteEditorView {
         })
         .detach();
 
-        Self {
+        let open_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n.text("editor", "open_path_placeholder").to_string())
+        });
+        let open_path_sub = cx.subscribe_in(
+            &open_path_input,
+            window,
+            |view, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.open_from_path_input(window, cx);
+                }
+            },
+        );
+
+        let mut view = Self {
             services,
             server_id,
             i18n: i18n.clone(),
@@ -140,6 +194,8 @@ impl RemoteEditorView {
             next_doc_id: 1,
             active_index: None,
             focus_handle: cx.focus_handle(),
+            open_path_input,
+            _open_path_sub: open_path_sub,
             save_as_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(i18n.text("editor", "save_as_placeholder").to_string())
@@ -153,12 +209,58 @@ impl RemoteEditorView {
                     .placeholder(i18n.text("editor", "replace_placeholder").to_string())
             }),
             find_cursor: 0,
+            sftp_state: SftpWarmupState::Connecting,
+            on_browse_sftp,
             busy: false,
             status: None,
-            error: None,
             modal: None,
             pending_events: Vec::new(),
             events,
+        };
+        view.warm_sftp_context();
+        view
+    }
+
+    fn warm_sftp_context(&mut self) {
+        self.sftp_state = SftpWarmupState::Connecting;
+        let services = self.services.clone();
+        let server_id = self.server_id;
+        let events = self.events.clone();
+        services.runtime.clone().spawn(async move {
+            let cancel = CancellationToken::new();
+            let outcome = services
+                .remote_file_store(server_id, cancel)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+            if events.send(ViewEvent::SftpReady(outcome)).is_err() {
+                tracing::debug!("editor pane closed before SFTP warmup completed");
+            }
+        });
+    }
+
+    fn emit_toast(&self, tone: ToastTone, message: String) {
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast { tone, message })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before editor status toast was delivered");
+        }
+    }
+
+    fn open_from_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let raw = self.open_path_input.read(cx).value().to_string();
+        match parse_editor_open_path(&raw) {
+            Ok(path) => self.open(path, window, cx),
+            Err(err) => {
+                self.emit_toast(ToastTone::Error, err.to_string());
+                cx.notify();
+            }
         }
     }
 
@@ -194,7 +296,6 @@ impl RemoteEditorView {
         cx: &mut Context<Self>,
     ) {
         self.busy = true;
-        self.error = None;
         self.status = Some(self.i18n.text("editor", "loading").to_string());
         let services = self.services.clone();
         let server_id = self.server_id;
@@ -218,7 +319,9 @@ impl RemoteEditorView {
     }
 
     fn handle_event(&mut self, event: ViewEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.busy = false;
+        if event_clears_busy(&event) {
+            self.busy = false;
+        }
         match event {
             ViewEvent::Opened { path, result } => match result {
                 Ok(session) => {
@@ -261,14 +364,13 @@ impl RemoteEditorView {
                     self.active_index = Some(self.documents.len() - 1);
                     self.find_cursor = 0;
                     self.status = None;
-                    self.error = None;
                 }
                 Err(err) => {
                     self.status = None;
                     if let Some(modal) = classify_open_error(path, &err) {
                         self.modal = Some(modal);
                     } else {
-                        self.error = Some(err.to_string());
+                        self.emit_toast(ToastTone::Error, err.to_string());
                     }
                 }
             },
@@ -296,12 +398,11 @@ impl RemoteEditorView {
                             });
                         }
                     }
-                    self.error = None;
-                    self.status = Some(self.i18n.format(
-                        "editor",
-                        "saved",
-                        &[("path", saved_path.as_str())],
-                    ));
+                    let saved_msg =
+                        self.i18n
+                            .format("editor", "saved", &[("path", saved_path.as_str())]);
+                    self.status = Some(saved_msg.clone());
+                    self.emit_toast(ToastTone::Success, saved_msg);
                 }
                 Err(err) => match origin {
                     SaveOrigin::Save => {
@@ -310,12 +411,12 @@ impl RemoteEditorView {
                         {
                             self.modal = Some(modal);
                         } else {
-                            self.error = Some(err.to_string());
+                            self.emit_toast(ToastTone::Error, err.to_string());
                         }
                     }
                     SaveOrigin::SaveAs { destination } => {
                         // Never present an ordinary-save in-place fallback for a failed Save As.
-                        self.error = Some(format!("{destination}: {err}"));
+                        self.emit_toast(ToastTone::Error, format!("{destination}: {err}"));
                     }
                 },
             },
@@ -335,19 +436,26 @@ impl RemoteEditorView {
                             doc.editor.update(cx, |editor, cx| {
                                 editor.set_value(reloaded_text, window, cx);
                             });
-                            self.error = None;
                             self.status = None;
                         } else {
                             // Keep edits made while the reload request was in flight.
-                            self.status =
-                                Some(self.i18n.text("editor", "conflict_title").to_string());
+                            let conflict = self.i18n.text("editor", "conflict_title").to_string();
+                            self.status = Some(conflict.clone());
+                            self.emit_toast(ToastTone::Warning, conflict);
                         }
                     }
                 }
-                Err(err) => self.error = Some(err.to_string()),
+                Err(err) => self.emit_toast(ToastTone::Error, err.to_string()),
+            },
+            ViewEvent::SftpReady(outcome) => match outcome {
+                Ok(()) => self.sftp_state = SftpWarmupState::Ready,
+                Err(message) => {
+                    self.emit_toast(ToastTone::Error, message.clone());
+                    self.sftp_state = SftpWarmupState::Failed(message);
+                }
             },
             ViewEvent::DownloadError(message) => {
-                self.error = Some(message);
+                self.emit_toast(ToastTone::Error, message);
             }
         }
         cx.notify();
@@ -383,7 +491,6 @@ impl RemoteEditorView {
         let path = session.path().clone();
         let text = doc.editor.read(cx).value().to_string();
         self.busy = true;
-        self.error = None;
         let services = self.services.clone();
         let server_id = self.server_id;
         let events = self.events.clone();
@@ -424,7 +531,7 @@ impl RemoteEditorView {
         let dest = match RemotePath::new(raw_dest) {
             Ok(path) => path,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -435,7 +542,6 @@ impl RemoteEditorView {
         let old_path = session.path().clone();
         let dest_for_event = dest.clone();
         self.busy = true;
-        self.error = None;
         let services = self.services.clone();
         let server_id = self.server_id;
         let events = self.events.clone();
@@ -475,7 +581,6 @@ impl RemoteEditorView {
         let mut session = doc.session.clone();
         let started_text = doc.editor.read(cx).value().to_string();
         self.busy = true;
-        self.error = None;
         let services = self.services.clone();
         let server_id = self.server_id;
         let events = self.events.clone();
@@ -640,10 +745,14 @@ impl Render for RemoteEditorView {
                 }));
             });
         }
-        let theme = cx.theme();
+        let palette = UiPalette::of(cx);
         let mut root = v_flex()
             .size_full()
             .overflow_hidden()
+            .bg(palette.surface)
+            .border(px(1.0))
+            .border_color(palette.hairline)
+            .rounded(px(RADIUS_LG))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "s"
@@ -656,16 +765,16 @@ impl Render for RemoteEditorView {
                 }
             }));
 
-        // Tab strip for open remote files.
+        // `36px` file tab strip (`h=26px`, `maxWidth 180px`, `7px` dirty dot morphing to `×` on hover).
         let mut tab_bar = h_flex()
             .w_full()
-            .px(rems(0.5))
-            .py(rems(0.25))
-            .gap(rems(0.25))
+            .h(px(36.0))
+            .px(px(SPACE_SM))
+            .gap(px(SPACE_XS))
             .items_center()
-            .bg(theme.muted)
+            .bg(palette.window)
             .border_b(px(1.0))
-            .border_color(theme.border);
+            .border_color(palette.hairline);
         for (idx, doc) in self.documents.iter().enumerate() {
             let active = self.active_index == Some(idx);
             let name = doc
@@ -674,45 +783,111 @@ impl Render for RemoteEditorView {
                 .file_name()
                 .unwrap_or(doc.session.path().as_str())
                 .to_owned();
-            let dirty_mark = if doc.dirty { " •" } else { "" };
+            let grp: gpui_kit::SharedString = format!("ed-tab-grp-{idx}").into();
+            let is_dirty = doc.dirty;
             tab_bar = tab_bar.child(
                 h_flex()
-                    .gap(px(2.0))
+                    .id(ElementId::Name(format!("ed-tab-{idx}").into()))
+                    .group(grp.clone())
+                    .h(px(26.0))
+                    .max_w(px(180.0))
+                    .pl(px(10.0))
+                    .pr(px(5.0))
+                    .gap(px(6.0))
                     .items_center()
+                    .rounded(px(RADIUS_MD))
+                    .cursor_pointer()
+                    .bg(if active {
+                        palette.surface
+                    } else {
+                        gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .border(px(1.0))
+                    .border_color(if active {
+                        palette.hairline
+                    } else {
+                        gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .hover(move |s| if active { s } else { s.bg(palette.row_hover) })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.active_index = Some(idx);
+                        cx.notify();
+                    }))
                     .child(
-                        Button::new(ElementId::Name(format!("ed-tab-{idx}").into()))
-                            .label(format!("{name}{dirty_mark}"))
-                            .when(active, ButtonVariants::primary)
-                            .when(!active, ButtonVariants::ghost)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.active_index = Some(idx);
-                                cx.notify();
-                            })),
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(if active {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                palette.ink_primary
+                            } else {
+                                palette.ink_secondary
+                            })
+                            .child(name),
                     )
+                    // Fixed `16×16px` slot: `7px` dirty dot morphs smoothly into `×` on hover with zero width jump.
                     .child(
-                        Button::new(ElementId::Name(format!("ed-close-{idx}").into()))
-                            .ghost()
-                            .label("×")
+                        div()
+                            .id(ElementId::Name(format!("ed-close-{idx}").into()))
+                            .relative()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_none()
+                            .rounded(px(RADIUS_PILL))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
                             .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
                                 view.request_close_tab(idx, cx);
-                            })),
+                            }))
+                            .when(is_dirty, |slot| {
+                                slot.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .left(px(0.0))
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(1.0)
+                                        .group_hover(grp.clone(), |s| s.opacity(0.0))
+                                        .child(
+                                            div()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(palette.accent),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .left(px(0.0))
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(FONT_BODY_PX))
+                                    .text_color(palette.ink_secondary)
+                                    .opacity(if is_dirty || !active { 0.0 } else { 0.75 })
+                                    .group_hover(grp, |s| s.opacity(1.0))
+                                    .child("×"),
+                            ),
                     ),
             );
         }
         root = root.child(tab_bar);
-
-        if let Some(error) = &self.error {
-            root = root.child(
-                div()
-                    .w_full()
-                    .px(rems(0.5))
-                    .py(rems(0.25))
-                    .bg(rgb(0xC23320))
-                    .text_xs()
-                    .text_color(rgb(0xFFFFFF))
-                    .child(error.clone()),
-            );
-        }
 
         if let Some(modal) = &self.modal {
             let card = match modal {
@@ -973,19 +1148,36 @@ impl Render for RemoteEditorView {
                         )
                 }
             };
+            let palette = UiPalette::of(cx);
             root = root.child(
                 div()
                     .m(rems(0.5))
                     .p(rems(0.75))
                     .rounded(px(6.0))
                     .border(px(1.5))
-                    .border_color(rgb(0xCC7A00))
-                    .bg(theme.background)
+                    .border_color(palette.warning)
+                    .bg(palette.surface_elevated)
                     .child(card),
             );
         }
 
         let Some(active_doc) = self.active_index.and_then(|idx| self.documents.get(idx)) else {
+            let palette = UiPalette::of(cx);
+            let (sftp_badge_text, sftp_badge_color) = match &self.sftp_state {
+                SftpWarmupState::Connecting => (
+                    self.i18n.text("editor", "sftp_connecting").to_string(),
+                    palette.warning,
+                ),
+                SftpWarmupState::Ready => (
+                    self.i18n.text("editor", "sftp_ready").to_string(),
+                    palette.success,
+                ),
+                SftpWarmupState::Failed(err) => (
+                    self.i18n.format("editor", "sftp_failed", &[("error", err)]),
+                    palette.danger,
+                ),
+            };
+            let browse_cb = self.on_browse_sftp.clone();
             return root
                 .child(
                     v_flex()
@@ -994,12 +1186,72 @@ impl Render for RemoteEditorView {
                         .flex_basis(relative(0.0))
                         .items_center()
                         .justify_center()
+                        .gap(px(12.0))
                         .p(rems(1.5))
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(palette.pill)
+                                .border(px(1.0))
+                                .border_color(palette.hairline)
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(sftp_badge_color)
+                                .child(sftp_badge_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_BODY_PX))
+                                .text_color(palette.ink_secondary)
                                 .child(self.i18n.text("editor", "empty").to_string()),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .max_w(px(460.0))
+                                .gap(px(SPACE_SM))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_grow(1.0)
+                                        .flex_shrink(1.0)
+                                        .flex_basis(relative(0.0))
+                                        .h(px(CONTROL_HEIGHT_PX))
+                                        .rounded(px(RADIUS_MD))
+                                        .child(Input::new(&self.open_path_input)),
+                                )
+                                .child(
+                                    Button::new("ed-direct-open")
+                                        .primary()
+                                        .label(self.i18n.text("editor", "open_file"))
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_from_path_input(window, cx);
+                                        })),
+                                )
+                                .when_some(browse_cb, |row, cb| {
+                                    row.child(
+                                        Button::new("ed-browse-sftp")
+                                            .ghost()
+                                            .label(self.i18n.text("editor", "browse_sftp"))
+                                            .on_click(move |_, window, cx| cb(window, cx)),
+                                    )
+                                }),
+                        )
+                        .when(
+                            matches!(self.sftp_state, SftpWarmupState::Failed(_)),
+                            |col| {
+                                col.child(
+                                    Button::new("ed-retry-sftp")
+                                        .ghost()
+                                        .label(self.i18n.text("common", "reconnect"))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.warm_sftp_context();
+                                            cx.notify();
+                                        })),
+                                )
+                            },
                         ),
                 )
                 .into_any_element();
@@ -1008,18 +1260,22 @@ impl Render for RemoteEditorView {
         let active_doc_id = active_doc.id;
         let active_language = active_doc.session.language();
         let line_ending = format!("{:?}", active_doc.session.buffer().line_ending()).to_uppercase();
+        let active_dirty = active_doc.dirty;
+        let active_text = active_doc.editor.read(cx).value();
+        let line_count = active_text.lines().count().max(1);
         let editor_entity = active_doc.editor.clone();
 
         root = root
             .child(
                 h_flex()
                     .w_full()
-                    .px(rems(0.5))
-                    .py(rems(0.25))
-                    .gap(rems(0.35))
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_XS))
+                    .gap(px(6.0))
                     .items_center()
+                    .bg(palette.surface)
                     .border_b(px(1.0))
-                    .border_color(theme.border)
+                    .border_color(palette.hairline)
                     .child(
                         Button::new("ed-save")
                             .primary()
@@ -1049,6 +1305,16 @@ impl Render for RemoteEditorView {
                             .label(self.i18n.text("editor", "save_as"))
                             .disabled(self.busy)
                             .on_click(cx.listener(|view, _, _, cx| view.save_as_active(cx))),
+                    )
+                    .child(div().w(px(150.0)).child(Input::new(&self.open_path_input)))
+                    .child(
+                        Button::new("ed-open-more")
+                            .ghost()
+                            .label(self.i18n.text("editor", "open_file"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_from_path_input(window, cx);
+                            })),
                     )
                     .child(
                         div()
@@ -1084,17 +1350,39 @@ impl Render for RemoteEditorView {
             .child(
                 h_flex()
                     .w_full()
-                    .px(rems(0.5))
-                    .py(px(3.0))
-                    .gap(rems(0.75))
+                    .h(px(26.0))
+                    .px(px(SPACE_SM))
+                    .gap(px(12.0))
                     .items_center()
-                    .bg(theme.muted)
+                    .bg(palette.window)
                     .border_t(px(1.0))
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .border_color(palette.hairline)
+                    .font_family("JetBrains Mono")
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
                     .child(active_language)
+                    .child(format!("{line_count}L"))
                     .child(line_ending)
+                    .child(
+                        div()
+                            .text_color(if active_dirty {
+                                palette.warning
+                            } else {
+                                palette.success
+                            })
+                            .child(
+                                self.i18n
+                                    .text(
+                                        "editor",
+                                        if active_dirty {
+                                            "state_modified"
+                                        } else {
+                                            "state_saved"
+                                        },
+                                    )
+                                    .to_string(),
+                            ),
+                    )
                     .child(
                         div()
                             .flex_grow(1.0)
@@ -1254,5 +1542,55 @@ mod tests {
         assert_eq!(active_after_remove(2, 0), Some(0));
         assert_eq!(active_after_remove(2, 2), Some(1));
         assert_eq!(active_after_remove(3, 1), Some(1));
+    }
+
+    #[test]
+    fn direct_editor_open_initializes_sftp_context_without_prior_sftp_pane() {
+        use domain::model::{LocalShellKind, LocalShellProfile, RemoteDesktopId};
+
+        let server_id = ServerId::generate();
+        let remote_target = WorkspaceTabTarget::Remote {
+            server_id,
+            is_ephemeral: false,
+        };
+        assert_eq!(
+            should_auto_init_sftp_context(false, &remote_target),
+            Some(server_id)
+        );
+        assert_eq!(should_auto_init_sftp_context(true, &remote_target), None);
+
+        let local_target = WorkspaceTabTarget::Local {
+            profile: LocalShellProfile {
+                kind: LocalShellKind::Custom,
+                display_name: "sh".into(),
+                program: "/bin/sh".into(),
+                args: Vec::new(),
+            },
+        };
+        assert_eq!(should_auto_init_sftp_context(false, &local_target), None);
+
+        let rd_target = WorkspaceTabTarget::RemoteDesktop {
+            profile_id: RemoteDesktopId::generate(),
+        };
+        assert_eq!(should_auto_init_sftp_context(false, &rd_target), None);
+
+        assert_eq!(
+            parse_editor_open_path("  /etc/nginx/nginx.conf  ")
+                .expect("valid remote path")
+                .as_str(),
+            "/etc/nginx/nginx.conf"
+        );
+        assert!(parse_editor_open_path("   ").is_err());
+    }
+
+    #[test]
+    fn background_sftp_warmup_does_not_clear_inflight_file_operation_busy_state() {
+        assert!(!event_clears_busy(&ViewEvent::SftpReady(Ok(()))));
+        assert!(!event_clears_busy(&ViewEvent::SftpReady(Err(
+            "warmup failed".into()
+        ))));
+        assert!(event_clears_busy(&ViewEvent::DownloadError(
+            "download failed".into()
+        )));
     }
 }

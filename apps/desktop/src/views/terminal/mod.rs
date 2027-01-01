@@ -3,14 +3,15 @@
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, fill, point, px, rgb, size,
+    EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, Task, TextAlign,
+    TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px, size,
 };
 use terminal::{
     RgbColor, SearchQuery, TerminalCursorShape, TerminalEngine, TerminalFrameSnapshot, TerminalKey,
@@ -19,6 +20,8 @@ use terminal::{
 use tokio::sync::mpsc;
 
 use crate::app::state::TerminalInputCommand;
+use crate::theme::fonts::{is_nerd_font_family, is_nerd_font_symbol_char};
+use crate::theme::{SYMBOLS_NERD_FONT_FAMILY, UiPalette, rgb_u8_to_hsla};
 
 /// Callback invoked when the user pastes clipboard text that requires guard checking.
 pub type PasteHandler = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
@@ -26,12 +29,68 @@ pub type PasteHandler = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 /// Callback invoked when `Ctrl+Shift+F` toggles the scrollback search bar.
 pub type ToggleSearchHandler = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
 
+/// Debounce interval for coalescing transient terminal PTY resize events while the sidebar
+/// glides via spring or while the user drags a window/sidebar edge.
+pub const TERMINAL_RESIZE_DEBOUNCE_MS: u64 = 90;
+
+/// Resize decision produced during [`TerminalCanvasElement::prepaint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeAction {
+    /// Grid matches active engine dimensions (or identical debounced resize is already armed).
+    None,
+    /// First layout pass of a newly mounted terminal: apply immediately before painting.
+    ApplyImmediately { cols: u16, rows: u16 },
+    /// Transient resize after initial mount: coalesce and apply once bounds settle.
+    ScheduleDebounced { cols: u16, rows: u16 },
+    /// Bounds reverted to the active engine grid before the debounce timer elapsed.
+    CancelPending,
+}
+
+/// Decide how to handle a measured `(cols, rows)` grid against active engine dimensions.
+pub fn plan_terminal_resize(
+    initial_resize_applied: bool,
+    current: (u16, u16),
+    measured: (u16, u16),
+    pending: Option<(u16, u16)>,
+) -> ResizeAction {
+    if measured == current {
+        if pending.is_some() {
+            ResizeAction::CancelPending
+        } else {
+            ResizeAction::None
+        }
+    } else if !initial_resize_applied {
+        ResizeAction::ApplyImmediately {
+            cols: measured.0,
+            rows: measured.1,
+        }
+    } else if pending == Some(measured) {
+        ResizeAction::None
+    } else {
+        ResizeAction::ScheduleDebounced {
+            cols: measured.0,
+            rows: measured.1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResizeTracker {
+    initial_applied: bool,
+    pending: Option<(u16, u16)>,
+}
+
 /// Interactive GPUI entity rendering one terminal tab on the GPU.
 pub struct TerminalView {
     pub tab_id: u64,
     engine: Arc<Mutex<TerminalEngine>>,
     input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+    resize_tracker: Arc<Mutex<ResizeTracker>>,
+    resize_tx: mpsc::UnboundedSender<Option<(u16, u16)>>,
+    _resize_listener_task: Task<()>,
+    pending_resize_task: Option<Task<()>>,
     font_family: SharedString,
+    font_fallbacks: Option<FontFallbacks>,
     font_size: f32,
     focus_handle: FocusHandle,
     marked_text: Option<String>,
@@ -57,17 +116,37 @@ impl TerminalView {
         engine: Arc<Mutex<TerminalEngine>>,
         input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
         font_family: String,
+        font_fallbacks: Option<FontFallbacks>,
         font_size: f32,
         scrolled_up_template: String,
         on_paste: PasteHandler,
         on_toggle_search: ToggleSearchHandler,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<Option<(u16, u16)>>();
+        let resize_listener_task = cx.spawn(async move |this, cx| {
+            while let Some(request) = resize_rx.recv().await {
+                if this
+                    .update(cx, |view, cx| match request {
+                        Some((cols, rows)) => view.schedule_debounced_resize(cols, rows, cx),
+                        None => view.pending_resize_task = None,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             tab_id,
             engine,
             input_tx,
+            resize_tracker: Arc::new(Mutex::new(ResizeTracker::default())),
+            resize_tx,
+            _resize_listener_task: resize_listener_task,
+            pending_resize_task: None,
             font_family: SharedString::from(font_family),
+            font_fallbacks,
             font_size,
             focus_handle: cx.focus_handle(),
             marked_text: None,
@@ -81,6 +160,55 @@ impl TerminalView {
             on_toggle_search,
             active_search_match: None,
             scrolled_up_template,
+        }
+    }
+
+    fn schedule_debounced_resize(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+        self.pending_resize_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(TERMINAL_RESIZE_DEBOUNCE_MS))
+                .await;
+            drop(this.update(cx, |view, cx| {
+                view.commit_debounced_resize(cols, rows, cx);
+            }));
+        }));
+    }
+
+    fn commit_debounced_resize(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+        self.pending_resize_task = None;
+        let should_apply = self
+            .resize_tracker
+            .lock()
+            .map(|mut tracker| {
+                if tracker.pending == Some((cols, rows)) {
+                    tracker.pending = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !should_apply {
+            return;
+        }
+        let resized = self
+            .engine
+            .lock()
+            .map(|mut guard| {
+                if guard.dimensions() != (cols, rows) {
+                    guard.resize(cols, rows);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if resized {
+            drop(
+                self.input_tx
+                    .send(TerminalInputCommand::Resize { cols, rows }),
+            );
+            cx.notify();
         }
     }
 
@@ -114,9 +242,17 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Update terminal font settings live without dropping the SSH session.
-    pub fn update_font(&mut self, font_family: String, font_size: f32, cx: &mut Context<Self>) {
+    /// Update terminal font family, Nerd Font / monospace fallback stack, and point size live
+    /// without dropping the active SSH or local shell session.
+    pub fn update_font(
+        &mut self,
+        font_family: String,
+        font_fallbacks: Option<FontFallbacks>,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) {
         self.font_family = SharedString::from(font_family);
+        self.font_fallbacks = font_fallbacks;
         self.font_size = font_size;
         cx.notify();
     }
@@ -166,9 +302,9 @@ impl TerminalView {
         let key_name = event.keystroke.key.as_str();
 
         // Terminal shortcuts: Ctrl+Shift+C (copy), Ctrl+Shift+V (paste), Ctrl+Shift+F (search).
-        if mods.control && mods.shift {
+        if (mods.control || mods.platform) && mods.shift {
             match key_name {
-                "c" | "C" => {
+                "c" | "C" if mods.control => {
                     if let Ok(guard) = self.engine.lock()
                         && let Some(text) = guard.selection_text()
                     {
@@ -177,7 +313,7 @@ impl TerminalView {
                     cx.stop_propagation();
                     return;
                 }
-                "v" | "V" => {
+                "v" | "V" if mods.control => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         (self.on_paste)(text, window, cx);
                     }
@@ -189,8 +325,18 @@ impl TerminalView {
                     cx.stop_propagation();
                     return;
                 }
+                // Let global shell-safe workspace shortcuts bubble up to ToriiApp.
+                "p" | "P" | "k" | "K" | "n" | "N" | "b" | "B" => {
+                    return;
+                }
                 _ => {}
             }
+        }
+
+        // Let macOS Command shortcuts bubble up without injecting plain characters into the PTY,
+        // while keeping Ctrl+B/K/N routed straight to Bash/tmux on every platform.
+        if mods.platform && !mods.control {
+            return;
         }
 
         // Plain printable text with no Ctrl/Alt modifiers flows through EntityInputHandler
@@ -445,6 +591,7 @@ impl Render for TerminalView {
         let input_tx = self.input_tx.clone();
         let focus_handle = self.focus_handle.clone();
         let font_family = self.font_family.clone();
+        let font_fallbacks = self.font_fallbacks.clone();
         let font_size = self.font_size;
         let marked_text = self.marked_text.clone();
         let active_search_match = self.active_search_match.clone();
@@ -476,14 +623,18 @@ impl Render for TerminalView {
             view_entity,
             engine,
             input_tx,
+            resize_tracker: self.resize_tracker.clone(),
+            resize_tx: self.resize_tx.clone(),
             focus_handle,
             font_family,
+            font_fallbacks,
             font_size,
             marked_text,
             active_search_match,
         });
 
         if let Some(badge) = scroll_badge {
+            let palette = UiPalette::of(cx);
             container = container.child(
                 gpui_kit::div()
                     .absolute()
@@ -492,9 +643,9 @@ impl Render for TerminalView {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(4.0))
-                    .bg(Hsla::from(rgb(0xFF7645)).opacity(0.9))
+                    .bg(palette.accent.opacity(0.92))
                     .text_xs()
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(palette.on_accent)
                     .child(badge),
             );
         }
@@ -507,8 +658,11 @@ struct TerminalCanvasElement {
     view_entity: gpui_kit::Entity<TerminalView>,
     engine: Arc<Mutex<TerminalEngine>>,
     input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+    resize_tracker: Arc<Mutex<ResizeTracker>>,
+    resize_tx: mpsc::UnboundedSender<Option<(u16, u16)>>,
     focus_handle: FocusHandle,
     font_family: SharedString,
+    font_fallbacks: Option<FontFallbacks>,
     font_size: f32,
     marked_text: Option<String>,
     active_search_match: Option<terminal::SearchMatch>,
@@ -520,7 +674,89 @@ struct TerminalPrepaintState {
 }
 
 fn hsla_from_rgb(color: RgbColor) -> Hsla {
-    rgb(((color.r as u32) << 16) | ((color.g as u32) << 8) | (color.b as u32)).into()
+    rgb_u8_to_hsla(color.r, color.g, color.b)
+}
+
+/// Split a terminal text run into sub-runs so Nerd Font v3 PUA icons route directly to Torii's
+/// bundled `Symbols Nerd Font Mono` when the primary font is not itself a Nerd Font.
+///
+/// Runs without Nerd Font symbol codepoints take a zero-scan-overhead single-run fast path.
+fn split_nerd_font_runs(
+    text: &str,
+    primary_font: &Font,
+    symbol_font: Option<&Font>,
+    color: Hsla,
+    underline: Option<UnderlineStyle>,
+) -> smallvec::SmallVec<[TextRun; 4]> {
+    let mut runs = smallvec::SmallVec::<[TextRun; 4]>::new();
+    let Some(symbol_font) = symbol_font else {
+        runs.push(TextRun {
+            len: text.len(),
+            font: primary_font.clone(),
+            color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        });
+        return runs;
+    };
+
+    if !text.chars().any(is_nerd_font_symbol_char) {
+        runs.push(TextRun {
+            len: text.len(),
+            font: primary_font.clone(),
+            color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        });
+        return runs;
+    }
+
+    let mut run_start = 0usize;
+    let mut current_is_symbol: Option<bool> = None;
+    for (byte_idx, ch) in text.char_indices() {
+        let is_symbol = is_nerd_font_symbol_char(ch);
+        match current_is_symbol {
+            Some(prev) if prev != is_symbol => {
+                runs.push(TextRun {
+                    len: byte_idx - run_start,
+                    font: if prev {
+                        symbol_font.clone()
+                    } else {
+                        primary_font.clone()
+                    },
+                    color,
+                    background_color: None,
+                    underline,
+                    strikethrough: None,
+                });
+                run_start = byte_idx;
+                current_is_symbol = Some(is_symbol);
+            }
+            None => {
+                current_is_symbol = Some(is_symbol);
+            }
+            _ => {}
+        }
+    }
+    if run_start < text.len()
+        && let Some(is_symbol) = current_is_symbol
+    {
+        runs.push(TextRun {
+            len: text.len() - run_start,
+            font: if is_symbol {
+                symbol_font.clone()
+            } else {
+                primary_font.clone()
+            },
+            color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        });
+    }
+    runs
 }
 
 impl Element for TerminalCanvasElement {
@@ -559,13 +795,14 @@ impl Element for TerminalCanvasElement {
     ) -> Self::PrepaintState {
         let font = Font {
             family: self.font_family.clone(),
+            fallbacks: self.font_fallbacks.clone(),
             ..Default::default()
         };
         let font_size_px = px(self.font_size);
         let probe_run = TextRun {
             len: 1,
             font,
-            color: rgb(0xFFFFFF).into(),
+            color: UiPalette::dark().terminal_fg,
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -584,13 +821,56 @@ impl Element for TerminalCanvasElement {
         let rows = (inner_height / cell_height).floor().max(1.0) as u16;
 
         let snapshot = if let Ok(mut guard) = self.engine.lock() {
-            let (current_cols, current_rows) = guard.dimensions();
-            if current_cols != cols || current_rows != rows {
-                guard.resize(cols, rows);
-                drop(
-                    self.input_tx
-                        .send(TerminalInputCommand::Resize { cols, rows }),
+            let current = guard.dimensions();
+            let action = if let Ok(mut tracker) = self.resize_tracker.lock() {
+                let decision = plan_terminal_resize(
+                    tracker.initial_applied,
+                    current,
+                    (cols, rows),
+                    tracker.pending,
                 );
+                match decision {
+                    ResizeAction::ApplyImmediately { .. } => {
+                        tracker.initial_applied = true;
+                        tracker.pending = None;
+                    }
+                    ResizeAction::ScheduleDebounced { cols, rows } => {
+                        tracker.initial_applied = true;
+                        tracker.pending = Some((cols, rows));
+                    }
+                    ResizeAction::CancelPending => {
+                        tracker.pending = None;
+                    }
+                    ResizeAction::None => {
+                        tracker.initial_applied = true;
+                    }
+                }
+                decision
+            } else if current != (cols, rows) {
+                ResizeAction::ApplyImmediately { cols, rows }
+            } else {
+                ResizeAction::None
+            };
+
+            match action {
+                ResizeAction::ApplyImmediately { cols, rows } => {
+                    guard.resize(cols, rows);
+                    drop(
+                        self.input_tx
+                            .send(TerminalInputCommand::Resize { cols, rows }),
+                    );
+                }
+                ResizeAction::ScheduleDebounced { cols, rows } => {
+                    if self.resize_tx.send(Some((cols, rows))).is_err() {
+                        tracing::debug!("terminal resize listener closed before scheduling resize");
+                    }
+                }
+                ResizeAction::CancelPending => {
+                    if self.resize_tx.send(None).is_err() {
+                        tracing::debug!("terminal resize listener closed before cancelling resize");
+                    }
+                }
+                ResizeAction::None => {}
             }
             guard.snapshot()
         } else {
@@ -683,12 +963,16 @@ impl Element for TerminalCanvasElement {
                     * (matched.end_col.saturating_sub(matched.start_col).max(1) as f32);
                 window.paint_quad(fill(
                     Bounds::new(point(match_x, match_y), size(match_w, cell_size.height)),
-                    Hsla::from(rgb(0xE5B567)).opacity(0.45),
+                    UiPalette::dark().search_highlight,
                 ));
             }
         }
 
         // Pass 2: paint text runs and underlines on top of backgrounds and highlights.
+        let bundled_symbol_font = (!is_nerd_font_family(self.font_family.as_ref())).then(|| Font {
+            family: SYMBOLS_NERD_FONT_FAMILY.into(),
+            ..Default::default()
+        });
         for row in &snapshot.rows_data {
             let row_y = content_bounds.origin.y + cell_size.height * (row.row as f32);
             for run in &row.runs {
@@ -706,6 +990,7 @@ impl Element for TerminalCanvasElement {
                 };
                 let font = Font {
                     family: self.font_family.clone(),
+                    fallbacks: self.font_fallbacks.clone(),
                     weight: if run.bold {
                         FontWeight::BOLD
                     } else {
@@ -718,22 +1003,22 @@ impl Element for TerminalCanvasElement {
                     },
                     ..Default::default()
                 };
-                let text_run = TextRun {
-                    len: run.text.len(),
-                    font,
-                    color: text_color,
-                    background_color: None,
-                    underline: run.underline.then_some(UnderlineStyle {
-                        thickness: px(1.0),
-                        color: Some(text_color),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                };
+                let underline = run.underline.then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(text_color),
+                    wavy: false,
+                });
+                let text_runs = split_nerd_font_runs(
+                    &run.text,
+                    &font,
+                    bundled_symbol_font.as_ref(),
+                    text_color,
+                    underline,
+                );
                 let shaped = window.text_system().shape_line(
                     SharedString::from(run.text.clone()),
                     font_size_px,
-                    &[text_run],
+                    &text_runs,
                     None,
                 );
                 drop(shaped.paint(
@@ -809,6 +1094,7 @@ impl Element for TerminalCanvasElement {
                     len: preedit.len(),
                     font: Font {
                         family: self.font_family.clone(),
+                        fallbacks: self.font_fallbacks.clone(),
                         ..Default::default()
                     },
                     color: hsla_from_rgb(snapshot.foreground),
@@ -836,5 +1122,93 @@ impl Element for TerminalCanvasElement {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_resize_applies_immediately_on_mount_then_coalesces_motion() {
+        // First mount applies immediately so prompts render at the true viewport width.
+        assert_eq!(
+            plan_terminal_resize(false, (100, 30), (103, 34), None),
+            ResizeAction::ApplyImmediately {
+                cols: 103,
+                rows: 34
+            }
+        );
+
+        // Subsequent transient dimensions during sidebar spring debounce instead of spamming PTY.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (112, 34), None),
+            ResizeAction::ScheduleDebounced {
+                cols: 112,
+                rows: 34
+            }
+        );
+        // Repeated frames with the same settled target keep the existing timer instead of resetting it.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (112, 34), Some((112, 34))),
+            ResizeAction::None
+        );
+        // Further motion updates the debounced target.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (121, 34), Some((112, 34))),
+            ResizeAction::ScheduleDebounced {
+                cols: 121,
+                rows: 34
+            }
+        );
+        // Aborted toggle returning to the active size cancels the pending timer with zero PTY traffic.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (103, 34), Some((112, 34))),
+            ResizeAction::CancelPending
+        );
+        // Steady state is a pure no-op.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (103, 34), None),
+            ResizeAction::None
+        );
+    }
+
+    #[test]
+    fn nerd_font_run_splitter_routes_pua_icons_to_bundled_symbols_without_altering_ascii() {
+        let primary = Font {
+            family: "JetBrains Mono".into(),
+            ..Default::default()
+        };
+        let symbols = Font {
+            family: SYMBOLS_NERD_FONT_FAMILY.into(),
+            ..Default::default()
+        };
+        let color = UiPalette::dark().terminal_fg;
+
+        // Pure ASCII + Vietnamese takes the single-run fast path on the primary font.
+        let plain = "Xin chào Torii 123";
+        let plain_runs = split_nerd_font_runs(plain, &primary, Some(&symbols), color, None);
+        assert_eq!(plain_runs.len(), 1);
+        assert_eq!(plain_runs[0].len, plain.len());
+        assert_eq!(plain_runs[0].font.family.as_ref(), "JetBrains Mono");
+
+        // Mixed Oh My Posh / Starship prompt splits cleanly on exact UTF-8 byte boundaries.
+        let prompt = "in \u{e5ff} Nora \u{f024b} 16:13";
+        let split_runs = split_nerd_font_runs(prompt, &primary, Some(&symbols), color, None);
+        assert_eq!(split_runs.len(), 5);
+        assert_eq!(
+            split_runs.iter().map(|run| run.len).sum::<usize>(),
+            prompt.len()
+        );
+        assert_eq!(split_runs[0].font.family.as_ref(), "JetBrains Mono");
+        assert_eq!(split_runs[1].font.family.as_ref(), SYMBOLS_NERD_FONT_FAMILY);
+        assert_eq!(split_runs[2].font.family.as_ref(), "JetBrains Mono");
+        assert_eq!(split_runs[3].font.family.as_ref(), SYMBOLS_NERD_FONT_FAMILY);
+        assert_eq!(split_runs[4].font.family.as_ref(), "JetBrains Mono");
+
+        // When primary font is already a Nerd Font (`symbol_font = None`), keep a single run.
+        let native_nf = split_nerd_font_runs(prompt, &primary, None, color, None);
+        assert_eq!(native_nf.len(), 1);
+        assert_eq!(native_nf[0].len, prompt.len());
     }
 }

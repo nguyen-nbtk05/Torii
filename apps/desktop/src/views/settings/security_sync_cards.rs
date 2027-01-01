@@ -13,13 +13,16 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window, div,
-    px, relative, rems, rgb,
+    px, relative, rems,
 };
 
 use crate::app::i18n::I18n;
 use crate::app::state::{BackupUiState, SyncUiState};
 use crate::app::vault_store::VaultUiStatus;
 use crate::components::{ActionCallback, ValueCallback};
+use crate::theme::{
+    FONT_HELP_PX, FONT_LABEL_PX, RADIUS_CARD, SPACE_LG, SPACE_MD, SPACE_XS, UiPalette,
+};
 
 /// Form inputs for encrypted `.torii-backup` export and restore.
 pub struct BackupForm {
@@ -742,45 +745,15 @@ pub struct SecuritySyncCallbacks {
     pub on_rebootstrap_sync: ActionCallback,
 }
 
-/// Build the Backup, Headless Local Vault, and E2EE Sync Settings cards.
-#[allow(clippy::too_many_arguments)]
-pub fn render_security_sync_cards(
-    settings: &AppSettings,
-    backup_ui: &BackupUiState,
-    vault_status: VaultUiStatus,
-    local_vault_initialized: bool,
-    local_vault_unlocked: bool,
-    sync_ui: &SyncUiState,
-    backup_form: &BackupForm,
-    vault_form: &VaultForm,
-    sync_form: &SyncForm,
-    i18n: &I18n,
-    callbacks: &SecuritySyncCallbacks,
-    cx: &App,
-) -> Vec<AnyElement> {
-    vec![
-        render_backup_card(backup_ui, backup_form, i18n, callbacks, cx),
-        render_vault_card(
-            settings,
-            vault_status,
-            local_vault_initialized,
-            local_vault_unlocked,
-            vault_form,
-            i18n,
-            callbacks,
-            cx,
-        ),
-        render_sync_card(settings, sync_ui, sync_form, i18n, callbacks, cx),
-    ]
-}
-
-fn render_backup_card(
+/// Render the Backup Settings card (`r=16px` `surface` card with `CapsLabel` eyebrow).
+pub fn render_backup_card(
     backup_ui: &BackupUiState,
     form: &BackupForm,
     i18n: &I18n,
     callbacks: &SecuritySyncCallbacks,
     cx: &App,
 ) -> AnyElement {
+    let palette = UiPalette::of(cx);
     let theme = cx.theme();
     let toggle_sec = callbacks.on_toggle_backup_include_secrets.clone();
     let merge_cb = callbacks.on_set_backup_mode.clone();
@@ -789,23 +762,24 @@ fn render_backup_card(
     let import_cb = callbacks.on_import_backup.clone();
 
     let mut card = v_flex()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
+        .p(px(SPACE_LG))
+        .gap(px(SPACE_MD))
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
         .border(px(1.0))
-        .border_color(theme.border)
+        .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
         .child(
             div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(i18n.text("backup", "title").to_string()),
+                .text_size(px(FONT_LABEL_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
+                .child(i18n.text("backup", "title").to_uppercase()),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
                 .child(i18n.text("backup", "description").to_string()),
         )
         .child(
@@ -903,8 +877,15 @@ fn render_backup_card(
                 .child(i18n.text("backup", "working").to_string()),
         );
     } else if let Some(err) = &backup_ui.last_error {
-        card = card.child(div().text_xs().text_color(rgb(0xD42F1A)).child(err.clone()));
+        let palette = UiPalette::of(cx);
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.danger)
+                .child(err.clone()),
+        );
     } else if let Some(summary) = &backup_ui.last_summary {
+        let palette = UiPalette::of(cx);
         let s = summary.servers.to_string();
         let i = summary.identities.to_string();
         let rd = summary.remote_desktops.to_string();
@@ -914,22 +895,28 @@ fn render_backup_card(
         } else {
             "export_success"
         };
-        card = card.child(div().text_xs().text_color(rgb(0x2E7D4F)).child(i18n.format(
-            "backup",
-            key,
-            &[
-                ("servers", &s),
-                ("identities", &i),
-                ("remote_desktops", &rd),
-                ("secrets", &sec),
-            ],
-        )));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.success)
+                .child(i18n.format(
+                    "backup",
+                    key,
+                    &[
+                        ("servers", &s),
+                        ("identities", &i),
+                        ("remote_desktops", &rd),
+                        ("secrets", &sec),
+                    ],
+                )),
+        );
     }
     card.into_any_element()
 }
 
+/// Render the Headless Local Vault Settings card (`r=16px` `surface` card with `CapsLabel` eyebrow).
 #[allow(clippy::too_many_arguments)]
-fn render_vault_card(
+pub fn render_vault_card(
     settings: &AppSettings,
     vault_status: VaultUiStatus,
     local_vault_initialized: bool,
@@ -939,7 +926,7 @@ fn render_vault_card(
     callbacks: &SecuritySyncCallbacks,
     cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
+    let palette = UiPalette::of(cx);
     let toggle_cb = callbacks.on_toggle_use_local_vault.clone();
     let auto_lock_cb = callbacks.on_save_vault_auto_lock.clone();
     let create_cb = callbacks.on_vault_create.clone();
@@ -955,34 +942,41 @@ fn render_vault_card(
     };
 
     let mut card = v_flex()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
+        .p(px(SPACE_LG))
+        .gap(px(SPACE_MD))
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
         .border(px(1.0))
-        .border_color(theme.border)
+        .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
         .child(
             h_flex()
                 .justify_between()
                 .items_center()
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(i18n.text("vault", "title").to_string()),
+                        .text_size(px(FONT_LABEL_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("vault", "title").to_uppercase()),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .px(px(SPACE_XS + 4.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(palette.pill)
+                        .border(px(1.0))
+                        .border_color(palette.hairline)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
                         .child(i18n.text("vault", status_key).to_string()),
                 ),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
                 .child(i18n.text("vault", "description").to_string()),
         )
         .child(
@@ -1095,7 +1089,8 @@ fn render_vault_card(
     card.into_any_element()
 }
 
-fn render_sync_card(
+/// Render the E2EE Sync Settings card (`r=16px` `surface` card with `CapsLabel` eyebrow).
+pub fn render_sync_card(
     settings: &AppSettings,
     sync_ui: &SyncUiState,
     form: &SyncForm,
@@ -1103,6 +1098,7 @@ fn render_sync_card(
     callbacks: &SecuritySyncCallbacks,
     cx: &App,
 ) -> AnyElement {
+    let palette = UiPalette::of(cx);
     let theme = cx.theme();
     let toggle_enabled = callbacks.on_toggle_sync_enabled.clone();
     let toggle_path_style = callbacks.on_toggle_sync_path_style.clone();
@@ -1129,22 +1125,23 @@ fn render_sync_card(
     }
 
     let mut card = v_flex()
-        .p(rems(1.0))
-        .gap(rems(0.75))
-        .rounded(px(8.0))
-        .bg(theme.muted)
+        .p(px(SPACE_LG))
+        .gap(px(SPACE_MD))
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
         .border(px(1.0))
-        .border_color(theme.border)
+        .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
         .child(
             h_flex()
                 .justify_between()
                 .items_center()
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(i18n.text("sync", "title").to_string()),
+                        .text_size(px(FONT_LABEL_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("sync", "title").to_uppercase()),
                 )
                 .child(
                     Button::new("sync-enabled-toggle")
@@ -1156,8 +1153,8 @@ fn render_sync_card(
         )
         .child(
             div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
                 .child(i18n.text("sync", "description").to_string()),
         )
         .child(kind_row);
@@ -1321,24 +1318,36 @@ fn render_sync_card(
             ),
         );
     } else if let Some(err) = &sync_ui.last_error {
-        card = card.child(div().text_xs().text_color(rgb(0xD42F1A)).child(err.clone()));
+        let palette = UiPalette::of(cx);
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.danger)
+                .child(err.clone()),
+        );
     } else if let Some(report) = &sync_ui.last_report {
+        let palette = UiPalette::of(cx);
         let up = report.uploaded.to_string();
         let down = report.downloaded.to_string();
         let del = report.deleted.to_string();
         let conf = report.conflicts_resolved.to_string();
         let pr = report.pruned_tombstones.to_string();
-        card = card.child(div().text_xs().text_color(rgb(0x2E7D4F)).child(i18n.format(
-            "sync",
-            "last_report",
-            &[
-                ("uploaded", &up),
-                ("downloaded", &down),
-                ("deleted", &del),
-                ("conflicts", &conf),
-                ("pruned", &pr),
-            ],
-        )));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.success)
+                .child(i18n.format(
+                    "sync",
+                    "last_report",
+                    &[
+                        ("uploaded", &up),
+                        ("downloaded", &down),
+                        ("deleted", &del),
+                        ("conflicts", &conf),
+                        ("pruned", &pr),
+                    ],
+                )),
+        );
     } else {
         card = card.child(
             div()
