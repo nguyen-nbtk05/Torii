@@ -19,11 +19,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, relative,
+    AnyElement, App, ElementId, Entity, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 
 use crate::app::i18n::I18n;
@@ -1368,69 +1368,46 @@ fn render_server_table_row(
         );
     }
 
+    let files_label = i18n.text("servers", "files").to_string();
+    let monitor_label = i18n.text("servers", "monitor").to_string();
+    let edit_label = i18n.text("common", "edit").to_string();
+    let delete_label = i18n.text("common", "delete").to_string();
+
     let files_btn: AnyElement = if table_cols.compact_actions {
-        div()
-            .id(ElementId::Name(format!("srv-files-{sid}").into()))
-            .w(px(24.0))
-            .h(px(24.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(RADIUS_SM))
-            .cursor_pointer()
-            .hover(move |s| s.bg(palette.control_fill))
-            .on_click(move |_ev, window, cx| {
-                files_cb((sid, PaneTool::Sftp), window, cx);
-            })
-            .child(ui_icon(IconName::Folder, 13.0, palette.ink_secondary))
-            .into_any_element()
+        server_action_icon_button(
+            format!("srv-files-{sid}"),
+            IconName::Folder,
+            palette.ink_secondary,
+            files_label,
+            move |window, cx| files_cb((sid, PaneTool::Sftp), window, cx),
+        )
     } else {
-        div()
-            .id(ElementId::Name(format!("srv-files-{sid}").into()))
-            .px(px(4.0))
-            .py(px(2.0))
-            .rounded(px(RADIUS_SM))
-            .cursor_pointer()
-            .text_size(px(FONT_HELP_PX + 1.0))
-            .text_color(palette.ink_secondary)
-            .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
+        Button::new(ElementId::Name(format!("srv-files-{sid}").into()))
+            .ghost()
+            .compact()
+            .label(files_label)
             .on_click(move |_ev, window, cx| {
                 files_cb((sid, PaneTool::Sftp), window, cx);
             })
-            .child(i18n.text("servers", "files").to_string())
             .into_any_element()
     };
 
     let monitor_btn: AnyElement = if table_cols.compact_actions {
-        div()
-            .id(ElementId::Name(format!("srv-monitor-{sid}").into()))
-            .w(px(24.0))
-            .h(px(24.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(RADIUS_SM))
-            .cursor_pointer()
-            .hover(move |s| s.bg(palette.control_fill))
-            .on_click(move |_ev, window, cx| {
-                monitor_cb((sid, PaneTool::Monitor), window, cx);
-            })
-            .child(ui_icon(IconName::Gauge, 13.0, palette.ink_secondary))
-            .into_any_element()
+        server_action_icon_button(
+            format!("srv-monitor-{sid}"),
+            IconName::Gauge,
+            palette.ink_secondary,
+            monitor_label,
+            move |window, cx| monitor_cb((sid, PaneTool::Monitor), window, cx),
+        )
     } else {
-        div()
-            .id(ElementId::Name(format!("srv-monitor-{sid}").into()))
-            .px(px(4.0))
-            .py(px(2.0))
-            .rounded(px(RADIUS_SM))
-            .cursor_pointer()
-            .text_size(px(FONT_HELP_PX + 1.0))
-            .text_color(palette.ink_secondary)
-            .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
+        Button::new(ElementId::Name(format!("srv-monitor-{sid}").into()))
+            .ghost()
+            .compact()
+            .label(monitor_label)
             .on_click(move |_ev, window, cx| {
                 monitor_cb((sid, PaneTool::Monitor), window, cx);
             })
-            .child(i18n.text("servers", "monitor").to_string())
             .into_any_element()
     };
 
@@ -1450,36 +1427,42 @@ fn render_server_table_row(
                 palette,
                 move |window, cx| connect_cb(sid, window, cx),
             ))
-            .child(
-                div()
-                    .id(ElementId::Name(format!("srv-edit-{sid}").into()))
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_SM))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.control_fill))
-                    .on_click(move |_ev, window, cx| edit_cb(sid, window, cx))
-                    .child(ui_icon(IconName::Pencil, 13.0, palette.ink_secondary)),
-            )
-            .child(
-                div()
-                    .id(ElementId::Name(format!("srv-delete-{sid}").into()))
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_SM))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.control_fill))
-                    .on_click(move |_ev, window, cx| delete_cb(sid, window, cx))
-                    .child(ui_icon(IconName::Trash, 13.0, palette.danger)),
-            ),
+            .child(server_action_icon_button(
+                format!("srv-edit-{sid}"),
+                IconName::Pencil,
+                palette.ink_secondary,
+                edit_label,
+                move |window, cx| edit_cb(sid, window, cx),
+            ))
+            .child(server_action_icon_button(
+                format!("srv-delete-{sid}"),
+                IconName::Trash,
+                palette.danger,
+                delete_label,
+                move |window, cx| delete_cb(sid, window, cx),
+            )),
     )
     .into_any_element()
+}
+
+fn server_action_icon_button(
+    id: String,
+    icon: IconName,
+    color: Hsla,
+    label: String,
+    on_click: impl Fn(&mut gpui_kit::Window, &mut App) + 'static,
+) -> AnyElement {
+    Button::new(ElementId::Name(id.into()))
+        .ghost()
+        .compact()
+        .w(px(24.0))
+        .h(px(24.0))
+        .p(px(0.0))
+        .icon(Icon::new(icon).size(px(13.0)).text_color(color))
+        .accessibility_label(label.clone())
+        .tooltip(label)
+        .on_click(move |_ev, window, cx| on_click(window, cx))
+        .into_any_element()
 }
 
 fn soft_connect_pill(
@@ -1490,6 +1473,7 @@ fn soft_connect_pill(
 ) -> impl IntoElement {
     h_flex()
         .id(ElementId::Name(id.into()))
+        .role(Role::Button)
         .h(px(26.0))
         .px(px(12.0))
         .items_center()

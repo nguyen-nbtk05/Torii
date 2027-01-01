@@ -4876,9 +4876,17 @@ impl Render for ToriiApp {
                     Rc::new(
                         move |suggested: String, window: &mut Window, cx: &mut App| {
                             drop(weak.update(cx, |app, app_cx| {
+                                let explicit_port = parse_quick_connect_input(&suggested)
+                                    .filter(|parsed| parsed.port_explicit)
+                                    .map(|parsed| parsed.port.to_string());
                                 app.quick_connect.command.update(app_cx, |input, cx| {
                                     input.set_value(suggested, window, cx);
                                 });
+                                if let Some(port_text) = explicit_port {
+                                    app.quick_connect.port.update(app_cx, |input, cx| {
+                                        input.set_value(port_text, window, cx);
+                                    });
+                                }
                                 app_cx.notify();
                             }));
                         },

@@ -174,11 +174,7 @@ fn format_server_ssh_command(server: &ServerProfile) -> String {
         Some(user) if !user.is_empty() => format!("{user}@{}", server.host),
         _ => server.host.clone(),
     };
-    if server.port == 22 {
-        format!("ssh {target}")
-    } else {
-        format!("ssh {target} -p {}", server.port)
-    }
+    format!("ssh {target} -p {}", server.port)
 }
 
 /// Deterministically compute responsive card grid columns from container width (`DESIGN.md`).
@@ -509,5 +505,32 @@ mod tests {
             Ok(2200)
         );
         assert_eq!(resolve_quick_connect_port(&explicit, Some("bad")), Ok(2200));
+
+        // Saved-server suggestions keep an explicit `-p 22` so drawer overrides never hijack them.
+        let default_port_server = ServerProfile {
+            id: domain::model::ServerId::generate(),
+            folder_id: None,
+            name: "edge-22".into(),
+            host: "198.51.100.22".into(),
+            port: 22,
+            username: Some("ops".into()),
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: domain::model::TransportKind::DirectTcp,
+            keepalive: domain::model::KeepalivePolicy::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let suggested = suggest_quick_connect("edge", &VecDeque::new(), &[default_port_server])
+            .expect("saved server suggestion");
+        assert_eq!(suggested, "ssh ops@198.51.100.22 -p 22");
+        let parsed_suggested = parse_quick_connect_input(&suggested).expect("parsed suggestion");
+        assert!(parsed_suggested.port_explicit);
+        assert_eq!(
+            resolve_quick_connect_port(&parsed_suggested, Some("2222")),
+            Ok(22)
+        );
     }
 }
