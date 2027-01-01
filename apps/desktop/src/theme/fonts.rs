@@ -104,6 +104,7 @@ pub struct TerminalFontOption {
     pub is_builtin: bool,
     pub is_installed: bool,
     pub is_nerd_font: bool,
+    pub builtin_label: SharedString,
 }
 
 impl SelectItem for TerminalFontOption {
@@ -184,7 +185,7 @@ impl SelectItem for TerminalFontOption {
                     .bg(palette.control_fill)
                     .text_size(px(FONT_AXIS_PX))
                     .text_color(palette.ink_secondary)
-                    .child("Built-in"),
+                    .child(self.builtin_label.clone()),
             );
         }
         row
@@ -498,9 +499,11 @@ pub fn resolve_terminal_font_spec(
 pub fn build_terminal_font_dropdown_list(
     installed_fonts: &[String],
     active_family: &str,
+    builtin_label: &str,
 ) -> (Vec<TerminalFontOption>, Option<usize>) {
     let mut options: Vec<TerminalFontOption> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let builtin_badge = SharedString::from(builtin_label.to_string());
 
     // 1. Curated paired order — include every family that is bundled OR installed on this OS.
     for &preset in CURATED_TERMINAL_FONT_ORDER {
@@ -518,6 +521,7 @@ pub fn build_terminal_font_dropdown_list(
                 is_builtin,
                 is_installed: true,
                 is_nerd_font: is_nerd_font_family(&family),
+                builtin_label: builtin_badge.clone(),
                 family,
             });
         }
@@ -538,6 +542,7 @@ pub fn build_terminal_font_dropdown_list(
                 is_builtin: is_bundled_terminal_font(name),
                 is_installed: true,
                 is_nerd_font: is_nerd_font_family(name),
+                builtin_label: builtin_badge.clone(),
             });
         }
     }
@@ -557,6 +562,7 @@ pub fn build_terminal_font_dropdown_list(
             is_builtin: is_bundled_terminal_font(&canonical_active),
             is_installed,
             is_nerd_font: is_nerd_font_family(&canonical_active),
+            builtin_label: builtin_badge,
             family: canonical_active.clone(),
         });
     }
@@ -635,7 +641,9 @@ mod tests {
             );
         }
 
-        let (options, selected) = build_terminal_font_dropdown_list(&bare_os, "Maple Mono");
+        let (options, selected) =
+            build_terminal_font_dropdown_list(&bare_os, "Maple Mono", "Sẵn có");
+        assert_eq!(options[0].builtin_label.as_ref(), "Sẵn có");
         let names: Vec<&str> = options.iter().map(|opt| opt.family.as_str()).collect();
         assert_eq!(
             names,
@@ -654,7 +662,8 @@ mod tests {
     #[test]
     fn dropdown_list_pairs_bundled_and_installed_os_fonts_without_dead_uninstalled_entries() {
         let installed = sample_windows_fonts();
-        let (options, selected) = build_terminal_font_dropdown_list(&installed, "MapleMono-NF");
+        let (options, selected) =
+            build_terminal_font_dropdown_list(&installed, "MapleMono-NF", "Built-in");
 
         let names: Vec<&str> = options.iter().map(|opt| opt.family.as_str()).collect();
         assert_eq!(
@@ -688,7 +697,7 @@ mod tests {
 
         // Uninstalled synced custom font is preserved cleanly if explicitly persisted.
         let (custom_opts, custom_idx) =
-            build_terminal_font_dropdown_list(&installed, "PragmataPro Liga");
+            build_terminal_font_dropdown_list(&installed, "PragmataPro Liga", "Built-in");
         assert_eq!(
             custom_idx
                 .and_then(|ix| custom_opts.get(ix))

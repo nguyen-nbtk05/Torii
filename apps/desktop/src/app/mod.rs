@@ -38,8 +38,8 @@ use gpui_kit::component::{ActiveTheme, IndexPath, v_flex};
 use gpui_kit::{
     AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Subscription, WeakEntity, Window,
-    div, px, relative,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle, Styled, Subscription,
+    WeakEntity, Window, div, px, relative,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -80,8 +80,9 @@ use crate::components::ui::{render_floating_overlay_stack, render_status_toast};
 use crate::components::{
     CommandPaletteProps, ConfirmDialogProps, LibraryCounts, PaletteAction, PaletteMode,
     PrivacyRedactionLevel, SidebarProps, build_palette_entries, ordered_sidebar_workspace_ids,
-    render_closed_tab_undo, render_command_palette, render_confirm_dialog, render_host_key_dialog,
-    render_paste_confirm_dialog, render_redaction_banner, render_sidebar, render_tls_verify_dialog,
+    palette_scroll_child_index, render_closed_tab_undo, render_command_palette,
+    render_confirm_dialog, render_host_key_dialog, render_paste_confirm_dialog,
+    render_redaction_banner, render_sidebar, render_tls_verify_dialog,
     resolve_palette_enter_action, wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
@@ -95,6 +96,7 @@ use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::quick_connect::{
     ParsedQuickConnect, parse_optional_port, parse_quick_connect_input, resolve_effective_username,
+    resolve_quick_connect_port,
 };
 use crate::views::home::{HomeViewProps, QuickConnectForm, QuickTransportMode, render_home_view};
 use crate::views::identities::{
@@ -498,6 +500,7 @@ pub struct ToriiApp {
     search_input: Entity<InputState>,
     servers_search_input: Entity<InputState>,
     palette_input: Entity<InputState>,
+    palette_scroll_handle: ScrollHandle,
     root_focus_handle: FocusHandle,
     _input_subs: Vec<Subscription>,
     terminal_views: HashMap<u64, Entity<TerminalView>>,
@@ -687,6 +690,7 @@ impl ToriiApp {
         let (font_options, font_selected_row) = build_terminal_font_dropdown_list(
             &installed_fonts,
             &initial_settings.terminal.font_family,
+            i18n.text("settings", "font_badge_builtin"),
         );
         let font_selected_ix = font_selected_row.map(|row| IndexPath::default().row(row));
         let settings_form = SettingsForm {
@@ -830,11 +834,21 @@ impl ToriiApp {
         let palette_sub = cx.subscribe(&palette_input, |app, _input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 app.state.palette_selected = 0;
+                app.palette_scroll_handle.scroll_to_item(0);
                 cx.notify();
             }
         });
         let qc_cmd_sub = cx.subscribe_in(
             &quick_connect.command,
+            window,
+            |app, _input, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => app.handle_quick_connect(window, cx),
+                _ => {}
+            },
+        );
+        let qc_port_sub = cx.subscribe_in(
+            &quick_connect.port,
             window,
             |app, _input, event, window, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -894,10 +908,12 @@ impl ToriiApp {
             search_input,
             servers_search_input,
             palette_input,
+            palette_scroll_handle: ScrollHandle::new(),
             root_focus_handle,
             _input_subs: vec![
                 palette_sub,
                 qc_cmd_sub,
+                qc_port_sub,
                 srv_search_sub,
                 settings_search_sub,
                 font_family_sub,
@@ -1834,7 +1850,11 @@ impl ToriiApp {
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         apply_ui_theme(self.state.settings.ui_theme, window, cx);
+        let locale_changed = self.i18n.locale() != self.state.settings.ui_locale;
         self.i18n.set_locale(self.state.settings.ui_locale);
+        if locale_changed {
+            self.refresh_font_dropdown(window, cx);
+        }
         self.refresh_input_placeholders(window, cx);
         self.refresh_workflow_context(cx);
         let settings = self.state.settings.clone();
@@ -1913,6 +1933,7 @@ impl ToriiApp {
         let (options, selected_row) = build_terminal_font_dropdown_list(
             &self.installed_fonts,
             &self.state.settings.terminal.font_family,
+            self.i18n.text("settings", "font_badge_builtin"),
         );
         let selected_ix = selected_row.map(|row| IndexPath::default().row(row));
         self.settings_form.font_family.update(cx, |select, cx| {
@@ -2086,6 +2107,24 @@ impl ToriiApp {
                 None => return,
             }
         };
+        self.switch_workspace_to_tool(workspace_id, tool, window, cx);
+    }
+
+    fn switch_workspace_to_tool(
+        &mut self,
+        workspace_id: u64,
+        tool: PaneTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .state
+            .workspace_tabs
+            .iter()
+            .any(|tab| tab.id == workspace_id)
+        {
+            return;
+        }
         self.state.active_tab_id = Some(workspace_id);
         self.state.active_section = NavSection::Workspace;
         if let Some(layout) = self.state.workspace_layouts.get_mut(&workspace_id) {
@@ -2095,6 +2134,7 @@ impl ToriiApp {
             self.ensure_pane(workspace_id, target_pane, tool, window, cx);
         }
         self.sync_monitor_visibility(cx);
+        self.focus_active_terminal_if_workspace(window, cx);
         cx.notify();
     }
 
@@ -2221,6 +2261,19 @@ impl ToriiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let form_port_raw = (source == QuickConnectSource::HomeForm)
+            .then(|| self.quick_connect.port.read(cx).value().to_string());
+        let port = match resolve_quick_connect_port(&parsed, form_port_raw.as_deref()) {
+            Ok(port) => port,
+            Err(_) => {
+                self.state.set_toast(
+                    ToastTone::Warning,
+                    self.i18n.text("home", "invalid_port").into(),
+                );
+                cx.notify();
+                return false;
+            }
+        };
         let form_user = (source == QuickConnectSource::HomeForm).then(|| {
             self.quick_connect
                 .username
@@ -2294,7 +2347,7 @@ impl ToriiApp {
             folder_id: None,
             name: format!("{username}@{}", parsed.host),
             host: parsed.host,
-            port: parsed.port,
+            port,
             username: Some(username.clone()),
             identity_id: None,
             auth_method: Some(if password.is_empty() {
@@ -2351,6 +2404,7 @@ impl ToriiApp {
         .to_string();
         self.state.palette_mode = Some(mode);
         self.state.palette_selected = 0;
+        self.palette_scroll_handle.scroll_to_item(0);
         self.palette_input.update(cx, |input, input_cx| {
             input.set_value("", window, input_cx);
             input.set_placeholder(placeholder, window, input_cx);
@@ -2401,6 +2455,9 @@ impl ToriiApp {
                 self.state.active_section = NavSection::Workspace;
                 self.sync_monitor_visibility(cx);
                 self.focus_active_terminal_if_workspace(window, cx);
+            }
+            PaletteAction::SwitchWorkspaceTool { workspace_id, tool } => {
+                self.switch_workspace_to_tool(workspace_id, tool, window, cx);
             }
             PaletteAction::ConnectServer { server_id, tool } => {
                 self.open_saved_server_with_tool(server_id, tool, window, cx);
@@ -2692,6 +2749,9 @@ impl ToriiApp {
                 "down" => {
                     self.state.palette_selected =
                         wrap_selection(self.state.palette_selected, 1, entries.len());
+                    let scroll_idx =
+                        palette_scroll_child_index(&entries, self.state.palette_selected);
+                    self.palette_scroll_handle.scroll_to_item(scroll_idx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -2699,6 +2759,9 @@ impl ToriiApp {
                 "up" => {
                     self.state.palette_selected =
                         wrap_selection(self.state.palette_selected, -1, entries.len());
+                    let scroll_idx =
+                        palette_scroll_child_index(&entries, self.state.palette_selected);
+                    self.palette_scroll_handle.scroll_to_item(scroll_idx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -6320,6 +6383,7 @@ impl Render for ToriiApp {
                 CommandPaletteProps {
                     mode,
                     input: &self.palette_input,
+                    scroll_handle: &self.palette_scroll_handle,
                     entries: &entries,
                     selected_index: clamped,
                     redaction: self.state.privacy_redaction,

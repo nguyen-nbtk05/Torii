@@ -27,7 +27,7 @@ use gpui_kit::{
 
 use self::quick_connect::{
     compute_grid_columns, format_redacted_suggestion, parse_quick_connect_input,
-    suggest_quick_connect,
+    resolve_quick_connect_port, suggest_quick_connect,
 };
 use crate::app::i18n::I18n;
 use crate::app::workspace::PaneTool;
@@ -502,7 +502,11 @@ pub fn render_home_view(
 
     let palette = UiPalette::of(cx);
     let cmd_value = form.command.read(cx).value().to_string();
+    let drawer_port_value = form.port.read(cx).value().to_string();
     let parsed = parse_quick_connect_input(&cmd_value);
+    let resolved_port = parsed
+        .as_ref()
+        .map(|p| resolve_quick_connect_port(p, Some(&drawer_port_value)));
     let has_text = !cmd_value.trim().is_empty();
     let suggestion = suggest_quick_connect(&cmd_value, recent_commands, servers);
     let is_empty = servers.is_empty();
@@ -603,19 +607,31 @@ pub fn render_home_view(
         } else {
             parsed.host.as_str()
         };
-        feedback_slot = feedback_slot
-            .child(token_pill(
-                i18n.text("home", "pill_host"),
-                host_display,
-                palette.series_secondary,
-                palette,
-            ))
-            .child(token_pill(
-                i18n.text("home", "pill_port"),
-                &parsed.port.to_string(),
-                palette.ink_secondary,
-                palette,
-            ));
+        feedback_slot = feedback_slot.child(token_pill(
+            i18n.text("home", "pill_host"),
+            host_display,
+            palette.series_secondary,
+            palette,
+        ));
+        match resolved_port {
+            Some(Ok(effective_port)) => {
+                feedback_slot = feedback_slot.child(token_pill(
+                    i18n.text("home", "pill_port"),
+                    &effective_port.to_string(),
+                    palette.ink_secondary,
+                    palette,
+                ));
+            }
+            Some(Err(_)) => {
+                feedback_slot = feedback_slot.child(token_pill(
+                    i18n.text("home", "pill_port"),
+                    i18n.text("home", "invalid_port"),
+                    palette.warning,
+                    palette,
+                ));
+            }
+            None => {}
+        }
         match form.mode {
             QuickTransportMode::DirectTcp => {}
             QuickTransportMode::ProxyJump => {
@@ -689,77 +705,66 @@ pub fn render_home_view(
                 .text_color(palette.warning)
                 .child(i18n.text("home", "invalid_command").to_string()),
         );
-    } else if !has_text {
-        if is_empty && !local_shells.is_empty() {
-            let open_local_cb = on_open_local;
-            feedback_slot = feedback_slot.child(
-                h_flex()
-                    .id("home-open-local-terminal")
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .gap(px(6.0))
-                    .items_center()
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.pill)
-                    .border(px(1.0))
-                    .border_color(palette.hairline)
-                    .shadow(palette.pill_shadow())
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.surface_elevated))
-                    .on_click(move |_ev, window, cx| open_local_cb(0, window, cx))
-                    .when(has_local_tab, |row| {
-                        row.child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(palette.success),
-                        )
-                    })
-                    .child(ui_icon(IconName::Terminal, 13.0, palette.ink_primary))
-                    .child(
-                        div()
-                            .text_size(px(FONT_HELP_PX + 0.5))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.ink_primary)
-                            .child(i18n.text("home", "open_local_terminal").to_string()),
-                    )
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(palette.control_fill)
-                            .text_size(px(FONT_AXIS_PX))
-                            .text_color(palette.ink_secondary)
-                            .child("Ctrl+Shift+N"),
-                    ),
-            );
-        }
+    } else if !has_text && is_empty && !local_shells.is_empty() {
+        let open_local_cb = on_open_local;
         feedback_slot = feedback_slot.child(
             h_flex()
-                .id("qc-toggle-options")
-                .h(px(26.0))
-                .px(px(10.0))
-                .gap(px(5.0))
+                .id("home-open-local-terminal")
+                .h(px(30.0))
+                .px(px(12.0))
+                .gap(px(6.0))
                 .items_center()
-                .rounded(px(RADIUS_PILL))
+                .rounded(px(RADIUS_MD))
+                .bg(palette.pill)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .shadow(palette.pill_shadow())
                 .cursor_pointer()
-                .hover(move |s| s.bg(palette.row_hover))
-                .on_click(move |_ev, window, cx| on_toggle_options(window, cx))
-                .child(ui_icon(
-                    IconName::SlidersHorizontal,
-                    12.0,
-                    palette.ink_tertiary,
-                ))
+                .hover(move |s| s.bg(palette.surface_elevated))
+                .on_click(move |_ev, window, cx| open_local_cb(0, window, cx))
+                .when(has_local_tab, |row| {
+                    row.child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(palette.success),
+                    )
+                })
+                .child(ui_icon(IconName::Terminal, 13.0, palette.ink_primary))
                 .child(
                     div()
-                        .text_size(px(FONT_HELP_PX))
-                        .text_color(palette.ink_secondary)
-                        .child(i18n.text("home", "options_toggle").to_string()),
+                        .text_size(px(FONT_HELP_PX + 0.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("home", "open_local_terminal").to_string()),
                 ),
         );
     }
+
+    feedback_slot = feedback_slot.child(
+        h_flex()
+            .id("qc-toggle-options")
+            .h(px(26.0))
+            .px(px(10.0))
+            .gap(px(5.0))
+            .items_center()
+            .rounded(px(RADIUS_PILL))
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.row_hover))
+            .on_click(move |_ev, window, cx| on_toggle_options(window, cx))
+            .child(ui_icon(
+                IconName::SlidersHorizontal,
+                12.0,
+                palette.ink_tertiary,
+            ))
+            .child(
+                div()
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
+                    .child(i18n.text("home", "options_toggle").to_string()),
+            ),
+    );
 
     // Expandable transport / password drawer shared by empty and populated states.
     let options_drawer: Option<AnyElement> = if form.options_expanded

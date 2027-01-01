@@ -20,7 +20,9 @@ use crate::app::state::{TabStatus, TerminalTab, WorkspaceTabEntry};
 use crate::app::workspace::{
     PaneId, PaneNode, PaneTool, SplitAxis, SplitPlacement, WorkspaceLayout, WorkspacePane,
 };
-use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::privacy::{
+    PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
+};
 use crate::components::sidebar::compact_session_title;
 use crate::components::ui::ui_icon;
 use crate::components::{ActionCallback, ValueCallback};
@@ -930,7 +932,7 @@ pub fn render_workspace_view(
 
             // Resolve display title and privacy masking without mutating stored data.
             let display_title = resolve_workspace_tab_title(&item, servers, remote_desktops);
-            let hide_title = !item.is_local && redaction.hides_names();
+            let hide_title = should_mask_remote_title(redaction, item.is_local, &display_title);
 
             let attention_dot = match &item.status {
                 TabStatus::Connecting => Some(palette.warning),

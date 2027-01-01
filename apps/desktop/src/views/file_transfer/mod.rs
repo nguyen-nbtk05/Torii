@@ -44,10 +44,20 @@ const BREADCRUMB_MAX_UNCOLLAPSED_SEGMENTS: usize = 5;
 /// into a single `…` segment whenever total depth exceeds 5 segments (`DESIGN.md`).
 pub fn build_breadcrumb_segments(path: &RemotePath) -> Vec<BreadcrumbSegment> {
     let raw = path.as_str();
-    let parts: Vec<&str> = raw.split('/').filter(|part| !part.is_empty()).collect();
+    let is_absolute = path.is_absolute();
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
     let mut full: Vec<(String, RemotePath)> = Vec::with_capacity(parts.len() + 1);
-    full.push(("/".to_string(), RemotePath::root()));
-    let mut acc = RemotePath::root();
+    let mut acc = if is_absolute {
+        full.push(("/".to_string(), RemotePath::root()));
+        RemotePath::root()
+    } else {
+        let relative_base = RemotePath::new(".").unwrap_or_else(|_| path.clone());
+        full.push((".".to_string(), relative_base.clone()));
+        relative_base
+    };
     for part in parts {
         if let Ok(next) = acc.join(part) {
             full.push((part.to_string(), next.clone()));
@@ -1323,5 +1333,27 @@ mod tests {
                 ..
             } if label == "config"
         ));
+
+        let rel = build_breadcrumb_segments(&RemotePath::new("logs/app").unwrap());
+        assert_eq!(
+            rel,
+            vec![
+                BreadcrumbSegment::Folder {
+                    label: ".".into(),
+                    path: RemotePath::new(".").unwrap(),
+                    is_current: false,
+                },
+                BreadcrumbSegment::Folder {
+                    label: "logs".into(),
+                    path: RemotePath::new("logs").unwrap(),
+                    is_current: false,
+                },
+                BreadcrumbSegment::Folder {
+                    label: "app".into(),
+                    path: RemotePath::new("logs/app").unwrap(),
+                    is_current: true,
+                },
+            ]
+        );
     }
 }

@@ -11,7 +11,9 @@ use gpui_kit::{
 use crate::app::i18n::I18n;
 use crate::app::state::PendingPasteDialog;
 use crate::components::ActionCallback;
-use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::privacy::{
+    PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
+};
 use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{
     FONT_HELP_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_XS, UiPalette,
@@ -29,7 +31,8 @@ pub fn render_paste_confirm_dialog(
     let palette = UiPalette::of(cx);
     let lines_text = dialog.line_count.to_string();
     let message = i18n.format("terminal", "paste_message", &[("lines", &lines_text)]);
-    let hide_target = !dialog.is_local_target && redaction.hides_names();
+    let hide_target =
+        should_mask_remote_title(redaction, dialog.is_local_target, &dialog.target_title);
 
     let panel = v_flex()
         .w(px(500.0))

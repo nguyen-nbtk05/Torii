@@ -12,13 +12,15 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnimationExt, App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, px,
+    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::app::i18n::I18n;
 use crate::app::state::{NavSection, WorkspaceTabEntry};
 use crate::app::workspace::PaneTool;
-use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::privacy::{
+    PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
+};
 use crate::components::ui::ui_icon;
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::modal_reveal_animation;
@@ -76,6 +78,7 @@ impl PaletteGroup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     FocusWorkspace(u64),
+    SwitchWorkspaceTool { workspace_id: u64, tool: PaneTool },
     ConnectServer { server_id: ServerId, tool: PaneTool },
     ConnectRemoteDesktop(RemoteDesktopId),
     OpenLocalShell(usize),
@@ -97,6 +100,7 @@ pub struct PaletteEntry {
     pub subtitle: String,
     pub redact_title: bool,
     pub redact_subtitle: bool,
+    pub workspace_id: Option<u64>,
     pub server_id: Option<ServerId>,
     pub action: PaletteAction,
 }
@@ -111,6 +115,16 @@ impl PaletteEntry {
     pub fn supports_monitor(&self) -> bool {
         self.server_id.is_some()
     }
+
+    /// Build a tool-switch action bound to this row's open workspace when available,
+    /// falling back to connecting the row's saved server otherwise.
+    pub fn tool_action(&self, tool: PaneTool) -> Option<PaletteAction> {
+        let server_id = self.server_id?;
+        Some(match self.workspace_id {
+            Some(workspace_id) => PaletteAction::SwitchWorkspaceTool { workspace_id, tool },
+            None => PaletteAction::ConnectServer { server_id, tool },
+        })
+    }
 }
 
 /// Resolve an Enter / Ctrl+Enter / Alt+Enter keypress strictly from the active row's capabilities.
@@ -123,48 +137,39 @@ pub fn resolve_palette_enter_action(
     alt: bool,
 ) -> Option<PaletteAction> {
     if primary {
-        return entry
-            .server_id
-            .map(|server_id| PaletteAction::ConnectServer {
-                server_id,
-                tool: PaneTool::Sftp,
-            });
+        return entry.tool_action(PaneTool::Sftp);
     }
     if alt {
-        return entry
-            .server_id
-            .map(|server_id| PaletteAction::ConnectServer {
-                server_id,
-                tool: PaneTool::Monitor,
-            });
+        return entry.tool_action(PaneTool::Monitor);
     }
     Some(entry.action.clone())
 }
 
-/// Score a case-insensitive query against a candidate text (`Some(score)` higher is better).
+/// Score a Unicode case-insensitive query against a candidate text (`Some(score)` higher is better).
 pub fn fuzzy_match_score(query: &str, haystack: &str) -> Option<i32> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Some(1);
     }
-    let h = haystack.to_ascii_lowercase();
+    let h = haystack.to_lowercase();
     if h == q {
         return Some(1000);
     }
     if h.starts_with(&q) {
-        return Some(800 - (h.len() as i32 - q.len() as i32).min(200));
+        return Some(800 - (h.chars().count() as i32 - q.chars().count() as i32).min(200));
     }
     if let Some(pos) = h.find(&q) {
         let word_bonus = if pos == 0
-            || h.as_bytes()
-                .get(pos.saturating_sub(1))
-                .is_some_and(|b| !b.is_ascii_alphanumeric())
+            || h[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_alphanumeric())
         {
             120
         } else {
             0
         };
-        return Some(500 + word_bonus - (pos as i32).min(200));
+        return Some(500 + word_bonus - (h[..pos].chars().count() as i32).min(200));
     }
 
     // Subsequence match preserving order.
@@ -193,6 +198,28 @@ pub fn wrap_selection(current: usize, delta: isize, len: usize) -> usize {
     }
     let len_isize = len as isize;
     (((current as isize + delta) % len_isize) + len_isize) as usize % len
+}
+
+/// Compute the rendered child index inside the scrollable palette list for `selected_index`,
+/// accounting for group header dividers emitted before each group transition.
+pub fn palette_scroll_child_index(entries: &[PaletteEntry], selected_index: usize) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    let target = selected_index.min(entries.len() - 1);
+    let mut child_idx = 0usize;
+    let mut last_group: Option<PaletteGroup> = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        if last_group != Some(entry.group) {
+            last_group = Some(entry.group);
+            child_idx += 1;
+        }
+        if idx == target {
+            return child_idx;
+        }
+        child_idx += 1;
+    }
+    child_idx
 }
 
 /// Build grouped, ranked launcher entries for the current query and application state.
@@ -250,6 +277,7 @@ pub fn build_palette_entries(
                     subtitle,
                     redact_title: !is_local,
                     redact_subtitle: !is_local,
+                    workspace_id: Some(ws.id),
                     server_id: ws.target.remote_server_id(),
                     action: PaletteAction::FocusWorkspace(ws.id),
                 },
@@ -269,6 +297,7 @@ pub fn build_palette_entries(
                 subtitle: endpoint,
                 redact_title: true,
                 redact_subtitle: true,
+                workspace_id: None,
                 server_id: Some(server.id),
                 action: PaletteAction::ConnectServer {
                     server_id: server.id,
@@ -291,6 +320,7 @@ pub fn build_palette_entries(
                 subtitle,
                 redact_title: true,
                 redact_subtitle: true,
+                workspace_id: None,
                 server_id: None,
                 action: PaletteAction::ConnectRemoteDesktop(rd.id),
             },
@@ -309,6 +339,7 @@ pub fn build_palette_entries(
                 subtitle: shell.program.clone(),
                 redact_title: false,
                 redact_subtitle: false,
+                workspace_id: None,
                 server_id: None,
                 action: PaletteAction::OpenLocalShell(index),
             },
@@ -332,6 +363,7 @@ pub fn build_palette_entries(
                 subtitle: parsed.raw.clone(),
                 redact_title: false,
                 redact_subtitle: true,
+                workspace_id: None,
                 server_id: None,
                 action: PaletteAction::QuickConnect(parsed),
             },
@@ -353,6 +385,7 @@ pub fn build_palette_entries(
                     subtitle: snippet.command.clone(),
                     redact_title: false,
                     redact_subtitle: false,
+                    workspace_id: None,
                     server_id: None,
                     action: PaletteAction::OpenSnippet(snippet.id),
                 },
@@ -408,6 +441,7 @@ pub fn build_palette_entries(
                     subtitle: i18n.text("palette", "category_navigation").to_string(),
                     redact_title: false,
                     redact_subtitle: false,
+                    workspace_id: None,
                     server_id: None,
                     action: PaletteAction::Navigate(section),
                 },
@@ -447,6 +481,7 @@ pub fn build_palette_entries(
                     subtitle: i18n.text("palette", "category_action").to_string(),
                     redact_title: false,
                     redact_subtitle: false,
+                    workspace_id: None,
                     server_id: None,
                     action,
                 },
@@ -469,6 +504,7 @@ pub fn build_palette_entries(
                     subtitle: i18n.text("vault", "title").to_string(),
                     redact_title: false,
                     redact_subtitle: false,
+                    workspace_id: None,
                     server_id: None,
                     action: PaletteAction::ToggleVaultLock,
                 },
@@ -513,6 +549,7 @@ fn format_server_endpoint(server: &ServerProfile) -> String {
 pub struct CommandPaletteProps<'a> {
     pub mode: PaletteMode,
     pub input: &'a Entity<InputState>,
+    pub scroll_handle: &'a ScrollHandle,
     pub entries: &'a [PaletteEntry],
     pub selected_index: usize,
     pub redaction: PrivacyRedactionLevel,
@@ -530,6 +567,7 @@ pub fn render_command_palette(
     let CommandPaletteProps {
         mode,
         input,
+        scroll_handle,
         entries,
         selected_index,
         redaction,
@@ -540,10 +578,13 @@ pub fn render_command_palette(
 
     let close_backdrop = on_close.clone();
     let mut list = v_flex()
+        .id("command-palette-list")
         .w_full()
         .max_h(px(400.0))
         .p(px(SPACE_SM))
-        .gap(px(2.0));
+        .gap(px(2.0))
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle);
 
     if entries.is_empty() {
         list = list.child(
@@ -586,14 +627,18 @@ pub fn render_command_palette(
                 };
             let title_el = render_redactable_text(
                 &display_title,
-                entry.redact_title && redaction.hides_names(),
+                entry.redact_title && should_mask_remote_title(redaction, false, &display_title),
                 FONT_BODY_PX,
                 palette.ink_primary,
                 is_selected,
                 palette,
             );
 
-            let trailing = if is_selected && let Some(server_id) = entry.server_id {
+            let trailing = if is_selected
+                && let Some(sftp_action) = entry.tool_action(PaneTool::Sftp)
+                && let Some(mon_action) = entry.tool_action(PaneTool::Monitor)
+                && let Some(rd_action) = entry.tool_action(PaneTool::RemoteDesktop)
+            {
                 let sftp_cb = on_activate.clone();
                 let mon_cb = on_activate.clone();
                 let rd_cb = on_activate.clone();
@@ -606,14 +651,8 @@ pub fn render_command_palette(
                             .ghost()
                             .label(i18n.text("workspace", "tool_sftp"))
                             .on_click(move |_ev, window, cx| {
-                                sftp_cb(
-                                    PaletteAction::ConnectServer {
-                                        server_id,
-                                        tool: PaneTool::Sftp,
-                                    },
-                                    window,
-                                    cx,
-                                );
+                                cx.stop_propagation();
+                                sftp_cb(sftp_action.clone(), window, cx);
                             }),
                     )
                     .child(
@@ -621,14 +660,8 @@ pub fn render_command_palette(
                             .ghost()
                             .label(i18n.text("workspace", "tool_monitor"))
                             .on_click(move |_ev, window, cx| {
-                                mon_cb(
-                                    PaletteAction::ConnectServer {
-                                        server_id,
-                                        tool: PaneTool::Monitor,
-                                    },
-                                    window,
-                                    cx,
-                                );
+                                cx.stop_propagation();
+                                mon_cb(mon_action.clone(), window, cx);
                             }),
                     )
                     .child(
@@ -636,14 +669,8 @@ pub fn render_command_palette(
                             .ghost()
                             .label(i18n.text("workspace", "tool_remote_desktop"))
                             .on_click(move |_ev, window, cx| {
-                                rd_cb(
-                                    PaletteAction::ConnectServer {
-                                        server_id,
-                                        tool: PaneTool::RemoteDesktop,
-                                    },
-                                    window,
-                                    cx,
-                                );
+                                cx.stop_propagation();
+                                rd_cb(rd_action.clone(), window, cx);
                             }),
                     )
                     .into_any_element()
@@ -745,7 +772,13 @@ pub fn render_command_palette(
                         .child(Input::new(input).appearance(false)),
                 ),
         )
-        .child(list.overflow_y_scrollbar())
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .child(list)
+                .vertical_scrollbar(scroll_handle),
+        )
         .child(footer)
         .relative()
         .with_animation(
@@ -989,5 +1022,81 @@ mod tests {
         assert_eq!(wrap_selection(2, 1, 3), 0);
         assert_eq!(wrap_selection(0, -1, 3), 2);
         assert_eq!(wrap_selection(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn fuzzy_match_handles_unicode_vietnamese_case_folding() {
+        assert!(fuzzy_match_score("đoạn", "Đoạn lệnh").is_some());
+        assert!(fuzzy_match_score("ĐOẠN", "đoạn lệnh").is_some());
+        assert!(fuzzy_match_score("đà", "Máy chủ Đà Nẵng").is_some());
+    }
+
+    #[test]
+    fn open_session_tool_actions_bind_to_workspace_id_even_for_ephemeral_and_duplicate_sessions() {
+        use crate::app::state::{TabStatus, WorkspaceTabTarget};
+
+        let i18n = I18n::default();
+        let saved = sample_server("Prod API", "10.0.0.10");
+        let ephemeral_id = ServerId::generate();
+        let workspaces = vec![
+            WorkspaceTabEntry {
+                id: 11,
+                title: "Prod API".into(),
+                target: WorkspaceTabTarget::Remote {
+                    server_id: saved.id,
+                    is_ephemeral: false,
+                },
+                status: TabStatus::Connected,
+            },
+            WorkspaceTabEntry {
+                id: 22,
+                title: "ops@10.0.0.99".into(),
+                target: WorkspaceTabTarget::Remote {
+                    server_id: ephemeral_id,
+                    is_ephemeral: true,
+                },
+                status: TabStatus::Connected,
+            },
+        ];
+
+        let entries = build_palette_entries(
+            PaletteMode::CommandPalette,
+            "",
+            &[saved],
+            &[],
+            &[],
+            &workspaces,
+            &[],
+            false,
+            false,
+            &i18n,
+        );
+        let first_session = entries
+            .iter()
+            .find(|e| e.workspace_id == Some(11))
+            .expect("saved open session");
+        let ephemeral_session = entries
+            .iter()
+            .find(|e| e.workspace_id == Some(22))
+            .expect("ephemeral open session");
+
+        assert_eq!(
+            resolve_palette_enter_action(first_session, true, false),
+            Some(PaletteAction::SwitchWorkspaceTool {
+                workspace_id: 11,
+                tool: PaneTool::Sftp,
+            })
+        );
+        assert_eq!(
+            resolve_palette_enter_action(ephemeral_session, false, true),
+            Some(PaletteAction::SwitchWorkspaceTool {
+                workspace_id: 22,
+                tool: PaneTool::Monitor,
+            })
+        );
+        // Scroll child index accounts for group headers before each section.
+        assert_eq!(palette_scroll_child_index(&entries, 0), 1);
+        assert_eq!(palette_scroll_child_index(&entries, 1), 2);
+        assert_eq!(palette_scroll_child_index(&entries, 2), 4);
     }
 }

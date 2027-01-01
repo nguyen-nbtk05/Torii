@@ -42,9 +42,17 @@ impl ToriiApp {
     pub(super) fn refresh_workflow_context(&mut self, cx: &mut Context<Self>) {
         let servers = &self.state.servers;
         let folders = &self.state.folders;
+        let identities = &self.state.identities;
         let privacy_redaction = self.state.privacy_redaction;
         self.port_forward_view.update(cx, |view, cx| {
-            view.set_context(servers, folders, privacy_redaction, &self.i18n, cx)
+            view.set_context(
+                servers,
+                folders,
+                identities,
+                privacy_redaction,
+                &self.i18n,
+                cx,
+            )
         });
         self.snippets_view.update(cx, |view, cx| {
             view.set_context(servers, folders, &self.i18n, cx)

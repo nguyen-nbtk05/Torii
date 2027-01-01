@@ -293,13 +293,11 @@ pub fn infer_toast_tone(message: &str) -> ToastTone {
         return ToastTone::Error;
     }
 
-    const WARNING_MARKERS: [&str; 19] = [
+    const WARNING_MARKERS: [&str; 17] = [
         "keyring",
         "unavailable",
         "fallback",
         "requires",
-        "unlock",
-        "locked",
         "missing",
         "no active",
         "stale",
@@ -314,7 +312,9 @@ pub fn infer_toast_tone(message: &str) -> ToastTone {
         "đang khóa",
         "bị khóa",
     ];
-    if WARNING_MARKERS.iter().any(|needle| lower.contains(needle)) {
+    if WARNING_MARKERS.iter().any(|needle| lower.contains(needle))
+        || (!lower.contains("unlocked") && (lower.contains("locked") || lower.contains("unlock")))
+    {
         return ToastTone::Warning;
     }
 
@@ -1293,6 +1293,22 @@ mod tests {
             ToastTone::Error
         );
         assert_eq!(infer_toast_tone("Lỗi: không hợp lệ."), ToastTone::Error);
+        assert_eq!(
+            infer_toast_tone("Local secret vault unlocked."),
+            ToastTone::Success
+        );
+        assert_eq!(
+            infer_toast_tone("Kho bí mật cục bộ đã mở khóa."),
+            ToastTone::Success
+        );
+        assert_eq!(
+            infer_toast_tone("Vault is locked. Unlock to access secrets."),
+            ToastTone::Warning
+        );
+        assert_eq!(
+            infer_toast_tone("Failed to unlock local secret vault."),
+            ToastTone::Error
+        );
         assert_eq!(infer_toast_tone("Torii ready."), ToastTone::Info);
 
         assert!(ToastTone::Success.auto_dismiss_ms() < ToastTone::Warning.auto_dismiss_ms());

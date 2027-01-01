@@ -80,6 +80,38 @@ pub fn visible_name(level: PrivacyRedactionLevel, name: &str) -> Option<&str> {
     }
 }
 
+/// Return `true` when `text` appears to contain a network endpoint (`user@host`, `host:port`,
+/// IPv4/IPv6 address, or dotted hostname) that must be masked under `HideAddresses`.
+pub fn title_contains_endpoint(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('@') || trimmed.contains(':') {
+        return true;
+    }
+    trimmed.split_whitespace().any(|tok| {
+        let clean = tok.trim_matches(|ch: char| matches!(ch, '(' | ')' | '[' | ']' | ',' | ';'));
+        clean.contains('.')
+            && clean.chars().any(|ch| ch.is_ascii_alphanumeric())
+            && !clean.starts_with('.')
+            && !clean.ends_with('.')
+    })
+}
+
+/// Unified masking rule for remote session titles across Sidebar, Workspace tabs, Command
+/// Palette, Open Terminals menus, Closed Tab Undo notices, and Paste Confirmation dialogs.
+///
+/// Local shell titles are never masked. Under `HideNamesAndAddresses`, every remote session title
+/// is masked; under `HideAddresses`, remote titles carrying an endpoint (`user@host`, `host:port`,
+/// IP, or dotted domain) are masked as well.
+pub fn should_mask_remote_title(level: PrivacyRedactionLevel, is_local: bool, title: &str) -> bool {
+    if is_local {
+        return false;
+    }
+    level.hides_names() || (level.hides_addresses() && title_contains_endpoint(title))
+}
+
 /// Deterministic pill width preserving row stability when redacting sensitive text.
 pub fn redacted_pill_width_px(text: &str) -> f32 {
     let chars = text.chars().count().clamp(6, 22) as f32;
@@ -300,5 +332,45 @@ mod tests {
             redacted_pill_width_px("very-long-hostname.production.internal.example.com"),
             132.0
         );
+    }
+
+    #[test]
+    fn remote_title_redaction_masks_endpoints_in_hide_addresses_mode() {
+        assert!(!should_mask_remote_title(
+            PrivacyRedactionLevel::Off,
+            false,
+            "ops@10.0.0.5"
+        ));
+        assert!(should_mask_remote_title(
+            PrivacyRedactionLevel::HideAddresses,
+            false,
+            "ops@10.0.0.5"
+        ));
+        assert!(should_mask_remote_title(
+            PrivacyRedactionLevel::HideAddresses,
+            false,
+            "prod.example.com"
+        ));
+        assert!(should_mask_remote_title(
+            PrivacyRedactionLevel::HideAddresses,
+            false,
+            "bastion:2222"
+        ));
+        assert!(!should_mask_remote_title(
+            PrivacyRedactionLevel::HideAddresses,
+            false,
+            "Prod API"
+        ));
+        assert!(should_mask_remote_title(
+            PrivacyRedactionLevel::HideNamesAndAddresses,
+            false,
+            "Prod API"
+        ));
+        // Local shell titles stay visible even under full redaction.
+        assert!(!should_mask_remote_title(
+            PrivacyRedactionLevel::HideNamesAndAddresses,
+            true,
+            "PowerShell"
+        ));
     }
 }

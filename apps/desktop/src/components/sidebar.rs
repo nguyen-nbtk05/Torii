@@ -28,7 +28,9 @@ use crate::app::state::{
 };
 use crate::app::vault_store::VaultUiStatus;
 use crate::app::workspace::{PaneId, PaneTool, WorkspaceLayout};
-use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::privacy::{
+    PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
+};
 use crate::components::ui::{torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::{spring_move, toast_rise_animation};
@@ -314,8 +316,8 @@ pub fn render_closed_tab_undo(
     cx: &App,
 ) -> AnyElement {
     let palette = UiPalette::of(cx);
-    let hidden = !entry.target.is_local() && redaction.hides_names();
     let display_title = compact_session_title(&entry.title);
+    let hidden = should_mask_remote_title(redaction, entry.target.is_local(), &display_title);
     h_flex()
         .id("closed-tab-undo-notice")
         .w_full()
@@ -680,7 +682,12 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                         ))
                         .child(render_redactable_text(
                             &group.title,
-                            group.redact_title && redaction.hides_names(),
+                            group.redact_title
+                                && should_mask_remote_title(
+                                    redaction,
+                                    group.is_local,
+                                    &group.title,
+                                ),
                             FONT_HELP_PX,
                             palette.ink_secondary,
                             false,
@@ -804,7 +811,11 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                                 .overflow_hidden()
                                 .child(render_redactable_text(
                                     &display_title,
-                                    !ws.is_local && redaction.hides_names(),
+                                    should_mask_remote_title(
+                                        redaction,
+                                        ws.is_local,
+                                        &display_title,
+                                    ),
                                     FONT_BODY_PX,
                                     if is_selected {
                                         palette.on_accent

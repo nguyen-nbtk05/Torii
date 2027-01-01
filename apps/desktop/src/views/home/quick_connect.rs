@@ -13,6 +13,7 @@ pub struct ParsedQuickConnect {
     pub username: Option<String>,
     pub host: String,
     pub port: u16,
+    pub port_explicit: bool,
     pub raw: String,
 }
 
@@ -93,12 +94,12 @@ pub fn parse_quick_connect_input(input: &str) -> Option<ParsedQuickConnect> {
     };
 
     let (host, target_port) = parse_host_and_optional_port(host_port)?;
-    let port = match (flag_port, target_port) {
-        (Some(p), None) => p,
-        (None, Some(p)) => p,
-        (Some(a), Some(b)) if a == b => a,
+    let (port, port_explicit) = match (flag_port, target_port) {
+        (Some(p), None) => (p, true),
+        (None, Some(p)) => (p, true),
+        (Some(a), Some(b)) if a == b => (a, true),
         (Some(_), Some(_)) => return None,
-        (None, None) => 22,
+        (None, None) => (22, false),
     };
 
     let username = target_user.or(flag_user);
@@ -107,6 +108,7 @@ pub fn parse_quick_connect_input(input: &str) -> Option<ParsedQuickConnect> {
         username,
         host,
         port,
+        port_explicit,
         raw: trimmed.to_string(),
     })
 }
@@ -198,6 +200,21 @@ pub fn parse_optional_port(raw: &str) -> Result<u16, &'static str> {
         return Ok(22);
     }
     parse_port(trimmed).ok_or("invalid_port")
+}
+
+/// Resolve the effective SSH port for a parsed Quick Connect command, honoring an explicit
+/// command port first and falling back to the validated drawer port when the command omits one.
+pub fn resolve_quick_connect_port(
+    parsed: &ParsedQuickConnect,
+    form_port_raw: Option<&str>,
+) -> Result<u16, &'static str> {
+    if parsed.port_explicit {
+        return Ok(parsed.port);
+    }
+    match form_port_raw {
+        Some(raw) => parse_optional_port(raw),
+        None => Ok(parsed.port),
+    }
 }
 
 /// Resolve the effective SSH username deterministically for a Quick Connect request.
@@ -473,5 +490,24 @@ mod tests {
             "envuser"
         );
         assert_eq!(resolve_effective_username(None, None, None), "root");
+    }
+
+    #[test]
+    fn quick_connect_port_honors_drawer_port_when_command_omits_port() {
+        let omitted = parse_quick_connect_input("ssh ops@10.0.0.5").expect("omitted port");
+        assert!(!omitted.port_explicit);
+        assert_eq!(resolve_quick_connect_port(&omitted, Some("2222")), Ok(2222));
+        assert_eq!(resolve_quick_connect_port(&omitted, Some("")), Ok(22));
+        assert!(resolve_quick_connect_port(&omitted, Some("0")).is_err());
+        assert_eq!(resolve_quick_connect_port(&omitted, None), Ok(22));
+
+        let explicit =
+            parse_quick_connect_input("ssh ops@10.0.0.5 -p 2200").expect("explicit port");
+        assert!(explicit.port_explicit);
+        assert_eq!(
+            resolve_quick_connect_port(&explicit, Some("2222")),
+            Ok(2200)
+        );
+        assert_eq!(resolve_quick_connect_port(&explicit, Some("bad")), Ok(2200));
     }
 }

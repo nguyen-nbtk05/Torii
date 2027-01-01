@@ -29,7 +29,9 @@ use gpui_kit::{
 use crate::app::i18n::I18n;
 use crate::app::state::{FolderFilter, WorkspaceTabEntry};
 use crate::app::workspace::PaneTool;
-use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::privacy::{
+    PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
+};
 use crate::components::ui::{inset_hairline, primary_pill_button, render_modal_overlay, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
@@ -58,7 +60,34 @@ pub enum ServersViewMode {
     Cards,
 }
 
-/// Pure filter combining folder scope, protocol scope, and case-insensitive search query.
+/// Responsive column visibility and action-column budget for the Servers list table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServersTableColumns {
+    pub show_identity: bool,
+    pub show_cpu: bool,
+    pub show_protocol: bool,
+    pub compact_actions: bool,
+    pub actions_width_px: f32,
+}
+
+/// Compute which secondary columns remain visible so `NAME` and `ADDRESS` retain generous
+/// readable width even at the minimum `940 × 600px` window with a maxed `320px` sidebar.
+pub fn compute_servers_table_columns(container_width_px: f32) -> ServersTableColumns {
+    let show_cpu = container_width_px >= 900.0;
+    let show_identity = container_width_px >= 820.0;
+    let show_protocol = container_width_px >= 720.0;
+    let compact_actions = container_width_px < 660.0;
+    let actions_width_px = if compact_actions { 172.0 } else { 236.0 };
+    ServersTableColumns {
+        show_identity,
+        show_cpu,
+        show_protocol,
+        compact_actions,
+        actions_width_px,
+    }
+}
+
+/// Pure filter combining folder scope, protocol scope, and Unicode case-insensitive search query.
 pub fn filter_servers_and_remote_desktops<'a>(
     servers: &'a [ServerProfile],
     remote_desktops: &'a [RemoteDesktopProfile],
@@ -66,14 +95,14 @@ pub fn filter_servers_and_remote_desktops<'a>(
     protocol_filter: ServersProtocolFilter,
     search_query: &str,
 ) -> (Vec<&'a ServerProfile>, Vec<&'a RemoteDesktopProfile>) {
-    let needle = search_query.trim().to_ascii_lowercase();
+    let needle = search_query.trim().to_lowercase();
     let matches_query = |name: &str, host: &str, user: Option<&str>| -> bool {
         if needle.is_empty() {
             return true;
         }
-        name.to_ascii_lowercase().contains(&needle)
-            || host.to_ascii_lowercase().contains(&needle)
-            || user.is_some_and(|u| u.to_ascii_lowercase().contains(&needle))
+        name.to_lowercase().contains(&needle)
+            || host.to_lowercase().contains(&needle)
+            || user.is_some_and(|u| u.to_lowercase().contains(&needle))
     };
 
     let filtered_servers = if protocol_filter == ServersProtocolFilter::RemoteDesktop {
@@ -652,7 +681,54 @@ pub fn render_servers_view(
         }
         grid.into_any_element()
     } else {
+        let table_cols = compute_servers_table_columns(container_width_px);
         // Single elevated `#F3F3F5` `r=16px` paper table card matching the Fork screenshot.
+        let mut header_row = h_flex()
+            .w_full()
+            .h(px(38.0))
+            .px(px(18.0))
+            .gap(px(SPACE_SM))
+            .items_center()
+            .border_b(px(1.0))
+            .border_color(palette.hairline)
+            .child(table_col_header(
+                i18n.text("servers", "col_name"),
+                None,
+                1.2,
+                palette,
+            ))
+            .child(table_col_header(
+                i18n.text("servers", "col_address"),
+                None,
+                1.0,
+                palette,
+            ));
+        if table_cols.show_identity {
+            header_row = header_row.child(table_col_header(
+                i18n.text("servers", "col_identity"),
+                Some(104.0),
+                0.0,
+                palette,
+            ));
+        }
+        if table_cols.show_cpu {
+            header_row = header_row.child(table_col_header(
+                i18n.text("servers", "col_cpu"),
+                Some(54.0),
+                0.0,
+                palette,
+            ));
+        }
+        if table_cols.show_protocol {
+            header_row = header_row.child(table_col_header(
+                i18n.text("servers", "col_transport"),
+                Some(98.0),
+                0.0,
+                palette,
+            ));
+        }
+        header_row = header_row.child(div().w(px(table_cols.actions_width_px)).flex_none());
+
         let mut table = v_flex()
             .w_full()
             .rounded(px(RADIUS_CARD))
@@ -661,48 +737,7 @@ pub fn render_servers_view(
             .border_color(palette.hairline)
             .shadow(palette.card_shadow())
             .overflow_hidden()
-            .child(
-                // Table header row (`NAME | ADDRESS | IDENTITY | CPU | PROTOCOL | [actions]`).
-                h_flex()
-                    .w_full()
-                    .h(px(38.0))
-                    .px(px(18.0))
-                    .gap(px(SPACE_SM))
-                    .items_center()
-                    .border_b(px(1.0))
-                    .border_color(palette.hairline)
-                    .child(table_col_header(
-                        i18n.text("servers", "col_name"),
-                        None,
-                        1.2,
-                        palette,
-                    ))
-                    .child(table_col_header(
-                        i18n.text("servers", "col_address"),
-                        None,
-                        1.0,
-                        palette,
-                    ))
-                    .child(table_col_header(
-                        i18n.text("servers", "col_identity"),
-                        Some(104.0),
-                        0.0,
-                        palette,
-                    ))
-                    .child(table_col_header(
-                        i18n.text("servers", "col_cpu"),
-                        Some(54.0),
-                        0.0,
-                        palette,
-                    ))
-                    .child(table_col_header(
-                        i18n.text("servers", "col_transport"),
-                        Some(98.0),
-                        0.0,
-                        palette,
-                    ))
-                    .child(div().w(px(236.0)).flex_none()),
-            );
+            .child(header_row);
 
         // Organize filtered servers by folder (sorted alphabetically) + Ungrouped.
         let mut sorted_folders: Vec<&Folder> = folders.iter().collect();
@@ -741,6 +776,7 @@ pub fn render_servers_view(
                     connected_servers,
                     latest_samples,
                     redaction,
+                    table_cols,
                     i18n,
                     palette,
                     callbacks,
@@ -777,6 +813,7 @@ pub fn render_servers_view(
                     connected_servers,
                     latest_samples,
                     redaction,
+                    table_cols,
                     i18n,
                     palette,
                     callbacks,
@@ -803,80 +840,91 @@ pub fn render_servers_view(
                 let rdid = rd.id;
                 let connect_rd = callbacks.on_connect_remote_desktop.clone();
                 let proto = rd.protocol.as_str().to_ascii_uppercase();
-                table = table.child(
-                    h_flex()
-                        .id(ElementId::Name(format!("srv-rd-row-{rdid}").into()))
-                        .w_full()
-                        .min_h(px(52.0))
-                        .px(px(18.0))
-                        .gap(px(SPACE_SM))
-                        .items_center()
-                        .hover(move |s| s.bg(palette.row_hover))
-                        .child(
-                            div()
-                                .flex_grow(1.2)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .overflow_hidden()
-                                .child(render_redactable_text(
-                                    &rd.name,
-                                    redaction.hides_names(),
-                                    FONT_TITLE_PX,
-                                    palette.ink_primary,
-                                    true,
-                                    palette,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .font_family("JetBrains Mono")
-                                .overflow_hidden()
-                                .child(render_redactable_text(
-                                    &format!("{}:{}", rd.host, rd.port),
-                                    redaction.hides_addresses(),
-                                    FONT_CODE_PX,
-                                    palette.ink_secondary,
-                                    false,
-                                    palette,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w(px(104.0))
-                                .flex_none()
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_tertiary)
-                                .child("—"),
-                        )
-                        .child(
-                            div()
-                                .w(px(54.0))
-                                .flex_none()
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_tertiary)
-                                .child("—"),
-                        )
-                        .child(
-                            div()
-                                .w(px(98.0))
-                                .flex_none()
-                                .text_size(px(FONT_HELP_PX))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.series_secondary)
-                                .child(proto),
-                        )
-                        .child(h_flex().w(px(236.0)).flex_none().justify_end().child(
-                            soft_connect_pill(
-                                format!("srv-rd-conn-{rdid}"),
-                                i18n.text("common", "connect"),
+                let mut rd_row = h_flex()
+                    .id(ElementId::Name(format!("srv-rd-row-{rdid}").into()))
+                    .w_full()
+                    .min_h(px(52.0))
+                    .px(px(18.0))
+                    .gap(px(SPACE_SM))
+                    .items_center()
+                    .hover(move |s| s.bg(palette.row_hover))
+                    .child(
+                        div()
+                            .flex_grow(1.2)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(render_redactable_text(
+                                &rd.name,
+                                redaction.hides_names(),
+                                FONT_TITLE_PX,
+                                palette.ink_primary,
+                                true,
                                 palette,
-                                move |window, cx| connect_rd(rdid, window, cx),
-                            ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0))
+                            .min_w(px(0.0))
+                            .font_family("JetBrains Mono")
+                            .overflow_hidden()
+                            .child(render_redactable_text(
+                                &format!("{}:{}", rd.host, rd.port),
+                                redaction.hides_addresses(),
+                                FONT_CODE_PX,
+                                palette.ink_secondary,
+                                false,
+                                palette,
+                            )),
+                    );
+                if table_cols.show_identity {
+                    rd_row = rd_row.child(
+                        div()
+                            .w(px(104.0))
+                            .flex_none()
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_tertiary)
+                            .child("—"),
+                    );
+                }
+                if table_cols.show_cpu {
+                    rd_row = rd_row.child(
+                        div()
+                            .w(px(54.0))
+                            .flex_none()
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_tertiary)
+                            .child("—"),
+                    );
+                }
+                if table_cols.show_protocol {
+                    rd_row = rd_row.child(
+                        div()
+                            .w(px(98.0))
+                            .flex_none()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.series_secondary)
+                            .child(proto),
+                    );
+                }
+                rd_row = rd_row.child(
+                    h_flex()
+                        .w(px(table_cols.actions_width_px))
+                        .flex_none()
+                        .justify_end()
+                        .child(soft_connect_pill(
+                            format!("srv-rd-conn-{rdid}"),
+                            i18n.text("common", "connect"),
+                            palette,
+                            move |window, cx| connect_rd(rdid, window, cx),
                         )),
                 );
+                table = table.child(rd_row);
             }
         }
 
@@ -1016,7 +1064,7 @@ pub fn render_servers_view(
                         .child(ui_icon(IconName::SquareTerminal, 13.0, palette.accent))
                         .child(render_redactable_text(
                             &tab.title,
-                            !tab.target.is_local() && redaction.hides_names(),
+                            should_mask_remote_title(redaction, tab.target.is_local(), &tab.title),
                             FONT_BODY_PX,
                             palette.ink_primary,
                             false,
@@ -1146,6 +1194,7 @@ fn render_server_table_row(
     connected_servers: &HashSet<ServerId>,
     latest_samples: &HashMap<ServerId, MonitorSample>,
     redaction: PrivacyRedactionLevel,
+    table_cols: ServersTableColumns,
     i18n: &I18n,
     palette: UiPalette,
     callbacks: &ServersViewCallbacks,
@@ -1218,7 +1267,7 @@ fn render_server_table_row(
             .into_any_element()
     };
 
-    h_flex()
+    let mut row = h_flex()
         .id(ElementId::Name(format!("srv-row-{sid}").into()))
         .w_full()
         .min_h(px(54.0))
@@ -1233,6 +1282,7 @@ fn render_server_table_row(
                 .flex_grow(1.2)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
+                .min_w(px(0.0))
                 .gap(px(1.0))
                 .overflow_hidden()
                 .child(
@@ -1273,6 +1323,7 @@ fn render_server_table_row(
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
+                .min_w(px(0.0))
                 .font_family("JetBrains Mono")
                 .overflow_hidden()
                 .child(render_redactable_text(
@@ -1283,9 +1334,10 @@ fn render_server_table_row(
                     false,
                     palette,
                 )),
-        )
-        .child(
-            // IDENTITY
+        );
+
+    if table_cols.show_identity {
+        row = row.child(
             div()
                 .w(px(104.0))
                 .flex_none()
@@ -1298,10 +1350,13 @@ fn render_server_table_row(
                     palette.ink_secondary
                 })
                 .child(identity_label.to_string()),
-        )
-        .child(cpu_el)
-        .child(
-            // PROTOCOL
+        );
+    }
+    if table_cols.show_cpu {
+        row = row.child(cpu_el);
+    }
+    if table_cols.show_protocol {
+        row = row.child(
             div()
                 .w(px(98.0))
                 .flex_none()
@@ -1310,81 +1365,121 @@ fn render_server_table_row(
                 .text_size(px(FONT_HELP_PX + 0.5))
                 .text_color(palette.ink_secondary)
                 .child(transport_label.to_string()),
-        )
-        .child(
-            // Actions: flat `Files`, flat `Monitor`, soft pill `Connect` (hover → Indigo!), Edit/Delete
-            h_flex()
-                .w(px(236.0))
-                .flex_none()
-                .gap(px(8.0))
-                .items_center()
-                .justify_end()
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("srv-files-{sid}").into()))
-                        .px(px(4.0))
-                        .py(px(2.0))
-                        .rounded(px(RADIUS_SM))
-                        .cursor_pointer()
-                        .text_size(px(FONT_HELP_PX + 1.0))
-                        .text_color(palette.ink_secondary)
-                        .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
-                        .on_click(move |_ev, window, cx| {
-                            files_cb((sid, PaneTool::Sftp), window, cx);
-                        })
-                        .child(i18n.text("servers", "files").to_string()),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("srv-monitor-{sid}").into()))
-                        .px(px(4.0))
-                        .py(px(2.0))
-                        .rounded(px(RADIUS_SM))
-                        .cursor_pointer()
-                        .text_size(px(FONT_HELP_PX + 1.0))
-                        .text_color(palette.ink_secondary)
-                        .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
-                        .on_click(move |_ev, window, cx| {
-                            monitor_cb((sid, PaneTool::Monitor), window, cx);
-                        })
-                        .child(i18n.text("servers", "monitor").to_string()),
-                )
-                .child(soft_connect_pill(
-                    format!("srv-connect-{sid}"),
-                    i18n.text("common", "connect"),
-                    palette,
-                    move |window, cx| connect_cb(sid, window, cx),
-                ))
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("srv-edit-{sid}").into()))
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_SM))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(palette.control_fill))
-                        .on_click(move |_ev, window, cx| edit_cb(sid, window, cx))
-                        .child(ui_icon(IconName::Pencil, 13.0, palette.ink_secondary)),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("srv-delete-{sid}").into()))
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_SM))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(palette.control_fill))
-                        .on_click(move |_ev, window, cx| delete_cb(sid, window, cx))
-                        .child(ui_icon(IconName::Trash, 13.0, palette.danger)),
-                ),
-        )
-        .into_any_element()
+        );
+    }
+
+    let files_btn: AnyElement = if table_cols.compact_actions {
+        div()
+            .id(ElementId::Name(format!("srv-files-{sid}").into()))
+            .w(px(24.0))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(RADIUS_SM))
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.control_fill))
+            .on_click(move |_ev, window, cx| {
+                files_cb((sid, PaneTool::Sftp), window, cx);
+            })
+            .child(ui_icon(IconName::Folder, 13.0, palette.ink_secondary))
+            .into_any_element()
+    } else {
+        div()
+            .id(ElementId::Name(format!("srv-files-{sid}").into()))
+            .px(px(4.0))
+            .py(px(2.0))
+            .rounded(px(RADIUS_SM))
+            .cursor_pointer()
+            .text_size(px(FONT_HELP_PX + 1.0))
+            .text_color(palette.ink_secondary)
+            .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
+            .on_click(move |_ev, window, cx| {
+                files_cb((sid, PaneTool::Sftp), window, cx);
+            })
+            .child(i18n.text("servers", "files").to_string())
+            .into_any_element()
+    };
+
+    let monitor_btn: AnyElement = if table_cols.compact_actions {
+        div()
+            .id(ElementId::Name(format!("srv-monitor-{sid}").into()))
+            .w(px(24.0))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(RADIUS_SM))
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.control_fill))
+            .on_click(move |_ev, window, cx| {
+                monitor_cb((sid, PaneTool::Monitor), window, cx);
+            })
+            .child(ui_icon(IconName::Gauge, 13.0, palette.ink_secondary))
+            .into_any_element()
+    } else {
+        div()
+            .id(ElementId::Name(format!("srv-monitor-{sid}").into()))
+            .px(px(4.0))
+            .py(px(2.0))
+            .rounded(px(RADIUS_SM))
+            .cursor_pointer()
+            .text_size(px(FONT_HELP_PX + 1.0))
+            .text_color(palette.ink_secondary)
+            .hover(move |s| s.text_color(palette.ink_primary).bg(palette.row_hover))
+            .on_click(move |_ev, window, cx| {
+                monitor_cb((sid, PaneTool::Monitor), window, cx);
+            })
+            .child(i18n.text("servers", "monitor").to_string())
+            .into_any_element()
+    };
+
+    row.child(
+        // Actions: flat `Files`, flat `Monitor`, soft pill `Connect`, Edit/Delete
+        h_flex()
+            .w(px(table_cols.actions_width_px))
+            .flex_none()
+            .gap(px(if table_cols.compact_actions { 4.0 } else { 8.0 }))
+            .items_center()
+            .justify_end()
+            .child(files_btn)
+            .child(monitor_btn)
+            .child(soft_connect_pill(
+                format!("srv-connect-{sid}"),
+                i18n.text("common", "connect"),
+                palette,
+                move |window, cx| connect_cb(sid, window, cx),
+            ))
+            .child(
+                div()
+                    .id(ElementId::Name(format!("srv-edit-{sid}").into()))
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.control_fill))
+                    .on_click(move |_ev, window, cx| edit_cb(sid, window, cx))
+                    .child(ui_icon(IconName::Pencil, 13.0, palette.ink_secondary)),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("srv-delete-{sid}").into()))
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.control_fill))
+                    .on_click(move |_ev, window, cx| delete_cb(sid, window, cx))
+                    .child(ui_icon(IconName::Trash, 13.0, palette.danger)),
+            ),
+    )
+    .into_any_element()
 }
 
 fn soft_connect_pill(
@@ -1928,5 +2023,38 @@ mod tests {
         assert_eq!(s_folder.len(), 1);
         assert_eq!(s_folder[0].name, "Prod API");
         assert!(r_folder.is_empty());
+
+        let vi_servers = vec![sample_server("Máy chủ Đà Nẵng", "10.0.0.30", None)];
+        let (s_vi, _) = filter_servers_and_remote_desktops(
+            &vi_servers,
+            &[],
+            FolderFilter::All,
+            ServersProtocolFilter::All,
+            "đà",
+        );
+        assert_eq!(s_vi.len(), 1);
+        assert_eq!(s_vi[0].name, "Máy chủ Đà Nẵng");
+    }
+
+    #[test]
+    fn servers_table_columns_shed_secondary_columns_so_name_and_address_stay_readable() {
+        let wide = compute_servers_table_columns(960.0);
+        assert!(wide.show_identity && wide.show_cpu && wide.show_protocol && !wide.compact_actions);
+
+        let medium = compute_servers_table_columns(760.0);
+        assert!(!medium.show_cpu);
+        assert!(!medium.show_identity);
+        assert!(medium.show_protocol);
+
+        // Minimum 940px window minus maxed 320px sidebar = 620px container width.
+        let narrow = compute_servers_table_columns(620.0);
+        assert!(!narrow.show_cpu && !narrow.show_identity && !narrow.show_protocol);
+        assert!(narrow.compact_actions);
+        let inner_width = 620.0 - 2.0 * PAGE_PADDING_X_PX - 36.0;
+        let remaining_for_name_and_address = inner_width - narrow.actions_width_px - 2.0 * SPACE_SM;
+        assert!(
+            remaining_for_name_and_address >= 300.0,
+            "expected >= 300px for NAME + ADDRESS at 620px detail width, got {remaining_for_name_and_address}"
+        );
     }
 }

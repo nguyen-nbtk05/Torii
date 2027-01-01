@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::model::{
-    DEFAULT_FORWARD_BIND_HOST, Folder, ForwardKind, PortForwardId, PortForwardRule, ServerId,
-    ServerProfile,
+    DEFAULT_FORWARD_BIND_HOST, Folder, ForwardKind, Identity, PortForwardId, PortForwardRule,
+    ServerId, ServerProfile,
 };
 use domain::traits::PortForwardRepository;
 use domain::{DomainError, DomainResult};
@@ -94,6 +94,7 @@ pub struct PortForwardView {
     i18n: I18n,
     redaction: PrivacyRedactionLevel,
     servers: Vec<ServerProfile>,
+    identities: Vec<Identity>,
     rules: Vec<PortForwardRule>,
     states: HashMap<PortForwardId, ForwardRuntimeState>,
     busy: HashSet<PortForwardId>,
@@ -180,6 +181,7 @@ impl PortForwardView {
             i18n,
             redaction: PrivacyRedactionLevel::Off,
             servers: Vec::new(),
+            identities: Vec::new(),
             rules: Vec::new(),
             states: HashMap::new(),
             busy: HashSet::new(),
@@ -211,15 +213,20 @@ impl PortForwardView {
         &mut self,
         servers: &[ServerProfile],
         _folders: &[Folder],
+        identities: &[Identity],
         redaction: PrivacyRedactionLevel,
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) {
         let servers_changed = self.servers != servers;
+        let identities_changed = self.identities != identities;
         let locale_changed =
             self.i18n.text("port_forward", "title") != i18n.text("port_forward", "title");
         let redaction_changed = self.redaction != redaction;
         self.redaction = redaction;
+        if identities_changed {
+            self.identities = identities.to_vec();
+        }
         if servers_changed {
             self.servers = servers.to_vec();
             if self
@@ -234,7 +241,7 @@ impl PortForwardView {
         if locale_changed {
             self.i18n = i18n.clone();
             cx.notify();
-        } else if redaction_changed {
+        } else if redaction_changed || identities_changed {
             cx.notify();
         }
     }
@@ -709,6 +716,8 @@ impl PortForwardView {
             .form
             .selected_server
             .and_then(|sid| self.servers.iter().find(|server| server.id == sid));
+        let effective_user =
+            selected_server.and_then(|srv| resolve_effective_ssh_username(srv, &self.identities));
         let bind_host_val = self.form.bind_host.read(cx).value().to_string();
         let bind_port_val = self.form.bind_port.read(cx).value().to_string();
         let target_host_val = self.form.target_host.read(cx).value().to_string();
@@ -720,6 +729,7 @@ impl PortForwardView {
             Some(&target_host_val),
             Some(&target_port_val),
             selected_server,
+            effective_user.as_deref(),
             self.redaction.hides_addresses(),
         );
         let preview_copy = format_ssh_forward_command(
@@ -729,6 +739,7 @@ impl PortForwardView {
             Some(&target_host_val),
             Some(&target_port_val),
             selected_server,
+            effective_user.as_deref(),
             false,
         );
 
@@ -967,6 +978,8 @@ impl PortForwardView {
             |server| server.name.clone(),
         );
         let bind_port_str = rule.bind_port.to_string();
+        let effective_user =
+            server_profile.and_then(|srv| resolve_effective_ssh_username(srv, &self.identities));
         let target_port_str = rule.target_port.map(|p| p.to_string());
         let ssh_cli_display = format_ssh_forward_command(
             rule.kind,
@@ -975,6 +988,7 @@ impl PortForwardView {
             rule.target_host.as_deref(),
             target_port_str.as_deref(),
             server_profile,
+            effective_user.as_deref(),
             self.redaction.hides_addresses(),
         );
         let ssh_cli_copy = format_ssh_forward_command(
@@ -984,12 +998,28 @@ impl PortForwardView {
             rule.target_host.as_deref(),
             target_port_str.as_deref(),
             server_profile,
+            effective_user.as_deref(),
             false,
         );
-        let bind_addr = format!("{}:{}", rule.bind_host, rule.bind_port);
+        let bind_addr = if self.redaction.hides_addresses() {
+            format!("•••:{}", rule.bind_port)
+        } else {
+            format!("{}:{}", rule.bind_host, rule.bind_port)
+        };
         let target_addr = match (&rule.target_host, rule.target_port) {
-            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), Some(port)) => {
+                if self.redaction.hides_addresses() {
+                    format!("•••:{port}")
+                } else {
+                    format!("{host}:{port}")
+                }
+            }
             _ => String::new(),
+        };
+        let display_server_name = if self.redaction.hides_names() {
+            "••••••".to_string()
+        } else {
+            server_name
         };
         let route_summary = match rule.kind {
             ForwardKind::Local => self.i18n.format(
@@ -997,7 +1027,7 @@ impl PortForwardView {
                 "route_local",
                 &[
                     ("bind", &bind_addr),
-                    ("server", &server_name),
+                    ("server", &display_server_name),
                     ("target", &target_addr),
                 ],
             ),
@@ -1005,7 +1035,7 @@ impl PortForwardView {
                 "port_forward",
                 "route_remote",
                 &[
-                    ("server", &server_name),
+                    ("server", &display_server_name),
                     ("bind", &bind_addr),
                     ("target", &target_addr),
                 ],
@@ -1013,7 +1043,7 @@ impl PortForwardView {
             ForwardKind::DynamicSocks5 => self.i18n.format(
                 "port_forward",
                 "route_dynamic",
-                &[("bind", &bind_addr), ("server", &server_name)],
+                &[("bind", &bind_addr), ("server", &display_server_name)],
             ),
         };
         let mut header_row = h_flex()
@@ -1433,14 +1463,17 @@ impl Render for PortForwardView {
         });
         let mut seen = HashSet::new();
         for id in server_ids.into_iter().filter(|id| seen.insert(*id)) {
-            let name = self
-                .servers
-                .iter()
-                .find(|server| server.id == id)
-                .map_or_else(
-                    || self.i18n.text("port_forward", "unknown_server").to_owned(),
-                    |server| server.name.clone(),
-                );
+            let name = if self.redaction.hides_names() {
+                "••••••".to_string()
+            } else {
+                self.servers
+                    .iter()
+                    .find(|server| server.id == id)
+                    .map_or_else(
+                        || self.i18n.text("port_forward", "unknown_server").to_owned(),
+                        |server| server.name.clone(),
+                    )
+            };
             let mut group_table = v_flex()
                 .w_full()
                 .rounded(px(RADIUS_CARD))
@@ -1547,7 +1580,48 @@ pub fn format_duplicated_rule_name(source_name: &str, copy_suffix: &str) -> Stri
     }
 }
 
+/// Resolve the effective SSH username for `server`, inheriting from its linked [`Identity`]
+/// when `ServerProfile.username` is absent (matching `crates/ssh/src/auth/mod.rs`).
+pub fn resolve_effective_ssh_username(
+    server: &ServerProfile,
+    identities: &[Identity],
+) -> Option<String> {
+    if let Some(user) = server
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        return Some(user.to_string());
+    }
+    server.identity_id.and_then(|identity_id| {
+        identities
+            .iter()
+            .find(|id| id.id == identity_id)
+            .map(|id| id.username.trim())
+            .filter(|u| !u.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+fn quote_ssh_arg(arg: &str) -> String {
+    let is_safe_bare = !arg.is_empty()
+        && arg.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '.' | '_' | '-' | ':' | '@' | '[' | ']' | '/' | '+' | '•'
+                )
+        });
+    if is_safe_bare {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
 /// Render the equivalent OpenSSH CLI command (`ssh -N -L/-R/-D ...`) for a forwarding rule.
+#[allow(clippy::too_many_arguments)]
 pub fn format_ssh_forward_command(
     kind: ForwardKind,
     bind_host: &str,
@@ -1555,6 +1629,7 @@ pub fn format_ssh_forward_command(
     target_host: Option<&str>,
     target_port: Option<&str>,
     server: Option<&ServerProfile>,
+    effective_username: Option<&str>,
     redact_addresses: bool,
 ) -> String {
     let bind_h = if redact_addresses {
@@ -1583,9 +1658,23 @@ pub fn format_ssh_forward_command(
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .unwrap_or("<port>");
-            format!("{flag} {bind_h}:{bind_p}:{tgt_h}:{tgt_p}")
+            let raw_spec = format!("{bind_h}:{bind_p}:{tgt_h}:{tgt_p}");
+            let rendered_spec = if raw_spec.contains('<') {
+                raw_spec
+            } else {
+                quote_ssh_arg(&raw_spec)
+            };
+            format!("{flag} {rendered_spec}")
         }
-        ForwardKind::DynamicSocks5 => format!("-D {bind_h}:{bind_p}"),
+        ForwardKind::DynamicSocks5 => {
+            let raw_spec = format!("{bind_h}:{bind_p}");
+            let rendered_spec = if raw_spec.contains('<') {
+                raw_spec
+            } else {
+                quote_ssh_arg(&raw_spec)
+            };
+            format!("-D {rendered_spec}")
+        }
     };
     let mut parts = vec!["ssh".to_string(), "-N".to_string(), flag_spec];
     if let Some(srv) = server {
@@ -1597,16 +1686,16 @@ pub fn format_ssh_forward_command(
         } else {
             srv.host.clone()
         };
-        if let Some(user) = srv
-            .username
-            .as_deref()
+        let resolved_user = effective_username
+            .or(srv.username.as_deref())
             .map(str::trim)
-            .filter(|u| !u.is_empty())
-        {
-            parts.push(format!("{user}@{dest_host}"));
+            .filter(|u| !u.is_empty());
+        let destination = if let Some(user) = resolved_user {
+            format!("{user}@{dest_host}")
         } else {
-            parts.push(dest_host);
-        }
+            dest_host
+        };
+        parts.push(quote_ssh_arg(&destination));
     } else {
         parts.push("<server>".to_string());
     }
@@ -1615,7 +1704,7 @@ pub fn format_ssh_forward_command(
 
 #[cfg(test)]
 mod tests {
-    use domain::model::{KeepalivePolicy, TransportKind};
+    use domain::model::{AuthMethod, IdentityId, KeepalivePolicy, TransportKind};
 
     use super::*;
 
@@ -1646,6 +1735,7 @@ mod tests {
                 Some("10.0.0.8"),
                 Some("5432"),
                 Some(&server),
+                None,
                 false,
             ),
             "ssh -N -L 127.0.0.1:5432:10.0.0.8:5432 -p 2222 ops@bastion.example.com"
@@ -1658,6 +1748,7 @@ mod tests {
                 Some("127.0.0.1"),
                 Some("3000"),
                 Some(&server),
+                None,
                 false,
             ),
             "ssh -N -R 0.0.0.0:8080:127.0.0.1:3000 -p 2222 ops@bastion.example.com"
@@ -1670,6 +1761,7 @@ mod tests {
                 None,
                 None,
                 Some(&server),
+                None,
                 false,
             ),
             "ssh -N -D [::1]:1080 -p 2222 ops@bastion.example.com"
@@ -1683,10 +1775,42 @@ mod tests {
                 Some("10.0.0.8"),
                 Some("5432"),
                 Some(&server),
+                None,
                 true,
             ),
             "ssh -N -L •••:5432:•••:5432 -p 2222 ops@•••.•••"
         );
+
+        // Inherited identity username and POSIX shell quoting for backslash usernames.
+        let identity = Identity {
+            id: IdentityId::generate(),
+            name: "Corp Domain".into(),
+            username: r"ACME\alice".into(),
+            auth_method: AuthMethod::Password,
+            secret_ref: None,
+            passphrase_ref: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let mut domain_server = server.clone();
+        domain_server.username = None;
+        domain_server.identity_id = Some(identity.id);
+        let inherited = resolve_effective_ssh_username(&domain_server, &[identity]);
+        assert_eq!(inherited.as_deref(), Some(r"ACME\alice"));
+        assert_eq!(
+            format_ssh_forward_command(
+                ForwardKind::Local,
+                "127.0.0.1",
+                "5432",
+                Some("10.0.0.8"),
+                Some("5432"),
+                Some(&domain_server),
+                inherited.as_deref(),
+                false,
+            ),
+            r"ssh -N -L 127.0.0.1:5432:10.0.0.8:5432 -p 2222 'ACME\alice@bastion.example.com'"
+        );
+
         assert_eq!(
             format_duplicated_rule_name("Postgres", "Copy"),
             "Postgres (Copy)"

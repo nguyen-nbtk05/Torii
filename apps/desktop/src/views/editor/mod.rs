@@ -117,6 +117,10 @@ enum ViewEvent {
     DownloadError(String),
 }
 
+fn event_clears_busy(event: &ViewEvent) -> bool {
+    !matches!(event, ViewEvent::SftpReady(_))
+}
+
 /// Multi-document remote editor pane using verified SFTP save-back.
 pub struct RemoteEditorView {
     services: AppServices,
@@ -247,6 +251,9 @@ impl RemoteEditorView {
     }
 
     fn open_from_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let raw = self.open_path_input.read(cx).value().to_string();
         match parse_editor_open_path(&raw) {
             Ok(path) => self.open(path, window, cx),
@@ -312,7 +319,9 @@ impl RemoteEditorView {
     }
 
     fn handle_event(&mut self, event: ViewEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.busy = false;
+        if event_clears_busy(&event) {
+            self.busy = false;
+        }
         match event {
             ViewEvent::Opened { path, result } => match result {
                 Ok(session) => {
@@ -836,6 +845,7 @@ impl Render for RemoteEditorView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(palette.row_hover))
                             .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
                                 view.request_close_tab(idx, cx);
                             }))
                             .when(is_dirty, |slot| {
@@ -1571,5 +1581,16 @@ mod tests {
             "/etc/nginx/nginx.conf"
         );
         assert!(parse_editor_open_path("   ").is_err());
+    }
+
+    #[test]
+    fn background_sftp_warmup_does_not_clear_inflight_file_operation_busy_state() {
+        assert!(!event_clears_busy(&ViewEvent::SftpReady(Ok(()))));
+        assert!(!event_clears_busy(&ViewEvent::SftpReady(Err(
+            "warmup failed".into()
+        ))));
+        assert!(event_clears_busy(&ViewEvent::DownloadError(
+            "download failed".into()
+        )));
     }
 }

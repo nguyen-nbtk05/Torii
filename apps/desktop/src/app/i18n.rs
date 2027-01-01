@@ -31,6 +31,11 @@ impl I18n {
         Self { locale, en, vi }
     }
 
+    /// Return the currently active interface locale.
+    pub fn locale(&self) -> UiLocale {
+        self.locale
+    }
+
     /// Switch the active interface locale immediately.
     pub fn set_locale(&mut self, locale: UiLocale) {
         self.locale = locale;
