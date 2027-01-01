@@ -147,18 +147,60 @@ impl SettingsCategory {
     }
 }
 
-/// Filter Settings categories live across English and Vietnamese labels and keywords.
+/// Fold Vietnamese diacritics (NFC and NFD combining marks) and `đ/Đ` into lowercase ASCII
+/// so unaccented Vietnamese searches (`"phim tat"`, `"mau"`, `"dong bo"`) match reliably.
+pub fn fold_vietnamese_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let mapped = match ch {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ'
+            | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'đ' => 'd',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => {
+                'e'
+            }
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => {
+                'u'
+            }
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Filter Settings categories live across English, accented Vietnamese, and unaccented Vietnamese.
+///
+/// Accented Vietnamese tokens (`"màu"`) match strictly against accented text so `"màu"` does not
+/// match `"mẫu"`; unaccented ASCII tokens (`"mau"`, `"phim tat"`, `"dong bo"`) fold diacritics.
 pub fn filter_settings_categories(query: &str) -> Vec<SettingsCategory> {
-    let trimmed = query.trim().to_lowercase();
-    if trimmed.is_empty() {
+    let lower = query.trim().to_lowercase();
+    if lower.is_empty() {
         return SettingsCategory::ALL.to_vec();
     }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let tokens: Vec<(&str, bool)> = lower
+        .split_whitespace()
+        .map(|tok| (tok, !tok.is_ascii()))
+        .collect();
     SettingsCategory::ALL
         .into_iter()
         .filter(|cat| {
-            let haystack = cat.search_haystack();
-            tokens.iter().all(|tok| haystack.contains(tok))
+            let raw = cat.search_haystack();
+            let folded = fold_vietnamese_ascii(raw);
+            tokens.iter().all(|&(tok, has_diacritics)| {
+                if has_diacritics {
+                    raw.contains(tok)
+                } else {
+                    folded.contains(tok)
+                }
+            })
         })
         .collect()
 }
@@ -1501,6 +1543,39 @@ mod tests {
         assert_eq!(
             filter_settings_categories("phím tắt"),
             vec![SettingsCategory::Keyboard]
+        );
+
+        // Accented Vietnamese stays exact (`"màu"` does not collide with `"lấy mẫu"`).
+        assert_eq!(
+            filter_settings_categories("màu"),
+            vec![SettingsCategory::TerminalColors]
+        );
+
+        // Unaccented Vietnamese queries (`mục 23`)
+        assert_eq!(
+            filter_settings_categories("phim tat"),
+            vec![SettingsCategory::Keyboard]
+        );
+        assert!(filter_settings_categories("mau").contains(&SettingsCategory::TerminalColors));
+        assert_eq!(
+            filter_settings_categories("mau sac"),
+            vec![SettingsCategory::TerminalColors]
+        );
+        assert_eq!(
+            filter_settings_categories("dong bo"),
+            vec![SettingsCategory::Sync]
+        );
+        assert_eq!(
+            filter_settings_categories("kho bi mat"),
+            vec![SettingsCategory::BackupAndVault]
+        );
+        assert_eq!(
+            filter_settings_categories("giam sat"),
+            vec![SettingsCategory::Monitor]
+        );
+        assert_eq!(
+            filter_settings_categories("phong chu"),
+            vec![SettingsCategory::TerminalText]
         );
     }
 }

@@ -1141,9 +1141,18 @@ impl ToriiApp {
                 self.state.set_tab_title(tab_id, title);
             }
             UiEvent::TerminalDirty { tab_id } => {
-                if let Some(view) = self.terminal_views.get(&tab_id) {
+                // Only repaint the dirty terminal pane when it is actually mounted on screen;
+                // never trigger a full root `ToriiApp::render` rebuild on PTY output bursts.
+                if is_terminal_visible(
+                    self.state.active_section,
+                    self.state.active_tab_id,
+                    &self.state.workspace_layouts,
+                    tab_id,
+                ) && let Some(view) = self.terminal_views.get(&tab_id)
+                {
                     view.update(cx, |_, view_cx| view_cx.notify());
                 }
+                return;
             }
             UiEvent::WriteClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -6016,6 +6025,31 @@ impl Render for ToriiApp {
     }
 }
 
+/// Return whether terminal `tab_id` is currently mounted in a visible pane of the active workspace.
+///
+/// Off-screen terminals continue ingesting PTY output in background tasks without scheduling
+/// redundant GPUI repaints; switching back paints the latest `TerminalEngine` state immediately.
+fn is_terminal_visible(
+    active_section: NavSection,
+    active_tab_id: Option<u64>,
+    layouts: &HashMap<u64, workspace::WorkspaceLayout>,
+    tab_id: u64,
+) -> bool {
+    if active_section != NavSection::Workspace {
+        return false;
+    }
+    let Some(ws_id) = active_tab_id else {
+        return false;
+    };
+    let Some(layout) = layouts.get(&ws_id) else {
+        return false;
+    };
+    layout
+        .leaf_panes()
+        .into_iter()
+        .any(|pane| pane.tool == PaneTool::Terminal && pane.terminal_id == Some(tab_id))
+}
+
 /// Identifies where a Quick Connect command originated so drafts remain strictly isolated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuickConnectSource {
@@ -6133,5 +6167,69 @@ mod settings_ack_tests {
         );
         assert_eq!(current.local_vault_auto_lock_mins, 15);
         assert_eq!(current.ui_locale, UiLocale::En);
+    }
+
+    #[test]
+    fn terminal_visibility_isolates_redraws_to_mounted_workspace_panes() {
+        let mut layouts = HashMap::new();
+        let mut ws_one = workspace::WorkspaceLayout::new_with_kind(101, false);
+        let split_pane = ws_one
+            .split(1, workspace::SplitAxis::Horizontal, PaneTool::Terminal)
+            .expect("split terminal pane");
+        assert!(ws_one.attach_terminal(split_pane, 102));
+        layouts.insert(1, ws_one);
+        layouts.insert(2, workspace::WorkspaceLayout::new_with_kind(201, false));
+
+        // Both split terminal panes in active workspace 1 are visible.
+        assert!(is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            101
+        ));
+        assert!(is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            102
+        ));
+        // Background workspace 2 terminal is hidden.
+        assert!(!is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            201
+        ));
+        // Leaving Workspace hides all terminal panes from UI redraws.
+        assert!(!is_terminal_visible(
+            NavSection::Home,
+            Some(1),
+            &layouts,
+            101
+        ));
+        assert!(!is_terminal_visible(
+            NavSection::Settings,
+            Some(1),
+            &layouts,
+            102
+        ));
+
+        // Switching pane 1 to SFTP hides terminal 101 while keeping split terminal 102 visible.
+        layouts
+            .get_mut(&1)
+            .expect("workspace 1")
+            .switch(1, PaneTool::Sftp);
+        assert!(!is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            101
+        ));
+        assert!(is_terminal_visible(
+            NavSection::Workspace,
+            Some(1),
+            &layouts,
+            102
+        ));
     }
 }
