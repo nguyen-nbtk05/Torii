@@ -1,0 +1,52 @@
+# Dependency policy enforced by `cargo deny check` in CI and local checks.
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    # Standard permissive licenses
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "CC0-1.0",
+    "Unicode-3.0",
+    # Boost Software License (used by xxhash-rust via GPUI)
+    "BSL-1.0",
+    # Community Data License Agreement Permissive (Mozilla CA bundle in webpki-roots)
+    "CDLA-Permissive-2.0",
+    # University of Illinois/NCSA Open Source License (optional libfuzzer-sys)
+    "NCSA",
+    # Weak file-level copyleft (used by dwrote, option-ext, and build-time cbindgen)
+    "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

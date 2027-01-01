@@ -38,6 +38,7 @@ Lệnh `cargo xtask quality` chạy thuần Rust để kiểm tra quy ước đ�
 | Trình điều khiển phiên VNC và RDP | [Hợp đồng Remote Desktop](docs/vi/contracts/remote-desktop-contract.md) |
 | Quy tắc nhánh, kiểm thử và viết mã | [Hướng dẫn vận hành dự án](AGENTS.md) |
 | Quy trình đóng góp và kiểm tra pull request | [Hướng dẫn đóng góp](CONTRIBUTING.vi.md) |
+| Báo cáo lỗ hổng và ranh giới bảo mật | [Chính sách bảo mật](SECURITY.md) |
 
 ## Giấy phép
 

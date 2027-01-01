@@ -38,6 +38,7 @@ cargo test --workspace --all-targets
 | VNC and RDP session drivers | [Remote desktop contract](docs/contracts/remote-desktop-contract.md) |
 | Branching, testing, and coding rules | [Project agent instructions](AGENTS.md) |
 | Contributing workflow and pull request checks | [Contributing guide](CONTRIBUTING.md) |
+| Vulnerability reporting and security boundaries | [Security policy](SECURITY.md) |
 
 ## License
 
