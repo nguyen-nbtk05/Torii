@@ -414,12 +414,13 @@ fn supports_fastpath_input(flags: InputFlags) -> bool {
 }
 
 fn map_connector_error(err: ironrdp_connector::ConnectorError) -> DomainError {
+    let message = err.report().to_string();
     match err.kind() {
         ConnectorErrorKind::AccessDenied
         | ConnectorErrorKind::Credssp(_)
         | ConnectorErrorKind::EntraAuth(_)
-        | ConnectorErrorKind::Rdstls(_) => DomainError::RemoteDesktopAuthFailed(err.to_string()),
-        _ => DomainError::RemoteDesktopProtocol(err.to_string()),
+        | ConnectorErrorKind::Rdstls(_) => DomainError::RemoteDesktopAuthFailed(message),
+        _ => DomainError::RemoteDesktopProtocol(message),
     }
 }
 
@@ -1515,5 +1516,30 @@ mod tests {
             .take_ready_at(start_time + Duration::from_millis(250), None)
             .unwrap();
         assert_eq!(second, Some((1400, 900)));
+    }
+
+    #[test]
+    fn map_connector_error_preserves_underlying_source_chain() {
+        let root_cause = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RSA public key modulus is shorter than 512 bits",
+        );
+        let err = ironrdp_connector::ConnectorError::new(
+            "ClientNewLicenseRequest",
+            ConnectorErrorKind::Custom,
+        )
+        .with_source(root_cause);
+        let mapped = map_connector_error(err);
+        let DomainError::RemoteDesktopProtocol(message) = mapped else {
+            panic!("expected RemoteDesktopProtocol error, got {mapped:?}");
+        };
+        assert!(
+            message.contains("ClientNewLicenseRequest"),
+            "missing context: {message}"
+        );
+        assert!(
+            message.contains("RSA public key modulus is shorter than 512 bits"),
+            "missing root cause in report: {message}"
+        );
     }
 }

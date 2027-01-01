@@ -185,13 +185,20 @@ fn resolve_custom_program<F: Fn(&Path) -> bool>(
     })
 }
 
-fn dedup_profiles(profiles: Vec<LocalShellProfile>) -> Vec<LocalShellProfile> {
+fn canonicalize_path(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+fn dedup_profiles<C: Fn(&Path) -> Option<PathBuf>>(
+    profiles: Vec<LocalShellProfile>,
+    canonicalize: &C,
+) -> Vec<LocalShellProfile> {
     let mut seen: Vec<String> = Vec::new();
     let mut unique = Vec::new();
     for profile in profiles {
-        let key = std::fs::canonicalize(&profile.program)
+        let key = canonicalize(Path::new(&profile.program))
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| profile.program.clone());
+            .unwrap_or_else(|| profile.program.clone());
         let key = if cfg!(windows) {
             key.to_lowercase()
         } else {
@@ -216,17 +223,18 @@ fn custom_profile(display_name: &str, resolved: &Path) -> LocalShellProfile {
 
 /// Apply a syntactically valid custom override as the preferred profile, or
 /// record `fallback_override` when it is missing/not executable.
-fn apply_custom_override<F: Fn(&Path) -> bool>(
+fn apply_custom_override<F: Fn(&Path) -> bool, C: Fn(&Path) -> Option<PathBuf>>(
     raw_override: Option<&str>,
     defaults: Vec<LocalShellProfile>,
     path_var: Option<&str>,
     pathext: Option<&str>,
     is_windows: bool,
     probe: &F,
+    canonicalize: &C,
 ) -> ShellDiscovery {
     let Some(raw) = raw_override else {
         return ShellDiscovery {
-            profiles: dedup_profiles(defaults),
+            profiles: dedup_profiles(defaults, canonicalize),
             fallback_override: None,
         };
     };
@@ -239,12 +247,12 @@ fn apply_custom_override<F: Fn(&Path) -> bool>(
         let mut profiles = vec![custom_profile(trimmed, &resolved)];
         profiles.extend(defaults);
         ShellDiscovery {
-            profiles: dedup_profiles(profiles),
+            profiles: dedup_profiles(profiles, canonicalize),
             fallback_override: None,
         }
     } else {
         ShellDiscovery {
-            profiles: dedup_profiles(defaults),
+            profiles: dedup_profiles(defaults, canonicalize),
             fallback_override: Some(raw.to_string()),
         }
     }
@@ -384,9 +392,10 @@ fn unix_defaults<F: Fn(&Path) -> bool>(
         .collect()
 }
 
-fn discover_with<F: Fn(&Path) -> bool>(
+fn discover_with<F: Fn(&Path) -> bool, C: Fn(&Path) -> Option<PathBuf>>(
     custom_override: Option<&str>,
     probe: &F,
+    canonicalize: &C,
     #[cfg_attr(windows, allow(unused_variables))] shell_env: Option<String>,
     path_var: Option<String>,
     pathext: Option<String>,
@@ -412,6 +421,7 @@ fn discover_with<F: Fn(&Path) -> bool>(
         pathext.as_deref(),
         cfg!(windows),
         probe,
+        canonicalize,
     )
 }
 
@@ -433,6 +443,7 @@ pub fn discover_local_shells_detailed(custom_override: Option<&str>) -> ShellDis
     discover_with(
         custom_override,
         &is_executable_file,
+        &canonicalize_path,
         shell_env,
         path_var,
         pathext,
@@ -442,6 +453,10 @@ pub fn discover_local_shells_detailed(custom_override: Option<&str>) -> ShellDis
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity_canonicalize(path: &Path) -> Option<PathBuf> {
+        Some(path.to_path_buf())
+    }
 
     #[test]
     fn custom_override_takes_precedence_when_executable() {
@@ -458,6 +473,7 @@ mod tests {
             None,
             false,
             &probe,
+            &identity_canonicalize,
         );
         assert_eq!(discovery.profiles[0].kind, LocalShellKind::Custom);
         assert_eq!(discovery.profiles[0].program, "/opt/my-shell");
@@ -476,6 +492,7 @@ mod tests {
             Some(".EXE;.CMD"),
             true,
             &probe,
+            &identity_canonicalize,
         );
         assert_eq!(win.profiles.len(), 1);
         assert_eq!(win.profiles[0].program, r"C:\shells\pwsh.exe");
@@ -488,6 +505,7 @@ mod tests {
             None,
             false,
             &probe,
+            &identity_canonicalize,
         );
         assert_eq!(unix.profiles.len(), 1);
         assert_eq!(unix.profiles[0].program, "/usr/local/bin/zsh");
@@ -509,6 +527,7 @@ mod tests {
             None,
             false,
             &probe,
+            &identity_canonicalize,
         );
         assert_eq!(discovery.profiles.len(), 1);
         assert_eq!(discovery.profiles[0].kind, LocalShellKind::Cmd);
@@ -563,7 +582,14 @@ mod tests {
                 .unwrap_or_default();
             name == "pwsh.exe" || name == "powershell.exe" || name == "cmd.exe"
         };
-        let discovery = discover_with(None, &probe, None, Some(r"C:\fake\bin".to_string()), None);
+        let discovery = discover_with(
+            None,
+            &probe,
+            &identity_canonicalize,
+            None,
+            Some(r"C:\fake\bin".to_string()),
+            None,
+        );
         let kinds: Vec<LocalShellKind> = discovery
             .profiles
             .iter()
@@ -588,13 +614,49 @@ mod tests {
                 "/bin/bash" | "/bin/zsh" | "/bin/sh"
             )
         };
-        let discovery = discover_with(None, &probe, Some("/bin/zsh".into()), None, None);
+        let discovery = discover_with(
+            None,
+            &probe,
+            &identity_canonicalize,
+            Some("/bin/zsh".into()),
+            None,
+            None,
+        );
         let programs: Vec<&str> = discovery
             .profiles
             .iter()
             .map(|profile| profile.program.as_str())
             .collect();
         assert_eq!(programs, vec!["/bin/zsh", "/bin/bash", "/bin/sh"]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_dedup_collapses_symlink_aliases_to_first_entry() {
+        let probe = |path: &Path| {
+            matches!(
+                path.display().to_string().as_str(),
+                "/usr/bin/bash" | "/bin/bash" | "/bin/sh"
+            )
+        };
+        let canonicalize = |path: &Path| match path.display().to_string().as_str() {
+            "/usr/bin/bash" | "/bin/bash" | "/bin/sh" => Some(PathBuf::from("/usr/bin/bash")),
+            other => Some(PathBuf::from(other)),
+        };
+        let discovery = discover_with(
+            None,
+            &probe,
+            &canonicalize,
+            Some("/usr/bin/bash".into()),
+            None,
+            None,
+        );
+        let programs: Vec<&str> = discovery
+            .profiles
+            .iter()
+            .map(|profile| profile.program.as_str())
+            .collect();
+        assert_eq!(programs, vec!["/usr/bin/bash"]);
     }
 
     #[test]
