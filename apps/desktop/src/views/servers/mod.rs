@@ -137,6 +137,7 @@ pub struct ServerEditorForm {
 pub struct ServersViewCallbacks {
     pub on_select_protocol: ValueCallback<ServersProtocolFilter>,
     pub on_select_view_mode: ValueCallback<ServersViewMode>,
+    pub on_clear_filters: ActionCallback,
     pub on_cycle_privacy: ActionCallback,
     pub on_toggle_open_terminals_menu: ActionCallback,
     pub on_close_open_terminals_menu: ActionCallback,
@@ -475,96 +476,341 @@ pub fn render_servers_view(
         .child(header_right);
 
     // 3. Body: Single elevated paper table card (grouped inline by folder) OR `Cards` grid.
-    let body_el: AnyElement =
-        if filtered_servers.is_empty() && filtered_rd.is_empty() && folders.is_empty() {
-            v_flex()
-                .w_full()
-                .p(px(SPACE_XXL))
-                .gap(px(SPACE_MD))
-                .items_center()
-                .justify_center()
-                .rounded(px(RADIUS_CARD))
-                .bg(palette.surface)
-                .border(px(1.0))
-                .border_color(palette.hairline)
-                .shadow(palette.card_shadow())
-                .child(ui_icon(IconName::Server, 28.0, palette.ink_tertiary))
-                .child(
-                    div()
-                        .text_size(px(FONT_BODY_PX))
-                        .text_color(palette.ink_secondary)
-                        .child(i18n.text("servers", "empty_state").to_string()),
-                )
-                .child(primary_pill_button(
+    let has_active_filter =
+        !search_query.trim().is_empty() || protocol_filter != ServersProtocolFilter::All;
+    let is_folder_scoped = folder_filter != FolderFilter::All;
+    let is_truly_empty = servers.is_empty() && remote_desktops.is_empty();
+    let clear_filters_cb = callbacks.on_clear_filters.clone();
+
+    let body_el: AnyElement = if filtered_servers.is_empty() && filtered_rd.is_empty() {
+        let (empty_msg, action_row): (String, AnyElement) = if is_truly_empty {
+            (
+                i18n.text("servers", "empty_state").to_string(),
+                primary_pill_button(
                     "srv-empty-new-server",
                     IconName::Plus,
                     i18n.text("home", "new_server").to_string(),
                     palette,
                     new_server_cb,
-                ))
-                .into_any_element()
-        } else if view_mode == ServersViewMode::Cards {
-            let cols = compute_grid_columns(
-                (container_width_px - 2.0 * PAGE_PADDING_X_PX).max(SERVER_CARD_MIN_WIDTH_PX),
-                SERVER_CARD_MIN_WIDTH_PX,
-                SERVER_CARD_GAP_PX,
-            );
-            let mut grid = v_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
-            for chunk in filtered_servers.chunks(cols) {
-                let mut row = h_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
-                for server in chunk {
-                    let folder_name = server.folder_id.and_then(|id| folder_map.get(&id).copied());
-                    let missing_id = server
-                        .identity_id
-                        .is_some_and(|id| !identity_map.contains_key(&id));
-                    let identity_label = server
-                        .identity_id
-                        .and_then(|id| identity_map.get(&id).copied())
-                        .unwrap_or_else(|| i18n.text("servers", "identity_automatic"));
-                    row = row.child(render_server_card(
-                        "srv",
-                        server,
-                        folder_name,
-                        identity_label,
-                        missing_id,
-                        connected_servers.contains(&server.id),
-                        latest_samples.get(&server.id),
-                        redaction,
-                        i18n,
-                        callbacks.on_connect_server_tool.clone(),
-                        callbacks.on_edit_server.clone(),
-                        cx,
-                    ));
-                }
-                for _ in chunk.len()..cols {
-                    row = row.child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0)),
-                    );
-                }
-                grid = grid.child(row);
+                ),
+            )
+        } else if has_active_filter {
+            (
+                i18n.text("servers", "empty_filter").to_string(),
+                Button::new("srv-empty-clear-filters")
+                    .primary()
+                    .label(i18n.text("servers", "clear_filters"))
+                    .on_click(move |_ev, window, cx| clear_filters_cb(window, cx))
+                    .into_any_element(),
+            )
+        } else if is_folder_scoped {
+            (
+                i18n.text("servers", "empty_folder").to_string(),
+                h_flex()
+                    .gap(px(SPACE_SM))
+                    .items_center()
+                    .child(
+                        Button::new("srv-empty-show-all")
+                            .ghost()
+                            .label(i18n.text("home", "show_all"))
+                            .on_click(move |_ev, window, cx| clear_filters_cb(window, cx)),
+                    )
+                    .child(primary_pill_button(
+                        "srv-empty-folder-new-server",
+                        IconName::Plus,
+                        i18n.text("home", "new_server").to_string(),
+                        palette,
+                        new_server_cb,
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            (
+                i18n.text("servers", "empty_state").to_string(),
+                primary_pill_button(
+                    "srv-empty-new-server-fallback",
+                    IconName::Plus,
+                    i18n.text("home", "new_server").to_string(),
+                    palette,
+                    new_server_cb,
+                ),
+            )
+        };
+        v_flex()
+            .w_full()
+            .p(px(SPACE_XXL))
+            .gap(px(SPACE_MD))
+            .items_center()
+            .justify_center()
+            .rounded(px(RADIUS_CARD))
+            .bg(palette.surface)
+            .border(px(1.0))
+            .border_color(palette.hairline)
+            .shadow(palette.card_shadow())
+            .child(ui_icon(IconName::Server, 28.0, palette.ink_tertiary))
+            .child(
+                div()
+                    .text_size(px(FONT_BODY_PX))
+                    .text_color(palette.ink_secondary)
+                    .child(empty_msg),
+            )
+            .child(action_row)
+            .into_any_element()
+    } else if view_mode == ServersViewMode::Cards {
+        let cols = compute_grid_columns(
+            (container_width_px - 2.0 * PAGE_PADDING_X_PX).max(SERVER_CARD_MIN_WIDTH_PX),
+            SERVER_CARD_MIN_WIDTH_PX,
+            SERVER_CARD_GAP_PX,
+        );
+        let mut grid = v_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
+        for chunk in filtered_servers.chunks(cols) {
+            let mut row = h_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
+            for server in chunk {
+                let folder_name = server.folder_id.and_then(|id| folder_map.get(&id).copied());
+                let missing_id = server
+                    .identity_id
+                    .is_some_and(|id| !identity_map.contains_key(&id));
+                let identity_label = server
+                    .identity_id
+                    .and_then(|id| identity_map.get(&id).copied())
+                    .unwrap_or_else(|| i18n.text("servers", "identity_automatic"));
+                row = row.child(render_server_card(
+                    "srv",
+                    server,
+                    folder_name,
+                    identity_label,
+                    missing_id,
+                    connected_servers.contains(&server.id),
+                    latest_samples.get(&server.id),
+                    redaction,
+                    i18n,
+                    callbacks.on_connect_server_tool.clone(),
+                    callbacks.on_edit_server.clone(),
+                    cx,
+                ));
             }
-            for rd in filtered_rd {
+            for _ in chunk.len()..cols {
+                row = row.child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0)),
+                );
+            }
+            grid = grid.child(row);
+        }
+        for rd in filtered_rd {
+            let rdid = rd.id;
+            let connect_rd = callbacks.on_connect_remote_desktop.clone();
+            let proto = rd.protocol.as_str().to_ascii_uppercase();
+            grid = grid.child(
+                h_flex()
+                    .w_full()
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_MD))
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(RADIUS_CARD))
+                    .bg(palette.surface)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .shadow(palette.card_shadow())
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(render_redactable_text(
+                                &rd.name,
+                                redaction.hides_names(),
+                                FONT_TITLE_PX,
+                                palette.ink_primary,
+                                true,
+                                palette,
+                            ))
+                            .child(render_redactable_text(
+                                &format!("{proto} · {}:{}", rd.host, rd.port),
+                                redaction.hides_addresses(),
+                                FONT_CODE_PX,
+                                palette.ink_secondary,
+                                false,
+                                palette,
+                            )),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("srv-rd-card-{rdid}").into()))
+                            .primary()
+                            .label(i18n.text("common", "connect"))
+                            .on_click(move |_ev, window, cx| connect_rd(rdid, window, cx)),
+                    ),
+            );
+        }
+        grid.into_any_element()
+    } else {
+        // Single elevated `#F3F3F5` `r=16px` paper table card matching the Fork screenshot.
+        let mut table = v_flex()
+            .w_full()
+            .rounded(px(RADIUS_CARD))
+            .bg(palette.surface)
+            .border(px(1.0))
+            .border_color(palette.hairline)
+            .shadow(palette.card_shadow())
+            .overflow_hidden()
+            .child(
+                // Table header row (`NAME | ADDRESS | IDENTITY | CPU | PROTOCOL | [actions]`).
+                h_flex()
+                    .w_full()
+                    .h(px(38.0))
+                    .px(px(18.0))
+                    .gap(px(SPACE_SM))
+                    .items_center()
+                    .border_b(px(1.0))
+                    .border_color(palette.hairline)
+                    .child(table_col_header(
+                        i18n.text("servers", "col_name"),
+                        None,
+                        1.2,
+                        palette,
+                    ))
+                    .child(table_col_header(
+                        i18n.text("servers", "col_address"),
+                        None,
+                        1.0,
+                        palette,
+                    ))
+                    .child(table_col_header(
+                        i18n.text("servers", "col_identity"),
+                        Some(104.0),
+                        0.0,
+                        palette,
+                    ))
+                    .child(table_col_header(
+                        i18n.text("servers", "col_cpu"),
+                        Some(54.0),
+                        0.0,
+                        palette,
+                    ))
+                    .child(table_col_header(
+                        i18n.text("servers", "col_transport"),
+                        Some(98.0),
+                        0.0,
+                        palette,
+                    ))
+                    .child(div().w(px(236.0)).flex_none()),
+            );
+
+        // Organize filtered servers by folder (sorted alphabetically) + Ungrouped.
+        let mut sorted_folders: Vec<&Folder> = folders.iter().collect();
+        sorted_folders.sort_by_key(|a| a.name.to_lowercase());
+
+        let show_group_headers = !sorted_folders.is_empty();
+        let mut has_emitted_any_row = false;
+
+        for folder in sorted_folders {
+            let group_servers: Vec<&ServerProfile> = filtered_servers
+                .iter()
+                .copied()
+                .filter(|s| s.folder_id == Some(folder.id))
+                .collect();
+            if group_servers.is_empty() && !search_query.trim().is_empty() {
+                continue;
+            }
+            if has_emitted_any_row {
+                table = table.child(inset_hairline(palette));
+            }
+            table = table.child(render_folder_group_header(
+                Some(folder.id),
+                &folder.name,
+                group_servers.len(),
+                palette,
+                callbacks,
+            ));
+            has_emitted_any_row = true;
+            for (idx, server) in group_servers.iter().enumerate() {
+                if idx > 0 {
+                    table = table.child(inset_hairline(palette));
+                }
+                table = table.child(render_server_table_row(
+                    server,
+                    &identity_map,
+                    connected_servers,
+                    latest_samples,
+                    redaction,
+                    i18n,
+                    palette,
+                    callbacks,
+                ));
+            }
+        }
+
+        let ungrouped_servers: Vec<&ServerProfile> = filtered_servers
+            .iter()
+            .copied()
+            .filter(|s| s.folder_id.is_none())
+            .collect();
+        if !ungrouped_servers.is_empty() {
+            if show_group_headers {
+                if has_emitted_any_row {
+                    table = table.child(inset_hairline(palette));
+                }
+                table = table.child(render_folder_group_header(
+                    None,
+                    i18n.text("servers", "ungrouped"),
+                    ungrouped_servers.len(),
+                    palette,
+                    callbacks,
+                ));
+                has_emitted_any_row = true;
+            }
+            for (idx, server) in ungrouped_servers.iter().enumerate() {
+                if idx > 0 {
+                    table = table.child(inset_hairline(palette));
+                }
+                table = table.child(render_server_table_row(
+                    server,
+                    &identity_map,
+                    connected_servers,
+                    latest_samples,
+                    redaction,
+                    i18n,
+                    palette,
+                    callbacks,
+                ));
+                has_emitted_any_row = true;
+            }
+        }
+
+        if !filtered_rd.is_empty() {
+            if has_emitted_any_row {
+                table = table.child(inset_hairline(palette));
+            }
+            table = table.child(render_folder_group_header(
+                None,
+                i18n.text("nav", "remote_desktop"),
+                filtered_rd.len(),
+                palette,
+                callbacks,
+            ));
+            for (idx, rd) in filtered_rd.iter().enumerate() {
+                if idx > 0 {
+                    table = table.child(inset_hairline(palette));
+                }
                 let rdid = rd.id;
                 let connect_rd = callbacks.on_connect_remote_desktop.clone();
                 let proto = rd.protocol.as_str().to_ascii_uppercase();
-                grid = grid.child(
+                table = table.child(
                     h_flex()
+                        .id(ElementId::Name(format!("srv-rd-row-{rdid}").into()))
                         .w_full()
-                        .px(px(SPACE_LG))
-                        .py(px(SPACE_MD))
+                        .min_h(px(52.0))
+                        .px(px(18.0))
+                        .gap(px(SPACE_SM))
                         .items_center()
-                        .justify_between()
-                        .rounded(px(RADIUS_CARD))
-                        .bg(palette.surface)
-                        .border(px(1.0))
-                        .border_color(palette.hairline)
-                        .shadow(palette.card_shadow())
+                        .hover(move |s| s.bg(palette.row_hover))
                         .child(
-                            v_flex()
-                                .gap(px(2.0))
+                            div()
+                                .flex_grow(1.2)
+                                .flex_shrink(1.0)
+                                .flex_basis(relative(0.0))
+                                .overflow_hidden()
                                 .child(render_redactable_text(
                                     &rd.name,
                                     redaction.hides_names(),
@@ -572,9 +818,17 @@ pub fn render_servers_view(
                                     palette.ink_primary,
                                     true,
                                     palette,
-                                ))
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .flex_basis(relative(0.0))
+                                .font_family("JetBrains Mono")
+                                .overflow_hidden()
                                 .child(render_redactable_text(
-                                    &format!("{proto} · {}:{}", rd.host, rd.port),
+                                    &format!("{}:{}", rd.host, rd.port),
                                     redaction.hides_addresses(),
                                     FONT_CODE_PX,
                                     palette.ink_secondary,
@@ -583,255 +837,54 @@ pub fn render_servers_view(
                                 )),
                         )
                         .child(
-                            Button::new(ElementId::Name(format!("srv-rd-card-{rdid}").into()))
-                                .primary()
-                                .label(i18n.text("common", "connect"))
-                                .on_click(move |_ev, window, cx| connect_rd(rdid, window, cx)),
-                        ),
+                            div()
+                                .w(px(104.0))
+                                .flex_none()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_tertiary)
+                                .child("—"),
+                        )
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .flex_none()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_tertiary)
+                                .child("—"),
+                        )
+                        .child(
+                            div()
+                                .w(px(98.0))
+                                .flex_none()
+                                .text_size(px(FONT_HELP_PX))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.series_secondary)
+                                .child(proto),
+                        )
+                        .child(h_flex().w(px(236.0)).flex_none().justify_end().child(
+                            soft_connect_pill(
+                                format!("srv-rd-conn-{rdid}"),
+                                i18n.text("common", "connect"),
+                                palette,
+                                move |window, cx| connect_rd(rdid, window, cx),
+                            ),
+                        )),
                 );
             }
-            grid.into_any_element()
-        } else {
-            // Single elevated `#F3F3F5` `r=16px` paper table card matching the Fork screenshot.
-            let mut table = v_flex()
-                .w_full()
-                .rounded(px(RADIUS_CARD))
-                .bg(palette.surface)
-                .border(px(1.0))
-                .border_color(palette.hairline)
-                .shadow(palette.card_shadow())
-                .overflow_hidden()
-                .child(
-                    // Table header row (`NAME | ADDRESS | IDENTITY | CPU | PROTOCOL | [actions]`).
-                    h_flex()
-                        .w_full()
-                        .h(px(38.0))
-                        .px(px(18.0))
-                        .gap(px(SPACE_SM))
-                        .items_center()
-                        .border_b(px(1.0))
-                        .border_color(palette.hairline)
-                        .child(table_col_header(
-                            i18n.text("servers", "col_name"),
-                            None,
-                            1.2,
-                            palette,
-                        ))
-                        .child(table_col_header(
-                            i18n.text("servers", "col_address"),
-                            None,
-                            1.0,
-                            palette,
-                        ))
-                        .child(table_col_header(
-                            i18n.text("servers", "col_identity"),
-                            Some(104.0),
-                            0.0,
-                            palette,
-                        ))
-                        .child(table_col_header(
-                            i18n.text("servers", "col_cpu"),
-                            Some(54.0),
-                            0.0,
-                            palette,
-                        ))
-                        .child(table_col_header(
-                            i18n.text("servers", "col_transport"),
-                            Some(98.0),
-                            0.0,
-                            palette,
-                        ))
-                        .child(div().w(px(236.0)).flex_none()),
-                );
+        }
 
-            // Organize filtered servers by folder (sorted alphabetically) + Ungrouped.
-            let mut sorted_folders: Vec<&Folder> = folders.iter().collect();
-            sorted_folders.sort_by_key(|a| a.name.to_lowercase());
+        if !has_emitted_any_row && filtered_rd.is_empty() {
+            table = table.child(
+                div()
+                    .p(px(SPACE_LG))
+                    .text_size(px(FONT_BODY_PX))
+                    .text_color(palette.ink_secondary)
+                    .child(i18n.text("servers", "empty_state").to_string()),
+            );
+        }
 
-            let show_group_headers = !sorted_folders.is_empty();
-            let mut has_emitted_any_row = false;
-
-            for folder in sorted_folders {
-                let group_servers: Vec<&ServerProfile> = filtered_servers
-                    .iter()
-                    .copied()
-                    .filter(|s| s.folder_id == Some(folder.id))
-                    .collect();
-                if group_servers.is_empty() && !search_query.trim().is_empty() {
-                    continue;
-                }
-                if has_emitted_any_row {
-                    table = table.child(inset_hairline(palette));
-                }
-                table = table.child(render_folder_group_header(
-                    Some(folder.id),
-                    &folder.name,
-                    group_servers.len(),
-                    palette,
-                    callbacks,
-                ));
-                has_emitted_any_row = true;
-                for (idx, server) in group_servers.iter().enumerate() {
-                    if idx > 0 {
-                        table = table.child(inset_hairline(palette));
-                    }
-                    table = table.child(render_server_table_row(
-                        server,
-                        &identity_map,
-                        connected_servers,
-                        latest_samples,
-                        redaction,
-                        i18n,
-                        palette,
-                        callbacks,
-                    ));
-                }
-            }
-
-            let ungrouped_servers: Vec<&ServerProfile> = filtered_servers
-                .iter()
-                .copied()
-                .filter(|s| s.folder_id.is_none())
-                .collect();
-            if !ungrouped_servers.is_empty() {
-                if show_group_headers {
-                    if has_emitted_any_row {
-                        table = table.child(inset_hairline(palette));
-                    }
-                    table = table.child(render_folder_group_header(
-                        None,
-                        i18n.text("servers", "ungrouped"),
-                        ungrouped_servers.len(),
-                        palette,
-                        callbacks,
-                    ));
-                    has_emitted_any_row = true;
-                }
-                for (idx, server) in ungrouped_servers.iter().enumerate() {
-                    if idx > 0 {
-                        table = table.child(inset_hairline(palette));
-                    }
-                    table = table.child(render_server_table_row(
-                        server,
-                        &identity_map,
-                        connected_servers,
-                        latest_samples,
-                        redaction,
-                        i18n,
-                        palette,
-                        callbacks,
-                    ));
-                    has_emitted_any_row = true;
-                }
-            }
-
-            if !filtered_rd.is_empty() {
-                if has_emitted_any_row {
-                    table = table.child(inset_hairline(palette));
-                }
-                table = table.child(render_folder_group_header(
-                    None,
-                    i18n.text("nav", "remote_desktop"),
-                    filtered_rd.len(),
-                    palette,
-                    callbacks,
-                ));
-                for (idx, rd) in filtered_rd.iter().enumerate() {
-                    if idx > 0 {
-                        table = table.child(inset_hairline(palette));
-                    }
-                    let rdid = rd.id;
-                    let connect_rd = callbacks.on_connect_remote_desktop.clone();
-                    let proto = rd.protocol.as_str().to_ascii_uppercase();
-                    table = table.child(
-                        h_flex()
-                            .id(ElementId::Name(format!("srv-rd-row-{rdid}").into()))
-                            .w_full()
-                            .min_h(px(52.0))
-                            .px(px(18.0))
-                            .gap(px(SPACE_SM))
-                            .items_center()
-                            .hover(move |s| s.bg(palette.row_hover))
-                            .child(
-                                div()
-                                    .flex_grow(1.2)
-                                    .flex_shrink(1.0)
-                                    .flex_basis(relative(0.0))
-                                    .overflow_hidden()
-                                    .child(render_redactable_text(
-                                        &rd.name,
-                                        redaction.hides_names(),
-                                        FONT_TITLE_PX,
-                                        palette.ink_primary,
-                                        true,
-                                        palette,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_grow(1.0)
-                                    .flex_shrink(1.0)
-                                    .flex_basis(relative(0.0))
-                                    .font_family("JetBrains Mono")
-                                    .overflow_hidden()
-                                    .child(render_redactable_text(
-                                        &format!("{}:{}", rd.host, rd.port),
-                                        redaction.hides_addresses(),
-                                        FONT_CODE_PX,
-                                        palette.ink_secondary,
-                                        false,
-                                        palette,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w(px(104.0))
-                                    .flex_none()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_tertiary)
-                                    .child("—"),
-                            )
-                            .child(
-                                div()
-                                    .w(px(54.0))
-                                    .flex_none()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .text_color(palette.ink_tertiary)
-                                    .child("—"),
-                            )
-                            .child(
-                                div()
-                                    .w(px(98.0))
-                                    .flex_none()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.series_secondary)
-                                    .child(proto),
-                            )
-                            .child(h_flex().w(px(236.0)).flex_none().justify_end().child(
-                                soft_connect_pill(
-                                    format!("srv-rd-conn-{rdid}"),
-                                    i18n.text("common", "connect"),
-                                    palette,
-                                    move |window, cx| connect_rd(rdid, window, cx),
-                                ),
-                            )),
-                    );
-                }
-            }
-
-            if !has_emitted_any_row && filtered_rd.is_empty() {
-                table = table.child(
-                    div()
-                        .p(px(SPACE_LG))
-                        .text_size(px(FONT_BODY_PX))
-                        .text_color(palette.ink_secondary)
-                        .child(i18n.text("servers", "empty_state").to_string()),
-                );
-            }
-
-            table.into_any_element()
-        };
+        table.into_any_element()
+    };
 
     let scroll_body = v_flex()
         .w_full()

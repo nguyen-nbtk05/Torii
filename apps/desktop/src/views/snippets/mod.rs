@@ -1245,12 +1245,61 @@ impl SnippetsView {
             let preview = render_snippet_entries(&pending.snippet.command, &entries)
                 .unwrap_or_else(|_| pending.snippet.command.clone());
 
-            let mut content = v_flex().w_full().p(px(SPACE_LG)).gap(px(SPACE_MD)).child(
-                div()
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.ink_secondary)
-                    .child(self.i18n.text("snippets", "preview_message").to_string()),
-            );
+            let target_names: Vec<&str> = self
+                .servers
+                .iter()
+                .filter(|server| self.selected_targets.contains(&server.id))
+                .map(|server| server.name.as_str())
+                .collect();
+            let target_count = target_names.len();
+            let target_summary = if pending.send_to_terminal {
+                self.i18n
+                    .text("snippets", "target_active_terminal")
+                    .to_string()
+            } else {
+                let names_joined = target_names.join(", ");
+                self.i18n.format(
+                    "snippets",
+                    "target_servers_summary",
+                    &[
+                        ("count", &target_count.to_string()),
+                        ("servers", &names_joined),
+                    ],
+                )
+            };
+            let execute_label = if pending.send_to_terminal {
+                self.i18n.text("snippets", "send_terminal").to_string()
+            } else {
+                self.i18n.format(
+                    "snippets",
+                    "execute_batch_count",
+                    &[("count", &target_count.to_string())],
+                )
+            };
+
+            let mut content = v_flex()
+                .w_full()
+                .p(px(SPACE_LG))
+                .gap(px(SPACE_MD))
+                .child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(self.i18n.text("snippets", "preview_message").to_string()),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(RADIUS_MD))
+                        .bg(palette.pill)
+                        .border(px(1.0))
+                        .border_color(palette.hairline)
+                        .text_size(px(FONT_HELP_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .child(target_summary),
+                );
             for (name, input) in &pending.inputs {
                 content = content.child(
                     v_flex()
@@ -1291,7 +1340,7 @@ impl SnippetsView {
                         .child(
                             Button::new("snippet-preview-exec")
                                 .primary()
-                                .label(self.i18n.text("snippets", "execute"))
+                                .label(execute_label)
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.execute_pending(cx);
                                 })),

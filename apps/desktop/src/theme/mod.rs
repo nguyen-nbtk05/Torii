@@ -62,7 +62,7 @@ pub const TOOLBAR_CAPSULE_HEIGHT_PX: f32 = 30.0;
 pub const TABLE_ROW_HEIGHT_PX: f32 = 48.0;
 pub const SERVER_CARD_MIN_WIDTH_PX: f32 = 260.0;
 pub const SERVER_CARD_HEIGHT_PX: f32 = 144.0;
-pub const SERVER_CARD_GAP_PX: f32 = 16.0;
+pub const SERVER_CARD_GAP_PX: f32 = 12.0;
 pub const MONITOR_WIDE_BREAKPOINT_PX: f32 = 760.0;
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 188.0;
 
@@ -102,9 +102,9 @@ pub const THRESHOLD_DANGER_PCT: f64 = 90.0;
 
 /// Brand-agnostic semantic color palette isolating raw hex values from UI views.
 ///
-/// Layout stabilization uses the cool-mist paper + Indigo/Sky baseline measured in `DESIGN.md`.
-/// Swapping to a custom brand palette requires updating only [`UiPalette::light`] and
-/// [`UiPalette::dark`].
+/// Harmonizes warm washi-stone/obsidian surfaces with Torii Vermilion & Kyoto Slate-Teal
+/// as defined in `DESIGN.md`. Swapping to a custom brand palette requires updating only
+/// [`UiPalette::light`] and [`UiPalette::dark`].
 #[derive(Debug, Clone, Copy)]
 pub struct UiPalette {
     pub is_dark: bool,
@@ -168,7 +168,7 @@ impl UiPalette {
             dashed_border: hex_alpha(0x221E1C, 0.22),
             ink_primary: hex(0x1E1A18),
             ink_secondary: hex(0x5E5752),
-            ink_tertiary: hex(0x8C847E),
+            ink_tertiary: hex(0x675F59),
             accent: hex(0xD42F1A),
             accent_hover: hex(0xB82513),
             on_accent: hex(0xFFFFFF),
@@ -207,7 +207,7 @@ impl UiPalette {
             dashed_border: hex_alpha(0xFFF5EE, 0.22),
             ink_primary: hex(0xF5F2EE),
             ink_secondary: hex(0xAFA8A2),
-            ink_tertiary: hex(0x7E7771),
+            ink_tertiary: hex(0x99918A),
             accent: hex(0xFF7645),
             accent_hover: hex(0xF25B3A),
             on_accent: hex(0x141312),
@@ -568,6 +568,28 @@ mod tests {
 
             assert!(relative_luminance(palette.terminal_bg) < 0.04);
             assert!(contrast_ratio(palette.terminal_fg, palette.terminal_bg) >= 10.0);
+
+            // All ink tiers (including tertiary captions) must achieve WCAG AA (>= 4.5:1)
+            // on every opaque neutral surface across Light and Dark themes.
+            for (ink_name, ink) in [
+                ("ink_primary", palette.ink_primary),
+                ("ink_secondary", palette.ink_secondary),
+                ("ink_tertiary", palette.ink_tertiary),
+            ] {
+                for (bg_name, bg) in [
+                    ("surface", palette.surface),
+                    ("surface_elevated", palette.surface_elevated),
+                    ("window", palette.window),
+                    ("sidebar", palette.sidebar),
+                ] {
+                    let ratio = contrast_ratio(ink, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{ink_name} on {bg_name} achieved {ratio:.2}:1 (< 4.5) in dark={}",
+                        palette.is_dark
+                    );
+                }
+            }
         }
     }
 

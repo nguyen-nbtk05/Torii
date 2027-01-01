@@ -1,6 +1,6 @@
 //! Reusable SSH identities manager with floating `+ Add Identity` modal and `known_hosts` import.
 
-use domain::model::{AuthMethod, Identity, IdentityId};
+use domain::model::{AuthMethod, Identity, IdentityId, ServerProfile};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -37,6 +37,7 @@ pub struct IdentityEditorForm {
 #[allow(clippy::too_many_arguments)]
 pub fn render_identities_view(
     identities: &[Identity],
+    servers: &[ServerProfile],
     i18n: &I18n,
     on_open_editor: ActionCallback,
     on_delete_identity: ValueCallback<IdentityId>,
@@ -158,6 +159,17 @@ pub fn render_identities_view(
                         .text_color(palette.ink_tertiary)
                         .child(i18n.text("servers", "auth_method").to_uppercase()),
                 )
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(i18n.text("identities", "col_servers").to_uppercase()),
+                )
                 .child(div().w(px(44.0)).flex_none()),
         );
 
@@ -166,6 +178,10 @@ pub fn render_identities_view(
                 table_card = table_card.child(inset_hairline(palette));
             }
             let id = identity.id;
+            let used_count = servers
+                .iter()
+                .filter(|server| server.identity_id == Some(id))
+                .count();
             let delete_cb = on_delete_identity.clone();
             let auth_label = match identity.auth_method {
                 AuthMethod::Password => i18n.text("servers", "auth_password"),
@@ -211,6 +227,21 @@ pub fn render_identities_view(
                         palette.accent,
                         palette.accent_fill,
                     )))
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(FONT_CODE_PX))
+                            .text_color(if used_count > 0 {
+                                palette.ink_primary
+                            } else {
+                                palette.ink_tertiary
+                            })
+                            .child(used_count.to_string()),
+                    )
                     .child(
                         h_flex().w(px(44.0)).flex_none().justify_end().child(
                             div()

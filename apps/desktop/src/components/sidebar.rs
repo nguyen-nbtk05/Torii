@@ -573,7 +573,8 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         ));
     }
 
-    // 3. Scrollable `Sessions` section — omitted completely when no sessions are open.
+    // 3. Scrollable middle area: elevate active `Sessions` above `Manage` whenever open
+    // workspaces exist so live SSH/local sessions stay immediately reachable at the top.
     let session_groups = group_open_sessions(
         workspace_tabs,
         workspace_layouts,
@@ -588,8 +589,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .flex_shrink(1.0)
         .flex_basis(relative(0.0))
         .gap(px(2.0))
-        .child(home_row)
-        .child(manage_group);
+        .child(home_row);
 
     if !session_groups.is_empty() {
         let mut sessions_col = v_flex().w_full().pt(px(SPACE_MD)).gap(px(2.0));
@@ -668,8 +668,10 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                     None
                 };
 
+                let has_error = matches!(&ws.status, TabStatus::Error(_));
                 let row = h_flex()
                     .id(ElementId::Name(format!("sidebar-ws-{ws_id}").into()))
+                    .relative()
                     .w_full()
                     .h(px(SIDEBAR_ROW_HEIGHT_PX - 2.0))
                     .px(px(if collapsed { 0.0 } else { 10.0 }))
@@ -683,6 +685,22 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                         el.hover(move |s| s.bg(palette.row_hover))
                     })
                     .on_click(move |_ev, window, cx| select_ws(ws_id, window, cx))
+                    .when(collapsed && has_error, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(5.0))
+                                .right(px(6.0))
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(if is_selected {
+                                    palette.on_accent
+                                } else {
+                                    palette.danger
+                                }),
+                        )
+                    })
                     .child(if ctrl_held && let Some(slot) = ws.shortcut_slot {
                         div()
                             .w(px(16.0))
@@ -822,6 +840,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         }
         middle_scroll = middle_scroll.child(sessions_col);
     }
+    middle_scroll = middle_scroll.child(manage_group);
 
     // 4. Bottom anchor: conditional Vault / Sync status strip + full-width `Settings` row.
     let vault_visible = matches!(

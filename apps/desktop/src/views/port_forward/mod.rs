@@ -719,13 +719,18 @@ impl PortForwardView {
             .get(&id)
             .cloned()
             .unwrap_or(ForwardRuntimeState::Stopped);
-        let (status, running) = match state {
-            ForwardRuntimeState::Stopped => {
-                (self.i18n.text("port_forward", "stopped").to_owned(), false)
-            }
-            ForwardRuntimeState::Starting => {
-                (self.i18n.text("port_forward", "starting").to_owned(), true)
-            }
+        let palette = UiPalette::of(cx);
+        let (status, running, status_color) = match state {
+            ForwardRuntimeState::Stopped => (
+                self.i18n.text("port_forward", "stopped").to_owned(),
+                false,
+                palette.ink_tertiary,
+            ),
+            ForwardRuntimeState::Starting => (
+                self.i18n.text("port_forward", "starting").to_owned(),
+                true,
+                palette.warning,
+            ),
             ForwardRuntimeState::Active { active_connections } => (
                 self.i18n.format(
                     "port_forward",
@@ -733,11 +738,13 @@ impl PortForwardView {
                     &[("count", &active_connections.to_string())],
                 ),
                 true,
+                palette.success,
             ),
             ForwardRuntimeState::Disconnected { reason } => (
                 self.i18n
                     .format("port_forward", "disconnected", &[("reason", &reason)]),
                 false,
+                palette.danger,
             ),
         };
         let kind = self.i18n.text(
@@ -748,66 +755,91 @@ impl PortForwardView {
                 ForwardKind::DynamicSocks5 => "dynamic",
             },
         );
-        let destination = match (&rule.target_host, rule.target_port) {
-            (Some(host), Some(port)) => format!(" → {host}:{port}"),
+        let server_name = self
+            .servers
+            .iter()
+            .find(|server| server.id == rule.server_id)
+            .map_or_else(
+                || self.i18n.text("port_forward", "unknown_server").to_owned(),
+                |server| server.name.clone(),
+            );
+        let bind_addr = format!("{}:{}", rule.bind_host, rule.bind_port);
+        let target_addr = match (&rule.target_host, rule.target_port) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
             _ => String::new(),
         };
-        let palette = UiPalette::of(cx);
-        let mut details =
-            v_flex()
-                .gap(px(3.0))
-                .child(
-                    h_flex()
-                        .gap(px(8.0))
-                        .items_center()
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(RADIUS_PILL)).bg(
-                            if running {
-                                palette.success
-                            } else {
-                                palette.ink_tertiary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(FONT_TITLE_PX + 0.5))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.ink_primary)
-                                .child(rule.name.clone()),
-                        )
-                        .child(soft_badge(
-                            kind.to_string(),
-                            palette.accent,
-                            palette.accent_fill,
-                        )),
-                )
-                .child(
-                    div()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(FONT_CODE_PX))
-                        .text_color(palette.ink_secondary)
-                        .child(format!(
-                            "{}:{}{destination}",
-                            rule.bind_host, rule.bind_port
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(FONT_HELP_PX))
-                        .text_color(if running {
-                            palette.success
-                        } else {
-                            palette.ink_tertiary
-                        })
-                        .child(status),
-                );
+        let route_summary = match rule.kind {
+            ForwardKind::Local => self.i18n.format(
+                "port_forward",
+                "route_local",
+                &[
+                    ("bind", &bind_addr),
+                    ("server", &server_name),
+                    ("target", &target_addr),
+                ],
+            ),
+            ForwardKind::Remote => self.i18n.format(
+                "port_forward",
+                "route_remote",
+                &[
+                    ("server", &server_name),
+                    ("bind", &bind_addr),
+                    ("target", &target_addr),
+                ],
+            ),
+            ForwardKind::DynamicSocks5 => self.i18n.format(
+                "port_forward",
+                "route_dynamic",
+                &[("bind", &bind_addr), ("server", &server_name)],
+            ),
+        };
+        let mut header_row = h_flex()
+            .gap(px(8.0))
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(status_color),
+            )
+            .child(
+                div()
+                    .text_size(px(FONT_TITLE_PX + 0.5))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.ink_primary)
+                    .child(rule.name.clone()),
+            )
+            .child(soft_badge(
+                kind.to_string(),
+                palette.accent,
+                palette.accent_fill,
+            ));
         if rule.is_non_loopback_bind() {
-            details = details.child(
+            header_row = header_row.child(soft_badge(
+                self.i18n.text("port_forward", "exposed").to_owned(),
+                palette.warning,
+                palette.warning.opacity(0.16),
+            ));
+        }
+
+        let mut details = v_flex()
+            .gap(px(3.0))
+            .child(header_row)
+            .child(
+                div()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(FONT_CODE_PX))
+                    .text_color(palette.ink_secondary)
+                    .child(route_summary),
+            )
+            .child(
                 div()
                     .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.warning)
-                    .child(self.i18n.text("port_forward", "exposed").to_owned()),
+                    .text_color(status_color)
+                    .child(status),
             );
-        }
         if rule.auto_start_on_connect {
             details = details.child(
                 div()

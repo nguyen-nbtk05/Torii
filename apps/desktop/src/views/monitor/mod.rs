@@ -34,10 +34,38 @@ use crate::theme::{
 const COLLAPSED_CORE_LIMIT: usize = 16;
 const CORE_HIGH_FILL_THRESHOLD_PCT: f64 = 70.0;
 const CHART_HEADROOM_FACTOR: f64 = 1.15;
+const MONITOR_PROCESS_META_BREAKPOINT_PX: f32 = 600.0;
 
-/// Return whether a monitor pane of `pane_width_px` should render two columns.
-pub fn is_wide_monitor_layout(pane_width_px: f32) -> bool {
-    pane_width_px >= MONITOR_WIDE_BREAKPOINT_PX
+/// Three-tier responsive layout bracket governing Monitor's User/PID detail and 2-column grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorLayoutTier {
+    /// `< 600px`: single column, compact process rows.
+    Compact,
+    /// `600px..760px`: single column with process `user · pid` metadata visible.
+    Medium,
+    /// `>= 760px`: two-column dashboard with process `user · pid` metadata visible.
+    Wide,
+}
+
+impl MonitorLayoutTier {
+    /// Classify a pane width into its responsive layout tier.
+    pub fn from_width(pane_width_px: f32) -> Self {
+        if pane_width_px >= MONITOR_WIDE_BREAKPOINT_PX {
+            Self::Wide
+        } else if pane_width_px >= MONITOR_PROCESS_META_BREAKPOINT_PX {
+            Self::Medium
+        } else {
+            Self::Compact
+        }
+    }
+
+    pub fn is_wide(self) -> bool {
+        self == Self::Wide
+    }
+
+    pub fn shows_process_meta(self) -> bool {
+        self != Self::Compact
+    }
 }
 
 /// Deterministic `CoreTile` column count (`8` for `<= 16` cores, `16` for `> 16` cores).
@@ -494,8 +522,9 @@ impl Render for MonitorView {
         } else {
             f32::from(window.viewport_size().width)
         };
-        let wide = is_wide_monitor_layout(effective_width);
-        let show_user_pid = effective_width >= 600.0;
+        let layout_tier = MonitorLayoutTier::from_width(effective_width);
+        let wide = layout_tier.is_wide();
+        let show_user_pid = layout_tier.shows_process_meta();
 
         // Compact `28px` monitor toolbar: interval presets, pause/resume, retry, live status pill.
         let mut toolbar = h_flex()
@@ -1282,7 +1311,7 @@ impl Render for MonitorView {
                                             div()
                                                 .font_family("JetBrains Mono")
                                                 .text_size(px(FONT_AXIS_PX))
-                                                .text_color(palette.ink_tertiary)
+                                                .text_color(palette.ink_secondary)
                                                 .child(format!(
                                                     "{} · {}",
                                                     process.user, process.pid
@@ -1626,7 +1655,7 @@ impl Render for MonitorView {
                     let measured = f32::from(bounds.size.width);
                     if measured > 0.0 {
                         width_cell.set(measured);
-                        if is_wide_monitor_layout(measured) != wide {
+                        if MonitorLayoutTier::from_width(measured) != layout_tier {
                             let weak = view_weak.clone();
                             window.on_next_frame(move |_window, cx| {
                                 drop(weak.update(cx, |_view, view_cx| view_cx.notify()));
@@ -1658,10 +1687,24 @@ mod tests {
 
     #[test]
     fn wide_layout_breakpoint_follows_pane_width() {
-        assert!(!is_wide_monitor_layout(620.0));
-        assert!(!is_wide_monitor_layout(759.9));
-        assert!(is_wide_monitor_layout(760.0));
-        assert!(is_wide_monitor_layout(1024.0));
+        assert_eq!(
+            MonitorLayoutTier::from_width(599.0),
+            MonitorLayoutTier::Compact
+        );
+        assert!(!MonitorLayoutTier::from_width(599.0).shows_process_meta());
+        assert_eq!(
+            MonitorLayoutTier::from_width(600.0),
+            MonitorLayoutTier::Medium
+        );
+        assert!(MonitorLayoutTier::from_width(600.0).shows_process_meta());
+        assert!(!MonitorLayoutTier::from_width(620.0).is_wide());
+        assert!(!MonitorLayoutTier::from_width(759.9).is_wide());
+        assert_eq!(
+            MonitorLayoutTier::from_width(760.0),
+            MonitorLayoutTier::Wide
+        );
+        assert!(MonitorLayoutTier::from_width(760.0).is_wide());
+        assert!(MonitorLayoutTier::from_width(1024.0).is_wide());
     }
 
     #[test]

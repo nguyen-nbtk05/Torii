@@ -371,6 +371,15 @@ mod tests {
         assert_eq!(compute_grid_columns(600.0, 290.0, 12.0), 2);
         assert_eq!(compute_grid_columns(940.0, 290.0, 12.0), 3);
         assert_eq!(compute_grid_columns(1600.0, 290.0, 12.0), 5);
+        // Default 1040px window - 196px sidebar - 40px page margins = 804px -> exact 3 columns.
+        assert_eq!(
+            compute_grid_columns(
+                1040.0 - crate::theme::SIDEBAR_DEFAULT_PX - 2.0 * crate::theme::PAGE_PADDING_X_PX,
+                crate::theme::SERVER_CARD_MIN_WIDTH_PX,
+                crate::theme::SERVER_CARD_GAP_PX,
+            ),
+            3
+        );
     }
 
     #[test]

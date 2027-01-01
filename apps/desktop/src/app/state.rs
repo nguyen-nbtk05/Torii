@@ -202,6 +202,14 @@ pub struct SyncUiState {
     pub last_error: Option<String>,
 }
 
+/// Pending confirmation modal before deleting an identity referenced by saved servers.
+#[derive(Debug, Clone)]
+pub struct PendingDeleteIdentityDialog {
+    pub identity_id: domain::model::IdentityId,
+    pub identity_name: String,
+    pub affected_servers: Vec<String>,
+}
+
 /// Pending multi-line paste confirmation modal.
 #[derive(Debug, Clone)]
 pub struct PendingPasteDialog {
@@ -380,6 +388,7 @@ pub struct AppState {
     pub pending_root_shares: VecDeque<PendingRootShareDialog>,
     pub pending_replace_backup: Option<PendingReplaceBackupDialog>,
     pub pending_rebootstrap_sync: Option<PendingRebootstrapSyncDialog>,
+    pub pending_delete_identity: Option<PendingDeleteIdentityDialog>,
     pub pending_pastes: VecDeque<PendingPasteDialog>,
     pub next_dialog_id: u64,
     pub folder_filter: FolderFilter,
@@ -421,6 +430,7 @@ impl AppState {
             || !self.pending_root_shares.is_empty()
             || self.pending_replace_backup.is_some()
             || self.pending_rebootstrap_sync.is_some()
+            || self.pending_delete_identity.is_some()
             || !self.pending_pastes.is_empty()
     }
 

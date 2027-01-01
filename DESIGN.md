@@ -26,8 +26,8 @@ colors:
   ink-primary-dark: "#F5F2EE"
   ink-secondary-light: "#5E5752"
   ink-secondary-dark: "#AFA8A2"
-  ink-tertiary-light: "#8C847E"
-  ink-tertiary-dark: "#7E7771"
+  ink-tertiary-light: "#675F59"
+  ink-tertiary-dark: "#99918A"
   accent-light: "#D42F1A"
   accent-hover-light: "#B82513"
   accent-dark: "#FF7645"
@@ -235,7 +235,7 @@ All colors flow exclusively through `UiPalette` in `apps/desktop/src/theme/mod.r
 - **Floating Pill (`pill`) & Control Fill (`control-fill`)** — Light `#F3F1EE` / `#E9E6E1`, Dark `#262321` / `#2E2A27`: Top-bar floating capsules, recessed pill search inputs, dropdown pills, and secondary action pills (`Files`, `Monitor`, table `Connect`).
 - **Sub-Sidebar Selected (`sub-selected`)** — Light `#D7D3CD` / Dark `rgba(255, 245, 238, 0.10)`: Neutral active pill in the Settings secondary sidebar paired with an `accent`-tinted `14px` icon so it never competes with the solid Vermilion `Settings` button in the Main Sidebar.
 - **Hairline (`hairline`)** — Light `rgba(34, 30, 28, 0.08)` / Dark `rgba(255, 245, 238, 0.09)`: Crisp `1px` inset row separators inside cards.
-- **Ink Hierarchy:** `ink-primary` (`#1E1A18` / `#F5F2EE`), `ink-secondary` (`#5E5752` / `#AFA8A2`), and `ink-tertiary` (`#8C847E` / `#7E7771`).
+- **Ink Hierarchy:** `ink-primary` (`#1E1A18` / `#F5F2EE`), `ink-secondary` (`#5E5752` / `#AFA8A2`), and `ink-tertiary` (`#675F59` / `#99918A`, all `>= 4.5:1` WCAG AA across neutral surfaces).
 - **Terminal Surface (`terminal-bg` / `terminal-chrome` / `terminal-fg`)** — Always dark (`#1F1C1A` / `#141312` Light, `#141312` / `#0E0D0C` Dark, foreground `#E6E4E1`) for terminal viewports, Find bars, Settings terminal preview, and snippet code blocks.
 
 ### Named color rules
@@ -260,15 +260,15 @@ UI font: `Segoe UI` (Windows) or `Inter, Noto Sans` (Linux). Monospace font: `Je
 
 ## Layout
 
-Torii uses a persistent collapsible Main Sidebar plus flexible Detail Stage with generous breathing room (`28px` horizontal page padding) and soft floating `32px` top pill bars.
+Torii uses a persistent collapsible Main Sidebar plus flexible Detail Stage with balanced breathing room (`20px` horizontal page padding) and soft floating `32px` top pill bars.
 
 - **Window dimensions:** Minimum `940 × 600px`; default unmaximized `1040 × 660px` centered so the full workbench fits comfortably on 1080p high-DPI (`125%`–`150%`) displays.
-- **Main Sidebar:** `196px` default (`56px` collapsed via `PanelLeft` button or `Ctrl+B`), `34px` rows (`r=9px`, `px=10px`).
-- **Top Floating Pill Bar:** `44px` band sharing the `window` backdrop, holding `32px` rounded-pill clusters (`Privacy | Open Terminals...`, `+ New Server`, `Search` pill, Settings `< >` / `Reset` / `Preview`).
-- **Home view:** Two clean states—when no servers are saved, centers a white `68×68px` rounded-`16px` Torii emblem card, `54px` Quick Connect pill (`maxWidth 556px`), smart `"Did you mean ...?"` suggestion slot, single `Open Local Terminal` pill, and subtle version footer; when servers exist, anchors the Quick Connect pill near the top above a responsive `3`-column `ServerCard` grid (`minWidth 260px`, `h=144px`, `gap=16px`, `r=16px`) finishing with a dashed-border `+ New Server` ghost card.
-- **Servers view:** Single elevated `r=16px` paper table card grouping servers under inline folder headers (`CI`, `Home Lab`, `Production`) with right-aligned folder counts, `52px` two-line rows, flat `Files` / `Monitor` text actions, and a soft pill `Connect` button (accented on hover); Local Shell launches cleanly from `Open Terminals...` in the top pill bar.
-- **Snippets view:** Top title + `+ Add Snippet` / `Search` pill bar above a `3`-column `r=16px` card grid previewing `3–4` lines of monospace code per snippet, plus a centered **Parallel Batch Execution Modal** displaying an Indigo progress bar and side-by-side server output columns.
-- **Settings view:** Three-column shell keeping the Main Sidebar (`Settings` solid Indigo at bottom), a borderless `188px` Sub-Sidebar (`Torii`: General, Backup & Vault, E2EE Sync, Monitor; `Terminal`: Text, Colors, Behavior & Shell, Keyboard; `About`) with neutral `#D2D3D5` active pills and Indigo-tinted active icons, and a scrollable Detail column of `r=16px` paper cards with inset `1px` hairlines, live `Colors` terminal playground + theme preview grid, and elevated `Keycap` shortcut rows.
+- **Main Sidebar:** `196px` default (drag-resizable `176–320px`, collapsed `56px` via `PanelLeft` button or `Ctrl+B`), `34px` rows (`r=9px`, `px=10px`). Active `Sessions` automatically elevate above `Manage` whenever open workspaces exist.
+- **Top Floating Pill Bar:** `52px` uniform header band sharing the `window` backdrop, holding `32px` rounded-pill clusters (`Privacy | Open Terminals...`, `+ New Server`, `Search` pill, Settings `< >` / `Reset` / `Preview`).
+- **Home view:** Two clean states—when no servers are saved, centers a white `68×68px` rounded-`16px` Torii emblem card, `54px` Quick Connect pill (`maxWidth 556px`), smart `"Did you mean ...?"` suggestion slot, single `Open Local Terminal` pill, and subtle version footer; when servers exist, anchors the Quick Connect pill near the top above a responsive `3`-column `ServerCard` grid (`minWidth 260px`, `h=144px`, `gap=12px`, `r=16px`, fitting 3 columns cleanly at `1040px`) finishing with a dashed-border `+ New Server` ghost card.
+- **Servers view:** Single elevated `r=16px` paper table card grouping servers under inline folder headers (`CI`, `Home Lab`, `Production`) with right-aligned folder counts, `48px` two-line rows, flat `Files` / `Monitor` text actions, and a soft pill `Connect` button (accented on hover); Local Shell launches cleanly from `Open Terminals...` in the top pill bar.
+- **Snippets view:** Top title + `+ Add Snippet` / `Search` pill bar above a `3`-column `r=16px` card grid previewing `3–4` lines of monospace code per snippet, plus a centered **Parallel Batch Execution Modal** displaying a Vermilion progress bar and side-by-side server output columns.
+- **Settings view:** Three-column shell keeping the Main Sidebar (`Settings` solid Vermilion at bottom), a borderless `188px` Sub-Sidebar (`Torii`: General, Backup & Vault, E2EE Sync, Monitor; `Terminal`: Text, Colors, Behavior & Shell, Keyboard; `About`) with neutral `sub-selected` (`#D7D3CD` / `rgba(255,245,238,0.10)`) active pills and Vermilion-tinted active icons, and a scrollable Detail column of `r=16px` paper cards with inset `1px` hairlines, live `Colors` terminal playground + theme preview grid, and elevated `Keycap` shortcut rows.
 - **Monitor Dashboard breakpoint:** `>= 760px` renders 2 columns (`16px` gap) with `CoreTile` 8/16 grids (`75%`/`90%` thresholds, WCAG AA ink above `70%`), `15%` peak headroom two-series charts, compact 3-line Multi-GPU blocks, and right-aligned tabular process columns.
 
 ## Elevation and depth

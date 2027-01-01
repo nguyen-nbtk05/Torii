@@ -70,9 +70,9 @@ use self::workspace::{PaneId, PaneTool};
 use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
-    AppState, FolderFilter, NavSection, PendingHostKeyDialog, PendingPasteDialog,
-    PendingRebootstrapSyncDialog, PendingTlsVerifyDialog, StatusToast, TabStatus,
-    TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget, infer_toast_tone,
+    AppState, FolderFilter, NavSection, PendingDeleteIdentityDialog, PendingHostKeyDialog,
+    PendingPasteDialog, PendingRebootstrapSyncDialog, PendingTlsVerifyDialog, StatusToast,
+    TabStatus, TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget, infer_toast_tone,
 };
 use crate::components::ui::{render_floating_overlay_stack, render_status_toast};
 use crate::components::{
@@ -101,8 +101,8 @@ use crate::views::remote_desktop::{
     render_remote_desktop_editor_modal, render_remote_desktop_manager,
 };
 use crate::views::servers::{
-    ServerEditorForm, ServerEditorModalCallbacks, ServerTransportChoice, ServersViewCallbacks,
-    render_folder_modal, render_server_editor_modal, render_servers_view,
+    ServerEditorForm, ServerEditorModalCallbacks, ServerTransportChoice, ServersProtocolFilter,
+    ServersViewCallbacks, render_folder_modal, render_server_editor_modal, render_servers_view,
 };
 use crate::views::settings::{
     BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsCategory, SettingsForm, SyncForm,
@@ -2323,6 +2323,8 @@ impl ToriiApp {
                     self.confirm_replace_backup(false, cx);
                 } else if self.state.pending_rebootstrap_sync.is_some() {
                     self.confirm_rebootstrap_sync(false, cx);
+                } else if self.state.pending_delete_identity.take().is_some() {
+                    // Dismissed referenced-identity delete confirmation without deleting.
                 }
                 cx.notify();
             }
@@ -3295,6 +3297,37 @@ impl ToriiApp {
                 }
                 Err(err) => drop(services.ui_tx.send(UiEvent::Toast(err.to_string()))),
             }
+        });
+    }
+
+    fn delete_identity_now(&self, identity_id: IdentityId) {
+        let removed = self
+            .state
+            .identities
+            .iter()
+            .find(|item| item.id == identity_id)
+            .cloned();
+        let services = self.services.clone();
+        let runtime = services.runtime.clone();
+        runtime.spawn(async move {
+            if let Err(err) = services.identities.delete(identity_id).await {
+                drop(services.ui_tx.send(UiEvent::StatusToast {
+                    tone: ToastTone::Error,
+                    message: err.to_string(),
+                }));
+                return;
+            }
+            if let Some(identity) = removed {
+                for secret_ref in [identity.secret_ref, identity.passphrase_ref]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Err(err) = services.secrets.delete(&secret_ref).await {
+                        tracing::debug!(error = %err, "failed to delete orphaned identity secret");
+                    }
+                }
+            }
+            Self::spawn_reload_data(services);
         });
     }
 
@@ -4425,22 +4458,26 @@ impl Render for ToriiApp {
                 };
                 let on_apply_suggestion = {
                     let weak = app_weak.clone();
-                    Rc::new(move |suggested: String, window: &mut Window, cx: &mut App| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.quick_connect.command.update(app_cx, |input, cx| {
-                                input.set_value(suggested, window, cx);
-                            });
-                            app_cx.notify();
-                        }));
-                    })
+                    Rc::new(
+                        move |suggested: String, window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.quick_connect.command.update(app_cx, |input, cx| {
+                                    input.set_value(suggested, window, cx);
+                                });
+                                app_cx.notify();
+                            }));
+                        },
+                    )
                 };
                 let on_edit_server = {
                     let weak = app_weak.clone();
-                    Rc::new(move |server_id: ServerId, window: &mut Window, cx: &mut App| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.begin_edit_server(server_id, window, app_cx);
-                        }));
-                    })
+                    Rc::new(
+                        move |server_id: ServerId, window: &mut Window, cx: &mut App| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.begin_edit_server(server_id, window, app_cx);
+                            }));
+                        },
+                    )
                 };
                 let on_new_server = {
                     let weak = app_weak.clone();
@@ -4516,6 +4553,19 @@ impl Render for ToriiApp {
                         Rc::new(move |mode, _window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.state.servers_view_mode = mode;
+                                app_cx.notify();
+                            }));
+                        })
+                    },
+                    on_clear_filters: {
+                        let weak = app_weak.clone();
+                        Rc::new(move |window, cx| {
+                            drop(weak.update(cx, |app, app_cx| {
+                                app.state.folder_filter = FolderFilter::All;
+                                app.state.servers_protocol_filter = ServersProtocolFilter::All;
+                                app.servers_search_input.update(app_cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
                                 app_cx.notify();
                             }));
                         })
@@ -4762,6 +4812,7 @@ impl Render for ToriiApp {
             }
             NavSection::Identities => render_identities_view(
                 &self.state.identities,
+                &self.state.servers,
                 &self.i18n,
                 {
                     let weak = app_weak.clone();
@@ -4775,34 +4826,32 @@ impl Render for ToriiApp {
                 {
                     let weak = app_weak.clone();
                     Rc::new(move |identity_id, _window, cx| {
-                        drop(weak.update(cx, |app, _app_cx| {
-                            let removed = app
+                        drop(weak.update(cx, |app, app_cx| {
+                            let affected: Vec<String> = app
                                 .state
-                                .identities
+                                .servers
                                 .iter()
-                                .find(|item| item.id == identity_id)
-                                .cloned();
-                            let services = app.services.clone();
-                            let runtime = services.runtime.clone();
-                            runtime.spawn(async move {
-                                if let Err(err) = services.identities.delete(identity_id).await {
-                                    drop(services.ui_tx.send(UiEvent::Toast(err.to_string())));
-                                    return;
-                                }
-                                if let Some(identity) = removed {
-                                    for secret_ref in
-                                        [identity.secret_ref, identity.passphrase_ref]
-                                            .into_iter()
-                                            .flatten()
-                                    {
-                                        if let Err(err) = services.secrets.delete(&secret_ref).await
-                                        {
-                                            tracing::debug!(error = %err, "failed to delete orphaned identity secret");
-                                        }
-                                    }
-                                }
-                                Self::spawn_reload_data(services);
-                            });
+                                .filter(|server| server.identity_id == Some(identity_id))
+                                .map(|server| server.name.clone())
+                                .collect();
+                            if affected.is_empty() {
+                                app.delete_identity_now(identity_id);
+                            } else {
+                                let identity_name = app
+                                    .state
+                                    .identities
+                                    .iter()
+                                    .find(|item| item.id == identity_id)
+                                    .map(|item| item.name.clone())
+                                    .unwrap_or_default();
+                                app.state.pending_delete_identity =
+                                    Some(PendingDeleteIdentityDialog {
+                                        identity_id,
+                                        identity_name,
+                                        affected_servers: affected,
+                                    });
+                                app_cx.notify();
+                            }
                         }));
                     })
                 },
@@ -5152,18 +5201,14 @@ impl Render for ToriiApp {
                                     .to_string();
                                 let Ok(size_val) = size_raw.parse::<f32>() else {
                                     app.state.toast_message = Some(
-                                        app.i18n
-                                            .text("settings", "invalid_font_size")
-                                            .to_string(),
+                                        app.i18n.text("settings", "invalid_font_size").to_string(),
                                     );
                                     app_cx.notify();
                                     return;
                                 };
                                 let Ok(scrollback) = scrollback_raw.parse::<usize>() else {
                                     app.state.toast_message = Some(
-                                        app.i18n
-                                            .text("settings", "invalid_scrollback")
-                                            .to_string(),
+                                        app.i18n.text("settings", "invalid_scrollback").to_string(),
                                     );
                                     app_cx.notify();
                                     return;
@@ -5654,6 +5699,57 @@ impl Render for ToriiApp {
                 Rc::new(move |_w, cx| {
                     drop(cancel_weak.update(cx, |app, app_cx| {
                         app.confirm_rebootstrap_sync(false, app_cx);
+                    }));
+                }),
+                cx,
+            ));
+        }
+
+        if let Some(delete_dialog) = &self.state.pending_delete_identity {
+            let server_list = if self.state.privacy_redaction.hides_names() {
+                "••••••".to_string()
+            } else {
+                delete_dialog.affected_servers.join(", ")
+            };
+            let count_text = delete_dialog.affected_servers.len().to_string();
+            let message = self.i18n.format(
+                "identities",
+                "delete_confirm_message",
+                &[
+                    ("name", &delete_dialog.identity_name),
+                    ("count", &count_text),
+                    ("servers", &server_list),
+                ],
+            );
+            let confirm_weak = app_weak.clone();
+            let cancel_weak = app_weak.clone();
+            shell = shell.child(render_confirm_dialog(
+                ConfirmDialogProps {
+                    id_prefix: "identity-delete",
+                    title: self
+                        .i18n
+                        .text("identities", "delete_confirm_title")
+                        .to_string(),
+                    message,
+                    confirm_label: self
+                        .i18n
+                        .text("identities", "delete_confirm_button")
+                        .to_string(),
+                    cancel_label: self.i18n.text("common", "cancel").to_string(),
+                    danger: true,
+                },
+                Rc::new(move |_w, cx| {
+                    drop(confirm_weak.update(cx, |app, app_cx| {
+                        if let Some(pending) = app.state.pending_delete_identity.take() {
+                            app.delete_identity_now(pending.identity_id);
+                        }
+                        app_cx.notify();
+                    }));
+                }),
+                Rc::new(move |_w, cx| {
+                    drop(cancel_weak.update(cx, |app, app_cx| {
+                        app.state.pending_delete_identity = None;
+                        app_cx.notify();
                     }));
                 }),
                 cx,
