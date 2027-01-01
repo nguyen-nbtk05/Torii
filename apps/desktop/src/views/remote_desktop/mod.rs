@@ -45,7 +45,7 @@ use self::canvas::{
     map_gpui_mouse_button, map_native_scrolled_pointer,
 };
 use crate::app::i18n::I18n;
-use crate::app::state::TabStatus;
+use crate::app::state::{TabStatus, ToastTone};
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
 use crate::theme::{
@@ -118,7 +118,6 @@ pub struct RemoteDesktopView {
     phase: RemoteDesktopPhase,
     audio_status: Option<AudioStatus>,
     last_error: Option<String>,
-    last_warning: Option<String>,
     scale_mode: CanvasScaleMode,
     audio_muted: bool,
     dynamic_resize: bool,
@@ -204,7 +203,6 @@ impl RemoteDesktopView {
             phase: RemoteDesktopPhase::Closed,
             audio_status: None,
             last_error: None,
-            last_warning: None,
             scale_mode: CanvasScaleMode::Fit,
             audio_muted: false,
             dynamic_resize,
@@ -383,7 +381,8 @@ impl RemoteDesktopView {
                 && current.tls_fingerprint_sha256 == approved_profile.tls_fingerprint_sha256
         });
         if !still_matches {
-            self.last_warning = Some(
+            self.emit_toast(
+                ToastTone::Warning,
                 self.i18n
                     .text("remote_desktop", "share_profile_changed")
                     .to_string(),
@@ -392,7 +391,8 @@ impl RemoteDesktopView {
             return;
         }
         if !self.select_profile(approved_profile.id, cx) {
-            self.last_warning = Some(
+            self.emit_toast(
+                ToastTone::Warning,
                 self.i18n
                     .text("remote_desktop", "share_profile_changed")
                     .to_string(),
@@ -476,7 +476,6 @@ impl RemoteDesktopView {
         self.session_cancel = Some(cancel.clone());
         self.phase = RemoteDesktopPhase::Connecting;
         self.last_error = None;
-        self.last_warning = None;
         self.audio_status = None;
         self.dynamic_resize = profile.options.enable_dynamic_resize;
         self.session_dynamic_resize_supported =
@@ -691,10 +690,18 @@ impl RemoteDesktopView {
                         self.audio_status = Some(status);
                     }
                     RemoteDesktopEvent::Warning(warning) => {
-                        self.last_warning = Some(warning);
+                        self.emit_toast(ToastTone::Warning, warning);
                     }
                     RemoteDesktopEvent::Failed(message) => {
                         self.last_error = Some(message.clone());
+                        self.emit_toast(
+                            ToastTone::Error,
+                            self.i18n.format(
+                                "remote_desktop",
+                                "failed_banner",
+                                &[("message", &message)],
+                            ),
+                        );
                         self.phase = RemoteDesktopPhase::Failed;
                         self.handle = None;
                         self.mailbox = None;
@@ -765,6 +772,7 @@ impl RemoteDesktopView {
                     self.i18n.text("remote_desktop", "tls_reset_help")
                 );
                 self.last_error = Some(message.clone());
+                self.emit_toast(ToastTone::Error, message.clone());
                 self.phase = RemoteDesktopPhase::Failed;
                 self.handle = None;
                 self.mailbox = None;
@@ -781,7 +789,8 @@ impl RemoteDesktopView {
                 }
                 let mut profile = *profile;
                 if !self.profiles.iter().any(|current| current == &profile) {
-                    self.last_warning = Some(
+                    self.emit_toast(
+                        ToastTone::Warning,
                         self.i18n
                             .text("remote_desktop", "share_profile_changed")
                             .to_string(),
@@ -795,7 +804,7 @@ impl RemoteDesktopView {
                 } else {
                     self.start_session(profile, cx);
                     if !resolved.warnings.is_empty() {
-                        self.last_warning = Some(resolved.warnings.join("; "));
+                        self.emit_toast(ToastTone::Warning, resolved.warnings.join("; "));
                         cx.notify();
                     }
                 }
@@ -813,10 +822,22 @@ impl RemoteDesktopView {
                     &[("reason", &error)],
                 );
                 self.last_error = Some(message.clone());
+                self.emit_toast(ToastTone::Error, message.clone());
                 self.phase = RemoteDesktopPhase::Failed;
                 self.notify_tab_status(TabStatus::Error(message));
                 cx.notify();
             }
+        }
+    }
+
+    fn emit_toast(&self, tone: ToastTone, message: String) {
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast { tone, message })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before remote desktop status toast was delivered");
         }
     }
 
@@ -1664,35 +1685,12 @@ impl Render for RemoteDesktopView {
             );
         }
 
-        let mut root = v_flex()
+        let root = v_flex()
             .size_full()
             .overflow_hidden()
             .bg(palette.window)
             .child(profile_bar)
             .child(toolbar);
-        if let Some(error) = &self.last_error {
-            root = root.child(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .bg(palette.danger)
-                    .text_xs()
-                    .text_color(palette.ink_on_fill(palette.danger))
-                    .child(i18n.format("remote_desktop", "failed_banner", &[("message", error)])),
-            );
-        } else if let Some(warning) = &self.last_warning {
-            root = root.child(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .bg(palette.warning)
-                    .text_xs()
-                    .text_color(palette.ink_on_fill(palette.warning))
-                    .child(warning.clone()),
-            );
-        }
 
         let viewport_cell = self.viewport_bounds.clone();
         let measured = self.viewport_bounds.get();

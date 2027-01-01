@@ -33,10 +33,10 @@ use crate::components::ui::{primary_pill_button, torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::{page_arrival_animation, spring_meter};
 use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX,
-    FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
-    SERVER_CARD_GAP_PX, SERVER_CARD_HEIGHT_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_TITLE_PX,
+    PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
+    SERVER_CARD_HEIGHT_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Selected Quick Connect transport mode.
@@ -71,7 +71,6 @@ pub struct HomeViewProps<'a> {
     pub recent_commands: &'a VecDeque<String>,
     pub local_shells: &'a [LocalShellProfile],
     pub has_local_tab: bool,
-    pub keyring_unavailable: bool,
     pub redaction: PrivacyRedactionLevel,
     pub container_width_px: f32,
     pub i18n: &'a I18n,
@@ -465,7 +464,6 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
         recent_commands,
         local_shells,
         has_local_tab,
-        keyring_unavailable,
         redaction,
         container_width_px,
         i18n,
@@ -869,22 +867,6 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
             center_hero = center_hero.child(drawer);
         }
 
-        if keyring_unavailable {
-            center_hero = center_hero.child(
-                div()
-                    .max_w(px(520.0))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .rounded(px(RADIUS_LG))
-                    .bg(palette.surface_elevated)
-                    .border(px(1.0))
-                    .border_color(palette.warning.opacity(0.45))
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.ink_secondary)
-                    .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
-            );
-        }
-
         return empty_canvas
             .child(top_bar)
             .child(center_hero)
@@ -956,13 +938,6 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
     }
 
     let identity_map: HashMap<_, _> = identities.iter().map(|i| (i.id, i.name.as_str())).collect();
-    let missing_id_servers: Vec<&ServerProfile> = servers
-        .iter()
-        .filter(|s| {
-            s.identity_id
-                .is_some_and(|id| !identity_map.contains_key(&id))
-        })
-        .collect();
 
     let mut scroll_body = v_flex()
         .w_full()
@@ -971,46 +946,6 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
         .pb(px(SPACE_XXL))
         .gap(px(SPACE_XL))
         .child(hero_stack);
-
-    if keyring_unavailable || !missing_id_servers.is_empty() {
-        let mut attention = v_flex()
-            .w_full()
-            .p(px(SPACE_MD))
-            .gap(px(SPACE_XS))
-            .rounded(px(RADIUS_CARD))
-            .bg(palette.surface)
-            .border(px(1.0))
-            .border_color(palette.warning.opacity(0.45))
-            .shadow(palette.card_shadow())
-            .child(
-                div()
-                    .text_size(px(FONT_LABEL_PX))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(palette.warning)
-                    .child(i18n.text("home", "attention_title").to_uppercase()),
-            );
-        if keyring_unavailable {
-            attention = attention.child(
-                div()
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.ink_secondary)
-                    .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
-            );
-        }
-        for srv in &missing_id_servers {
-            attention = attention.child(
-                div()
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.ink_primary)
-                    .child(format!(
-                        "{} · {}",
-                        srv.name,
-                        i18n.text("home", "missing_identity_warning")
-                    )),
-            );
-        }
-        scroll_body = scroll_body.child(attention);
-    }
 
     // Section header: `Servers  N` left + `Show All` right.
     let folder_map: HashMap<_, _> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();

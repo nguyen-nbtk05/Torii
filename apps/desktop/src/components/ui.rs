@@ -156,7 +156,7 @@ pub fn primary_pill_button(
         .into_any_element()
 }
 
-/// Render a compact bottom-right floating status toast (green/amber/red/indigo) that
+/// Render a compact floating status toast card (green/amber/red/vermilion) that
 /// glides upward without shifting page layout and supports immediate manual dismissal.
 pub fn render_status_toast(
     toast: &StatusToast,
@@ -182,70 +182,93 @@ pub fn render_status_toast(
         ToastTone::Info => ui_icon(IconName::Info, 12.0, accent),
     };
 
-    div()
+    h_flex()
+        .id(gpui_kit::ElementId::Name(
+            format!("status-toast-{}", toast.id).into(),
+        ))
+        .max_w(px(420.0))
+        .min_w(px(180.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .gap(px(10.0))
+        .items_center()
+        .rounded(px(RADIUS_LG))
+        .bg(palette.surface_elevated)
+        .border(px(1.0))
+        .border_color(accent.opacity(0.45))
+        .shadow(palette.pill_shadow())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_PILL))
+                .bg(badge_bg)
+                .child(badge_icon),
+        )
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(FONT_HELP_PX + 1.0))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_primary)
+                .child(toast.message.clone()),
+        )
+        .child(
+            div()
+                .id("dismiss-status-toast")
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_PILL))
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.row_hover))
+                .on_click(move |_ev, window, cx| on_dismiss(window, cx))
+                .child(ui_icon(IconName::X, 11.0, palette.ink_tertiary)),
+        )
+        .with_animation(
+            gpui_kit::ElementId::Name(format!("status-toast-anim-{}", toast.id).into()),
+            toast_rise_animation(),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+        )
+        .into_any_element()
+}
+
+/// Anchor floating bottom-right chrome (privacy redaction pill + status toast) in a single
+/// right-aligned vertical stack that never shifts page layout or hides behind modal scrims.
+pub fn render_floating_overlay_stack(
+    redaction_pill: Option<AnyElement>,
+    status_toast: Option<AnyElement>,
+) -> Option<AnyElement> {
+    if redaction_pill.is_none() && status_toast.is_none() {
+        return None;
+    }
+    let mut stack = v_flex()
         .absolute()
         .bottom(px(16.0))
         .right(px(20.0))
-        .max_w(px(360.0))
-        .child(
-            h_flex()
-                .id(gpui_kit::ElementId::Name(
-                    format!("status-toast-{}", toast.id).into(),
-                ))
-                .min_w(px(180.0))
-                .px(px(12.0))
-                .py(px(8.0))
-                .gap(px(10.0))
-                .items_center()
-                .rounded(px(RADIUS_LG))
-                .bg(palette.surface_elevated)
-                .border(px(1.0))
-                .border_color(accent.opacity(0.40))
-                .shadow(palette.pill_shadow())
-                .child(
-                    div()
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_PILL))
-                        .bg(badge_bg)
-                        .child(badge_icon),
-                )
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .text_size(px(FONT_HELP_PX + 1.0))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.ink_primary)
-                        .child(toast.message.clone()),
-                )
-                .child(
-                    div()
-                        .id("dismiss-status-toast")
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_PILL))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(palette.row_hover))
-                        .on_click(move |_ev, window, cx| on_dismiss(window, cx))
-                        .child(ui_icon(IconName::X, 11.0, palette.ink_tertiary)),
-                )
-                .with_animation(
-                    gpui_kit::ElementId::Name(format!("status-toast-anim-{}", toast.id).into()),
-                    toast_rise_animation(),
-                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
-                ),
-        )
-        .into_any_element()
+        .items_end()
+        .gap(px(8.0));
+    if let Some(pill) = redaction_pill {
+        stack = stack.child(
+            div()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(pill),
+        );
+    }
+    if let Some(toast) = status_toast {
+        stack = stack.child(toast);
+    }
+    Some(stack.into_any_element())
 }
 
 /// Render a centered floating CRUD modal dialog with scrim backdrop and `×` dismiss header.

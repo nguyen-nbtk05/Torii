@@ -1152,7 +1152,17 @@ mod tests {
             ToastTone::Warning
         );
         assert_eq!(
+            infer_toast_tone("Snippet name and command are required."),
+            ToastTone::Warning
+        );
+        assert_eq!(
             infer_toast_tone("Connection timed out while syncing."),
+            ToastTone::Error
+        );
+        assert_eq!(
+            infer_toast_tone(
+                "authentication failed: failed to connect to Windows OpenSSH agent pipe"
+            ),
             ToastTone::Error
         );
         assert_eq!(infer_toast_tone("Lỗi: không hợp lệ."), ToastTone::Error);

@@ -38,7 +38,7 @@ use gpui_kit::{
     AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Subscription, WeakEntity, Window,
-    div, px, relative, rems,
+    div, px, relative,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -74,7 +74,7 @@ use crate::app::state::{
     PendingRebootstrapSyncDialog, PendingTlsVerifyDialog, StatusToast, TabStatus,
     TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget, infer_toast_tone,
 };
-use crate::components::ui::render_status_toast;
+use crate::components::ui::{render_floating_overlay_stack, render_status_toast};
 use crate::components::{
     CommandPaletteProps, ConfirmDialogProps, LibraryCounts, PaletteAction, PaletteMode,
     PrivacyRedactionLevel, SidebarProps, build_palette_entries, render_closed_tab_undo,
@@ -84,7 +84,7 @@ use crate::components::{
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
 use crate::theme::motion::page_arrival_animation;
-use crate::theme::{SIDEBAR_COLLAPSED_PX, SPACE_SM, UiPalette, apply_ui_theme};
+use crate::theme::{SIDEBAR_COLLAPSED_PX, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::quick_connect::{ParsedQuickConnect, parse_quick_connect_input};
@@ -167,6 +167,10 @@ pub enum UiEvent {
     KeyringStatus(bool),
     KeyringUnavailable(String),
     Toast(String),
+    StatusToast {
+        tone: ToastTone,
+        message: String,
+    },
     SendSnippetToTerminal(String),
     OpenRemoteEditor {
         workspace_id: u64,
@@ -711,7 +715,7 @@ impl ToriiApp {
         let initial_local_shell = initial_settings.terminal.local_shell_program.clone();
         let discovered_local_shells = vec![fallback_local_profile()];
         let initial_sync_settings = initial_settings.sync.clone();
-        let state = AppState {
+        let mut state = AppState {
             settings: initial_settings,
             db_recovery_path: services
                 .recovery_notice
@@ -725,6 +729,12 @@ impl ToriiApp {
             },
             ..AppState::default()
         };
+        if let Some(backup_path) = state.db_recovery_path.clone() {
+            state.set_toast(
+                ToastTone::Warning,
+                i18n.format("app", "db_recovered_banner", &[("path", &backup_path)]),
+            );
+        }
 
         let vault_store = services.persistent_store.clone();
         let vault_updates = services.ui_tx.clone();
@@ -1155,7 +1165,24 @@ impl ToriiApp {
                 }
             }
             UiEvent::KnownHostsImported(summary) => {
+                let imported = summary.imported.to_string();
+                let revoked = summary.revoked.to_string();
+                let existing = summary.skipped_existing.to_string();
+                let comments = summary.skipped_comments.to_string();
+                let unsupported = summary.skipped_unsupported.to_string();
+                let message = self.i18n.format(
+                    "identities",
+                    "import_summary",
+                    &[
+                        ("imported", &imported),
+                        ("revoked", &revoked),
+                        ("existing", &existing),
+                        ("comments", &comments),
+                        ("unsupported", &unsupported),
+                    ],
+                );
                 self.state.last_import_summary = Some(summary);
+                self.state.set_toast(ToastTone::Success, message);
             }
             UiEvent::KeyringStatus(available) => {
                 self.state.keyring_unavailable_notice = !available;
@@ -1178,6 +1205,9 @@ impl ToriiApp {
             }
             UiEvent::Toast(message) => {
                 let tone = infer_toast_tone(&message);
+                self.state.set_toast(tone, message);
+            }
+            UiEvent::StatusToast { tone, message } => {
                 self.state.set_toast(tone, message);
             }
             UiEvent::OpenRemoteEditor {
@@ -1244,6 +1274,28 @@ impl ToriiApp {
                     self.state.latest_monitor_samples.insert(server_id, sample);
                 }
                 if let Some(view) = self.monitor_views.get(&key).cloned() {
+                    let prev_phase = view.read(cx).phase().clone();
+                    if prev_phase != event.phase {
+                        match &event.phase {
+                            domain::model::MonitorPhase::Failed { message } => {
+                                self.state.set_toast(
+                                    ToastTone::Error,
+                                    self.i18n.format(
+                                        "monitor",
+                                        "failed_message",
+                                        &[("message", message)],
+                                    ),
+                                );
+                            }
+                            domain::model::MonitorPhase::Unavailable { .. } => {
+                                self.state.set_toast(
+                                    ToastTone::Warning,
+                                    self.i18n.text("monitor", "unavailable_message").to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     view.update(cx, |view, cx| view.apply_event(*event, cx));
                 }
             }
@@ -1867,8 +1919,10 @@ impl ToriiApp {
 
     fn close_workspace_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if self.workspace_has_dirty(tab_id, cx) {
-            self.state.toast_message =
-                Some(self.i18n.text("editor", "close_dirty_pane").to_string());
+            self.state.set_toast(
+                ToastTone::Warning,
+                self.i18n.text("editor", "close_dirty_pane").to_string(),
+            );
             cx.notify();
             return;
         }
@@ -1888,6 +1942,53 @@ impl ToriiApp {
         }
         self.remove_workspace_views(tab_id, cx);
         self.sync_monitor_visibility(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reconnect_workspace_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .state
+            .workspace_tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.target.clone());
+        match target {
+            Some(WorkspaceTabTarget::Remote {
+                server_id,
+                is_ephemeral: false,
+            }) => {
+                if self.workspace_has_dirty(tab_id, cx) {
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        self.i18n.text("editor", "close_dirty_pane").to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.state.close_tab(tab_id);
+                self.remove_workspace_views(tab_id, cx);
+                self.sync_monitor_visibility(cx);
+                self.open_saved_server(server_id, window, cx);
+            }
+            Some(WorkspaceTabTarget::Local { profile }) => {
+                self.state.close_tab(tab_id);
+                self.remove_workspace_views(tab_id, cx);
+                self.sync_monitor_visibility(cx);
+                self.spawn_local_terminal_tab(profile, None, window, cx);
+            }
+            Some(WorkspaceTabTarget::RemoteDesktop { profile_id }) => {
+                self.state.close_tab(tab_id);
+                self.remove_workspace_views(tab_id, cx);
+                self.sync_monitor_visibility(cx);
+                self.open_remote_desktop_tab(profile_id, true, window, cx);
+            }
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -2598,7 +2699,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
             };
@@ -2620,7 +2724,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
             };
@@ -2847,7 +2954,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
                 Err(join_error) => {
@@ -2856,7 +2966,10 @@ impl ToriiApp {
                         tab_id,
                         status: TabStatus::Error(message.clone()),
                     }));
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message)));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message,
+                    }));
                     return;
                 }
             };
@@ -2913,7 +3026,10 @@ impl ToriiApp {
             drop(reader);
             let final_status = match reader_error {
                 Some(message) => {
-                    drop(io_services.ui_tx.send(UiEvent::Toast(message.clone())));
+                    drop(io_services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Error,
+                        message: message.clone(),
+                    }));
                     TabStatus::Error(message)
                 }
                 None => TabStatus::Disconnected,
@@ -4288,7 +4404,6 @@ impl Render for ToriiApp {
                         recent_commands: &self.state.recent_quick_connects,
                         local_shells: &self.local_shells,
                         has_local_tab: self.state.has_local_tab(),
-                        keyring_unavailable: self.state.keyring_unavailable_notice,
                         redaction: self.state.privacy_redaction,
                         container_width_px: detail_width_px,
                         i18n: &self.i18n,
@@ -4570,7 +4685,6 @@ impl Render for ToriiApp {
             }
             NavSection::Identities => render_identities_view(
                 &self.state.identities,
-                self.state.last_import_summary.as_ref(),
                 &self.i18n,
                 {
                     let weak = app_weak.clone();
@@ -4670,54 +4784,6 @@ impl Render for ToriiApp {
                         Rc::new(move |tab_id, _window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 app.close_workspace_tab(tab_id, app_cx);
-                            }));
-                        })
-                    },
-                    on_reconnect_tab: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |tab_id, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                let target = app
-                                    .state
-                                    .workspace_tabs
-                                    .iter()
-                                    .find(|tab| tab.id == tab_id)
-                                    .map(|tab| tab.target.clone());
-                                match target {
-                                    Some(WorkspaceTabTarget::Remote {
-                                        server_id,
-                                        is_ephemeral: false,
-                                    }) => {
-                                        if app.workspace_has_dirty(tab_id, app_cx) {
-                                            app.state.toast_message = Some(
-                                                app.i18n
-                                                    .text("editor", "close_dirty_pane")
-                                                    .to_string(),
-                                            );
-                                            app_cx.notify();
-                                            return;
-                                        }
-                                        app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id, app_cx);
-                                        app.sync_monitor_visibility(app_cx);
-                                        app.open_saved_server(server_id, window, app_cx);
-                                    }
-                                    Some(WorkspaceTabTarget::Local { profile }) => {
-                                        app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id, app_cx);
-                                        app.sync_monitor_visibility(app_cx);
-                                        app.spawn_local_terminal_tab(profile, None, window, app_cx);
-                                    }
-                                    Some(WorkspaceTabTarget::RemoteDesktop { profile_id }) => {
-                                        app.state.close_tab(tab_id);
-                                        app.remove_workspace_views(tab_id, app_cx);
-                                        app.sync_monitor_visibility(app_cx);
-                                        app.open_remote_desktop_tab(
-                                            profile_id, true, window, app_cx,
-                                        );
-                                    }
-                                    _ => {}
-                                }
                             }));
                         })
                     },
@@ -5221,23 +5287,6 @@ impl Render for ToriiApp {
             .h_full()
             .overflow_hidden();
 
-        if let Some(backup_path) = &self.state.db_recovery_path {
-            let palette = UiPalette::of(cx);
-            let banner = self
-                .i18n
-                .format("app", "db_recovered_banner", &[("path", backup_path)]);
-            main_area = main_area.child(
-                div()
-                    .w_full()
-                    .px(rems(1.0))
-                    .py(rems(0.5))
-                    .bg(palette.danger)
-                    .text_xs()
-                    .text_color(palette.ink_on_fill(palette.danger))
-                    .child(banner),
-            );
-        }
-
         // Sync any newly arrived toast (explicit or direct field write) and schedule
         // severity-matched auto-dismiss without shifting page layout.
         let active_toast = if let Some(msg) = self.state.toast_message.clone() {
@@ -5285,7 +5334,7 @@ impl Render for ToriiApp {
             None
         };
 
-        if let Some(redaction_banner) = render_redaction_banner(
+        let floating_redaction_pill = render_redaction_banner(
             self.state.privacy_redaction,
             &self.i18n,
             {
@@ -5308,15 +5357,7 @@ impl Render for ToriiApp {
                 })
             },
             cx,
-        ) {
-            main_area = main_area.child(
-                div()
-                    .w_full()
-                    .px(px(SPACE_SM))
-                    .pt(px(SPACE_SM))
-                    .child(redaction_banner),
-            );
-        }
+        );
 
         let section_key = match self.state.active_section {
             NavSection::Home => "home",
@@ -5376,21 +5417,6 @@ impl Render for ToriiApp {
             .text_color(shell_palette.ink_primary)
             .child(sidebar)
             .child(main_area);
-
-        if let Some(toast) = active_toast {
-            let dismiss_weak = app_weak.clone();
-            shell = shell.child(render_status_toast(
-                &toast,
-                shell_palette,
-                Rc::new(move |_window, cx| {
-                    drop(dismiss_weak.update(cx, |app, app_cx| {
-                        app.state.clear_toast();
-                        app.last_toast_text = None;
-                        app_cx.notify();
-                    }));
-                }),
-            ));
-        }
 
         if let Some(dialog) = self.state.pending_host_keys.front() {
             let on_decision = {
@@ -5768,7 +5794,7 @@ impl Render for ToriiApp {
 
         if let Some(dialog) = self.state.pending_pastes.front() {
             let confirm_weak = app_weak.clone();
-            let cancel_weak = app_weak;
+            let cancel_weak = app_weak.clone();
             shell = shell.child(render_paste_confirm_dialog(
                 dialog,
                 &self.i18n,
@@ -5788,6 +5814,28 @@ impl Render for ToriiApp {
                 }),
                 cx,
             ));
+        }
+
+        // Mount floating bottom-right chrome (privacy redaction pill + status toast) last so
+        // validation/action toasts triggered inside open modals appear crisply above modal scrims.
+        let rendered_toast = active_toast.map(|toast| {
+            let dismiss_weak = app_weak;
+            render_status_toast(
+                &toast,
+                shell_palette,
+                Rc::new(move |_window, cx| {
+                    drop(dismiss_weak.update(cx, |app, app_cx| {
+                        app.state.clear_toast();
+                        app.last_toast_text = None;
+                        app_cx.notify();
+                    }));
+                }),
+            )
+        });
+        if let Some(overlay_stack) =
+            render_floating_overlay_stack(floating_redaction_pill, rendered_toast)
+        {
+            shell = shell.child(overlay_stack);
         }
 
         shell

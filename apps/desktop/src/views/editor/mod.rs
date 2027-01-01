@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::i18n::I18n;
-use crate::app::state::WorkspaceTabTarget;
+use crate::app::state::{ToastTone, WorkspaceTabTarget};
 use crate::app::{AppServices, UiEvent};
 use crate::components::ActionCallback;
 use crate::platform::downloads_dir;
@@ -136,7 +136,6 @@ pub struct RemoteEditorView {
     on_browse_sftp: Option<ActionCallback>,
     busy: bool,
     status: Option<String>,
-    error: Option<String>,
     modal: Option<EditorModal>,
     pending_events: Vec<ViewEvent>,
     events: mpsc::UnboundedSender<ViewEvent>,
@@ -210,7 +209,6 @@ impl RemoteEditorView {
             on_browse_sftp,
             busy: false,
             status: None,
-            error: None,
             modal: None,
             pending_events: Vec::new(),
             events,
@@ -237,12 +235,23 @@ impl RemoteEditorView {
         });
     }
 
+    fn emit_toast(&self, tone: ToastTone, message: String) {
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast { tone, message })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before editor status toast was delivered");
+        }
+    }
+
     fn open_from_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.open_path_input.read(cx).value().to_string();
         match parse_editor_open_path(&raw) {
             Ok(path) => self.open(path, window, cx),
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
             }
         }
@@ -280,7 +289,6 @@ impl RemoteEditorView {
         cx: &mut Context<Self>,
     ) {
         self.busy = true;
-        self.error = None;
         self.status = Some(self.i18n.text("editor", "loading").to_string());
         let services = self.services.clone();
         let server_id = self.server_id;
@@ -347,14 +355,13 @@ impl RemoteEditorView {
                     self.active_index = Some(self.documents.len() - 1);
                     self.find_cursor = 0;
                     self.status = None;
-                    self.error = None;
                 }
                 Err(err) => {
                     self.status = None;
                     if let Some(modal) = classify_open_error(path, &err) {
                         self.modal = Some(modal);
                     } else {
-                        self.error = Some(err.to_string());
+                        self.emit_toast(ToastTone::Error, err.to_string());
                     }
                 }
             },
@@ -382,12 +389,11 @@ impl RemoteEditorView {
                             });
                         }
                     }
-                    self.error = None;
-                    self.status = Some(self.i18n.format(
-                        "editor",
-                        "saved",
-                        &[("path", saved_path.as_str())],
-                    ));
+                    let saved_msg =
+                        self.i18n
+                            .format("editor", "saved", &[("path", saved_path.as_str())]);
+                    self.status = Some(saved_msg.clone());
+                    self.emit_toast(ToastTone::Success, saved_msg);
                 }
                 Err(err) => match origin {
                     SaveOrigin::Save => {
@@ -396,12 +402,12 @@ impl RemoteEditorView {
                         {
                             self.modal = Some(modal);
                         } else {
-                            self.error = Some(err.to_string());
+                            self.emit_toast(ToastTone::Error, err.to_string());
                         }
                     }
                     SaveOrigin::SaveAs { destination } => {
                         // Never present an ordinary-save in-place fallback for a failed Save As.
-                        self.error = Some(format!("{destination}: {err}"));
+                        self.emit_toast(ToastTone::Error, format!("{destination}: {err}"));
                     }
                 },
             },
@@ -421,23 +427,26 @@ impl RemoteEditorView {
                             doc.editor.update(cx, |editor, cx| {
                                 editor.set_value(reloaded_text, window, cx);
                             });
-                            self.error = None;
                             self.status = None;
                         } else {
                             // Keep edits made while the reload request was in flight.
-                            self.status =
-                                Some(self.i18n.text("editor", "conflict_title").to_string());
+                            let conflict = self.i18n.text("editor", "conflict_title").to_string();
+                            self.status = Some(conflict.clone());
+                            self.emit_toast(ToastTone::Warning, conflict);
                         }
                     }
                 }
-                Err(err) => self.error = Some(err.to_string()),
+                Err(err) => self.emit_toast(ToastTone::Error, err.to_string()),
             },
             ViewEvent::SftpReady(outcome) => match outcome {
                 Ok(()) => self.sftp_state = SftpWarmupState::Ready,
-                Err(message) => self.sftp_state = SftpWarmupState::Failed(message),
+                Err(message) => {
+                    self.emit_toast(ToastTone::Error, message.clone());
+                    self.sftp_state = SftpWarmupState::Failed(message);
+                }
             },
             ViewEvent::DownloadError(message) => {
-                self.error = Some(message);
+                self.emit_toast(ToastTone::Error, message);
             }
         }
         cx.notify();
@@ -473,7 +482,6 @@ impl RemoteEditorView {
         let path = session.path().clone();
         let text = doc.editor.read(cx).value().to_string();
         self.busy = true;
-        self.error = None;
         let services = self.services.clone();
         let server_id = self.server_id;
         let events = self.events.clone();
@@ -514,7 +522,7 @@ impl RemoteEditorView {
         let dest = match RemotePath::new(raw_dest) {
             Ok(path) => path,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -525,7 +533,6 @@ impl RemoteEditorView {
         let old_path = session.path().clone();
         let dest_for_event = dest.clone();
         self.busy = true;
-        self.error = None;
         let services = self.services.clone();
         let server_id = self.server_id;
         let events = self.events.clone();
@@ -565,7 +572,6 @@ impl RemoteEditorView {
         let mut session = doc.session.clone();
         let started_text = doc.editor.read(cx).value().to_string();
         self.busy = true;
-        self.error = None;
         let services = self.services.clone();
         let server_id = self.server_id;
         let events = self.events.clone();
@@ -872,20 +878,6 @@ impl Render for RemoteEditorView {
             );
         }
         root = root.child(tab_bar);
-
-        if let Some(error) = &self.error {
-            let palette = UiPalette::of(cx);
-            root = root.child(
-                div()
-                    .w_full()
-                    .px(rems(0.5))
-                    .py(rems(0.25))
-                    .bg(palette.danger)
-                    .text_xs()
-                    .text_color(palette.ink_on_fill(palette.danger))
-                    .child(error.clone()),
-            );
-        }
 
         if let Some(modal) = &self.modal {
             let card = match modal {

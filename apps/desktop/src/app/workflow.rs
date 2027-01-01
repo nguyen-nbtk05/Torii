@@ -532,6 +532,24 @@ impl ToriiApp {
                     }
                 }
             }
+            PaneAction::Reconnect => {
+                self.reconnect_workspace_tab(workspace_id, window, cx);
+                return;
+            }
+            PaneAction::ShowTabError => {
+                if let Some(super::state::TabStatus::Error(message)) = self
+                    .state
+                    .workspace_tabs
+                    .iter()
+                    .find(|tab| tab.id == workspace_id)
+                    .map(|tab| &tab.status)
+                {
+                    let formatted =
+                        format!("{}: {message}", self.i18n.text("common", "status_error"));
+                    self.state
+                        .set_toast(super::state::ToastTone::Error, formatted);
+                }
+            }
             PaneAction::Close(id) => {
                 if self.state.split_overlay_pane == Some((workspace_id, id)) {
                     self.state.split_overlay_pane = None;
@@ -541,8 +559,10 @@ impl ToriiApp {
                     .get(&(workspace_id, id))
                     .is_some_and(|view| view.read(cx).has_dirty(cx))
                 {
-                    self.state.toast_message =
-                        Some(self.i18n.text("editor", "close_dirty_pane").to_string());
+                    self.state.set_toast(
+                        super::state::ToastTone::Warning,
+                        self.i18n.text("editor", "close_dirty_pane").to_string(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -740,11 +760,14 @@ impl ToriiApp {
                     .into_any_element()
             })
         };
-        let inline_load = self
+        let active_workspace_tab = self
             .state
             .workspace_tabs
             .iter()
-            .find(|tab| tab.id == workspace_id)
+            .find(|tab| tab.id == workspace_id);
+        let tab_status = active_workspace_tab.map(|tab| &tab.status);
+        let can_reconnect = active_workspace_tab.is_some_and(|tab| !tab.target.is_ephemeral());
+        let inline_load = active_workspace_tab
             .and_then(|tab| tab.target.remote_server_id())
             .and_then(|server_id| self.state.latest_monitor_samples.get(&server_id))
             .map(format_inline_server_load);
@@ -756,6 +779,8 @@ impl ToriiApp {
             workspace_id,
             &layout.root,
             layout.active,
+            tab_status,
+            can_reconnect,
             inline_load.as_ref(),
             split_overlay_pane,
             &mut content,
@@ -773,7 +798,8 @@ impl ToriiApp {
             TransferAction::Cancel => queue.cancel(id),
         };
         if let Err(error) = result {
-            self.state.toast_message = Some(error.to_string());
+            self.state
+                .set_toast(super::state::ToastTone::Error, error.to_string());
         }
         cx.notify();
     }

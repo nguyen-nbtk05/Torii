@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::i18n::I18n;
+use crate::app::state::ToastTone;
 use crate::app::transfers::format_transfer_bytes;
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
@@ -121,7 +122,6 @@ pub struct FileTransferView {
     sort_by: SortColumn,
     sort_asc: bool,
     loading: bool,
-    error: Option<String>,
     pending_delete: Option<RemoteEntry>,
     generation: u64,
     active_cancel: Option<CancellationToken>,
@@ -183,7 +183,6 @@ impl FileTransferView {
             sort_by: SortColumn::Name,
             sort_asc: true,
             loading: false,
-            error: None,
             pending_delete: None,
             generation: 0,
             active_cancel: None,
@@ -199,6 +198,17 @@ impl FileTransferView {
         cx.notify();
     }
 
+    fn emit_toast(&self, tone: ToastTone, message: String) {
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast { tone, message })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before SFTP status toast was delivered");
+        }
+    }
+
     fn handle_event(&mut self, event: ViewEvent, cx: &mut Context<Self>) {
         match event {
             ViewEvent::Listed {
@@ -212,20 +222,18 @@ impl FileTransferView {
                         self.current_path = path;
                         self.entries = entries;
                         self.sort_entries();
-                        self.error = None;
                     }
-                    Err(err) => self.error = Some(err.to_string()),
+                    Err(err) => self.emit_toast(ToastTone::Error, err.to_string()),
                 }
             }
             ViewEvent::Listed { .. } => {}
             ViewEvent::OpDone { refresh, result } => match result {
                 Ok(()) => {
-                    self.error = None;
                     if refresh {
                         self.navigate(self.current_path.clone(), cx);
                     }
                 }
-                Err(err) => self.error = Some(err.to_string()),
+                Err(err) => self.emit_toast(ToastTone::Error, err.to_string()),
             },
         }
         cx.notify();
@@ -388,14 +396,17 @@ impl FileTransferView {
     fn create_folder(&mut self, cx: &mut Context<Self>) {
         let name = self.name_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "name_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "name_required").into(),
+            );
             cx.notify();
             return;
         }
         let target = match self.current_path.join(&name) {
             Ok(path) => path,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -431,14 +442,17 @@ impl FileTransferView {
         };
         let new_name = self.name_input.read(cx).value().trim().to_owned();
         if new_name.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "name_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "name_required").into(),
+            );
             cx.notify();
             return;
         }
         let destination = match self.current_path.join(&new_name) {
             Ok(path) => path,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -515,12 +529,14 @@ impl FileTransferView {
 
     fn enqueue_local_upload(&mut self, local: PathBuf, cx: &mut Context<Self>) {
         if let Err(err) = validate_upload_leaf(&self.current_path, &local) {
-            self.error = Some(match err {
-                DomainError::Validation(_) => {
-                    self.i18n.text("sftp", "local_path_required").to_string()
-                }
-                other => other.to_string(),
-            });
+            let (tone, message) = match err {
+                DomainError::Validation(_) => (
+                    ToastTone::Warning,
+                    self.i18n.text("sftp", "local_path_required").to_string(),
+                ),
+                other => (ToastTone::Error, other.to_string()),
+            };
+            self.emit_toast(tone, message);
             cx.notify();
             return;
         }
@@ -584,7 +600,10 @@ impl FileTransferView {
     fn trigger_upload(&mut self, cx: &mut Context<Self>) {
         let local_raw = self.local_path_input.read(cx).value().trim().to_owned();
         if local_raw.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "local_path_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "local_path_required").into(),
+            );
             cx.notify();
             return;
         }
@@ -600,7 +619,10 @@ impl FileTransferView {
     fn trigger_download(&mut self, entry: &RemoteEntry, cx: &mut Context<Self>) {
         let local_raw = self.local_path_input.read(cx).value().trim().to_owned();
         if local_raw.is_empty() {
-            self.error = Some(self.i18n.text("sftp", "local_path_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("sftp", "local_path_required").into(),
+            );
             cx.notify();
             return;
         }
@@ -747,7 +769,7 @@ impl Render for FileTransferView {
                                 match RemotePath::new(raw) {
                                     Ok(path) => view.navigate(path, cx),
                                     Err(err) => {
-                                        view.error = Some(err.to_string());
+                                        view.emit_toast(ToastTone::Error, err.to_string());
                                         cx.notify();
                                     }
                                 }
@@ -794,21 +816,6 @@ impl Render for FileTransferView {
                             .on_click(cx.listener(|view, _, _, cx| view.rename_selected(cx))),
                     ),
             );
-
-        if let Some(error) = &self.error {
-            root = root.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.surface)
-                    .border(px(1.0))
-                    .border_color(palette.danger)
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.danger)
-                    .child(error.clone()),
-            );
-        }
 
         if let Some(pending) = self.pending_delete.clone() {
             let prompt = self

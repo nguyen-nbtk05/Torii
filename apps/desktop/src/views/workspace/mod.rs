@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use domain::model::{MonitorSample, RemoteDesktopProfile, ServerProfile};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex};
@@ -21,6 +21,7 @@ use crate::app::workspace::{
     PaneId, PaneNode, PaneTool, SplitAxis, SplitPlacement, WorkspaceLayout, WorkspacePane,
 };
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::ui::ui_icon;
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::page_arrival_animation;
 use crate::theme::{
@@ -34,7 +35,6 @@ pub struct WorkspaceCallbacks {
     pub on_select_pane: ValueCallback<(u64, PaneId)>,
     pub on_toggle_split_axis: ValueCallback<u64>,
     pub on_close_tab: ValueCallback<u64>,
-    pub on_reconnect_tab: ValueCallback<u64>,
     pub on_run_search: ActionCallback,
     pub on_prev_match: ActionCallback,
     pub on_next_match: ActionCallback,
@@ -50,6 +50,8 @@ pub enum PaneAction {
     ToggleSplitOverlay(PaneId),
     OpenSnippets,
     ToggleFind,
+    Reconnect,
+    ShowTabError,
     Close(PaneId),
 }
 
@@ -171,6 +173,8 @@ pub fn render_pane_tree(
     workspace_id: u64,
     node: &PaneNode,
     active: PaneId,
+    tab_status: Option<&TabStatus>,
+    can_reconnect: bool,
     inline_load: Option<&InlineServerLoadDisplay>,
     split_overlay_pane: Option<PaneId>,
     content: &mut dyn FnMut(&WorkspacePane) -> AnyElement,
@@ -184,6 +188,8 @@ pub fn render_pane_tree(
         node,
         active,
         can_close,
+        tab_status,
+        can_reconnect,
         inline_load,
         split_overlay_pane,
         content,
@@ -199,6 +205,8 @@ fn render_pane_node(
     node: &PaneNode,
     active: PaneId,
     can_close: bool,
+    tab_status: Option<&TabStatus>,
+    can_reconnect: bool,
     inline_load: Option<&InlineServerLoadDisplay>,
     split_overlay_pane: Option<PaneId>,
     content: &mut dyn FnMut(&WorkspacePane) -> AnyElement,
@@ -225,6 +233,8 @@ fn render_pane_node(
                     first,
                     active,
                     true,
+                    tab_status,
+                    can_reconnect,
                     inline_load,
                     split_overlay_pane,
                     content,
@@ -237,6 +247,8 @@ fn render_pane_node(
                     second,
                     active,
                     true,
+                    tab_status,
+                    can_reconnect,
                     inline_load,
                     split_overlay_pane,
                     content,
@@ -439,6 +451,154 @@ fn render_pane_node(
                     .flex_shrink(1.0)
                     .flex_basis(relative(0.0)),
             );
+
+            // Zero-height-cost connection status & Reconnect pill on the active pane toolbar
+            // when a tab is Errored or Disconnected (details open cleanly in the floating toast).
+            if id == active
+                && let Some(status) = tab_status
+            {
+                match status {
+                    TabStatus::Error(_) => {
+                        let show_err_cb = on_action.clone();
+                        let reconnect_cb = on_action.clone();
+                        let mut pill = h_flex()
+                            .h(px(TOOLBAR_CAPSULE_HEIGHT_PX))
+                            .px(px(4.0))
+                            .gap(px(4.0))
+                            .items_center()
+                            .rounded(px(RADIUS_PILL))
+                            .bg(palette.surface)
+                            .border(px(1.0))
+                            .border_color(palette.danger.opacity(0.45))
+                            .child(
+                                h_flex()
+                                    .id(gpui_kit::ElementId::Name(
+                                        format!("pane-{workspace_id}-{id}-status-err").into(),
+                                    ))
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .gap(px(5.0))
+                                    .items_center()
+                                    .rounded(px(RADIUS_PILL))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.danger.opacity(0.12)))
+                                    .on_click(move |_, window, cx| {
+                                        show_err_cb(PaneAction::ShowTabError, window, cx)
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(palette.danger),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_HELP_PX))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.danger)
+                                            .line_height(relative(1.0))
+                                            .child(i18n.text("common", "status_error").to_string()),
+                                    ),
+                            );
+                        if can_reconnect {
+                            pill = pill.child(
+                                h_flex()
+                                    .id(gpui_kit::ElementId::Name(
+                                        format!("pane-{workspace_id}-{id}-reconnect-err").into(),
+                                    ))
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .gap(px(4.0))
+                                    .items_center()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(palette.accent)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.accent_hover))
+                                    .on_click(move |_, window, cx| {
+                                        reconnect_cb(PaneAction::Reconnect, window, cx)
+                                    })
+                                    .child(ui_icon(IconName::RefreshCw, 11.0, palette.on_accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_HELP_PX))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.on_accent)
+                                            .line_height(relative(1.0))
+                                            .child(i18n.text("common", "reconnect").to_string()),
+                                    ),
+                            );
+                        }
+                        toolbar = toolbar.child(pill);
+                    }
+                    TabStatus::Disconnected => {
+                        let reconnect_cb = on_action.clone();
+                        let mut pill = h_flex()
+                            .h(px(TOOLBAR_CAPSULE_HEIGHT_PX))
+                            .px(px(4.0))
+                            .gap(px(4.0))
+                            .items_center()
+                            .rounded(px(RADIUS_PILL))
+                            .bg(palette.surface)
+                            .border(px(1.0))
+                            .border_color(palette.hairline)
+                            .child(
+                                h_flex()
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .gap(px(5.0))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(palette.ink_tertiary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_HELP_PX))
+                                            .text_color(palette.ink_secondary)
+                                            .line_height(relative(1.0))
+                                            .child(
+                                                i18n.text("common", "status_disconnected")
+                                                    .to_string(),
+                                            ),
+                                    ),
+                            );
+                        if can_reconnect {
+                            pill = pill.child(
+                                h_flex()
+                                    .id(gpui_kit::ElementId::Name(
+                                        format!("pane-{workspace_id}-{id}-reconnect-disc").into(),
+                                    ))
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .gap(px(4.0))
+                                    .items_center()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(palette.accent)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.accent_hover))
+                                    .on_click(move |_, window, cx| {
+                                        reconnect_cb(PaneAction::Reconnect, window, cx)
+                                    })
+                                    .child(ui_icon(IconName::RefreshCw, 11.0, palette.on_accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_HELP_PX))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.on_accent)
+                                            .line_height(relative(1.0))
+                                            .child(i18n.text("common", "reconnect").to_string()),
+                                    ),
+                            );
+                        }
+                        toolbar = toolbar.child(pill);
+                    }
+                    TabStatus::Connected | TabStatus::Connecting => {}
+                }
+            }
 
             // Capsule 3: `[Snippets | Find]` quick actions on Terminal panes.
             if pane.tool == PaneTool::Terminal {
@@ -948,78 +1108,6 @@ pub fn render_workspace_view(
             }
         }
         body = body.child(tab_bar);
-    }
-
-    let active_tab = active_tab_id.and_then(|id| workspace_tabs.iter().find(|tab| tab.id == id));
-
-    if let Some(tab) = active_tab {
-        match &tab.status {
-            TabStatus::Error(message) => {
-                let reconnect_cb = callbacks.on_reconnect_tab.clone();
-                let tab_id = tab.id;
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .gap(px(8.0))
-                        .items_center()
-                        .justify_between()
-                        .bg(palette.danger)
-                        .child(
-                            div()
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_on_fill(palette.danger))
-                                .child(format!(
-                                    "{}: {message}",
-                                    i18n.text("common", "status_error")
-                                )),
-                        )
-                        .when(!tab.target.is_ephemeral(), |row| {
-                            row.child(
-                                Button::new("tab-reconnect-err")
-                                    .label(i18n.text("common", "reconnect"))
-                                    .on_click(move |_event, window, cx| {
-                                        reconnect_cb(tab_id, window, cx)
-                                    }),
-                            )
-                        }),
-                );
-            }
-            TabStatus::Disconnected => {
-                let reconnect_cb = callbacks.on_reconnect_tab.clone();
-                let tab_id = tab.id;
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .gap(px(8.0))
-                        .items_center()
-                        .justify_between()
-                        .bg(palette.surface)
-                        .border_b(px(1.0))
-                        .border_color(palette.hairline)
-                        .child(
-                            div()
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_secondary)
-                                .child(i18n.text("common", "status_disconnected").to_string()),
-                        )
-                        .when(!tab.target.is_ephemeral(), |row| {
-                            row.child(
-                                Button::new("tab-reconnect-disc")
-                                    .primary()
-                                    .label(i18n.text("common", "reconnect"))
-                                    .on_click(move |_event, window, cx| {
-                                        reconnect_cb(tab_id, window, cx)
-                                    }),
-                            )
-                        }),
-                );
-            }
-            TabStatus::Connected | TabStatus::Connecting => {}
-        }
     }
 
     // Always-Dark Terminal Scrollback Find bar (`terminal_bg` + `terminal_fg` + `accent` match badge).

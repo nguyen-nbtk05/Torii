@@ -25,6 +25,7 @@ use ssh::snippet::{BatchSnippetControl, BatchSnippetEvent, SnippetOutputStream, 
 use tokio::sync::mpsc;
 
 use crate::app::i18n::I18n;
+use crate::app::state::ToastTone;
 use crate::app::{AppServices, UiEvent};
 use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
 use crate::theme::{
@@ -95,7 +96,6 @@ pub struct SnippetsView {
     batch_modal_open: bool,
     control: Option<BatchSnippetControl>,
     results: Vec<ServerResultCard>,
-    error: Option<String>,
     events: mpsc::UnboundedSender<ViewEvent>,
 }
 
@@ -167,7 +167,6 @@ impl SnippetsView {
             batch_modal_open: false,
             control: None,
             results: Vec::new(),
-            error: None,
             events,
         };
         view.reload(cx);
@@ -208,34 +207,42 @@ impl SnippetsView {
         });
     }
 
+    fn emit_toast(&self, tone: ToastTone, message: String) {
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast { tone, message })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before snippet status toast was delivered");
+        }
+    }
+
     fn handle_event(&mut self, event: ViewEvent, cx: &mut Context<Self>) {
         match event {
             ViewEvent::Loaded(Ok(mut snippets)) => {
                 snippets.sort_by(|left, right| left.name.cmp(&right.name));
                 self.snippets = snippets;
-                self.error = None;
             }
             ViewEvent::Loaded(Err(err)) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
             }
             ViewEvent::Saved(Err(err)) => {
                 self.saving = false;
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
             }
             ViewEvent::Saved(Ok(())) => {
                 self.saving = false;
                 self.form_open = false;
                 self.form.editing = None;
-                self.error = None;
                 self.reload(cx);
             }
             ViewEvent::BatchStarted { run_id, control } if run_id == self.active_run_id => {
                 self.control = Some(control);
-                self.error = None;
             }
             ViewEvent::BatchError { run_id, message } if run_id == self.active_run_id => {
                 self.control = None;
-                self.error = Some(message);
+                self.emit_toast(ToastTone::Error, message);
             }
             ViewEvent::Batch {
                 run_id,
@@ -321,7 +328,6 @@ impl SnippetsView {
             .update(cx, |input, cx| input.set_value(tags, window, cx));
         self.form.editing = snippet;
         self.form_open = true;
-        self.error = None;
         cx.notify();
     }
 
@@ -333,7 +339,10 @@ impl SnippetsView {
         let description = self.form.description.read(cx).value().trim().to_owned();
         let command = self.form.command.read(cx).value().to_string();
         if name.is_empty() || command.trim().is_empty() {
-            self.error = Some(self.i18n.text("snippets", "validation_required").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("snippets", "validation_required").into(),
+            );
             cx.notify();
             return;
         }
@@ -371,12 +380,11 @@ impl SnippetsView {
             updated_at_ms: now,
         };
         if let Err(err) = snippet.validate() {
-            self.error = Some(err.to_string());
+            self.emit_toast(ToastTone::Error, err.to_string());
             cx.notify();
             return;
         }
         self.saving = true;
-        self.error = None;
         let repo = self.services.snippets.clone();
         let events = self.events.clone();
         self.services.runtime.clone().spawn(async move {
@@ -408,14 +416,17 @@ impl SnippetsView {
         cx: &mut Context<Self>,
     ) {
         if !validate_target_selection(send_to_terminal, self.selected_targets.len()) {
-            self.error = Some(self.i18n.text("snippets", "select_target").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("snippets", "select_target").into(),
+            );
             cx.notify();
             return;
         }
         let placeholders = match domain::model::snippet::extract_placeholders(&snippet.command) {
             Ok(list) => list,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -440,7 +451,6 @@ impl SnippetsView {
             inputs,
             _subs: subs,
         });
-        self.error = None;
         cx.notify();
     }
 
@@ -456,7 +466,7 @@ impl SnippetsView {
         let rendered = match render_snippet_entries(&pending.snippet.command, &entries) {
             Ok(cmd) => cmd,
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.emit_toast(ToastTone::Error, err.to_string());
                 cx.notify();
                 return;
             }
@@ -475,7 +485,10 @@ impl SnippetsView {
         }
         let targets: Vec<ServerId> = self.selected_targets.iter().copied().collect();
         if targets.is_empty() {
-            self.error = Some(self.i18n.text("snippets", "select_target").into());
+            self.emit_toast(
+                ToastTone::Warning,
+                self.i18n.text("snippets", "select_target").into(),
+            );
             cx.notify();
             return;
         }
@@ -487,7 +500,6 @@ impl SnippetsView {
         self.batch_modal_open = true;
         let run_id = self.active_run_id;
         self.results.clear();
-        self.error = None;
         let runner = self.services.snippet_runner.clone();
         let events = self.events.clone();
         self.services.runtime.clone().spawn(async move {
@@ -642,21 +654,6 @@ impl Render for SnippetsView {
                             .child(self.snippets.len().to_string()),
                     ),
             );
-
-        if let Some(error) = &self.error {
-            body = body.child(
-                div()
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.surface)
-                    .border(px(1.0))
-                    .border_color(palette.danger)
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.danger)
-                    .child(error.clone()),
-            );
-        }
 
         // Compact target server chips.
         let mut target_row = h_flex().gap(px(6.0)).flex_wrap().items_center().child(

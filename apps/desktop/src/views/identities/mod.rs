@@ -1,6 +1,6 @@
 //! Reusable SSH identities manager with floating `+ Add Identity` modal and `known_hosts` import.
 
-use domain::model::{AuthMethod, Identity, IdentityId, KnownHostsImportSummary};
+use domain::model::{AuthMethod, Identity, IdentityId};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -19,8 +19,8 @@ use crate::components::ui::{
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
-    FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
-    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_PILL, RADIUS_SM, SPACE_MD,
+    SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Form inputs owned by the Identities modal editor.
@@ -37,7 +37,6 @@ pub struct IdentityEditorForm {
 #[allow(clippy::too_many_arguments)]
 pub fn render_identities_view(
     identities: &[Identity],
-    import_summary: Option<&KnownHostsImportSummary>,
     i18n: &I18n,
     on_open_editor: ActionCallback,
     on_delete_identity: ValueCallback<IdentityId>,
@@ -232,7 +231,7 @@ pub fn render_identities_view(
         }
     }
 
-    let mut scroll_body = v_flex()
+    let scroll_body = v_flex()
         .w_full()
         .px(px(PAGE_PADDING_X_PX))
         .pt(px(SPACE_XS))
@@ -244,41 +243,8 @@ pub fn render_identities_view(
                 .font_weight(gpui_kit::FontWeight::BOLD)
                 .text_color(palette.ink_primary)
                 .child(i18n.text("identities", "title").to_string()),
-        );
-
-    if let Some(summary) = import_summary {
-        let imported = summary.imported.to_string();
-        let revoked = summary.revoked.to_string();
-        let existing = summary.skipped_existing.to_string();
-        let comments = summary.skipped_comments.to_string();
-        let unsupported = summary.skipped_unsupported.to_string();
-        let message = i18n.format(
-            "identities",
-            "import_summary",
-            &[
-                ("imported", &imported),
-                ("revoked", &revoked),
-                ("existing", &existing),
-                ("comments", &comments),
-                ("unsupported", &unsupported),
-            ],
-        );
-        scroll_body = scroll_body.child(
-            div()
-                .px(px(SPACE_MD))
-                .py(px(SPACE_SM))
-                .rounded(px(RADIUS_MD))
-                .bg(palette.surface)
-                .border(px(1.0))
-                .border_color(palette.hairline)
-                .shadow(palette.pill_shadow())
-                .text_size(px(FONT_HELP_PX))
-                .text_color(palette.ink_primary)
-                .child(message),
-        );
-    }
-
-    scroll_body = scroll_body.child(table_card);
+        )
+        .child(table_card);
 
     v_flex()
         .relative()

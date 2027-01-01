@@ -27,9 +27,8 @@ use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::theme::motion::spring_meter;
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_METRIC_MD_PX,
-    FONT_METRIC_XL_PX, FONT_TITLE_PX, MONITOR_WIDE_BREAKPOINT_PX, RADIUS_CARD, RADIUS_MD,
-    RADIUS_MICRO, RADIUS_PILL, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    UiPalette,
+    FONT_METRIC_XL_PX, FONT_TITLE_PX, MONITOR_WIDE_BREAKPOINT_PX, RADIUS_CARD, RADIUS_MICRO,
+    RADIUS_PILL, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, UiPalette,
 };
 
 const COLLAPSED_CORE_LIMIT: usize = 16;
@@ -283,6 +282,10 @@ impl MonitorView {
             }
             cx.notify();
         }
+    }
+
+    pub fn phase(&self) -> &MonitorPhase {
+        &self.state.phase
     }
 
     pub fn apply_event(&mut self, event: MonitorEvent, cx: &mut Context<Self>) {
@@ -1574,61 +1577,12 @@ impl Render for MonitorView {
             ));
         }
 
-        let mut banner: Option<AnyElement> = None;
-        match &state.phase {
-            MonitorPhase::Unavailable { .. } => {
-                banner = Some(
-                    div()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(RADIUS_MD))
-                        .bg(palette.warning)
-                        .text_size(px(FONT_HELP_PX))
-                        .text_color(palette.ink_on_fill(palette.warning))
-                        .child(i18n.text("monitor", "unavailable_message").to_string())
-                        .into_any_element(),
-                );
-            }
-            MonitorPhase::Failed { message } => {
-                banner = Some(
-                    div()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(RADIUS_MD))
-                        .bg(palette.danger)
-                        .text_size(px(FONT_HELP_PX))
-                        .text_color(palette.ink_on_fill(palette.danger))
-                        .child(i18n.format("monitor", "failed_message", &[("message", message)]))
-                        .into_any_element(),
-                );
-            }
-            MonitorPhase::Checking { .. } => {
-                banner = Some(
-                    div()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(RADIUS_MD))
-                        .bg(palette.surface)
-                        .border(px(1.0))
-                        .border_color(palette.hairline)
-                        .text_size(px(FONT_HELP_PX))
-                        .text_color(palette.ink_secondary)
-                        .child(i18n.text("monitor", "status_checking").to_string())
-                        .into_any_element(),
-                );
-            }
-            _ => {}
-        }
-
         let mut dashboard = v_flex()
             .w_full()
             .p(px(SPACE_LG))
             .gap(px(SPACE_LG))
             .bg(palette.window)
             .child(toolbar);
-        if let Some(banner) = banner {
-            dashboard = dashboard.child(banner);
-        }
         if wide {
             let mut left = v_flex()
                 .flex_grow(1.0)

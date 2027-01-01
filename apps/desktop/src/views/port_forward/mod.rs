@@ -24,13 +24,14 @@ use ssh::forward::ForwardRuntimeState;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::AppServices;
 use crate::app::i18n::I18n;
+use crate::app::state::ToastTone;
+use crate::app::{AppServices, UiEvent};
 use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX,
-    FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL,
-    RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_PILL, RADIUS_SM, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 struct RuleForm {
@@ -98,7 +99,6 @@ pub struct PortForwardView {
     form_open: bool,
     saving: bool,
     pending_warning: Option<ForwardAction>,
-    error: Option<String>,
     generation: u64,
     events: mpsc::UnboundedSender<ViewEvent>,
     status_ids: watch::Sender<Vec<PortForwardId>>,
@@ -168,7 +168,6 @@ impl PortForwardView {
             form_open: false,
             saving: false,
             pending_warning: None,
-            error: None,
             generation: 0,
             events,
             status_ids,
@@ -266,7 +265,21 @@ impl PortForwardView {
     }
 
     fn show_error(&mut self, error: DomainError, cx: &mut Context<Self>) {
-        self.error = Some(error.to_string());
+        let tone = match error {
+            DomainError::Validation(_) => ToastTone::Warning,
+            _ => ToastTone::Error,
+        };
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast {
+                tone,
+                message: error.to_string(),
+            })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before port forward error toast was delivered");
+        }
         cx.notify();
     }
 
@@ -329,7 +342,6 @@ impl PortForwardView {
         });
         self.form.editing = rule;
         self.form_open = true;
-        self.error = None;
         cx.notify();
     }
 
@@ -402,7 +414,6 @@ impl PortForwardView {
         if self.pending_warning.is_some() || self.busy.contains(&action.id()) {
             return;
         }
-        self.error = None;
         if action.exposed_rule().is_some() {
             self.pending_warning = Some(action);
             cx.notify();
@@ -1076,21 +1087,6 @@ impl Render for PortForwardView {
                     .text_color(palette.ink_primary)
                     .child(self.i18n.text("port_forward", "title").to_owned()),
             );
-
-        if let Some(error) = &self.error {
-            body = body.child(
-                div()
-                    .border(px(1.0))
-                    .border_color(palette.danger)
-                    .rounded(px(RADIUS_MD))
-                    .bg(palette.surface)
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.danger)
-                    .child(error.clone()),
-            );
-        }
 
         if self.rules.is_empty() {
             body = body.child(
