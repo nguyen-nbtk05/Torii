@@ -1,0 +1,70 @@
+name: Security
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "apps/*/Cargo.toml"
+      - "crates/*/Cargo.toml"
+      - "xtask/Cargo.toml"
+      - ".github/workflows/security.yml"
+
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "apps/*/Cargo.toml"
+      - "crates/*/Cargo.toml"
+      - "xtask/Cargo.toml"
+      - ".github/workflows/security.yml"
+
+  schedule:
+    - cron: "0 2 * * 1"
+
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    name: Dependency Policy (cargo-deny)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Run cargo-deny checks
+        run: cargo deny check advisories bans licenses sources
+
+  cargo-audit:
+    name: Vulnerability Audit (cargo-audit)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Run RustSec vulnerability audit
+        run: cargo audit

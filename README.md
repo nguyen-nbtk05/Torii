@@ -25,6 +25,8 @@ cargo test --workspace --all-targets
 
 `cargo xtask quality` is pure Rust and checks naming rules, links, and English/Vietnamese heading parity.
 
+Prebuilt Windows portable archives require the 64-bit Microsoft Visual C++ Redistributable if it is not already installed on the host machine.
+
 ## Documentation
 
 | Topic | Document |
@@ -38,6 +40,7 @@ cargo test --workspace --all-targets
 | VNC and RDP session drivers | [Remote desktop contract](docs/contracts/remote-desktop-contract.md) |
 | Branching, testing, and coding rules | [Project agent instructions](AGENTS.md) |
 | Contributing workflow and pull request checks | [Contributing guide](CONTRIBUTING.md) |
+| Vulnerability reporting and security boundaries | [Security policy](SECURITY.md) |
 
 ## License
 

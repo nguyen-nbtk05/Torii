@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Torii
+GenericName=SSH & Server Workspace
+Comment=Native GPU-accelerated desktop SSH, SFTP, monitoring, and remote desktop client
+Exec=torii
+Icon=torii
+Terminal=false
+Categories=Network;System;TerminalEmulator;
+Keywords=ssh;sftp;terminal;monitor;vnc;rdp;server;
+StartupNotify=true
+StartupWMClass=Torii
