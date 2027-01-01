@@ -15,6 +15,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::select::{SearchableVec, Select, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -30,7 +31,7 @@ use crate::app::vault_store::VaultUiStatus;
 use crate::components::privacy::PrivacyRedactionLevel;
 use crate::components::ui::{inset_hairline, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::fonts::{ResolvedTerminalFont, TerminalFontOption, build_terminal_font_catalog};
+use crate::theme::fonts::{ResolvedTerminalFont, TerminalFontOption};
 use crate::theme::motion::page_arrival_animation;
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
@@ -209,7 +210,7 @@ pub fn filter_settings_categories(query: &str) -> Vec<SettingsCategory> {
 /// Editable input controls owned by the Settings view.
 pub struct SettingsForm {
     pub search: Entity<InputState>,
-    pub font_family: Entity<InputState>,
+    pub font_family: Entity<SelectState<SearchableVec<TerminalFontOption>>>,
     pub font_size: Entity<InputState>,
     pub scrollback_lines: Entity<InputState>,
     pub local_shell_program: Entity<InputState>,
@@ -233,7 +234,6 @@ pub struct SettingsCallbacks {
     pub on_toggle_paste_guard: ActionCallback,
     pub on_set_osc52_policy: ValueCallback<Osc52Policy>,
     pub on_set_monitor_interval: ValueCallback<u16>,
-    pub on_select_font_family: ValueCallback<String>,
     pub on_rescan_fonts: ActionCallback,
     pub on_save_terminal: ActionCallback,
 }
@@ -615,7 +615,6 @@ pub fn render_settings_view(
     always_show_session_tabs: bool,
     privacy_redaction: PrivacyRedactionLevel,
     available_width_px: f32,
-    installed_fonts: &[String],
     resolved_font: &ResolvedTerminalFont,
     settings: &AppSettings,
     form: &SettingsForm,
@@ -1065,254 +1064,71 @@ pub fn render_settings_view(
                 }
                 let save_cb = callbacks.on_save_terminal.clone();
                 let rescan_cb = callbacks.on_rescan_fonts.clone();
-                let font_catalog = build_terminal_font_catalog(installed_fonts);
-                let active_configured = settings.terminal.font_family.trim();
 
-                let (status_label, status_color, status_bg) = if !resolved_font.matched_installed {
-                    (
-                        i18n.format(
-                            "settings",
-                            "font_status_missing_fallback",
-                            &[("fallback", &resolved_font.primary_family)],
-                        ),
-                        palette.warning,
-                        palette.warning.opacity(0.14),
+                let base_status = if !resolved_font.matched_installed {
+                    i18n.format(
+                        "settings",
+                        "font_status_missing_fallback",
+                        &[("fallback", &resolved_font.primary_family)],
                     )
                 } else if resolved_font.is_nerd_font {
-                    (
-                        i18n.text("settings", "font_status_installed_nerd")
-                            .to_string(),
-                        palette.success,
-                        palette.success_halo,
-                    )
+                    i18n.text("settings", "font_status_installed_nerd")
+                        .to_string()
                 } else if resolved_font.is_builtin {
-                    (
-                        i18n.text("settings", "font_status_builtin").to_string(),
-                        palette.accent,
-                        palette.accent_fill,
-                    )
+                    i18n.text("settings", "font_status_builtin").to_string()
                 } else {
-                    (
-                        i18n.text("settings", "font_status_installed").to_string(),
-                        palette.success,
-                        palette.success_halo,
+                    i18n.text("settings", "font_status_installed").to_string()
+                };
+                let font_subtitle = match &resolved_font.nerd_font_fallback {
+                    Some(nerd_fb) => format!(
+                        "{base_status} · {}",
+                        i18n.format(
+                            "settings",
+                            "font_nerd_fallback_active",
+                            &[("font", nerd_fb)],
+                        )
+                    ),
+                    None => base_status,
+                };
+
+                let font_control = h_flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div().w(px(260.0)).child(
+                            Select::new(&form.font_family)
+                                .menu_width(px(280.0))
+                                .menu_max_h(px(320.0))
+                                .search_placeholder(
+                                    i18n.text("settings", "font_search_placeholder").to_string(),
+                                ),
+                        ),
                     )
-                };
-
-                let render_font_chip = |opt: &TerminalFontOption, idx: usize, section: &str| {
-                    let active = opt.family.eq_ignore_ascii_case(active_configured)
-                        || (resolved_font.matched_installed
-                            && opt
-                                .family
-                                .eq_ignore_ascii_case(&resolved_font.primary_family));
-                    let cb = callbacks.on_select_font_family.clone();
-                    let family_owned = opt.family.clone();
-                    let mut chip = h_flex()
-                        .id(ElementId::Name(format!("term-font-{section}-{idx}").into()))
-                        .h(px(30.0))
-                        .px(px(10.0))
-                        .gap(px(6.0))
-                        .items_center()
-                        .rounded(px(RADIUS_MD))
-                        .cursor_pointer()
-                        .border(px(1.0))
-                        .bg(if active {
-                            palette.accent_fill
-                        } else if opt.is_installed {
-                            palette.surface_elevated
-                        } else {
-                            palette.control_fill.opacity(0.55)
-                        })
-                        .border_color(if active {
-                            palette.accent
-                        } else {
-                            palette.hairline
-                        })
-                        .when(!active, |el| el.hover(move |s| s.bg(palette.row_hover)))
-                        .on_click(move |_, window, cx| cb(family_owned.clone(), window, cx));
-
-                    if active {
-                        chip = chip.child(ui_icon(IconName::Check, 12.0, palette.accent));
-                    }
-
-                    let mut name_div = div()
-                        .text_size(px(FONT_HELP_PX))
-                        .font_weight(if active {
-                            gpui_kit::FontWeight::SEMIBOLD
-                        } else {
-                            gpui_kit::FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            palette.accent
-                        } else if opt.is_installed {
-                            palette.ink_primary
-                        } else {
-                            palette.ink_secondary
-                        })
-                        .whitespace_nowrap()
-                        .child(opt.family.clone());
-                    if opt.is_installed {
-                        name_div = name_div.font_family(opt.family.clone());
-                    }
-                    chip = chip.child(name_div);
-
-                    if opt.is_nerd_font {
-                        chip = chip.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(RADIUS_XS))
-                                .bg(if active {
-                                    palette.accent
-                                } else {
-                                    palette.accent_fill
-                                })
-                                .text_size(px(FONT_AXIS_PX))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(if active {
-                                    palette.on_accent
-                                } else {
-                                    palette.accent
-                                })
-                                .child("NF"),
-                        );
-                    } else if opt.is_builtin {
-                        chip = chip.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(RADIUS_XS))
-                                .bg(palette.control_fill)
-                                .text_size(px(FONT_AXIS_PX))
-                                .text_color(palette.ink_secondary)
-                                .child(i18n.text("settings", "font_badge_builtin").to_string()),
-                        );
-                    }
-
-                    chip
-                };
-
-                let mut available_chips = h_flex().w_full().gap(px(6.0)).flex_wrap();
-                for (idx, opt) in font_catalog.available.iter().enumerate() {
-                    available_chips = available_chips.child(render_font_chip(opt, idx, "avail"));
-                }
-
-                let mut picker_section = v_flex()
-                    .w_full()
-                    .px(px(18.0))
-                    .py(px(12.0))
-                    .gap(px(SPACE_SM))
                     .child(
                         h_flex()
-                            .w_full()
+                            .id("rescan-terminal-fonts")
+                            .size(px(30.0))
                             .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_SM))
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_HELP_PX))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.ink_secondary)
-                                            .child(
-                                                i18n.text("settings", "font_options_available")
-                                                    .to_string(),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(status_bg)
-                                            .text_size(px(FONT_AXIS_PX))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(status_color)
-                                            .child(status_label),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("rescan-terminal-fonts")
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .gap(px(5.0))
-                                    .items_center()
-                                    .rounded(px(RADIUS_SM))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(palette.row_hover))
-                                    .on_click(move |_, window, cx| rescan_cb(window, cx))
-                                    .child(ui_icon(
-                                        IconName::RefreshCw,
-                                        12.0,
-                                        palette.ink_secondary,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_HELP_PX))
-                                            .text_color(palette.ink_secondary)
-                                            .child(
-                                                i18n.text("settings", "font_rescan").to_string(),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(available_chips);
-
-                if let Some(nerd_fb) = &resolved_font.nerd_font_fallback {
-                    picker_section = picker_section.child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.format(
-                                "settings",
-                                "font_nerd_fallback_active",
-                                &[("font", nerd_fb)],
-                            )),
+                            .justify_center()
+                            .rounded(px(RADIUS_SM))
+                            .border(px(1.0))
+                            .border_color(palette.hairline)
+                            .bg(palette.surface_elevated)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
+                            .on_click(move |_, window, cx| rescan_cb(window, cx))
+                            .child(ui_icon(IconName::RefreshCw, 13.0, palette.ink_secondary)),
                     );
-                } else if !resolved_font.is_nerd_font {
-                    picker_section = picker_section.child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_tertiary)
-                            .child(i18n.text("settings", "font_nerd_install_hint").to_string()),
-                    );
-                }
-
-                if !font_catalog.recommended_presets.is_empty() {
-                    let mut preset_chips = h_flex().w_full().gap(px(6.0)).flex_wrap();
-                    for (idx, opt) in font_catalog.recommended_presets.iter().enumerate() {
-                        preset_chips = preset_chips.child(render_font_chip(opt, idx, "preset"));
-                    }
-                    picker_section = picker_section
-                        .child(
-                            div()
-                                .pt(px(4.0))
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_tertiary)
-                                .child(i18n.text("settings", "font_options_presets").to_string()),
-                        )
-                        .child(preset_chips);
-                }
 
                 let font_card = v_flex()
                     .w_full()
                     .child(settings_row(
                         i18n.text("settings", "font_family"),
-                        Some(i18n.text("settings", "font_family_help")),
-                        div()
-                            .w(px(236.0))
-                            .child(Input::new(&form.font_family))
-                            .into_any_element(),
+                        Some(&font_subtitle),
+                        font_control.into_any_element(),
                         true,
                         palette,
                     ))
-                    .child(inset_hairline(palette))
-                    .child(picker_section)
                     .child(inset_hairline(palette))
                     .child(settings_row(
                         i18n.text("settings", "font_size"),

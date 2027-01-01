@@ -33,7 +33,8 @@ use domain::traits::{
 };
 use domain::{DomainError, DomainResult, SecretString};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::component::{ActiveTheme, v_flex};
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
+use gpui_kit::component::{ActiveTheme, IndexPath, v_flex};
 use gpui_kit::{
     AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
@@ -85,7 +86,8 @@ use crate::components::{
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
 use crate::theme::fonts::{
-    ResolvedTerminalFont, resolve_installed_font_family, resolve_terminal_font_spec,
+    ResolvedTerminalFont, build_terminal_font_dropdown_list, resolve_installed_font_family,
+    resolve_terminal_font_spec,
 };
 use crate::theme::motion::page_arrival_animation;
 use crate::theme::{SIDEBAR_COLLAPSED_PX, UiPalette, apply_ui_theme};
@@ -681,11 +683,22 @@ impl ToriiApp {
                 cx.notify();
             }
         });
+        let installed_fonts = cx.text_system().all_font_names();
+        let (font_options, font_selected_row) = build_terminal_font_dropdown_list(
+            &installed_fonts,
+            &initial_settings.terminal.font_family,
+        );
+        let font_selected_ix = font_selected_row.map(|row| IndexPath::default().row(row));
         let settings_form = SettingsForm {
             search: settings_search,
             font_family: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(initial_settings.terminal.font_family.clone())
+                SelectState::new(
+                    SearchableVec::new(font_options),
+                    font_selected_ix,
+                    window,
+                    cx,
+                )
+                .searchable(true)
             }),
             font_size: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -837,9 +850,9 @@ impl ToriiApp {
         let font_family_sub = cx.subscribe_in(
             &settings_form.font_family,
             window,
-            |app, _input, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    app.handle_save_terminal_settings(window, cx);
+            |app, _select, event, window, cx| {
+                if let SelectEvent::Confirm(Some(family)) = event {
+                    app.handle_select_terminal_font(family.clone(), window, cx);
                 }
             },
         );
@@ -861,7 +874,6 @@ impl ToriiApp {
                 }
             },
         );
-        let installed_fonts = cx.text_system().all_font_names();
         let window_activation_sub = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 gpui_kit::base::apply_system_reduce_motion(cx);
@@ -1897,6 +1909,18 @@ impl ToriiApp {
         )
     }
 
+    fn refresh_font_dropdown(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (options, selected_row) = build_terminal_font_dropdown_list(
+            &self.installed_fonts,
+            &self.state.settings.terminal.font_family,
+        );
+        let selected_ix = selected_row.map(|row| IndexPath::default().row(row));
+        self.settings_form.font_family.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(options), window, cx);
+            select.set_selected_index(selected_ix, window, cx);
+        });
+    }
+
     fn handle_select_terminal_font(
         &mut self,
         family: String,
@@ -1909,15 +1933,16 @@ impl ToriiApp {
         }
         let canonical = resolve_installed_font_family(trimmed, &self.installed_fonts)
             .unwrap_or_else(|| trimmed.to_string());
-        self.settings_form.font_family.update(cx, |input, cx| {
-            input.set_value(canonical.clone(), window, cx)
-        });
+        if self.state.settings.terminal.font_family == canonical {
+            return;
+        }
         self.state.settings.terminal.font_family = canonical;
         self.save_settings(window, cx);
     }
 
-    fn handle_rescan_fonts(&mut self, cx: &mut Context<Self>) {
+    fn handle_rescan_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.installed_fonts = cx.text_system().all_font_names();
+        self.refresh_font_dropdown(window, cx);
         self.apply_live_terminal_settings(cx);
         cx.notify();
     }
@@ -1926,13 +1951,6 @@ impl ToriiApp {
         let local_shell = self
             .settings_form
             .local_shell_program
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let raw_family = self
-            .settings_form
-            .font_family
             .read(cx)
             .value()
             .trim()
@@ -1973,15 +1991,19 @@ impl ToriiApp {
         } else {
             Some(local_shell)
         };
-        if !raw_family.is_empty() {
-            let normalized = resolve_installed_font_family(&raw_family, &self.installed_fonts)
-                .unwrap_or(raw_family);
-            if normalized != self.settings_form.font_family.read(cx).value().as_str() {
-                self.settings_form.font_family.update(cx, |input, cx| {
-                    input.set_value(normalized.clone(), window, cx)
-                });
+        if let Some(selected_family) = self
+            .settings_form
+            .font_family
+            .read(cx)
+            .selected_value()
+            .cloned()
+        {
+            let trimmed = selected_family.trim();
+            if !trimmed.is_empty() {
+                candidate.terminal.font_family =
+                    resolve_installed_font_family(trimmed, &self.installed_fonts)
+                        .unwrap_or(selected_family);
             }
-            candidate.terminal.font_family = normalized;
         }
         candidate.terminal.font_size = size_val;
         candidate.terminal.scrollback_lines = scrollback;
@@ -4491,8 +4513,8 @@ impl Render for ToriiApp {
                 drop(weak.update(cx, |app, app_cx| {
                     let settings = app.state.settings.clone();
                     let terminal = settings.terminal;
+                    app.refresh_font_dropdown(window, app_cx);
                     for (input, value) in [
-                        (&app.settings_form.font_family, terminal.font_family),
                         (
                             &app.settings_form.font_size,
                             format!("{:.1}", terminal.font_size),
@@ -5539,19 +5561,11 @@ impl Render for ToriiApp {
                             }));
                         })
                     },
-                    on_select_font_family: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |family: String, window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.handle_select_terminal_font(family, window, app_cx);
-                            }));
-                        })
-                    },
                     on_rescan_fonts: {
                         let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
+                        Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
-                                app.handle_rescan_fonts(app_cx);
+                                app.handle_rescan_fonts(window, app_cx);
                             }));
                         })
                     },
@@ -5725,7 +5739,6 @@ impl Render for ToriiApp {
                     self.state.always_show_session_tabs,
                     self.state.privacy_redaction,
                     settings_available_w,
-                    &self.installed_fonts,
                     &resolved_font,
                     &self.state.settings,
                     &self.settings_form,
