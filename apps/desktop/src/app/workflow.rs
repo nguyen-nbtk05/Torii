@@ -42,8 +42,9 @@ impl ToriiApp {
     pub(super) fn refresh_workflow_context(&mut self, cx: &mut Context<Self>) {
         let servers = &self.state.servers;
         let folders = &self.state.folders;
+        let privacy_redaction = self.state.privacy_redaction;
         self.port_forward_view.update(cx, |view, cx| {
-            view.set_context(servers, folders, &self.i18n, cx)
+            view.set_context(servers, folders, privacy_redaction, &self.i18n, cx)
         });
         self.snippets_view.update(cx, |view, cx| {
             view.set_context(servers, folders, &self.i18n, cx)
@@ -54,7 +55,6 @@ impl ToriiApp {
         for view in self.editor_views.values() {
             view.update(cx, |view, cx| view.set_locale(&self.i18n, cx));
         }
-        let privacy_redaction = self.state.privacy_redaction;
         for view in self.monitor_views.values() {
             view.update(cx, |view, cx| {
                 view.set_locale(self.i18n.clone(), cx);
@@ -523,13 +523,26 @@ impl ToriiApp {
                 self.sync_monitor_visibility(cx);
             }
             PaneAction::ToggleFind => {
+                let mut closed_search = false;
                 if let Some(tab) = self.state.active_tab_mut() {
                     tab.search_open = !tab.search_open;
                     if tab.search_open {
                         self.search_input.update(cx, |input, input_cx| {
                             input.focus(window, input_cx);
                         });
+                    } else {
+                        closed_search = true;
                     }
+                }
+                if closed_search {
+                    if let Some(term_id) = self.state.active_terminal_id()
+                        && let Some(view) = self.terminal_views.get(&term_id).cloned()
+                    {
+                        view.update(cx, |term_view, term_cx| {
+                            term_view.focus_search_match(None, term_cx);
+                        });
+                    }
+                    self.focus_active_terminal_if_workspace(window, cx);
                 }
             }
             PaneAction::Reconnect => {

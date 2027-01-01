@@ -12,13 +12,13 @@ use domain::{DomainError, DomainResult};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
-    relative, rems,
+    AnyElement, AppContext, ClipboardItem, Context, ElementId, Entity, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px, relative, rems,
 };
 use ssh::forward::ForwardRuntimeState;
 use tokio::sync::{mpsc, watch};
@@ -27,11 +27,12 @@ use tokio_util::sync::CancellationToken;
 use crate::app::i18n::I18n;
 use crate::app::state::ToastTone;
 use crate::app::{AppServices, UiEvent};
+use crate::components::PrivacyRedactionLevel;
 use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX,
-    FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_PILL, RADIUS_SM, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL,
+    RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 struct RuleForm {
@@ -91,11 +92,13 @@ enum ViewEvent {
 pub struct PortForwardView {
     services: AppServices,
     i18n: I18n,
+    redaction: PrivacyRedactionLevel,
     servers: Vec<ServerProfile>,
     rules: Vec<PortForwardRule>,
     states: HashMap<PortForwardId, ForwardRuntimeState>,
     busy: HashSet<PortForwardId>,
     form: RuleForm,
+    _form_subs: Vec<Subscription>,
     form_open: bool,
     saving: bool,
     pending_warning: Option<ForwardAction>,
@@ -157,14 +160,31 @@ impl PortForwardView {
             auto_start: false,
             editing: None,
         };
+        let form_subs = [
+            &form.bind_host,
+            &form.bind_port,
+            &form.target_host,
+            &form.target_port,
+        ]
+        .into_iter()
+        .map(|input| {
+            cx.subscribe(input, |_view, _entity, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+        })
+        .collect();
         let mut view = Self {
             services,
             i18n,
+            redaction: PrivacyRedactionLevel::Off,
             servers: Vec::new(),
             rules: Vec::new(),
             states: HashMap::new(),
             busy: HashSet::new(),
             form,
+            _form_subs: form_subs,
             form_open: false,
             saving: false,
             pending_warning: None,
@@ -176,16 +196,30 @@ impl PortForwardView {
         view
     }
 
+    pub fn set_privacy_redaction(
+        &mut self,
+        redaction: PrivacyRedactionLevel,
+        cx: &mut Context<Self>,
+    ) {
+        if self.redaction != redaction {
+            self.redaction = redaction;
+            cx.notify();
+        }
+    }
+
     pub fn set_context(
         &mut self,
         servers: &[ServerProfile],
         _folders: &[Folder],
+        redaction: PrivacyRedactionLevel,
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) {
         let servers_changed = self.servers != servers;
         let locale_changed =
             self.i18n.text("port_forward", "title") != i18n.text("port_forward", "title");
+        let redaction_changed = self.redaction != redaction;
+        self.redaction = redaction;
         if servers_changed {
             self.servers = servers.to_vec();
             if self
@@ -199,6 +233,8 @@ impl PortForwardView {
         }
         if locale_changed {
             self.i18n = i18n.clone();
+            cx.notify();
+        } else if redaction_changed {
             cx.notify();
         }
     }
@@ -343,6 +379,68 @@ impl PortForwardView {
         self.form.editing = rule;
         self.form_open = true;
         cx.notify();
+    }
+
+    fn open_duplicate_form(
+        &mut self,
+        source: &PortForwardRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
+        }
+        let copy_name = format_duplicated_rule_name(
+            &source.name,
+            self.i18n.text("port_forward", "copy_suffix"),
+        );
+        self.form.selected_server = Some(source.server_id);
+        self.form.kind = source.kind;
+        self.form.auto_start = source.auto_start_on_connect;
+        self.form
+            .name
+            .update(cx, |input, cx| input.set_value(copy_name, window, cx));
+        self.form.bind_host.update(cx, |input, cx| {
+            input.set_value(source.bind_host.as_str(), window, cx)
+        });
+        self.form.bind_port.update(cx, |input, cx| {
+            input.set_value(source.bind_port.to_string(), window, cx)
+        });
+        self.form.target_host.update(cx, |input, cx| {
+            input.set_value(
+                source.target_host.as_deref().unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.form.target_port.update(cx, |input, cx| {
+            input.set_value(
+                source
+                    .target_port
+                    .map_or(String::new(), |port| port.to_string()),
+                window,
+                cx,
+            )
+        });
+        // Keep `editing = None` so submitting creates a brand-new persisted rule ID.
+        self.form.editing = None;
+        self.form_open = true;
+        cx.notify();
+    }
+
+    fn copy_ssh_command(&self, command: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+        if self
+            .services
+            .ui_tx
+            .send(UiEvent::StatusToast {
+                tone: ToastTone::Success,
+                message: self.i18n.text("port_forward", "copied_command").to_owned(),
+            })
+            .is_err()
+        {
+            tracing::debug!("UI channel closed before port forward copy toast was delivered");
+        }
     }
 
     fn submit_form(&mut self, cx: &mut Context<Self>) {
@@ -607,34 +705,123 @@ impl PortForwardView {
         } else {
             auto_button.ghost()
         };
+        let selected_server = self
+            .form
+            .selected_server
+            .and_then(|sid| self.servers.iter().find(|server| server.id == sid));
+        let bind_host_val = self.form.bind_host.read(cx).value().to_string();
+        let bind_port_val = self.form.bind_port.read(cx).value().to_string();
+        let target_host_val = self.form.target_host.read(cx).value().to_string();
+        let target_port_val = self.form.target_port.read(cx).value().to_string();
+        let preview_display = format_ssh_forward_command(
+            self.form.kind,
+            &bind_host_val,
+            &bind_port_val,
+            Some(&target_host_val),
+            Some(&target_port_val),
+            selected_server,
+            self.redaction.hides_addresses(),
+        );
+        let preview_copy = format_ssh_forward_command(
+            self.form.kind,
+            &bind_host_val,
+            &bind_port_val,
+            Some(&target_host_val),
+            Some(&target_port_val),
+            selected_server,
+            false,
+        );
+
         body = body
             .child(auto_button.on_click(cx.listener(|view, _, _, cx| {
                 view.form.auto_start = !view.form.auto_start;
                 cx.notify();
             })))
             .child(
-                h_flex()
-                    .pt(px(SPACE_XS))
-                    .justify_end()
-                    .gap(px(SPACE_SM))
+                v_flex()
+                    .w_full()
+                    .gap(px(4.0))
                     .child(
-                        Button::new("forward-form-cancel")
-                            .ghost()
-                            .label(self.i18n.text("common", "cancel"))
-                            .disabled(self.saving)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.form_open = false;
-                                view.form.editing = None;
-                                cx.notify();
-                            })),
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(self.i18n.text("port_forward", "ssh_preview").to_owned()),
                     )
                     .child(
-                        Button::new("forward-form-save")
-                            .primary()
-                            .label(self.i18n.text("common", "save"))
-                            .disabled(self.saving || self.servers.is_empty())
-                            .on_click(cx.listener(|view, _, _, cx| view.submit_form(cx))),
+                        h_flex()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .gap(px(8.0))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(RADIUS_MD))
+                            .bg(palette.surface)
+                            .border(px(1.0))
+                            .border_color(palette.hairline)
+                            .child(
+                                div()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .flex_basis(relative(0.0))
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_CODE_PX - 0.5))
+                                    .text_color(palette.ink_primary)
+                                    .overflow_hidden()
+                                    .child(preview_display),
+                            )
+                            .child(
+                                div()
+                                    .id("forward-form-copy-cli")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .text_color(palette.ink_secondary)
+                                    .hover(move |s| {
+                                        s.bg(palette.row_hover).text_color(palette.ink_primary)
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.copy_ssh_command(preview_copy.clone(), cx);
+                                    }))
+                                    .child(ui_icon(IconName::Copy, 12.0, palette.ink_secondary))
+                                    .child(self.i18n.text("common", "copy").to_owned()),
+                            ),
                     ),
+            );
+
+        let footer = h_flex()
+            .w_full()
+            .flex_none()
+            .px(px(SPACE_LG))
+            .py(px(SPACE_MD))
+            .gap(px(SPACE_SM))
+            .items_center()
+            .justify_end()
+            .border_t(px(1.0))
+            .border_color(palette.hairline)
+            .bg(palette.surface_elevated)
+            .child(
+                Button::new("forward-form-cancel")
+                    .ghost()
+                    .label(self.i18n.text("common", "cancel"))
+                    .disabled(self.saving)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.form_open = false;
+                        view.form.editing = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("forward-form-save")
+                    .primary()
+                    .label(self.i18n.text("common", "save"))
+                    .disabled(self.saving || self.servers.is_empty())
+                    .on_click(cx.listener(|view, _, _, cx| view.submit_form(cx))),
             );
 
         div()
@@ -663,6 +850,7 @@ impl PortForwardView {
                     .id("forward-form-panel")
                     .w_full()
                     .max_w(px(560.0))
+                    .max_h(px(580.0))
                     .rounded(px(RADIUS_CARD))
                     .bg(palette.surface_elevated)
                     .border(px(1.0))
@@ -707,7 +895,22 @@ impl PortForwardView {
                                     .child(ui_icon(IconName::X, 15.0, palette.ink_secondary)),
                             ),
                     )
-                    .child(body),
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(relative(0.0))
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .overflow_y_scrollbar()
+                                    .id("forward-form-scroll")
+                                    .child(body),
+                            ),
+                    )
+                    .child(footer),
             )
     }
 
@@ -755,14 +958,34 @@ impl PortForwardView {
                 ForwardKind::DynamicSocks5 => "dynamic",
             },
         );
-        let server_name = self
+        let server_profile = self
             .servers
             .iter()
-            .find(|server| server.id == rule.server_id)
-            .map_or_else(
-                || self.i18n.text("port_forward", "unknown_server").to_owned(),
-                |server| server.name.clone(),
-            );
+            .find(|server| server.id == rule.server_id);
+        let server_name = server_profile.map_or_else(
+            || self.i18n.text("port_forward", "unknown_server").to_owned(),
+            |server| server.name.clone(),
+        );
+        let bind_port_str = rule.bind_port.to_string();
+        let target_port_str = rule.target_port.map(|p| p.to_string());
+        let ssh_cli_display = format_ssh_forward_command(
+            rule.kind,
+            &rule.bind_host,
+            &bind_port_str,
+            rule.target_host.as_deref(),
+            target_port_str.as_deref(),
+            server_profile,
+            self.redaction.hides_addresses(),
+        );
+        let ssh_cli_copy = format_ssh_forward_command(
+            rule.kind,
+            &rule.bind_host,
+            &bind_port_str,
+            rule.target_host.as_deref(),
+            target_port_str.as_deref(),
+            server_profile,
+            false,
+        );
         let bind_addr = format!("{}:{}", rule.bind_host, rule.bind_port);
         let target_addr = match (&rule.target_host, rule.target_port) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
@@ -825,7 +1048,7 @@ impl PortForwardView {
         }
 
         let mut details = v_flex()
-            .gap(px(3.0))
+            .gap(px(4.0))
             .child(header_row)
             .child(
                 div()
@@ -833,6 +1056,38 @@ impl PortForwardView {
                     .text_size(px(FONT_CODE_PX))
                     .text_color(palette.ink_secondary)
                     .child(route_summary),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.0))
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(palette.control_fill)
+                            .font_family("JetBrains Mono")
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(ssh_cli_display),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("forward-copy-cli-{id}").into()))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(RADIUS_SM))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.control_fill))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_ssh_command(ssh_cli_copy.clone(), cx);
+                            }))
+                            .child(ui_icon(IconName::Copy, 12.0, palette.ink_secondary)),
+                    ),
             )
             .child(
                 div()
@@ -850,6 +1105,7 @@ impl PortForwardView {
         }
         let start_rule = rule.clone();
         let restart_rule = rule.clone();
+        let duplicate_rule = rule.clone();
         let edit_rule = rule.clone();
         let actions = h_flex()
             .gap(px(6.0))
@@ -898,6 +1154,27 @@ impl PortForwardView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.request(ForwardAction::Restart(restart_rule.clone()), cx)
                     })),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("forward-duplicate-{id}").into()))
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_secondary)
+                    .hover(move |s| s.bg(palette.control_fill).text_color(palette.ink_primary))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !view.saving {
+                            view.open_duplicate_form(&duplicate_rule, window, cx);
+                        }
+                    }))
+                    .child(ui_icon(IconName::Copy, 12.0, palette.ink_secondary))
+                    .child(self.i18n.text("common", "duplicate").to_owned()),
             )
             .child(
                 div()
@@ -1248,9 +1525,173 @@ impl PortForwardView {
     }
 }
 
+fn format_host_token(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return "<host>".to_string();
+    }
+    if trimmed.contains(':') && !trimmed.starts_with('[') && !trimmed.ends_with(']') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format the pre-filled rule name when duplicating an existing forwarding rule.
+pub fn format_duplicated_rule_name(source_name: &str, copy_suffix: &str) -> String {
+    let trimmed = source_name.trim();
+    if trimmed.is_empty() {
+        copy_suffix.to_string()
+    } else {
+        format!("{trimmed} ({copy_suffix})")
+    }
+}
+
+/// Render the equivalent OpenSSH CLI command (`ssh -N -L/-R/-D ...`) for a forwarding rule.
+pub fn format_ssh_forward_command(
+    kind: ForwardKind,
+    bind_host: &str,
+    bind_port: &str,
+    target_host: Option<&str>,
+    target_port: Option<&str>,
+    server: Option<&ServerProfile>,
+    redact_addresses: bool,
+) -> String {
+    let bind_h = if redact_addresses {
+        "•••".to_string()
+    } else {
+        format_host_token(bind_host)
+    };
+    let bind_p = if bind_port.trim().is_empty() {
+        "<port>"
+    } else {
+        bind_port.trim()
+    };
+    let flag_spec = match kind {
+        ForwardKind::Local | ForwardKind::Remote => {
+            let flag = if kind == ForwardKind::Local {
+                "-L"
+            } else {
+                "-R"
+            };
+            let tgt_h = if redact_addresses {
+                "•••".to_string()
+            } else {
+                format_host_token(target_host.unwrap_or(""))
+            };
+            let tgt_p = target_port
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("<port>");
+            format!("{flag} {bind_h}:{bind_p}:{tgt_h}:{tgt_p}")
+        }
+        ForwardKind::DynamicSocks5 => format!("-D {bind_h}:{bind_p}"),
+    };
+    let mut parts = vec!["ssh".to_string(), "-N".to_string(), flag_spec];
+    if let Some(srv) = server {
+        if srv.port != 22 {
+            parts.push(format!("-p {}", srv.port));
+        }
+        let dest_host = if redact_addresses {
+            "•••.•••".to_string()
+        } else {
+            srv.host.clone()
+        };
+        if let Some(user) = srv
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            parts.push(format!("{user}@{dest_host}"));
+        } else {
+            parts.push(dest_host);
+        }
+    } else {
+        parts.push("<server>".to_string());
+    }
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
+    use domain::model::{KeepalivePolicy, TransportKind};
+
     use super::*;
+
+    #[test]
+    fn formats_equivalent_ssh_cli_commands_for_local_remote_dynamic_and_redaction() {
+        let server = ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: "Prod Bastion".into(),
+            host: "bastion.example.com".into(),
+            port: 2222,
+            username: Some("ops".into()),
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::DirectTcp,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        assert_eq!(
+            format_ssh_forward_command(
+                ForwardKind::Local,
+                "127.0.0.1",
+                "5432",
+                Some("10.0.0.8"),
+                Some("5432"),
+                Some(&server),
+                false,
+            ),
+            "ssh -N -L 127.0.0.1:5432:10.0.0.8:5432 -p 2222 ops@bastion.example.com"
+        );
+        assert_eq!(
+            format_ssh_forward_command(
+                ForwardKind::Remote,
+                "0.0.0.0",
+                "8080",
+                Some("127.0.0.1"),
+                Some("3000"),
+                Some(&server),
+                false,
+            ),
+            "ssh -N -R 0.0.0.0:8080:127.0.0.1:3000 -p 2222 ops@bastion.example.com"
+        );
+        assert_eq!(
+            format_ssh_forward_command(
+                ForwardKind::DynamicSocks5,
+                "::1",
+                "1080",
+                None,
+                None,
+                Some(&server),
+                false,
+            ),
+            "ssh -N -D [::1]:1080 -p 2222 ops@bastion.example.com"
+        );
+        // Redacted preview hides bind/target/server hostnames while keeping flag & ports readable.
+        assert_eq!(
+            format_ssh_forward_command(
+                ForwardKind::Local,
+                "127.0.0.1",
+                "5432",
+                Some("10.0.0.8"),
+                Some("5432"),
+                Some(&server),
+                true,
+            ),
+            "ssh -N -L •••:5432:•••:5432 -p 2222 ops@•••.•••"
+        );
+        assert_eq!(
+            format_duplicated_rule_name("Postgres", "Copy"),
+            "Postgres (Copy)"
+        );
+    }
 
     #[test]
     fn warning_is_required_for_every_exposed_save_start_or_restart() {

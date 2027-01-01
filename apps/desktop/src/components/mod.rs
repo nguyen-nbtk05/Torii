@@ -27,5 +27,8 @@ pub use confirm_dialog::{ConfirmDialogProps, render_confirm_dialog};
 pub use host_key_dialog::render_host_key_dialog;
 pub use paste_confirm_dialog::render_paste_confirm_dialog;
 pub use privacy::{PrivacyRedactionLevel, render_redaction_banner};
-pub use sidebar::{LibraryCounts, SidebarProps, render_closed_tab_undo, render_sidebar};
+pub use sidebar::{
+    LibraryCounts, SidebarProps, ordered_sidebar_workspace_ids, render_closed_tab_undo,
+    render_sidebar,
+};
 pub use tls_verify_dialog::render_tls_verify_dialog;

@@ -36,7 +36,7 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::{
     AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Subscription, WeakEntity, Window,
     div, px, relative,
 };
@@ -77,8 +77,8 @@ use crate::app::state::{
 use crate::components::ui::{render_floating_overlay_stack, render_status_toast};
 use crate::components::{
     CommandPaletteProps, ConfirmDialogProps, LibraryCounts, PaletteAction, PaletteMode,
-    PrivacyRedactionLevel, SidebarProps, build_palette_entries, render_closed_tab_undo,
-    render_command_palette, render_confirm_dialog, render_host_key_dialog,
+    PrivacyRedactionLevel, SidebarProps, build_palette_entries, ordered_sidebar_workspace_ids,
+    render_closed_tab_undo, render_command_palette, render_confirm_dialog, render_host_key_dialog,
     render_paste_confirm_dialog, render_redaction_banner, render_sidebar, render_tls_verify_dialog,
     resolve_palette_enter_action, wrap_selection,
 };
@@ -133,6 +133,7 @@ pub enum UiEvent {
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
         settings: Option<AppSettings>,
+        connect_after_save: Option<ServerId>,
     },
     IdentitySaved {
         folders: Vec<Folder>,
@@ -205,6 +206,7 @@ pub enum UiEvent {
         profiles: Vec<RemoteDesktopProfile>,
         saved_id: RemoteDesktopId,
         toast: String,
+        connect_after_save: bool,
     },
     RemoteDesktopTlsVerifyRequested {
         prompt: TlsCertificateInfo,
@@ -1068,6 +1070,7 @@ impl ToriiApp {
                 servers,
                 identities,
                 settings,
+                connect_after_save,
             } => {
                 self.state.folders = folders;
                 self.state.servers = servers;
@@ -1079,6 +1082,9 @@ impl ToriiApp {
                 self.state.clear_server_form = true;
                 self.state.server_editor_open = false;
                 self.state.editing_server_id = None;
+                if let Some(server_id) = connect_after_save {
+                    self.state.pending_connect_server_id = Some(server_id);
+                }
                 self.refresh_workflow_context(cx);
             }
             UiEvent::IdentitySaved {
@@ -1360,6 +1366,7 @@ impl ToriiApp {
                 profiles,
                 saved_id,
                 toast,
+                connect_after_save,
             } => {
                 self.state.remote_desktops = profiles;
                 self.state.set_toast(ToastTone::Success, toast);
@@ -1369,6 +1376,9 @@ impl ToriiApp {
                     self.state.editing_remote_desktop_id = None;
                     self.state.remote_desktop_editor_open = false;
                     self.state.clear_remote_desktop_form = true;
+                }
+                if connect_after_save {
+                    self.state.pending_connect_remote_desktop_id = Some(saved_id);
                 }
                 self.refresh_workflow_context(cx);
             }
@@ -1915,6 +1925,16 @@ impl ToriiApp {
         cx.notify();
     }
 
+    fn is_active_terminal_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if self.state.active_section != NavSection::Workspace {
+            return false;
+        }
+        self.state
+            .active_terminal_id()
+            .and_then(|term_id| self.terminal_views.get(&term_id))
+            .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     fn focus_active_terminal_if_workspace(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.active_section != NavSection::Workspace {
             return;
@@ -2143,6 +2163,8 @@ impl ToriiApp {
 
     fn set_privacy_redaction(&mut self, level: PrivacyRedactionLevel, cx: &mut Context<Self>) {
         self.state.privacy_redaction = level;
+        self.port_forward_view
+            .update(cx, |view, cx| view.set_privacy_redaction(level, cx));
         for view in self.monitor_views.values() {
             view.update(cx, |view, cx| view.set_privacy_redaction(level, cx));
         }
@@ -2320,7 +2342,7 @@ impl ToriiApp {
             }
             if key == "escape" {
                 if self.state.pending_pastes.pop_front().is_some() {
-                    self.focus_active_terminal_if_workspace(window, cx);
+                    // Cancelled multi-line paste confirmation.
                 } else if !self.state.pending_host_keys.is_empty() {
                     self.state.resolve_host_key(HostKeyDecision::Reject);
                 } else if let Some(dialog) = self.state.pending_tls_verify.front() {
@@ -2335,6 +2357,7 @@ impl ToriiApp {
                 } else if self.state.pending_delete_identity.take().is_some() {
                     // Dismissed referenced-identity delete confirmation without deleting.
                 }
+                self.focus_active_terminal_if_workspace(window, cx);
                 cx.notify();
             }
             cx.stop_propagation();
@@ -2344,6 +2367,7 @@ impl ToriiApp {
         if key == "escape" && self.state.palette_mode.is_none() {
             if self.state.open_terminals_menu_open {
                 self.state.open_terminals_menu_open = false;
+                self.focus_active_terminal_if_workspace(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -2356,12 +2380,14 @@ impl ToriiApp {
             if self.state.folder_modal_open {
                 self.state.folder_modal_open = false;
                 self.state.renaming_folder_id = None;
+                self.focus_active_terminal_if_workspace(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
             if self.state.identity_editor_open {
                 self.state.identity_editor_open = false;
+                self.focus_active_terminal_if_workspace(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -2391,9 +2417,40 @@ impl ToriiApp {
                 cx.stop_propagation();
                 return;
             }
+            if self.state.active_section == NavSection::Workspace
+                && self
+                    .state
+                    .active_tab_mut()
+                    .is_some_and(|tab| tab.search_open)
+            {
+                let active_id = self.state.active_terminal_id();
+                if let Some(tab) = self.state.active_tab_mut() {
+                    tab.search_open = false;
+                }
+                if let Some(id) = active_id
+                    && let Some(view) = self.terminal_views.get(&id).cloned()
+                {
+                    view.update(cx, |term_view, term_cx| {
+                        term_view.focus_search_match(None, term_cx);
+                    });
+                }
+                self.focus_active_terminal_if_workspace(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.state.split_overlay_pane.is_some() {
                 self.state.split_overlay_pane = None;
+                self.focus_active_terminal_if_workspace(window, cx);
                 cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // If Escape bubbled all the way to the root while viewing a Workspace (meaning the
+            // terminal did not already consume Esc for Vim/shell), return keyboard focus to the
+            // active terminal pane.
+            if self.state.active_section == NavSection::Workspace {
+                self.focus_active_terminal_if_workspace(window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -2457,17 +2514,39 @@ impl ToriiApp {
             }
         }
 
+        let terminal_focused = self.is_active_terminal_focused(window, cx);
         if primary && !mods.shift && !mods.alt {
             match key {
-                "k" | "K" => {
+                "k" | "K"
+                    if should_intercept_plain_ctrl_shortcut(
+                        key,
+                        mods.control,
+                        mods.platform,
+                        terminal_focused,
+                    ) =>
+                {
                     self.open_palette(PaletteMode::CommandPalette, window, cx);
                     cx.stop_propagation();
                 }
-                "n" | "N" => {
+                "n" | "N"
+                    if should_intercept_plain_ctrl_shortcut(
+                        key,
+                        mods.control,
+                        mods.platform,
+                        terminal_focused,
+                    ) =>
+                {
                     self.open_palette(PaletteMode::NewSession, window, cx);
                     cx.stop_propagation();
                 }
-                "b" | "B" => {
+                "b" | "B"
+                    if should_intercept_plain_ctrl_shortcut(
+                        key,
+                        mods.control,
+                        mods.platform,
+                        terminal_focused,
+                    ) =>
+                {
                     self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
                     cx.notify();
                     cx.stop_propagation();
@@ -2480,8 +2559,10 @@ impl ToriiApp {
                             .is_some_and(|b| (b'1'..=b'9').contains(b)) =>
                 {
                     let slot = (digit.as_bytes()[0] - b'1') as usize;
-                    if let Some(ws) = self.state.workspace_tabs.get(slot) {
-                        let ws_id = ws.id;
+                    if let Some(ws_id) = ordered_sidebar_workspace_ids(&self.state.workspace_tabs)
+                        .get(slot)
+                        .copied()
+                    {
                         self.state.active_tab_id = Some(ws_id);
                         self.state.active_section = NavSection::Workspace;
                         self.sync_monitor_visibility(cx);
@@ -3496,10 +3577,16 @@ impl ToriiApp {
         self.server_form.selected_identity_id = None;
         self.server_form.jump_server_id = None;
         self.server_form.transport_choice = ServerTransportChoice::DirectTcp;
+        self.focus_active_terminal_if_workspace(window, cx);
         cx.notify();
     }
 
-    fn handle_save_server(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_save_server(
+        &mut self,
+        connect_after_save: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = self.server_form.name.read(cx).value().trim().to_string();
         let host = self.server_form.host.read(cx).value().trim().to_string();
         let port: u16 = self
@@ -3824,6 +3911,7 @@ impl ToriiApp {
                         servers,
                         identities,
                         settings,
+                        connect_after_save: connect_after_save.then_some(profile.id),
                     }));
                 }
                 Err(err) => {
@@ -4083,7 +4171,15 @@ impl ToriiApp {
                 let weak = app_weak.clone();
                 Rc::new(move |window, cx| {
                     drop(weak.update(cx, |app, app_cx| {
-                        app.handle_save_remote_desktop(window, app_cx);
+                        app.handle_save_remote_desktop(false, window, app_cx);
+                    }));
+                })
+            },
+            on_save_and_connect: {
+                let weak = app_weak.clone();
+                Rc::new(move |window, cx| {
+                    drop(weak.update(cx, |app, app_cx| {
+                        app.handle_save_remote_desktop(true, window, app_cx);
                     }));
                 })
             },
@@ -4160,6 +4256,22 @@ impl Render for ToriiApp {
             window.defer(cx, move |window, cx| {
                 drop(weak.update(cx, |app, app_cx| {
                     app.cancel_edit_remote_desktop(window, app_cx);
+                }));
+            });
+        }
+        if let Some(server_id) = self.state.pending_connect_server_id.take() {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.open_saved_server(server_id, window, app_cx);
+                }));
+            });
+        }
+        if let Some(profile_id) = self.state.pending_connect_remote_desktop_id.take() {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.open_remote_desktop_tab(profile_id, true, window, app_cx);
                 }));
             });
         }
@@ -4997,7 +5109,7 @@ impl Render for ToriiApp {
                     },
                     on_close_search: {
                         let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
+                        Rc::new(move |window, cx| {
                             drop(weak.update(cx, |app, app_cx| {
                                 let active_id = app.state.active_terminal_id();
                                 if let Some(tab) = app.state.active_tab_mut() {
@@ -5010,6 +5122,7 @@ impl Render for ToriiApp {
                                         term_view.focus_search_match(None, term_cx);
                                     });
                                 }
+                                app.focus_active_terminal_if_workspace(window, app_cx);
                                 app_cx.notify();
                             }));
                         })
@@ -5388,6 +5501,13 @@ impl Render for ToriiApp {
                         })
                     },
                 };
+                let effective_sidebar_w = if self.state.sidebar_collapsed {
+                    SIDEBAR_COLLAPSED_PX
+                } else {
+                    self.state.sidebar_width_px()
+                };
+                let settings_available_w =
+                    (f32::from(window.viewport_size().width) - effective_sidebar_w).max(320.0);
                 render_settings_view(
                     self.state.settings_category,
                     self.state.can_settings_back(),
@@ -5395,6 +5515,7 @@ impl Render for ToriiApp {
                     self.state.settings_preview_visible,
                     self.state.always_show_session_tabs,
                     self.state.privacy_redaction,
+                    settings_available_w,
                     &self.state.settings,
                     &self.settings_form,
                     &self.state.backup_ui,
@@ -5834,7 +5955,15 @@ impl Render for ToriiApp {
                     let weak = app_weak.clone();
                     Rc::new(move |window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
-                            app.handle_save_server(window, app_cx);
+                            app.handle_save_server(false, window, app_cx);
+                        }));
+                    })
+                },
+                on_save_and_connect: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.handle_save_server(true, window, app_cx);
                         }));
                     })
                 },
@@ -5879,6 +6008,7 @@ impl Render for ToriiApp {
                         app.server_form.folder_name.update(app_cx, |input, cx| {
                             input.set_value("", window, cx);
                         });
+                        app.focus_active_terminal_if_workspace(window, app_cx);
                         app_cx.notify();
                     }));
                 }),
@@ -5905,9 +6035,10 @@ impl Render for ToriiApp {
                         app.handle_save_identity(window, app_cx);
                     }));
                 }),
-                Rc::new(move |_window, cx| {
+                Rc::new(move |window, cx| {
                     drop(close_weak.update(cx, |app, app_cx| {
                         app.state.identity_editor_open = false;
+                        app.focus_active_terminal_if_workspace(window, app_cx);
                         app_cx.notify();
                     }));
                 }),
@@ -6048,6 +6179,23 @@ fn is_terminal_visible(
         .leaf_panes()
         .into_iter()
         .any(|pane| pane.tool == PaneTool::Terminal && pane.terminal_id == Some(tab_id))
+}
+
+/// Decide whether a plain (non-Shift) primary shortcut (`Ctrl+B`, `Ctrl+K`, `Ctrl+N`) may be
+/// handled globally by `ToriiApp`.
+///
+/// Inside a focused terminal pane, plain `Ctrl+B` (tmux prefix / Bash backward-char), `Ctrl+K`
+/// (Bash kill-line), and `Ctrl+N` (Bash next-history) must always flow to the remote shell or
+/// local PTY untouched; users trigger Torii's global launchers with `Ctrl+Shift+P/N/B` instead.
+/// On macOS, `Cmd+B/K/N` (`platform && !ctrl`) never collides with Bash/tmux control bytes.
+pub(crate) fn should_intercept_plain_ctrl_shortcut(
+    key: &str,
+    ctrl: bool,
+    platform: bool,
+    terminal_focused: bool,
+) -> bool {
+    let collides_with_shell = matches!(key, "b" | "B" | "k" | "K" | "n" | "N");
+    !(terminal_focused && ctrl && !platform && collides_with_shell)
 }
 
 /// Identifies where a Quick Connect command originated so drafts remain strictly isolated.
@@ -6231,5 +6379,21 @@ mod settings_ack_tests {
             &layouts,
             102
         ));
+    }
+
+    #[test]
+    fn plain_ctrl_shell_shortcuts_never_hijack_focused_terminal() {
+        for key in ["b", "B", "k", "K", "n", "N"] {
+            // Focused terminal + Ctrl on Windows/Linux/macOS must pass through to Bash/tmux.
+            assert!(!should_intercept_plain_ctrl_shortcut(
+                key, true, false, true
+            ));
+            // Outside a focused terminal (Home/Servers/Settings), plain Ctrl shortcuts remain usable.
+            assert!(should_intercept_plain_ctrl_shortcut(
+                key, true, false, false
+            ));
+            // macOS Cmd (without Ctrl) never collides with Bash/tmux Ctrl bytes.
+            assert!(should_intercept_plain_ctrl_shortcut(key, false, true, true));
+        }
     }
 }

@@ -35,7 +35,7 @@ use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
     FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG,
     RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG, SPACE_MD,
-    SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette, rgb_u8_to_hsla,
+    SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette, rgb_u8_to_hsla,
 };
 
 pub use security_sync_cards::{
@@ -138,7 +138,7 @@ impl SettingsCategory {
                 "terminal behavior paste protection osc52 clipboard local shell bảo vệ dán bảng tạm shell cục bộ hành vi"
             }
             Self::Keyboard => {
-                "keyboard shortcuts hotkeys keybindings ctrl+k ctrl+n ctrl+b ctrl+shift+f ctrl+s phím tắt bàn phím điều khiển"
+                "keyboard shortcuts hotkeys keybindings ctrl+shift+p ctrl+shift+n ctrl+shift+b ctrl+k ctrl+n ctrl+b ctrl+shift+f ctrl+s esc phím tắt bàn phím điều khiển"
             }
             Self::About => {
                 "about version torii license mit rust gpui giới thiệu phiên bản giấy phép thông tin"
@@ -571,7 +571,19 @@ fn render_terminal_playground_card(
         .into_any_element()
 }
 
-/// Render the 3-column Settings view (borderless sub-sidebar + top pill bar + shadow-lifted cards).
+/// Minimum available Settings content width (in logical px) before collapsing the `188px`
+/// vertical sub-sidebar into a compact horizontal category selector strip (for example on a
+/// `940px` window with the `216px` main sidebar expanded -> `724px`).
+pub const SETTINGS_COMPACT_WIDTH_THRESHOLD_PX: f32 = 760.0;
+
+/// Return `true` when the Settings detail viewport is narrow enough that the `188px` vertical
+/// sub-sidebar should fold into a compact horizontal category strip above the cards.
+pub fn is_compact_settings_layout(available_width_px: f32) -> bool {
+    available_width_px < SETTINGS_COMPACT_WIDTH_THRESHOLD_PX
+}
+
+/// Render the responsive Settings view (vertical `188px` sub-sidebar on wide viewports, compact
+/// horizontal category strip on narrow windows + top pill bar + shadow-lifted cards).
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_view(
     selected_category: SettingsCategory,
@@ -580,6 +592,7 @@ pub fn render_settings_view(
     preview_visible: bool,
     always_show_session_tabs: bool,
     privacy_redaction: PrivacyRedactionLevel,
+    available_width_px: f32,
     settings: &AppSettings,
     form: &SettingsForm,
     backup_ui: &BackupUiState,
@@ -593,6 +606,7 @@ pub fn render_settings_view(
     cx: &App,
 ) -> impl IntoElement {
     let palette = UiPalette::of(cx);
+    let compact_layout = is_compact_settings_layout(available_width_px);
     let query = form.search.read(cx).value().to_string();
     let filtering = !query.trim().is_empty();
     let matched_categories = filter_settings_categories(&query);
@@ -722,7 +736,7 @@ pub fn render_settings_view(
         );
 
     let search_pill = h_flex()
-        .w(px(210.0))
+        .w(px(if compact_layout { 164.0 } else { 210.0 }))
         .h(px(FLOATING_PILL_HEIGHT_PX))
         .px(px(12.0))
         .gap(px(6.0))
@@ -857,7 +871,7 @@ pub fn render_settings_view(
 
     // 3. Detail column.
     let categories_to_render: Vec<SettingsCategory> = if filtering {
-        matched_categories
+        matched_categories.clone()
     } else {
         vec![selected_category]
     };
@@ -1317,10 +1331,11 @@ pub fn render_settings_view(
             }
             SettingsCategory::Keyboard => {
                 let nav_shortcuts = [
-                    ("shortcut_palette", "Ctrl+K / Ctrl+Shift+P"),
-                    ("shortcut_new_session", "Ctrl+N"),
-                    ("shortcut_sidebar", "Ctrl+B"),
+                    ("shortcut_palette", "Ctrl+Shift+P"),
+                    ("shortcut_new_session", "Ctrl+Shift+N"),
+                    ("shortcut_sidebar", "Ctrl+Shift+B"),
                     ("shortcut_sessions", "Ctrl+1..9"),
+                    ("shortcut_return_terminal", "Esc"),
                 ];
                 let mut nav_rows = v_flex().w_full();
                 for (idx, (key, binding)) in nav_shortcuts.iter().enumerate() {
@@ -1335,6 +1350,17 @@ pub fn render_settings_view(
                         palette,
                     ));
                 }
+                nav_rows = nav_rows.child(inset_hairline(palette)).child(
+                    div()
+                        .px(px(18.0))
+                        .py(px(10.0))
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(
+                            i18n.text("settings", "shortcut_terminal_passthrough_note")
+                                .to_string(),
+                        ),
+                );
 
                 let editor_shortcuts = [
                     ("shortcut_find", "Ctrl+Shift+F"),
@@ -1425,45 +1451,127 @@ pub fn render_settings_view(
         }
     }
 
+    let detail_scroll = div()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .flex_basis(relative(0.0))
+        .w_full()
+        .h_full()
+        .child(
+            content.with_animation(
+                ElementId::Name(
+                    format!(
+                        "settings-detail-arrival-{}",
+                        if filtering {
+                            "search"
+                        } else {
+                            selected_category.locale_key()
+                        }
+                    )
+                    .into(),
+                ),
+                page_arrival_animation(),
+                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 5.0)),
+            ),
+        )
+        .overflow_y_scrollbar();
+
+    let body_section = if compact_layout {
+        let mut strip = h_flex()
+            .w_full()
+            .flex_none()
+            .px(px(PAGE_PADDING_X_PX))
+            .pt(px(2.0))
+            .pb(px(SPACE_SM))
+            .gap(px(6.0))
+            .flex_wrap()
+            .items_center()
+            .border_b(px(1.0))
+            .border_color(palette.hairline);
+
+        for cat in &matched_categories {
+            let cat = *cat;
+            let active = !filtering && selected_category == cat;
+            let cb = callbacks.on_select_category.clone();
+            strip = strip.child(
+                h_flex()
+                    .id(ElementId::Name(
+                        format!("settings-compact-cat-{}", cat.locale_key()).into(),
+                    ))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .rounded(px(RADIUS_PILL))
+                    .cursor_pointer()
+                    .bg(if active {
+                        palette.accent
+                    } else {
+                        palette.surface
+                    })
+                    .border(px(1.0))
+                    .border_color(if active {
+                        palette.accent
+                    } else {
+                        palette.hairline
+                    })
+                    .when(!active, |el| el.hover(move |s| s.bg(palette.row_hover)))
+                    .on_click(move |_, window, cx| cb(cat, window, cx))
+                    .child(ui_icon(
+                        cat.icon(),
+                        13.0,
+                        if active {
+                            palette.on_accent
+                        } else {
+                            palette.ink_secondary
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(if active {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            } else {
+                                gpui_kit::FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                palette.on_accent
+                            } else {
+                                palette.ink_primary
+                            })
+                            .whitespace_nowrap()
+                            .child(i18n.text("settings", cat.locale_key()).to_string()),
+                    ),
+            );
+        }
+
+        v_flex()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .flex_basis(relative(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(strip)
+            .child(detail_scroll)
+            .into_any_element()
+    } else {
+        h_flex()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .flex_basis(relative(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(sub_sidebar)
+            .child(detail_scroll)
+            .into_any_element()
+    };
+
     v_flex()
         .size_full()
         .bg(palette.window)
         .overflow_hidden()
         .child(top_bar)
-        .child(
-            h_flex()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .flex_basis(relative(0.0))
-                .w_full()
-                .overflow_hidden()
-                .child(sub_sidebar)
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .h_full()
-                        .child(
-                            content.with_animation(
-                                ElementId::Name(
-                                    format!(
-                                        "settings-detail-arrival-{}",
-                                        if filtering {
-                                            "search"
-                                        } else {
-                                            selected_category.locale_key()
-                                        }
-                                    )
-                                    .into(),
-                                ),
-                                page_arrival_animation(),
-                                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 5.0)),
-                            ),
-                        )
-                        .overflow_y_scrollbar(),
-                ),
-        )
+        .child(body_section)
 }
 
 fn monitor_interval_row(settings: &AppSettings, callbacks: &SettingsCallbacks) -> impl IntoElement {
@@ -1577,5 +1685,24 @@ mod tests {
             filter_settings_categories("phong chu"),
             vec![SettingsCategory::TerminalText]
         );
+        assert_eq!(
+            filter_settings_categories("ctrl+shift+p"),
+            vec![SettingsCategory::Keyboard]
+        );
+    }
+
+    #[test]
+    fn narrow_settings_viewport_collapses_sub_sidebar_into_horizontal_strip() {
+        // 940px window with 216px expanded main sidebar -> 724px available -> compact strip.
+        assert!(is_compact_settings_layout(724.0));
+        // 1040px window with 216px expanded main sidebar -> 824px available -> vertical sub-sidebar.
+        assert!(!is_compact_settings_layout(824.0));
+        // Exact boundary check.
+        assert!(is_compact_settings_layout(
+            SETTINGS_COMPACT_WIDTH_THRESHOLD_PX - 1.0
+        ));
+        assert!(!is_compact_settings_layout(
+            SETTINGS_COMPACT_WIDTH_THRESHOLD_PX
+        ));
     }
 }

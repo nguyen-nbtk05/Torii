@@ -93,6 +93,8 @@ pub struct SnippetsView {
     pending_run: Option<PendingRun>,
     active_run_id: u64,
     active_run_title: String,
+    last_batch_command: Option<String>,
+    failed_only_filter: bool,
     batch_modal_open: bool,
     control: Option<BatchSnippetControl>,
     results: Vec<ServerResultCard>,
@@ -164,6 +166,8 @@ impl SnippetsView {
             pending_run: None,
             active_run_id: 0,
             active_run_title: String::new(),
+            last_batch_command: None,
+            failed_only_filter: false,
             batch_modal_open: false,
             control: None,
             results: Vec::new(),
@@ -492,14 +496,49 @@ impl SnippetsView {
             cx.notify();
             return;
         }
+        self.start_batch_run(pending.snippet.name, rendered, targets, false, cx);
+    }
+
+    fn retry_failed_targets(&mut self, cx: &mut Context<Self>) {
+        let Some(rendered) = self.last_batch_command.clone() else {
+            return;
+        };
+        let failed_targets = failed_batch_server_ids(&self.results, &self.servers);
+        if failed_targets.is_empty() {
+            return;
+        }
+        let title = self.active_run_title.clone();
+        self.start_batch_run(title, rendered, failed_targets, true, cx);
+    }
+
+    fn start_batch_run(
+        &mut self,
+        title: String,
+        rendered: String,
+        targets: Vec<ServerId>,
+        preserve_other_results: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(previous) = self.control.take() {
             previous.cancel_all();
         }
         self.active_run_id = self.active_run_id.saturating_add(1);
-        self.active_run_title = pending.snippet.name;
+        self.active_run_title = title;
+        self.last_batch_command = Some(rendered.clone());
+        self.failed_only_filter = false;
         self.batch_modal_open = true;
         let run_id = self.active_run_id;
-        self.results.clear();
+        if preserve_other_results {
+            for target_id in &targets {
+                let card = self.result_card(*target_id);
+                card.status = BatchExecutionStatus::Pending;
+                card.stdout.clear();
+                card.stderr.clear();
+                card.truncated = false;
+            }
+        } else {
+            self.results.clear();
+        }
         let runner = self.services.snippet_runner.clone();
         let events = self.events.clone();
         self.services.runtime.clone().spawn(async move {
@@ -1438,14 +1477,16 @@ impl SnippetsView {
             };
             let has_active = done_count < total;
             let can_cancel_all = self.control.is_some() && has_active;
-            let has_failure = self.results.iter().any(|card| {
-                matches!(
-                    card.status,
-                    BatchExecutionStatus::Failed { .. }
-                        | BatchExecutionStatus::TimedOut
-                        | BatchExecutionStatus::Cancelled
-                ) || matches!(card.status, BatchExecutionStatus::Completed { exit_code: Some(c) } if c != 0)
-            });
+            let failed_ids = failed_batch_server_ids(&self.results, &self.servers);
+            let failed_count = self
+                .results
+                .iter()
+                .filter(|card| is_failed_batch_status(&card.status))
+                .count();
+            let has_failure = failed_count > 0;
+            let effective_failed_only = self.failed_only_filter && failed_count > 0;
+            let can_retry_failed =
+                !has_active && !failed_ids.is_empty() && self.last_batch_command.is_some();
 
             let status_banner_text = if has_active {
                 self.i18n.format(
@@ -1461,7 +1502,12 @@ impl SnippetsView {
             };
 
             let mut columns = h_flex().gap(px(SPACE_MD)).items_stretch();
-            for card in &self.results {
+            for card in self
+                .results
+                .iter()
+                .filter(|card| !effective_failed_only || is_failed_batch_status(&card.status))
+            {
+                let card_failed = is_failed_batch_status(&card.status);
                 let server_name = self
                     .servers
                     .iter()
@@ -1540,7 +1586,11 @@ impl SnippetsView {
                         .rounded(px(RADIUS_LG))
                         .bg(palette.surface)
                         .border(px(1.0))
-                        .border_color(palette.hairline)
+                        .border_color(if card_failed {
+                            palette.danger.opacity(0.55)
+                        } else {
+                            palette.hairline
+                        })
                         .overflow_hidden()
                         .child(
                             h_flex()
@@ -1677,47 +1727,101 @@ impl SnippetsView {
                         .border_color(palette.hairline)
                         .child(
                             h_flex()
+                                .w_full()
                                 .gap(px(8.0))
                                 .items_center()
+                                .justify_between()
+                                .flex_wrap()
                                 .child(
-                                    div()
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .flex()
+                                    h_flex()
+                                        .gap(px(8.0))
                                         .items_center()
-                                        .justify_center()
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(if has_active {
-                                            palette.accent_fill
-                                        } else if has_failure {
-                                            palette.danger.opacity(0.15)
-                                        } else {
-                                            palette.success_halo
-                                        })
-                                        .child(ui_icon(
-                                            if has_active {
-                                                IconName::RefreshCw
-                                            } else if has_failure {
-                                                IconName::X
-                                            } else {
-                                                IconName::Check
-                                            },
-                                            12.0,
-                                            if has_active {
-                                                palette.accent
-                                            } else if has_failure {
-                                                palette.danger
-                                            } else {
-                                                palette.success
-                                            },
-                                        )),
+                                        .child(
+                                            div()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(if has_active {
+                                                    palette.accent_fill
+                                                } else if has_failure {
+                                                    palette.danger.opacity(0.15)
+                                                } else {
+                                                    palette.success_halo
+                                                })
+                                                .child(ui_icon(
+                                                    if has_active {
+                                                        IconName::RefreshCw
+                                                    } else if has_failure {
+                                                        IconName::X
+                                                    } else {
+                                                        IconName::Check
+                                                    },
+                                                    12.0,
+                                                    if has_active {
+                                                        palette.accent
+                                                    } else if has_failure {
+                                                        palette.danger
+                                                    } else {
+                                                        palette.success
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_BODY_PX))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(palette.ink_primary)
+                                                .child(status_banner_text),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(FONT_BODY_PX))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(palette.ink_primary)
-                                        .child(status_banner_text),
+                                    h_flex()
+                                        .gap(px(SPACE_XS))
+                                        .items_center()
+                                        .when(failed_count > 0 || self.failed_only_filter, |row| {
+                                            let filter_label = if effective_failed_only {
+                                                self.i18n.format(
+                                                    "snippets",
+                                                    "show_all_results",
+                                                    &[("count", &total.to_string())],
+                                                )
+                                            } else {
+                                                self.i18n.format(
+                                                    "snippets",
+                                                    "filter_failed",
+                                                    &[("count", &failed_count.to_string())],
+                                                )
+                                            };
+                                            row.child(
+                                                Button::new("snippet-filter-failed")
+                                                    .when(effective_failed_only, |btn| btn.danger())
+                                                    .when(!effective_failed_only, |btn| btn.ghost())
+                                                    .label(filter_label)
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.failed_only_filter =
+                                                            !view.failed_only_filter;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .when(can_retry_failed, |row| {
+                                            let retry_label = self.i18n.format(
+                                                "snippets",
+                                                "retry_failed",
+                                                &[("count", &failed_ids.len().to_string())],
+                                            );
+                                            row.child(
+                                                Button::new("snippet-retry-failed")
+                                                    .primary()
+                                                    .label(retry_label)
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.retry_failed_targets(cx);
+                                                    })),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
@@ -1774,6 +1878,37 @@ impl SnippetsView {
 
         layer
     }
+}
+
+/// Return whether a batch execution status represents a failure eligible for failed-only
+/// filtering and targeted retry.
+pub fn is_failed_batch_status(status: &BatchExecutionStatus) -> bool {
+    match status {
+        BatchExecutionStatus::Pending | BatchExecutionStatus::Running => false,
+        BatchExecutionStatus::Completed { exit_code: Some(0) } => false,
+        BatchExecutionStatus::Completed { .. }
+        | BatchExecutionStatus::TimedOut
+        | BatchExecutionStatus::Cancelled
+        | BatchExecutionStatus::Failed { .. } => true,
+    }
+}
+
+/// Collect the deduplicated failed target server IDs from a batch run that still exist in
+/// `known_servers`.
+fn failed_batch_server_ids(
+    results: &[ServerResultCard],
+    known_servers: &[ServerProfile],
+) -> Vec<ServerId> {
+    let mut failed = Vec::new();
+    for card in results {
+        if is_failed_batch_status(&card.status)
+            && known_servers.iter().any(|s| s.id == card.server_id)
+            && !failed.contains(&card.server_id)
+        {
+            failed.push(card.server_id);
+        }
+    }
+    failed
 }
 
 fn validate_target_selection(send_to_terminal: bool, target_count: usize) -> bool {
@@ -1834,5 +1969,85 @@ mod tests {
         }
         assert_eq!(evaluate_paste(&rendered, false), PasteDecision::Allow);
         assert_eq!(evaluate_paste("uptime", true), PasteDecision::Allow);
+    }
+
+    #[test]
+    fn failed_batch_helpers_identify_retryable_failures_and_ignore_removed_servers() {
+        use domain::model::{KeepalivePolicy, TransportKind};
+
+        let ok_id = ServerId::generate();
+        let exit_nonzero_id = ServerId::generate();
+        let timeout_id = ServerId::generate();
+        let removed_id = ServerId::generate();
+
+        let make_server = |id: ServerId, name: &str| ServerProfile {
+            id,
+            folder_id: None,
+            name: name.into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: Some("ops".into()),
+            identity_id: None,
+            auth_method: None,
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: TransportKind::DirectTcp,
+            keepalive: KeepalivePolicy::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let servers = vec![
+            make_server(ok_id, "ok"),
+            make_server(exit_nonzero_id, "exit1"),
+            make_server(timeout_id, "timeout"),
+        ];
+        let results = vec![
+            ServerResultCard {
+                server_id: ok_id,
+                status: BatchExecutionStatus::Completed { exit_code: Some(0) },
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            },
+            ServerResultCard {
+                server_id: exit_nonzero_id,
+                status: BatchExecutionStatus::Completed { exit_code: Some(1) },
+                stdout: String::new(),
+                stderr: "err".into(),
+                truncated: false,
+            },
+            ServerResultCard {
+                server_id: timeout_id,
+                status: BatchExecutionStatus::TimedOut,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            },
+            ServerResultCard {
+                server_id: removed_id,
+                status: BatchExecutionStatus::Failed {
+                    error: DomainError::Validation("auth failed".into()),
+                },
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            },
+        ];
+
+        assert!(!is_failed_batch_status(&BatchExecutionStatus::Pending));
+        assert!(!is_failed_batch_status(&BatchExecutionStatus::Running));
+        assert!(!is_failed_batch_status(&BatchExecutionStatus::Completed {
+            exit_code: Some(0)
+        }));
+        assert!(is_failed_batch_status(&BatchExecutionStatus::Completed {
+            exit_code: Some(2)
+        }));
+        assert!(is_failed_batch_status(&BatchExecutionStatus::TimedOut));
+        assert!(is_failed_batch_status(&BatchExecutionStatus::Cancelled));
+
+        assert_eq!(
+            failed_batch_server_ids(&results, &servers),
+            vec![exit_nonzero_id, timeout_id]
+        );
     }
 }

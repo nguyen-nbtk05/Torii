@@ -108,6 +108,44 @@ pub fn compact_session_title(raw: &str) -> String {
     }
 }
 
+/// Return open workspace tab IDs ordered identically to the Sidebar (`Local Machine` first,
+/// followed by remote host groups in first-seen order) so `Ctrl+1..9` jumps match the visible
+/// sidebar shortcut badges.
+pub fn ordered_sidebar_workspace_ids(tabs: &[WorkspaceTabEntry]) -> Vec<u64> {
+    let mut local_ids: Vec<u64> = Vec::new();
+    let mut host_order: Vec<String> = Vec::new();
+    let mut host_buckets: HashMap<String, Vec<u64>> = HashMap::new();
+
+    for tab in tabs {
+        match &tab.target {
+            WorkspaceTabTarget::Local { .. } => local_ids.push(tab.id),
+            WorkspaceTabTarget::Remote { server_id, .. } => {
+                let key = format!("server-{server_id}");
+                if !host_buckets.contains_key(&key) {
+                    host_order.push(key.clone());
+                }
+                host_buckets.entry(key).or_default().push(tab.id);
+            }
+            WorkspaceTabTarget::RemoteDesktop { profile_id } => {
+                let key = format!("rd-{profile_id}");
+                if !host_buckets.contains_key(&key) {
+                    host_order.push(key.clone());
+                }
+                host_buckets.entry(key).or_default().push(tab.id);
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(tabs.len());
+    ordered.extend(local_ids);
+    for key in host_order {
+        if let Some(ids) = host_buckets.remove(&key) {
+            ordered.extend(ids);
+        }
+    }
+    ordered
+}
+
 /// Group open workspace tabs by host with `Local Machine` always pinned first.
 pub fn group_open_sessions(
     tabs: &[WorkspaceTabEntry],
@@ -120,8 +158,7 @@ pub fn group_open_sessions(
     let mut host_order: Vec<String> = Vec::new();
     let mut host_map: HashMap<String, HostSessionGroup> = HashMap::new();
 
-    for (idx, tab) in tabs.iter().enumerate() {
-        let shortcut_slot = (idx < 9).then_some(idx + 1);
+    for tab in tabs {
         let split_panes = layouts
             .get(&tab.id)
             .filter(|layout| layout.is_split())
@@ -139,7 +176,7 @@ pub fn group_open_sessions(
             title: tab.title.clone(),
             status: tab.status.clone(),
             is_local: tab.target.is_local(),
-            shortcut_slot,
+            shortcut_slot: None,
             split_panes,
         };
 
@@ -212,6 +249,13 @@ pub fn group_open_sessions(
     for key in host_order {
         if let Some(group) = host_map.remove(&key) {
             groups.push(group);
+        }
+    }
+    let mut visual_index = 0usize;
+    for group in &mut groups {
+        for ws in &mut group.workspaces {
+            ws.shortcut_slot = (visual_index < 9).then_some(visual_index + 1);
+            visual_index += 1;
         }
     }
     groups
@@ -1099,8 +1143,15 @@ mod tests {
         assert_eq!(groups[0].title, "Local Machine");
         assert_eq!(groups[1].title, "Prod API");
         assert_eq!(groups[1].workspaces[0].split_panes.len(), 2);
-        assert_eq!(groups[1].workspaces[0].shortcut_slot, Some(1));
-        assert_eq!(groups[0].workspaces[0].shortcut_slot, Some(2));
+        // Visual order pins Local Machine first -> Ctrl+1 targets Local (id 2), Ctrl+2 targets SSH (id 1).
+        assert_eq!(groups[0].workspaces[0].shortcut_slot, Some(1));
+        assert_eq!(groups[1].workspaces[0].shortcut_slot, Some(2));
+        let visual_ids: Vec<u64> = groups
+            .iter()
+            .flat_map(|group| group.workspaces.iter().map(|ws| ws.workspace_id))
+            .collect();
+        assert_eq!(ordered_sidebar_workspace_ids(&tabs), visual_ids);
+        assert_eq!(visual_ids, vec![2, 1]);
     }
 
     #[test]

@@ -36,6 +36,7 @@ icon_assets!(
         CircleQuestionMark,
         Cloud,
         CodeXml,
+        Copy,
         Cpu,
         Ellipsis,
         Eye,
@@ -272,18 +273,20 @@ pub fn render_floating_overlay_stack(
     Some(stack.into_any_element())
 }
 
-/// Render a centered floating CRUD modal dialog with scrim backdrop and `×` dismiss header.
+/// Render a centered floating CRUD modal dialog with scrim backdrop, `×` dismiss header,
+/// scrollable padded body, and optional pinned footer outside the scroll viewport.
 pub fn render_modal_overlay(
     id_prefix: &str,
     title: String,
     max_width_px: f32,
     body: AnyElement,
+    footer: Option<AnyElement>,
     palette: UiPalette,
     on_close: ActionCallback,
 ) -> AnyElement {
     let backdrop_close = on_close.clone();
     let header_close = on_close;
-    let panel = v_flex()
+    let mut panel = v_flex()
         .id(gpui_kit::ElementId::Name(
             format!("{id_prefix}-panel").into(),
         ))
@@ -349,12 +352,30 @@ pub fn render_modal_overlay(
                         .gap(px(SPACE_MD))
                         .child(body),
                 ),
-        )
-        .with_animation(
-            gpui_kit::ElementId::Name(format!("{id_prefix}-panel-reveal").into()),
-            modal_reveal_animation(),
-            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
         );
+
+    if let Some(footer_content) = footer {
+        panel = panel.child(
+            h_flex()
+                .w_full()
+                .flex_none()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_MD))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .justify_end()
+                .border_t(px(1.0))
+                .border_color(palette.hairline)
+                .bg(palette.surface_elevated)
+                .child(footer_content),
+        );
+    }
+
+    let panel = panel.with_animation(
+        gpui_kit::ElementId::Name(format!("{id_prefix}-panel-reveal").into()),
+        modal_reveal_animation(),
+        |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 10.0)),
+    );
 
     div()
         .id(gpui_kit::ElementId::Name(

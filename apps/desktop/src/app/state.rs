@@ -409,6 +409,8 @@ pub struct AppState {
     pub clear_identity_form: bool,
     pub clear_folder_form: bool,
     pub clear_remote_desktop_form: bool,
+    pub pending_connect_server_id: Option<ServerId>,
+    pub pending_connect_remote_desktop_id: Option<RemoteDesktopId>,
     pub sync_refresh_form: bool,
     pub settings_refresh_form: bool,
 }

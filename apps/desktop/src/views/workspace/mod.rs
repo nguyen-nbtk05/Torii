@@ -261,6 +261,8 @@ fn render_pane_node(
         PaneNode::Leaf(pane) => {
             let palette = UiPalette::of(cx);
             let id = pane.id;
+            let is_split = can_close;
+            let is_active = id == active;
             let show_overlay = split_overlay_pane == Some(id);
 
             // Capsule 1: Tool Switcher (`30px` pill) — hides SSH-only tools on Local Machine panes.
@@ -402,9 +404,46 @@ fn render_pane_node(
                 .items_center()
                 .px(px(SPACE_SM))
                 .py(px(SPACE_XS))
-                .bg(palette.window)
+                .bg(if is_split && !is_active {
+                    palette.surface_sunken.opacity(0.55)
+                } else {
+                    palette.window
+                })
                 .border_b(px(1.0))
-                .border_color(palette.hairline)
+                .border_color(if is_split && is_active {
+                    palette.accent.opacity(0.45)
+                } else {
+                    palette.hairline
+                })
+                .when(is_split && !is_active, |bar| bar.opacity(0.74))
+                .when(is_split && is_active, |bar| {
+                    bar.child(
+                        h_flex()
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .gap(px(5.0))
+                            .items_center()
+                            .rounded(px(RADIUS_PILL))
+                            .bg(palette.accent_fill)
+                            .border(px(1.0))
+                            .border_color(palette.accent.opacity(0.35))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_HELP_PX - 0.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.accent)
+                                    .line_height(relative(1.0))
+                                    .child(i18n.text("workspace", "active_pane").to_string()),
+                            ),
+                    )
+                })
                 .child(tool_capsule);
 
             // Inline zero-jitter ServerLoad strip on remote Terminal panes when Monitor has data.
@@ -694,6 +733,7 @@ fn render_pane_node(
                 .flex_basis(relative(0.0))
                 .size_full()
                 .overflow_hidden()
+                .when(is_split && !is_active, |container| container.opacity(0.82))
                 .child(content(pane))
                 .when(show_overlay, |container| {
                     container.child(render_split_snap_overlay(
@@ -711,8 +751,8 @@ fn render_pane_node(
                 ))
                 .size_full()
                 .overflow_hidden()
-                .border(px(1.0))
-                .border_color(if id == active {
+                .border(px(if is_split && is_active { 1.5 } else { 1.0 }))
+                .border_color(if is_split && is_active {
                     palette.accent
                 } else {
                     palette.hairline

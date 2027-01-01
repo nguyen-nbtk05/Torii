@@ -715,7 +715,7 @@ pub fn render_home_view(props: HomeViewProps<'_>, cx: &App) -> impl IntoElement 
                             .bg(palette.control_fill)
                             .text_size(px(FONT_AXIS_PX))
                             .text_color(palette.ink_secondary)
-                            .child("Ctrl+N"),
+                            .child("Ctrl+Shift+N"),
                     ),
             );
         }

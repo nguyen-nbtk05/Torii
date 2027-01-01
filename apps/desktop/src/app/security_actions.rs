@@ -149,6 +149,7 @@ impl ToriiApp {
 
     pub(super) fn handle_save_remote_desktop(
         &mut self,
+        connect_after_save: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -246,6 +247,7 @@ impl ToriiApp {
                 profiles,
                 saved_id: profile.id,
                 toast: saved_msg,
+                connect_after_save,
             }));
             Self::spawn_reload_data(services);
         });
@@ -328,6 +330,7 @@ impl ToriiApp {
         self.state.editing_remote_desktop_id = None;
         self.state.remote_desktop_editor_open = false;
         self.remote_desktop_form.reset(None, window, cx);
+        self.focus_active_terminal_if_workspace(window, cx);
         cx.notify();
     }
 

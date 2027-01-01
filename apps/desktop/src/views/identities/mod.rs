@@ -407,30 +407,29 @@ pub fn render_identity_editor_modal(
     }
 
     let cancel_cb = on_close_editor.clone();
-    body = body.child(
-        h_flex()
-            .pt(px(SPACE_XS))
-            .gap(px(SPACE_SM))
-            .justify_end()
-            .child(
-                Button::new("id-modal-cancel")
-                    .ghost()
-                    .label(i18n.text("common", "cancel"))
-                    .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
-            )
-            .child(
-                Button::new("id-save-btn")
-                    .primary()
-                    .label(i18n.text("common", "save"))
-                    .on_click(move |_ev, window, cx| on_save_identity(window, cx)),
-            ),
-    );
+    let footer = h_flex()
+        .gap(px(SPACE_SM))
+        .justify_end()
+        .child(
+            Button::new("id-modal-cancel")
+                .ghost()
+                .label(i18n.text("common", "cancel"))
+                .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
+        )
+        .child(
+            Button::new("id-save-btn")
+                .primary()
+                .label(i18n.text("common", "save"))
+                .on_click(move |_ev, window, cx| on_save_identity(window, cx)),
+        )
+        .into_any_element();
 
     render_modal_overlay(
         "identity-editor-modal",
         i18n.text("identities", "add_identity").to_string(),
         540.0,
         body.into_any_element(),
+        Some(footer),
         palette,
         on_close_editor,
     )

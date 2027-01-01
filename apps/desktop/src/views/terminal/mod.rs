@@ -167,9 +167,9 @@ impl TerminalView {
         let key_name = event.keystroke.key.as_str();
 
         // Terminal shortcuts: Ctrl+Shift+C (copy), Ctrl+Shift+V (paste), Ctrl+Shift+F (search).
-        if mods.control && mods.shift {
+        if (mods.control || mods.platform) && mods.shift {
             match key_name {
-                "c" | "C" => {
+                "c" | "C" if mods.control => {
                     if let Ok(guard) = self.engine.lock()
                         && let Some(text) = guard.selection_text()
                     {
@@ -178,7 +178,7 @@ impl TerminalView {
                     cx.stop_propagation();
                     return;
                 }
-                "v" | "V" => {
+                "v" | "V" if mods.control => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         (self.on_paste)(text, window, cx);
                     }
@@ -196,6 +196,12 @@ impl TerminalView {
                 }
                 _ => {}
             }
+        }
+
+        // Let macOS Command shortcuts bubble up without injecting plain characters into the PTY,
+        // while keeping Ctrl+B/K/N routed straight to Bash/tmux on every platform.
+        if mods.platform && !mods.control {
+            return;
         }
 
         // Plain printable text with no Ctrl/Alt modifiers flows through EntityInputHandler

@@ -163,6 +163,7 @@ pub struct ServerEditorModalCallbacks {
     pub on_set_jump_server: ValueCallback<Option<ServerId>>,
     pub on_toggle_session_only: ActionCallback,
     pub on_save_server: ActionCallback,
+    pub on_save_and_connect: ActionCallback,
     pub on_cancel_edit: ActionCallback,
 }
 
@@ -1711,30 +1712,36 @@ pub fn render_server_editor_modal(
 
     let cancel_cb = callbacks.on_cancel_edit.clone();
     let save_cb = callbacks.on_save_server.clone();
-    body = body.child(
-        h_flex()
-            .pt(px(SPACE_XS))
-            .gap(px(SPACE_SM))
-            .justify_end()
-            .child(
-                Button::new("srv-cancel-edit-btn")
-                    .ghost()
-                    .label(i18n.text("common", "cancel"))
-                    .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
-            )
-            .child(
-                Button::new("srv-save-btn")
-                    .primary()
-                    .label(i18n.text("common", "save"))
-                    .on_click(move |_ev, window, cx| save_cb(window, cx)),
-            ),
-    );
+    let save_connect_cb = callbacks.on_save_and_connect.clone();
+    let footer = h_flex()
+        .gap(px(SPACE_SM))
+        .items_center()
+        .justify_end()
+        .child(
+            Button::new("srv-cancel-edit-btn")
+                .ghost()
+                .label(i18n.text("common", "cancel"))
+                .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
+        )
+        .child(
+            Button::new("srv-save-btn")
+                .label(i18n.text("common", "save"))
+                .on_click(move |_ev, window, cx| save_cb(window, cx)),
+        )
+        .child(
+            Button::new("srv-save-connect-btn")
+                .primary()
+                .label(i18n.text("common", "save_and_connect"))
+                .on_click(move |_ev, window, cx| save_connect_cb(window, cx)),
+        )
+        .into_any_element();
 
     render_modal_overlay(
         "server-editor-modal",
         title,
         640.0,
         body.into_any_element(),
+        Some(footer),
         palette,
         callbacks.on_cancel_edit.clone(),
     )
@@ -1775,26 +1782,33 @@ pub fn render_folder_modal(
                 )
                 .child(Input::new(folder_name_input)),
         )
+        .into_any_element();
+    let footer = h_flex()
+        .gap(px(SPACE_SM))
+        .justify_end()
         .child(
-            h_flex()
-                .gap(px(SPACE_SM))
-                .justify_end()
-                .child(
-                    Button::new("folder-modal-cancel")
-                        .ghost()
-                        .label(i18n.text("common", "cancel"))
-                        .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
-                )
-                .child(
-                    Button::new("folder-modal-save")
-                        .primary()
-                        .label(i18n.text("common", "save"))
-                        .on_click(move |_ev, window, cx| on_save(window, cx)),
-                ),
+            Button::new("folder-modal-cancel")
+                .ghost()
+                .label(i18n.text("common", "cancel"))
+                .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
+        )
+        .child(
+            Button::new("folder-modal-save")
+                .primary()
+                .label(i18n.text("common", "save"))
+                .on_click(move |_ev, window, cx| on_save(window, cx)),
         )
         .into_any_element();
 
-    render_modal_overlay("folder-modal", title, 400.0, body, palette, on_close)
+    render_modal_overlay(
+        "folder-modal",
+        title,
+        400.0,
+        body,
+        Some(footer),
+        palette,
+        on_close,
+    )
 }
 
 fn field_box(label: &str, input: AnyElement, palette: UiPalette) -> AnyElement {

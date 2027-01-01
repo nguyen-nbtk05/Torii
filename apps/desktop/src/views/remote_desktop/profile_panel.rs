@@ -433,6 +433,7 @@ pub struct RemoteDesktopEditorCallbacks {
     pub on_remove_share: ValueCallback<usize>,
     pub on_toggle_session_only: ActionCallback,
     pub on_save_profile: ActionCallback,
+    pub on_save_and_connect: ActionCallback,
     pub on_cancel_edit: ActionCallback,
     pub on_edit_profile: ValueCallback<RemoteDesktopId>,
     pub on_connect_profile: ValueCallback<RemoteDesktopId>,
@@ -997,30 +998,36 @@ pub fn render_remote_desktop_editor_modal(
     }
 
     let modal_cancel = cancel_cb.clone();
-    form_body = form_body.child(
-        h_flex()
-            .pt(px(SPACE_XS))
-            .gap(px(SPACE_SM))
-            .justify_end()
-            .child(
-                Button::new("rd-cancel-edit")
-                    .ghost()
-                    .label(i18n.text("common", "cancel"))
-                    .on_click(move |_e, w, cx| cancel_cb(w, cx)),
-            )
-            .child(
-                Button::new("rd-save-profile")
-                    .primary()
-                    .label(i18n.text("common", "save"))
-                    .on_click(move |_e, w, cx| save_cb(w, cx)),
-            ),
-    );
+    let save_connect_cb = callbacks.on_save_and_connect.clone();
+    let footer = h_flex()
+        .gap(px(SPACE_SM))
+        .items_center()
+        .justify_end()
+        .child(
+            Button::new("rd-cancel-edit")
+                .ghost()
+                .label(i18n.text("common", "cancel"))
+                .on_click(move |_e, w, cx| cancel_cb(w, cx)),
+        )
+        .child(
+            Button::new("rd-save-profile")
+                .label(i18n.text("common", "save"))
+                .on_click(move |_e, w, cx| save_cb(w, cx)),
+        )
+        .child(
+            Button::new("rd-save-connect-profile")
+                .primary()
+                .label(i18n.text("common", "save_and_connect"))
+                .on_click(move |_e, w, cx| save_connect_cb(w, cx)),
+        )
+        .into_any_element();
 
     render_modal_overlay(
         "rd-editor-modal",
         modal_title,
         640.0,
         form_body.into_any_element(),
+        Some(footer),
         palette,
         modal_cancel,
     )
