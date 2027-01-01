@@ -133,7 +133,7 @@ impl SettingsCategory {
                 "terminal text font family nerd font maple mono cascadia fira hack meslo iosevka consolas jetbrains size scrollback lines phông chữ cỡ chữ dòng lịch sử cuộn"
             }
             Self::TerminalColors => {
-                "terminal colors color scheme theme palette preview tokyo night catppuccin torii dark light bảng màu sắc giao diện xem trước"
+                "terminal colors color scheme theme palette preview tokyo night catppuccin mocha macchiato latte dracula nord gruvbox one dark rose pine dawn kanagawa solarized github torii dark light bảng màu sắc giao diện xem trước"
             }
             Self::TerminalBehavior => {
                 "terminal behavior paste protection osc52 clipboard local shell bảo vệ dán bảng tạm shell cục bộ hành vi"
@@ -1360,12 +1360,10 @@ pub fn render_settings_view(
                     palette,
                 ));
 
-                // 4-column Theme Preview Card grid rendered in each theme's real palette!
-                let mut theme_grid = h_flex().w_full().gap(px(SPACE_MD)).flex_wrap();
-                for (slug, _) in BUNDLED_THEMES {
-                    let slug_owned = (*slug).to_string();
-                    let scheme = resolve_bundled_theme(slug);
-                    let active = settings.terminal.theme_name == *slug;
+                // Grouped Dark & Light Theme Preview Card grids rendered in each theme's real palette.
+                let render_scheme_card = |slug: &str, scheme: TerminalColorScheme| {
+                    let slug_owned = slug.to_string();
+                    let active = settings.terminal.theme_name == slug;
                     let cb = callbacks.on_set_terminal_theme.clone();
                     let bg = rgb_u8_to_hsla(
                         scheme.background.r,
@@ -1392,71 +1390,126 @@ pub fn render_settings_view(
                                 .bg(rgb_u8_to_hsla(c.r, c.g, c.b)),
                         );
                     }
-                    let display_label = match *slug {
-                        "torii-dark" => i18n.text("settings", "scheme_torii_dark"),
-                        "torii-light" => i18n.text("settings", "scheme_torii_light"),
-                        "tokyo-night" => i18n.text("settings", "scheme_tokyo_night"),
-                        "catppuccin-mocha" => i18n.text("settings", "scheme_catppuccin_mocha"),
-                        other => other,
+                    let display_label = match slug {
+                        "torii-dark" => i18n.text("settings", "scheme_torii_dark").to_string(),
+                        "torii-light" => i18n.text("settings", "scheme_torii_light").to_string(),
+                        _ => scheme.name,
                     };
 
-                    theme_grid = theme_grid.child(
-                        v_flex()
-                            .id(ElementId::Name(format!("term-scheme-{slug}").into()))
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0))
-                            .min_w(px(150.0))
-                            .p(px(10.0))
-                            .gap(px(6.0))
-                            .rounded(px(RADIUS_LG))
-                            .bg(bg)
-                            .border(px(if active { 2.0 } else { 1.0 }))
-                            .border_color(if active {
-                                palette.accent
-                            } else {
-                                palette.hairline
-                            })
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| cb(slug_owned.clone(), window, cx))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_HELP_PX))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(fg)
-                                            .child(display_label.to_string()),
-                                    )
-                                    .when(active, |row| {
-                                        row.child(ui_icon(IconName::Check, 13.0, palette.accent))
-                                    }),
-                            )
-                            .child(mini_swatches)
-                            .child(
-                                div()
-                                    .font(Font {
-                                        family: resolved_font.primary_family.clone().into(),
-                                        fallbacks: resolved_font.fallbacks.clone(),
-                                        ..Default::default()
-                                    })
-                                    .text_size(px(FONT_AXIS_PX))
-                                    .text_color(prompt_color)
-                                    .child("> torii ~/project"),
-                            ),
-                    );
+                    v_flex()
+                        .id(ElementId::Name(format!("term-scheme-{slug}").into()))
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(px(164.0))
+                        .min_w(px(154.0))
+                        .max_w(px(260.0))
+                        .p(px(10.0))
+                        .gap(px(6.0))
+                        .rounded(px(RADIUS_LG))
+                        .bg(bg)
+                        .border(px(if active { 2.0 } else { 1.0 }))
+                        .border_color(if active {
+                            palette.accent
+                        } else {
+                            palette.hairline
+                        })
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| cb(slug_owned.clone(), window, cx))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_HELP_PX))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .whitespace_nowrap()
+                                        .child(display_label),
+                                )
+                                .when(active, |row| {
+                                    row.child(ui_icon(IconName::Check, 13.0, palette.accent))
+                                }),
+                        )
+                        .child(mini_swatches)
+                        .child(
+                            div()
+                                .font(Font {
+                                    family: resolved_font.primary_family.clone().into(),
+                                    fallbacks: resolved_font.fallbacks.clone(),
+                                    ..Default::default()
+                                })
+                                .text_size(px(FONT_AXIS_PX))
+                                .text_color(prompt_color)
+                                .whitespace_nowrap()
+                                .child(
+                                    if resolved_font.is_nerd_font
+                                        || resolved_font.nerd_font_fallback.is_some()
+                                    {
+                                        "\u{e0a0} main · torii"
+                                    } else {
+                                        "> torii ~/project"
+                                    },
+                                ),
+                        )
+                };
+
+                let mut dark_grid = h_flex().w_full().gap(px(SPACE_SM)).flex_wrap();
+                let mut light_grid = h_flex().w_full().gap(px(SPACE_SM)).flex_wrap();
+                let mut dark_count = 0usize;
+                let mut light_count = 0usize;
+                for (slug, _) in BUNDLED_THEMES {
+                    let scheme = resolve_bundled_theme(slug);
+                    if scheme.is_dark {
+                        dark_count += 1;
+                        dark_grid = dark_grid.child(render_scheme_card(slug, scheme));
+                    } else {
+                        light_count += 1;
+                        light_grid = light_grid.child(render_scheme_card(slug, scheme));
+                    }
                 }
 
                 content = content.child(settings_card(
                     i18n.text("settings", "color_scheme"),
                     v_flex()
                         .w_full()
-                        .p(px(18.0))
-                        .gap(px(SPACE_MD))
-                        .child(theme_grid)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p(px(18.0))
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_HELP_PX))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.ink_secondary)
+                                        .child(format!(
+                                            "{} ({dark_count})",
+                                            i18n.text("settings", "themes_dark_group")
+                                        )),
+                                )
+                                .child(dark_grid),
+                        )
+                        .child(inset_hairline(palette))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p(px(18.0))
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_HELP_PX))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.ink_secondary)
+                                        .child(format!(
+                                            "{} ({light_count})",
+                                            i18n.text("settings", "themes_light_group")
+                                        )),
+                                )
+                                .child(light_grid),
+                        )
                         .into_any_element(),
                     palette,
                 ));
@@ -1889,6 +1942,14 @@ mod tests {
         );
         assert_eq!(
             filter_settings_categories("tokyo"),
+            vec![SettingsCategory::TerminalColors]
+        );
+        assert_eq!(
+            filter_settings_categories("dracula"),
+            vec![SettingsCategory::TerminalColors]
+        );
+        assert_eq!(
+            filter_settings_categories("kanagawa"),
             vec![SettingsCategory::TerminalColors]
         );
         assert_eq!(

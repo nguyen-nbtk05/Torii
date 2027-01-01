@@ -1,0 +1,28 @@
+name = "Rosé Pine"
+appearance = "dark"
+foreground = "#E0DEF4"
+background = "#191724"
+cursor = "#EBBCBA"
+cursor_text = "#191724"
+selection_foreground = "#E0DEF4"
+selection_background = "#403D52"
+
+[normal]
+black = "#26233A"
+red = "#EB6F92"
+green = "#31748F"
+yellow = "#F6C177"
+blue = "#9CCFD8"
+magenta = "#C4A7E7"
+cyan = "#EBBCBA"
+white = "#E0DEF4"
+
+[bright]
+black = "#6E6A86"
+red = "#EB6F92"
+green = "#31748F"
+yellow = "#F6C177"
+blue = "#9CCFD8"
+magenta = "#C4A7E7"
+cyan = "#EBBCBA"
+white = "#E0DEF4"

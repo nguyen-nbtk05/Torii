@@ -157,13 +157,10 @@ impl TerminalColorScheme {
 
 /// Embedded bundled terminal themes shipped from `assets/themes/`.
 pub const BUNDLED_THEMES: &[(&str, &str)] = &[
+    // Dark schemes
     (
         "torii-dark",
         include_str!("../../../../assets/themes/torii-dark.toml"),
-    ),
-    (
-        "torii-light",
-        include_str!("../../../../assets/themes/torii-light.toml"),
     ),
     (
         "tokyo-night",
@@ -172,6 +169,56 @@ pub const BUNDLED_THEMES: &[(&str, &str)] = &[
     (
         "catppuccin-mocha",
         include_str!("../../../../assets/themes/catppuccin-mocha.toml"),
+    ),
+    (
+        "catppuccin-macchiato",
+        include_str!("../../../../assets/themes/catppuccin-macchiato.toml"),
+    ),
+    (
+        "dracula",
+        include_str!("../../../../assets/themes/dracula.toml"),
+    ),
+    ("nord", include_str!("../../../../assets/themes/nord.toml")),
+    (
+        "gruvbox-dark",
+        include_str!("../../../../assets/themes/gruvbox-dark.toml"),
+    ),
+    (
+        "one-dark",
+        include_str!("../../../../assets/themes/one-dark.toml"),
+    ),
+    (
+        "rose-pine",
+        include_str!("../../../../assets/themes/rose-pine.toml"),
+    ),
+    (
+        "kanagawa",
+        include_str!("../../../../assets/themes/kanagawa.toml"),
+    ),
+    (
+        "solarized-dark",
+        include_str!("../../../../assets/themes/solarized-dark.toml"),
+    ),
+    (
+        "github-dark",
+        include_str!("../../../../assets/themes/github-dark.toml"),
+    ),
+    // Light schemes
+    (
+        "torii-light",
+        include_str!("../../../../assets/themes/torii-light.toml"),
+    ),
+    (
+        "catppuccin-latte",
+        include_str!("../../../../assets/themes/catppuccin-latte.toml"),
+    ),
+    (
+        "rose-pine-dawn",
+        include_str!("../../../../assets/themes/rose-pine-dawn.toml"),
+    ),
+    (
+        "solarized-light",
+        include_str!("../../../../assets/themes/solarized-light.toml"),
     ),
 ];
 

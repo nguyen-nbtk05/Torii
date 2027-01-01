@@ -1,0 +1,28 @@
+name = "Solarized Light"
+appearance = "light"
+foreground = "#657B83"
+background = "#FDF6E3"
+cursor = "#586E75"
+cursor_text = "#FDF6E3"
+selection_foreground = "#586E75"
+selection_background = "#EEE8D5"
+
+[normal]
+black = "#073642"
+red = "#DC322F"
+green = "#859900"
+yellow = "#B58900"
+blue = "#268BD2"
+magenta = "#D33682"
+cyan = "#2AA198"
+white = "#EEE8D5"
+
+[bright]
+black = "#586E75"
+red = "#CB4B16"
+green = "#586E75"
+yellow = "#657B83"
+blue = "#839496"
+magenta = "#6C71C4"
+cyan = "#93A1A1"
+white = "#FDF6E3"
