@@ -3,13 +3,14 @@
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
     EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, TextAlign, TextRun,
+    ScrollDelta, ScrollEvent, SharedString, Size, Style, Styled, Task, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, fill, point, px, size,
 };
 use terminal::{
@@ -27,11 +28,66 @@ pub type PasteHandler = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 /// Callback invoked when `Ctrl+Shift+F` toggles the scrollback search bar.
 pub type ToggleSearchHandler = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
 
+/// Debounce interval for coalescing transient terminal PTY resize events while the sidebar
+/// glides via spring or while the user drags a window/sidebar edge.
+pub const TERMINAL_RESIZE_DEBOUNCE_MS: u64 = 90;
+
+/// Resize decision produced during [`TerminalCanvasElement::prepaint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeAction {
+    /// Grid matches active engine dimensions (or identical debounced resize is already armed).
+    None,
+    /// First layout pass of a newly mounted terminal: apply immediately before painting.
+    ApplyImmediately { cols: u16, rows: u16 },
+    /// Transient resize after initial mount: coalesce and apply once bounds settle.
+    ScheduleDebounced { cols: u16, rows: u16 },
+    /// Bounds reverted to the active engine grid before the debounce timer elapsed.
+    CancelPending,
+}
+
+/// Decide how to handle a measured `(cols, rows)` grid against active engine dimensions.
+pub fn plan_terminal_resize(
+    initial_resize_applied: bool,
+    current: (u16, u16),
+    measured: (u16, u16),
+    pending: Option<(u16, u16)>,
+) -> ResizeAction {
+    if measured == current {
+        if pending.is_some() {
+            ResizeAction::CancelPending
+        } else {
+            ResizeAction::None
+        }
+    } else if !initial_resize_applied {
+        ResizeAction::ApplyImmediately {
+            cols: measured.0,
+            rows: measured.1,
+        }
+    } else if pending == Some(measured) {
+        ResizeAction::None
+    } else {
+        ResizeAction::ScheduleDebounced {
+            cols: measured.0,
+            rows: measured.1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResizeTracker {
+    initial_applied: bool,
+    pending: Option<(u16, u16)>,
+}
+
 /// Interactive GPUI entity rendering one terminal tab on the GPU.
 pub struct TerminalView {
     pub tab_id: u64,
     engine: Arc<Mutex<TerminalEngine>>,
     input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+    resize_tracker: Arc<Mutex<ResizeTracker>>,
+    resize_tx: mpsc::UnboundedSender<Option<(u16, u16)>>,
+    _resize_listener_task: Task<()>,
+    pending_resize_task: Option<Task<()>>,
     font_family: SharedString,
     font_size: f32,
     focus_handle: FocusHandle,
@@ -64,10 +120,28 @@ impl TerminalView {
         on_toggle_search: ToggleSearchHandler,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<Option<(u16, u16)>>();
+        let resize_listener_task = cx.spawn(async move |this, cx| {
+            while let Some(request) = resize_rx.recv().await {
+                if this
+                    .update(cx, |view, cx| match request {
+                        Some((cols, rows)) => view.schedule_debounced_resize(cols, rows, cx),
+                        None => view.pending_resize_task = None,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             tab_id,
             engine,
             input_tx,
+            resize_tracker: Arc::new(Mutex::new(ResizeTracker::default())),
+            resize_tx,
+            _resize_listener_task: resize_listener_task,
+            pending_resize_task: None,
             font_family: SharedString::from(font_family),
             font_size,
             focus_handle: cx.focus_handle(),
@@ -82,6 +156,55 @@ impl TerminalView {
             on_toggle_search,
             active_search_match: None,
             scrolled_up_template,
+        }
+    }
+
+    fn schedule_debounced_resize(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+        self.pending_resize_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(TERMINAL_RESIZE_DEBOUNCE_MS))
+                .await;
+            drop(this.update(cx, |view, cx| {
+                view.commit_debounced_resize(cols, rows, cx);
+            }));
+        }));
+    }
+
+    fn commit_debounced_resize(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+        self.pending_resize_task = None;
+        let should_apply = self
+            .resize_tracker
+            .lock()
+            .map(|mut tracker| {
+                if tracker.pending == Some((cols, rows)) {
+                    tracker.pending = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !should_apply {
+            return;
+        }
+        let resized = self
+            .engine
+            .lock()
+            .map(|mut guard| {
+                if guard.dimensions() != (cols, rows) {
+                    guard.resize(cols, rows);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if resized {
+            drop(
+                self.input_tx
+                    .send(TerminalInputCommand::Resize { cols, rows }),
+            );
+            cx.notify();
         }
     }
 
@@ -487,6 +610,8 @@ impl Render for TerminalView {
             view_entity,
             engine,
             input_tx,
+            resize_tracker: self.resize_tracker.clone(),
+            resize_tx: self.resize_tx.clone(),
             focus_handle,
             font_family,
             font_size,
@@ -519,6 +644,8 @@ struct TerminalCanvasElement {
     view_entity: gpui_kit::Entity<TerminalView>,
     engine: Arc<Mutex<TerminalEngine>>,
     input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+    resize_tracker: Arc<Mutex<ResizeTracker>>,
+    resize_tx: mpsc::UnboundedSender<Option<(u16, u16)>>,
     focus_handle: FocusHandle,
     font_family: SharedString,
     font_size: f32,
@@ -596,13 +723,56 @@ impl Element for TerminalCanvasElement {
         let rows = (inner_height / cell_height).floor().max(1.0) as u16;
 
         let snapshot = if let Ok(mut guard) = self.engine.lock() {
-            let (current_cols, current_rows) = guard.dimensions();
-            if current_cols != cols || current_rows != rows {
-                guard.resize(cols, rows);
-                drop(
-                    self.input_tx
-                        .send(TerminalInputCommand::Resize { cols, rows }),
+            let current = guard.dimensions();
+            let action = if let Ok(mut tracker) = self.resize_tracker.lock() {
+                let decision = plan_terminal_resize(
+                    tracker.initial_applied,
+                    current,
+                    (cols, rows),
+                    tracker.pending,
                 );
+                match decision {
+                    ResizeAction::ApplyImmediately { .. } => {
+                        tracker.initial_applied = true;
+                        tracker.pending = None;
+                    }
+                    ResizeAction::ScheduleDebounced { cols, rows } => {
+                        tracker.initial_applied = true;
+                        tracker.pending = Some((cols, rows));
+                    }
+                    ResizeAction::CancelPending => {
+                        tracker.pending = None;
+                    }
+                    ResizeAction::None => {
+                        tracker.initial_applied = true;
+                    }
+                }
+                decision
+            } else if current != (cols, rows) {
+                ResizeAction::ApplyImmediately { cols, rows }
+            } else {
+                ResizeAction::None
+            };
+
+            match action {
+                ResizeAction::ApplyImmediately { cols, rows } => {
+                    guard.resize(cols, rows);
+                    drop(
+                        self.input_tx
+                            .send(TerminalInputCommand::Resize { cols, rows }),
+                    );
+                }
+                ResizeAction::ScheduleDebounced { cols, rows } => {
+                    if self.resize_tx.send(Some((cols, rows))).is_err() {
+                        tracing::debug!("terminal resize listener closed before scheduling resize");
+                    }
+                }
+                ResizeAction::CancelPending => {
+                    if self.resize_tx.send(None).is_err() {
+                        tracing::debug!("terminal resize listener closed before cancelling resize");
+                    }
+                }
+                ResizeAction::None => {}
             }
             guard.snapshot()
         } else {
@@ -848,5 +1018,54 @@ impl Element for TerminalCanvasElement {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_resize_applies_immediately_on_mount_then_coalesces_motion() {
+        // First mount applies immediately so prompts render at the true viewport width.
+        assert_eq!(
+            plan_terminal_resize(false, (100, 30), (103, 34), None),
+            ResizeAction::ApplyImmediately {
+                cols: 103,
+                rows: 34
+            }
+        );
+
+        // Subsequent transient dimensions during sidebar spring debounce instead of spamming PTY.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (112, 34), None),
+            ResizeAction::ScheduleDebounced {
+                cols: 112,
+                rows: 34
+            }
+        );
+        // Repeated frames with the same settled target keep the existing timer instead of resetting it.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (112, 34), Some((112, 34))),
+            ResizeAction::None
+        );
+        // Further motion updates the debounced target.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (121, 34), Some((112, 34))),
+            ResizeAction::ScheduleDebounced {
+                cols: 121,
+                rows: 34
+            }
+        );
+        // Aborted toggle returning to the active size cancels the pending timer with zero PTY traffic.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (103, 34), Some((112, 34))),
+            ResizeAction::CancelPending
+        );
+        // Steady state is a pure no-op.
+        assert_eq!(
+            plan_terminal_resize(true, (103, 34), (103, 34), None),
+            ResizeAction::None
+        );
     }
 }

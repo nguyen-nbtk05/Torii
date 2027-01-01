@@ -69,10 +69,11 @@ pub struct SidebarWorkspaceItem {
     pub split_panes: Vec<(PaneId, PaneTool)>,
 }
 
-/// Choose sidebar width spring playback mode: snap layout width immediately while dragging or
-/// while a Terminal/RDP workspace is visible so collapsing the rail sends at most one PTY resize.
-pub fn sidebar_spring_playback(active: NavSection, resizing: bool) -> SpringPlayback {
-    if resizing || active == NavSection::Workspace {
+/// Choose sidebar width spring playback mode: track the pointer directly (`Completed`) while
+/// manually dragging the resize handle, and glide smoothly with `spring_move()` on toggle across
+/// all sections (Terminal PTY resize is debounced separately inside `TerminalView`).
+pub fn sidebar_spring_playback(_active: NavSection, resizing: bool) -> SpringPlayback {
+    if resizing {
         SpringPlayback::Completed
     } else {
         SpringPlayback::Running
@@ -1184,9 +1185,13 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_snaps_width_on_workspace_and_during_drag_to_avoid_pty_resize_storms() {
+    fn sidebar_spring_runs_on_toggle_and_snaps_only_during_manual_drag() {
         assert_eq!(
             sidebar_spring_playback(NavSection::Workspace, false),
+            SpringPlayback::Running
+        );
+        assert_eq!(
+            sidebar_spring_playback(NavSection::Workspace, true),
             SpringPlayback::Completed
         );
         assert_eq!(

@@ -21,6 +21,7 @@ use crate::app::workspace::{
     PaneId, PaneNode, PaneTool, SplitAxis, SplitPlacement, WorkspaceLayout, WorkspacePane,
 };
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::sidebar::compact_session_title;
 use crate::components::ui::ui_icon;
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::page_arrival_animation;
@@ -938,6 +939,18 @@ pub fn render_workspace_view(
                 TabStatus::Connected => None,
             };
 
+            let tab_icon = if item.is_local {
+                IconName::Terminal
+            } else if item
+                .panes
+                .first()
+                .is_some_and(|pane| pane.tool == PaneTool::RemoteDesktop)
+            {
+                IconName::Monitor
+            } else {
+                IconName::Server
+            };
+
             if item.is_split {
                 let axis_cb = callbacks.on_toggle_split_axis.clone();
                 let axis_glyph = match item.root_axis {
@@ -950,8 +963,9 @@ pub fn render_workspace_view(
                     ))
                     .group(group_name.clone())
                     .h(px(CONTROL_HEIGHT_PX))
-                    .px(px(4.0))
-                    .gap(px(3.0))
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .gap(px(4.0))
                     .items_center()
                     .rounded(px(RADIUS_PILL))
                     .bg(if active {
@@ -961,17 +975,26 @@ pub fn render_workspace_view(
                     })
                     .border(px(1.0))
                     .border_color(if active {
-                        palette.accent
-                    } else {
                         palette.hairline
-                    });
+                    } else {
+                        palette.hairline.opacity(0.65)
+                    })
+                    .when(active, |el| el.shadow(palette.pill_shadow()))
+                    .child(ui_icon(
+                        tab_icon,
+                        12.0,
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.ink_tertiary
+                        },
+                    ));
 
                 if let Some(color) = attention_dot {
                     split_capsule = split_capsule.child(
                         div()
                             .w(px(6.0))
                             .h(px(6.0))
-                            .ml(px(4.0))
                             .rounded(px(RADIUS_PILL))
                             .bg(color),
                     );
@@ -1093,24 +1116,37 @@ pub fn render_workspace_view(
                         ))
                         .group(group_name.clone())
                         .h(px(CONTROL_HEIGHT_PX))
-                        .pl(px(10.0))
+                        .pl(px(9.0))
                         .pr(px(4.0))
                         .gap(px(6.0))
                         .items_center()
                         .rounded(px(RADIUS_PILL))
                         .cursor_pointer()
                         .bg(if active {
-                            palette.row_selected
+                            palette.surface_elevated
                         } else {
                             palette.surface
                         })
                         .border(px(1.0))
                         .border_color(if active {
-                            palette.accent
-                        } else {
                             palette.hairline
+                        } else {
+                            palette.hairline.opacity(0.65)
+                        })
+                        .when(active, |el| el.shadow(palette.pill_shadow()))
+                        .when(!active, |el| {
+                            el.hover(move |s| s.bg(palette.surface_elevated))
                         })
                         .on_click(move |_event, window, cx| select_cb(tab_id, window, cx))
+                        .child(ui_icon(
+                            tab_icon,
+                            12.0,
+                            if active {
+                                palette.accent
+                            } else {
+                                palette.ink_tertiary
+                            },
+                        ))
                         .when_some(attention_dot, |row, color| {
                             row.child(
                                 div()
@@ -1315,7 +1351,11 @@ fn resolve_workspace_tab_title(
     _servers: &[ServerProfile],
     _remote_desktops: &[RemoteDesktopProfile],
 ) -> String {
-    item.title.clone()
+    if item.is_local {
+        compact_session_title(&item.title)
+    } else {
+        item.title.clone()
+    }
 }
 
 #[cfg(test)]
@@ -1415,5 +1455,23 @@ mod tests {
         assert!(!items[1].is_split);
         assert_eq!(items[1].root_axis, None);
         assert_eq!(items[1].panes.len(), 1);
+        assert_eq!(
+            resolve_workspace_tab_title(
+                &SessionTabItem {
+                    workspace_id: 1,
+                    title: r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+                    status: TabStatus::Connected,
+                    is_active: true,
+                    is_local: true,
+                    is_split: false,
+                    root_axis: None,
+                    active_pane_id: None,
+                    panes: Vec::new(),
+                },
+                &[],
+                &[],
+            ),
+            "PowerShell"
+        );
     }
 }
