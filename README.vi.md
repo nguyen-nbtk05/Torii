@@ -25,6 +25,8 @@ cargo test --workspace --all-targets
 
 Lệnh `cargo xtask quality` chạy thuần Rust để kiểm tra quy ước đặt tên, liên kết và sự khớp cấu trúc tiêu đề giữa bản tiếng Anh và tiếng Việt.
 
+Bản phát hành portable cho Windows yêu cầu máy đã cài bản 64-bit của Microsoft Visual C++ Redistributable nếu hệ thống chưa có sẵn.
+
 ## Tài liệu
 
 | Chủ đề | Tài liệu |

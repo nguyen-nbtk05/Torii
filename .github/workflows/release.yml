@@ -47,7 +47,7 @@ jobs:
             exit 1
           fi
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
             if [[ "$VERSION" != "$CARGO_VERSION" && "$VERSION" != "${CARGO_VERSION}-"* ]]; then
@@ -297,7 +297,10 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          LC_ALL=C ls -1 | sort | xargs sha256sum > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs -r sha256sum > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -316,4 +319,13 @@ jobs:
           name: Torii ${{ needs.resolve-version.outputs.tag }}
           prerelease: ${{ needs.resolve-version.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
+          body: |
+            ### Verification
+
+            Verify downloaded archives against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux or `Get-FileHash` on Windows).
+
+            ### Runtime prerequisites
+
+            - **Windows (`x86_64` portable `.zip`):** Requires the Microsoft Visual C++ Redistributable (`x64`) if not already installed on the machine.
+            - **Linux (`.tar.gz`, `.deb`, `.rpm`):** Requires a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 client libraries (installed automatically by `.deb` and `.rpm` package dependencies).
           files: release-assets/*
