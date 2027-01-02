@@ -16,7 +16,7 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/nguyen-n
 
 ### Debian and Ubuntu (APT)
 
-Add the signing key and APT source (works on Debian, Ubuntu, and derivatives using `amd64`):
+Add the signing key and APT source (requires `amd64` with `glibc` 2.39 or newer, such as Debian 13+ and Ubuntu 24.04+):
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -27,7 +27,7 @@ sudo apt update && sudo apt install torii
 
 ### Fedora and RHEL (DNF / RPM)
 
-Import the GPG key and save `torii.repo` into `/etc/yum.repos.d/`:
+Import the GPG key and save `torii.repo` into `/etc/yum.repos.d/` (requires `x86_64` with `glibc` 2.39 or newer, such as Fedora 40+ and RHEL 10+):
 
 ```bash
 sudo rpm --import https://nguyen-nbtk05.github.io/Torii/pubkey.gpg
@@ -39,7 +39,7 @@ sudo dnf install torii
 
 Download Linux packages (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`) or the 64-bit Windows portable `.zip` from [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), and check file hashes against `SHA256SUMS.txt`.
 
-Linux builds need a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 libraries (`.deb` and `.rpm` pull these in automatically). On Windows, install the 64-bit Microsoft Visual C++ Redistributable if it is not already on the machine.
+Linux builds are compiled on Ubuntu 24.04 (`glibc` 2.39+ baseline) and need a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 libraries (`.deb` and `.rpm` pull these in automatically). On Windows, install the 64-bit Microsoft Visual C++ Redistributable if it is not already on the machine.
 
 ## Building from source
 

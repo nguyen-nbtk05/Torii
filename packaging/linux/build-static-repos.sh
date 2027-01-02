@@ -363,10 +363,10 @@ cat > "${OUT_DIR}/index.html" <<EOF
 <body>
   <main>
     <h1>Torii Linux Repositories <span class="badge">v${SAFE_VERSION}</span></h1>
-    <p>Signed APT (Debian / Ubuntu) and RPM (Fedora / RHEL) package repositories for <a href="${SAFE_REPO_URL}">Torii</a>.</p>
+    <p>Signed APT (Debian 13+ / Ubuntu 24.04+) and RPM (Fedora 40+ / RHEL 10+) package repositories for <a href="${SAFE_REPO_URL}">Torii</a> (x86_64, glibc 2.39+).</p>
 
     <section class="card">
-      <h2>Debian / Ubuntu (APT)</h2>
+      <h2>Debian 13+ / Ubuntu 24.04+ (APT)</h2>
       <pre><code>sudo install -d -m 0755 /etc/apt/keyrings
 curl -fsSL ${SAFE_BASE_URL}/pubkey.gpg | sudo gpg --dearmor --yes -o /etc/apt/keyrings/torii.gpg &amp;&amp; sudo chmod a+r /etc/apt/keyrings/torii.gpg
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/torii.gpg] ${SAFE_BASE_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/torii.list &gt; /dev/null
@@ -374,7 +374,7 @@ sudo apt update &amp;&amp; sudo apt install torii</code></pre>
     </section>
 
     <section class="card">
-      <h2>Fedora / RHEL (DNF / RPM)</h2>
+      <h2>Fedora 40+ / RHEL 10+ (DNF / RPM)</h2>
       <pre><code>sudo rpm --import ${SAFE_BASE_URL}/pubkey.gpg
 sudo curl -fsSL ${SAFE_BASE_URL}/rpm/torii.repo -o /etc/yum.repos.d/torii.repo
 sudo dnf install torii</code></pre>

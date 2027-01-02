@@ -16,7 +16,7 @@ Bản dựng sẵn được phát hành trên [GitHub Releases](https://github.c
 
 ### Debian và Ubuntu (APT)
 
-Thêm khóa ký GPG và nguồn APT (dùng chung cho Debian, Ubuntu và các bản phái sinh `amd64`):
+Thêm khóa ký GPG và nguồn APT (yêu cầu `amd64` với `glibc` từ 2.39 trở lên, như Debian 13+ và Ubuntu 24.04+):
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -27,7 +27,7 @@ sudo apt update && sudo apt install torii
 
 ### Fedora và RHEL (DNF / RPM)
 
-Nhập khóa GPG và lưu tệp `torii.repo` vào `/etc/yum.repos.d/`:
+Nhập khóa GPG và lưu tệp `torii.repo` vào `/etc/yum.repos.d/` (yêu cầu `x86_64` với `glibc` từ 2.39 trở lên, như Fedora 40+ và RHEL 10+):
 
 ```bash
 sudo rpm --import https://nguyen-nbtk05.github.io/Torii/pubkey.gpg
@@ -39,7 +39,7 @@ sudo dnf install torii
 
 Tải các gói Linux (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`) hoặc bản `.zip` portable 64-bit cho Windows từ [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), rồi kiểm tra mã băm bằng `SHA256SUMS.txt`.
 
-Bản dựng Linux cần driver GPU hỗ trợ Vulkan, Fontconfig và thư viện Wayland hoặc X11 (gói `.deb` và `.rpm` tự kéo các phụ thuộc này khi cài). Trên Windows, máy cần cài sẵn Microsoft Visual C++ Redistributable 64-bit.
+Bản dựng Linux biên dịch trên Ubuntu 24.04 (yêu cầu `glibc` 2.39 trở lên) và cần driver GPU hỗ trợ Vulkan, Fontconfig cùng thư viện Wayland hoặc X11 (gói `.deb` và `.rpm` tự kéo các phụ thuộc này khi cài). Trên Windows, máy cần cài sẵn Microsoft Visual C++ Redistributable 64-bit.
 
 ## Biên dịch từ mã nguồn
 
