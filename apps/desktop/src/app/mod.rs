@@ -1317,11 +1317,7 @@ impl ToriiApp {
                 }
             }
             UiEvent::NavigateTo(section) => {
-                self.state.navigate_to(section);
-                if section == NavSection::Identities {
-                    Self::spawn_reload_data(self.services.clone());
-                }
-                self.sync_monitor_visibility(cx);
+                self.navigate_to_section(section, None, cx);
             }
             UiEvent::KnownHostsImported(summary) => {
                 let imported = summary.imported.to_string();
@@ -2488,13 +2484,10 @@ impl ToriiApp {
                 self.spawn_quick_connect_parsed(parsed, window, cx);
             }
             PaletteAction::Navigate(section) => {
-                self.state.navigate_to(section);
-                self.sync_monitor_visibility(cx);
-                self.focus_active_terminal_if_workspace(window, cx);
+                self.navigate_to_section(section, Some(window), cx);
             }
             PaletteAction::OpenSnippet(_snippet_id) => {
-                self.state.navigate_to(NavSection::Snippets);
-                self.sync_monitor_visibility(cx);
+                self.navigate_to_section(NavSection::Snippets, None, cx);
             }
             PaletteAction::ToggleTheme => {
                 let next_mode = if cx.theme().is_dark() {
@@ -2520,6 +2513,22 @@ impl ToriiApp {
             }
         }
         cx.notify();
+    }
+
+    fn navigate_to_section(
+        &mut self,
+        section: NavSection,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.navigate_to(section);
+        if section == NavSection::Identities {
+            Self::spawn_reload_data(self.services.clone());
+        }
+        self.sync_monitor_visibility(cx);
+        if let Some(window) = window {
+            self.focus_active_terminal_if_workspace(window, cx);
+        }
     }
 
     fn handle_root_mouse_move(
@@ -4808,12 +4817,7 @@ impl Render for ToriiApp {
             Rc::new(
                 move |section: NavSection, window: &mut Window, cx: &mut App| {
                     drop(weak.update(cx, |app, app_cx| {
-                        app.state.navigate_to(section);
-                        if section == NavSection::Identities {
-                            Self::spawn_reload_data(app.services.clone());
-                        }
-                        app.sync_monitor_visibility(app_cx);
-                        app.focus_active_terminal_if_workspace(window, app_cx);
+                        app.navigate_to_section(section, Some(window), app_cx);
                         app_cx.notify();
                     }));
                 },
@@ -5498,6 +5502,20 @@ impl Render for ToriiApp {
                     Rc::new(move |key_id, _window, cx| {
                         drop(weak.update(cx, |app, _app_cx| {
                             app.handle_delete_host_key(key_id);
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |fingerprint: String, _window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(fingerprint));
+                        drop(weak.update(cx, |app, app_cx| {
+                            let message = app
+                                .i18n
+                                .text("identities", "host_key_copied_toast")
+                                .to_string();
+                            app.state.set_toast(ToastTone::Success, message);
+                            app_cx.notify();
                         }));
                     })
                 },

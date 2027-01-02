@@ -34,8 +34,8 @@ use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{ui_button, ui_icon};
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX,
-    FONT_TITLE_PX, RADIUS_LG, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SPACE_MD, SPACE_SM, SPACE_XS,
-    UiPalette,
+    FONT_TITLE_PX, RADIUS_LG, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SPACE_MD, SPACE_SM, SPACE_TIGHT,
+    SPACE_XS, UiPalette,
 };
 
 const BREADCRUMB_MAX_UNCOLLAPSED_SEGMENTS: usize = 5;
@@ -404,8 +404,8 @@ enum ViewEvent {
         generation: u64,
         path: PathBuf,
         result: DomainResult<Vec<LocalEntry>>,
-        drives: Vec<PathBuf>,
     },
+    LocalDrivesDiscovered(Vec<PathBuf>),
     OpDone {
         refresh_remote: bool,
         refresh_local: bool,
@@ -552,6 +552,7 @@ pub struct FileTransferView {
     local_sort_asc: bool,
     show_hidden_local: bool,
     local_drives: Vec<PathBuf>,
+    local_drives_probing: bool,
     local_drive_picker_open: bool,
     local_loading: bool,
     local_generation: u64,
@@ -716,6 +717,7 @@ impl FileTransferView {
             local_sort_asc: true,
             show_hidden_local: false,
             local_drives: Vec::new(),
+            local_drives_probing: false,
             local_drive_picker_open: false,
             local_loading: false,
             local_generation: 0,
@@ -735,6 +737,7 @@ impl FileTransferView {
         };
         view.load_initial_remote(cx);
         view.navigate_local(initial_local, false, window, cx);
+        view.refresh_local_drives();
         view
     }
 
@@ -811,12 +814,8 @@ impl FileTransferView {
                 generation,
                 path,
                 result,
-                drives,
             } if generation == self.local_generation => {
                 self.local_loading = false;
-                if !drives.is_empty() {
-                    self.local_drives = drives;
-                }
                 match result {
                     Ok(entries) => {
                         self.local_path = path;
@@ -827,6 +826,10 @@ impl FileTransferView {
                 }
             }
             ViewEvent::LocalListed { .. } => {}
+            ViewEvent::LocalDrivesDiscovered(drives) => {
+                self.local_drives_probing = false;
+                self.local_drives = drives;
+            }
             ViewEvent::OpDone {
                 refresh_remote,
                 refresh_local,
@@ -971,25 +974,17 @@ impl FileTransferView {
         let events = self.events.clone();
         self.services.runtime.clone().spawn(async move {
             let dir_for_blocking = path.clone();
-            let (result, drives) = tokio::task::spawn_blocking(move || {
-                (
-                    list_local_dir_blocking(&dir_for_blocking),
-                    discover_windows_drives(),
-                )
-            })
-            .await
-            .unwrap_or_else(|err| {
-                (
-                    Err(DomainError::Storage(format!("local listing failed: {err}"))),
-                    Vec::new(),
-                )
-            });
+            let result =
+                tokio::task::spawn_blocking(move || list_local_dir_blocking(&dir_for_blocking))
+                    .await
+                    .unwrap_or_else(|err| {
+                        Err(DomainError::Storage(format!("local listing failed: {err}")))
+                    });
             if events
                 .send(ViewEvent::LocalListed {
                     generation,
                     path,
                     result,
-                    drives,
                 })
                 .is_err()
             {
@@ -997,6 +992,25 @@ impl FileTransferView {
             }
         });
         cx.notify();
+    }
+
+    fn refresh_local_drives(&mut self) {
+        if self.local_drives_probing {
+            return;
+        }
+        self.local_drives_probing = true;
+        let events = self.events.clone();
+        self.services.runtime.clone().spawn(async move {
+            let drives = tokio::task::spawn_blocking(discover_windows_drives)
+                .await
+                .unwrap_or_default();
+            if events
+                .send(ViewEvent::LocalDrivesDiscovered(drives))
+                .is_err()
+            {
+                tracing::debug!("SFTP browser closed before local drives arrived");
+            }
+        });
     }
 
     fn navigate_local(
@@ -1629,7 +1643,10 @@ impl FileTransferView {
                 IconName::RefreshCw,
                 true,
                 palette,
-                cx.listener(|view, _, _, cx| view.refresh_local(cx)),
+                cx.listener(|view, _, _, cx| {
+                    view.refresh_local(cx);
+                    view.refresh_local_drives();
+                }),
             ));
 
         let selection_bar = selected_entry.map(|target| {
@@ -1844,8 +1861,8 @@ impl FileTransferView {
                         h_flex()
                             .id("sftp-local-drive-toggle")
                             .h(px(24.0))
-                            .px(px(7.0))
-                            .gap(px(3.0))
+                            .px(px(SPACE_TIGHT))
+                            .gap(px(SPACE_XS))
                             .flex_none()
                             .items_center()
                             .rounded(px(RADIUS_SM))
@@ -1916,8 +1933,8 @@ impl FileTransferView {
                 let mut strip = h_flex()
                     .w_full()
                     .px(px(SPACE_SM))
-                    .py(px(5.0))
-                    .gap(px(6.0))
+                    .py(px(SPACE_XS))
+                    .gap(px(SPACE_TIGHT))
                     .items_center()
                     .flex_wrap()
                     .bg(palette.surface_sunken)
@@ -1938,7 +1955,7 @@ impl FileTransferView {
                         h_flex()
                             .id(ElementId::Name(format!("sftp-local-drive-{idx}").into()))
                             .h(px(22.0))
-                            .px(px(8.0))
+                            .px(px(SPACE_SM))
                             .items_center()
                             .rounded(px(RADIUS_PILL))
                             .bg(if is_current {
@@ -2314,6 +2331,9 @@ impl FileTransferView {
                             .any(|e| &e.path == sel && is_remote_entry_hidden(&e.name))
                     {
                         view.remote_selected = None;
+                        if view.remote_inline_action == Some(RemoteInlineAction::Rename) {
+                            view.remote_inline_action = None;
+                        }
                     }
                     cx.notify();
                 }),
@@ -3425,7 +3445,7 @@ fn render_entry_row(
         let mut meta_line = h_flex()
             .w_full()
             .min_w(px(0.0))
-            .gap(px(6.0))
+            .gap(px(SPACE_TIGHT))
             .items_center()
             .overflow_hidden();
         if !perms.is_empty() {
@@ -3444,7 +3464,7 @@ fn render_entry_row(
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
                     .max_w_full()
-                    .px(px(4.0))
+                    .px(px(SPACE_XS))
                     .rounded(px(RADIUS_XS))
                     .bg(palette.accent_fill)
                     .overflow_hidden()

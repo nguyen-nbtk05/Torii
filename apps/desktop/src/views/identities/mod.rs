@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -50,6 +50,7 @@ pub fn render_identities_view(
     on_import_known_hosts: ActionCallback,
     on_revoke_host_key: ValueCallback<HostKeyRecord>,
     on_delete_host_key: ValueCallback<HostKeyId>,
+    on_copy_fingerprint: ValueCallback<String>,
     cx: &App,
 ) -> impl IntoElement {
     let palette = UiPalette::of(cx);
@@ -368,11 +369,9 @@ pub fn render_identities_view(
                         format!("{}:{}", record.host, record.port)
                     }
                 }
-                HostPatternKind::HashedHmac => i18n.format(
-                    "identities",
-                    "host_key_hashed_label",
-                    &[("port", &record.port.to_string())],
-                ),
+                HostPatternKind::HashedHmac => {
+                    i18n.text("identities", "host_key_hashed_label").to_string()
+                }
             };
             let mask_host =
                 redaction.hides_addresses() && record.host_pattern_kind == HostPatternKind::Exact;
@@ -394,6 +393,12 @@ pub fn render_identities_view(
             let revoke_record = record.clone();
             let revoke_cb = on_revoke_host_key.clone();
             let delete_cb = on_delete_host_key.clone();
+            let copy_fp_cb = on_copy_fingerprint.clone();
+            let full_fingerprint = record.fingerprint_sha256.clone();
+            let copy_fp_label = i18n
+                .text("identities", "host_key_copy_fingerprint")
+                .to_string();
+            let copy_fp_tooltip = format!("{copy_fp_label}\n{full_fingerprint}");
 
             host_keys_card = host_keys_card.child(
                 h_flex()
@@ -433,17 +438,43 @@ pub fn render_identities_view(
                             .child(record.algorithm.clone()),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .flex_grow(1.4)
                             .flex_basis(relative(0.0))
                             .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(FONT_AXIS_PX))
-                            .text_color(palette.ink_tertiary)
-                            .child(record.fingerprint_sha256.clone()),
+                            .gap(px(SPACE_XS))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_AXIS_PX))
+                                    .text_color(palette.ink_tertiary)
+                                    .child(record.fingerprint_sha256.clone()),
+                            )
+                            .child(
+                                ui_button(ElementId::Name(format!("hk-copy-fp-{key_id}").into()))
+                                    .ghost()
+                                    .compact()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .p(px(0.0))
+                                    .icon(
+                                        Icon::new(IconName::Copy)
+                                            .size(px(12.0))
+                                            .text_color(palette.ink_tertiary),
+                                    )
+                                    .accessibility_label(copy_fp_label)
+                                    .tooltip(copy_fp_tooltip)
+                                    .on_click(move |_ev, window, cx| {
+                                        copy_fp_cb(full_fingerprint.clone(), window, cx);
+                                    }),
+                            ),
                     )
                     .child(h_flex().w(px(90.0)).flex_none().child(status_badge))
                     .child(
@@ -478,21 +509,23 @@ pub fn render_identities_view(
                                                 ),
                                         ),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .id(ElementId::Name(format!("hk-del-{key_id}").into()))
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(RADIUS_SM))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(palette.control_fill))
-                                    .on_click(move |_ev, window, cx| delete_cb(key_id, window, cx))
-                                    .child(ui_icon(IconName::Trash, 14.0, palette.danger)),
-                            ),
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("hk-del-{key_id}").into()))
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(RADIUS_SM))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(palette.control_fill))
+                                        .on_click(move |_ev, window, cx| {
+                                            delete_cb(key_id, window, cx)
+                                        })
+                                        .child(ui_icon(IconName::Trash, 14.0, palette.danger)),
+                                )
+                            }),
                     ),
             );
         }

@@ -26,20 +26,71 @@ pub fn default_pty_env() -> BTreeMap<String, String> {
     ])
 }
 
-/// Build a spawn configuration from a discovered shell profile.
-pub fn local_pty_config_from_profile(
+/// Merge `vars` into a `:`-delimited `WSLENV` string without duplicating entries
+/// (ignoring `/p`, `/l`, `/u`, `/w` flags during comparison) while preserving existing order.
+fn merge_wslenv(existing: Option<&str>, vars: &[&str]) -> String {
+    let mut entries: Vec<String> = existing
+        .unwrap_or_default()
+        .split(':')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for var in vars {
+        let already_present = entries.iter().any(|entry| {
+            entry
+                .split('/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(var))
+        });
+        if !already_present {
+            entries.push((*var).to_string());
+        }
+    }
+    entries.join(":")
+}
+
+fn is_wsl_profile(profile: &LocalShellProfile) -> bool {
+    if profile.kind == LocalShellKind::Wsl {
+        return true;
+    }
+    Path::new(&profile.program)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("wsl"))
+}
+
+fn local_pty_config_with_wslenv(
     profile: &LocalShellProfile,
     cols: u16,
     rows: u16,
+    existing_wslenv: Option<&str>,
 ) -> LocalPtyConfig {
+    let mut env = default_pty_env();
+    if is_wsl_profile(profile) {
+        env.insert(
+            "WSLENV".to_string(),
+            merge_wslenv(existing_wslenv, &["TERM_PROGRAM", "TERM_PROGRAM_VERSION"]),
+        );
+    }
     LocalPtyConfig {
         program: profile.program.clone(),
         args: profile.args.clone(),
         cols,
         rows,
         working_dir: None,
-        env: default_pty_env(),
+        env,
     }
+}
+
+/// Build a spawn configuration from a discovered shell profile.
+pub fn local_pty_config_from_profile(
+    profile: &LocalShellProfile,
+    cols: u16,
+    rows: u16,
+) -> LocalPtyConfig {
+    let existing_wslenv = std::env::var("WSLENV").ok();
+    local_pty_config_with_wslenv(profile, cols, rows, existing_wslenv.as_deref())
 }
 
 #[cfg(any(windows, test))]
@@ -676,5 +727,36 @@ mod tests {
             !discovery.profiles.is_empty(),
             "expected at least one discovered shell"
         );
+    }
+
+    #[test]
+    fn wsl_profile_forwards_term_program_vars_via_wslenv() {
+        let wsl = LocalShellProfile {
+            kind: LocalShellKind::Wsl,
+            display_name: "WSL".to_string(),
+            program: "wsl.exe".to_string(),
+            args: Vec::new(),
+        };
+        let fresh = local_pty_config_with_wslenv(&wsl, 80, 24, None);
+        assert_eq!(
+            fresh.env.get("WSLENV").map(String::as_str),
+            Some("TERM_PROGRAM:TERM_PROGRAM_VERSION")
+        );
+
+        let preserved =
+            local_pty_config_with_wslenv(&wsl, 80, 24, Some("WT_SESSION:TERM_PROGRAM/u"));
+        assert_eq!(
+            preserved.env.get("WSLENV").map(String::as_str),
+            Some("WT_SESSION:TERM_PROGRAM/u:TERM_PROGRAM_VERSION")
+        );
+
+        let pwsh = LocalShellProfile {
+            kind: LocalShellKind::PowerShellCore,
+            display_name: "PowerShell Core".to_string(),
+            program: "pwsh.exe".to_string(),
+            args: Vec::new(),
+        };
+        let non_wsl = local_pty_config_with_wslenv(&pwsh, 80, 24, Some("WT_SESSION"));
+        assert!(!non_wsl.env.contains_key("WSLENV"));
     }
 }
