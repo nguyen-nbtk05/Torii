@@ -6,6 +6,7 @@ use domain::model::{
     SyncSettings,
 };
 use domain::{DomainError, DomainResult};
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
@@ -991,6 +992,19 @@ pub fn render_backup_card(
     card.into_any_element()
 }
 
+fn vault_toggle_prerequisite_key(
+    local_vault_initialized: bool,
+    local_vault_unlocked: bool,
+) -> Option<&'static str> {
+    if !local_vault_initialized {
+        Some("toggle_hint_initialize_first")
+    } else if !local_vault_unlocked {
+        Some("toggle_hint_unlock_first")
+    } else {
+        None
+    }
+}
+
 /// Render the Headless Local Vault Settings card (`r=16px` `surface` card with `CapsLabel` eyebrow).
 #[allow(clippy::too_many_arguments)]
 pub fn render_vault_card(
@@ -1018,9 +1032,14 @@ pub fn render_vault_card(
         VaultUiStatus::Unlocked => "status_unlocked",
     };
 
+    let toggle_prereq_key =
+        vault_toggle_prerequisite_key(local_vault_initialized, local_vault_unlocked);
+    let can_toggle_vault = toggle_prereq_key.is_none();
+
     let use_vault_switch = Switch::new("vault-enable-toggle")
-        .cursor_pointer()
+        .when(can_toggle_vault, |sw| sw.cursor_pointer())
         .checked(settings.use_local_vault)
+        .disabled(!can_toggle_vault)
         .color(palette.accent)
         .on_click(move |_checked, w, cx| toggle_cb(w, cx));
 
@@ -1079,10 +1098,25 @@ pub fn render_vault_card(
                 .justify_between()
                 .gap(px(SPACE_MD))
                 .child(
-                    div()
-                        .text_size(px(FONT_BODY_PX))
-                        .text_color(palette.ink_primary)
-                        .child(i18n.text("vault", "enable_toggle").to_string()),
+                    v_flex()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .gap(px(SPACE_XXS))
+                        .child(
+                            div()
+                                .text_size(px(FONT_BODY_PX))
+                                .text_color(palette.ink_primary)
+                                .child(i18n.text("vault", "enable_toggle").to_string()),
+                        )
+                        .when_some(toggle_prereq_key, |col, hint_key| {
+                            col.child(
+                                div()
+                                    .text_size(px(FONT_HELP_PX))
+                                    .text_color(palette.ink_tertiary)
+                                    .child(i18n.text("vault", hint_key).to_string()),
+                            )
+                        }),
                 )
                 .child(use_vault_switch),
         )
@@ -1656,5 +1690,22 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn local_vault_toggle_requires_initialized_and_unlocked_vault() {
+        assert_eq!(
+            vault_toggle_prerequisite_key(false, false),
+            Some("toggle_hint_initialize_first")
+        );
+        assert_eq!(
+            vault_toggle_prerequisite_key(false, true),
+            Some("toggle_hint_initialize_first")
+        );
+        assert_eq!(
+            vault_toggle_prerequisite_key(true, false),
+            Some("toggle_hint_unlock_first")
+        );
+        assert_eq!(vault_toggle_prerequisite_key(true, true), None);
     }
 }

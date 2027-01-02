@@ -6768,6 +6768,27 @@ fn apply_settings_save_ack(
     }
 }
 
+/// Target that should receive keyboard focus after dismissing a blocking security/confirmation modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostDismissFocusTarget {
+    KeepCurrentModal,
+    SshPasswordInput,
+    ActiveTerminal,
+}
+
+fn post_blocking_modal_focus_target(
+    has_blocking_modal: bool,
+    has_pending_ssh_passwords: bool,
+) -> PostDismissFocusTarget {
+    if has_blocking_modal {
+        PostDismissFocusTarget::KeepCurrentModal
+    } else if has_pending_ssh_passwords {
+        PostDismissFocusTarget::SshPasswordInput
+    } else {
+        PostDismissFocusTarget::ActiveTerminal
+    }
+}
+
 #[cfg(test)]
 mod settings_ack_tests {
     use super::*;
@@ -6954,26 +6975,5 @@ mod settings_ack_tests {
             post_blocking_modal_focus_target(false, false),
             PostDismissFocusTarget::ActiveTerminal
         );
-    }
-}
-
-/// Target that should receive keyboard focus after dismissing a blocking security/confirmation modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PostDismissFocusTarget {
-    KeepCurrentModal,
-    SshPasswordInput,
-    ActiveTerminal,
-}
-
-fn post_blocking_modal_focus_target(
-    has_blocking_modal: bool,
-    has_pending_ssh_passwords: bool,
-) -> PostDismissFocusTarget {
-    if has_blocking_modal {
-        PostDismissFocusTarget::KeepCurrentModal
-    } else if has_pending_ssh_passwords {
-        PostDismissFocusTarget::SshPasswordInput
-    } else {
-        PostDismissFocusTarget::ActiveTerminal
     }
 }
