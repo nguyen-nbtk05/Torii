@@ -36,10 +36,10 @@ use crate::theme::motion::{
     DURATION_MOVE_MS, ease_arrival, hover_mix, mix_hsla, page_arrival_animation, spring_meter,
 };
 use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_TITLE_PX,
-    PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
-    SERVER_CARD_HEIGHT_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    CONTROL_HEIGHT_PX, FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX,
+    FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    SERVER_CARD_GAP_PX, SERVER_CARD_HEIGHT_PX, SERVER_CARD_MIN_WIDTH_PX, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Form input entity owned by the Home Quick Connect view.
@@ -60,6 +60,7 @@ pub struct HomeViewProps<'a> {
     pub redaction: PrivacyRedactionLevel,
     pub container_width_px: f32,
     pub servers_collapsed: bool,
+    pub has_local_shells: bool,
     pub i18n: &'a I18n,
     pub on_quick_connect: ActionCallback,
     pub on_apply_suggestion: ValueCallback<String>,
@@ -68,6 +69,7 @@ pub struct HomeViewProps<'a> {
     pub on_edit_server: ValueCallback<ServerId>,
     pub on_hover_server: ValueCallback<(ServerId, bool)>,
     pub on_new_server: ActionCallback,
+    pub on_open_local: ActionCallback,
     pub on_show_all_servers: ActionCallback,
     pub on_toggle_servers_collapsed: ActionCallback,
 }
@@ -516,6 +518,7 @@ pub fn render_home_view(
         redaction,
         container_width_px,
         servers_collapsed,
+        has_local_shells,
         i18n,
         on_quick_connect,
         on_apply_suggestion,
@@ -524,6 +527,7 @@ pub fn render_home_view(
         on_edit_server,
         on_hover_server,
         on_new_server,
+        on_open_local,
         on_show_all_servers,
         on_toggle_servers_collapsed,
     } = props;
@@ -535,14 +539,43 @@ pub fn render_home_view(
     let suggestion = suggest_quick_connect(&cmd_value, recent_commands, servers);
     let is_empty = servers.is_empty();
 
-    // Top floating bar: right-aligned primary Indigo `+ New Server` pill flush with page margin.
+    // Top floating bar: optional secondary `Local Terminal` pill beside primary `+ New Server`.
+    let open_local_cb = on_open_local;
     let top_bar = h_flex()
         .w_full()
         .h(px(TOP_BAR_HEIGHT_PX))
         .px(px(PAGE_PADDING_X_PX))
+        .gap(px(10.0))
         .items_center()
         .justify_end()
         .flex_none()
+        .when(has_local_shells, |bar| {
+            bar.child(
+                h_flex()
+                    .id("home-top-local-terminal")
+                    .h(px(FLOATING_PILL_HEIGHT_PX))
+                    .px(px(14.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(palette.pill)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .shadow(palette.pill_shadow())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_elevated))
+                    .on_click(move |_ev, window, cx| open_local_cb(window, cx))
+                    .child(ui_icon(IconName::SquareTerminal, 14.0, palette.accent))
+                    .child(
+                        div()
+                            .text_size(px(FONT_BODY_PX - 0.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.ink_primary)
+                            .whitespace_nowrap()
+                            .child(i18n.text("sidebar", "local_terminal").to_string()),
+                    ),
+            )
+        })
         .child(primary_pill_button(
             "home-top-new-server",
             IconName::Plus,

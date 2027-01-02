@@ -24,10 +24,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::i18n::I18n;
-use crate::app::state::ToastTone;
+use crate::app::state::{NavSection, ToastTone};
 use crate::app::{AppServices, UiEvent};
 use crate::components::PrivacyRedactionLevel;
-use crate::components::ui::{inset_hairline, soft_badge, ui_button, ui_button_enabled, ui_icon};
+use crate::components::ui::{
+    inset_hairline, primary_pill_button, soft_badge, ui_button, ui_button_enabled, ui_icon,
+};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX,
     FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL,
@@ -1434,11 +1436,54 @@ impl Render for PortForwardView {
             );
 
         if self.rules.is_empty() {
+            let empty_message = if self.servers.is_empty() {
+                self.i18n.text("port_forward", "no_servers").to_owned()
+            } else {
+                self.i18n.text("port_forward", "empty").to_owned()
+            };
+            let empty_action: AnyElement = if self.servers.is_empty() {
+                let ui_tx = self.services.ui_tx.clone();
+                primary_pill_button(
+                    "forward-empty-go-servers",
+                    IconName::Server,
+                    self.i18n.text("port_forward", "go_to_servers").to_owned(),
+                    palette,
+                    std::rc::Rc::new(move |_window, _cx| {
+                        drop(ui_tx.send(UiEvent::NavigateTo(NavSection::Servers)));
+                    }),
+                )
+            } else {
+                h_flex()
+                    .id("forward-empty-add")
+                    .h(px(FLOATING_PILL_HEIGHT_PX))
+                    .px(px(14.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(palette.accent)
+                    .shadow(palette.pill_shadow())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.accent_hover))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if !view.servers.is_empty() && !view.saving {
+                            view.open_form(None, window, cx);
+                        }
+                    }))
+                    .child(ui_icon(IconName::Plus, 14.0, palette.on_accent))
+                    .child(
+                        div()
+                            .text_size(px(FONT_BODY_PX - 0.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.on_accent)
+                            .child(self.i18n.text("port_forward", "add_rule").to_owned()),
+                    )
+                    .into_any_element()
+            };
             body = body.child(
                 v_flex()
                     .w_full()
                     .p(px(SPACE_XXL))
-                    .gap(px(SPACE_SM))
+                    .gap(px(SPACE_MD))
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_CARD))
@@ -1455,8 +1500,9 @@ impl Render for PortForwardView {
                         div()
                             .text_size(px(FONT_BODY_PX))
                             .text_color(palette.ink_secondary)
-                            .child(self.i18n.text("port_forward", "empty").to_owned()),
-                    ),
+                            .child(empty_message),
+                    )
+                    .child(empty_action),
             );
         }
 

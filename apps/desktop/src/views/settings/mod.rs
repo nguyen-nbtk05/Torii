@@ -490,7 +490,6 @@ fn render_terminal_playground_card(
     settings: &AppSettings,
     resolved_font: &ResolvedTerminalFont,
     i18n: &I18n,
-    callbacks: &SettingsCallbacks,
     palette: UiPalette,
 ) -> AnyElement {
     let preview_font = Font {
@@ -549,9 +548,6 @@ fn render_terminal_playground_card(
     let cursor_col = rgb_u8_to_hsla(scheme.cursor.r, scheme.cursor.g, scheme.cursor.b);
 
     let preview_font_px = settings.terminal.font_size.clamp(11.0, 18.0);
-    let light_cb = callbacks.on_set_theme_mode.clone();
-    let dark_cb = callbacks.on_set_theme_mode.clone();
-    let is_light_selected = !palette.is_dark;
 
     // 16-swatch ANSI palette strip.
     let mut ansi_bar = h_flex()
@@ -580,73 +576,11 @@ fn render_terminal_playground_card(
         .border_color(palette.hairline)
         .shadow(palette.card_shadow())
         .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(FONT_LABEL_PX))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.ink_secondary)
-                        .child(i18n.text("settings", "preview_eyebrow").to_uppercase()),
-                )
-                .child(
-                    h_flex()
-                        .h(px(26.0))
-                        .p(px(2.0))
-                        .gap(px(2.0))
-                        .rounded(px(RADIUS_MD))
-                        .bg(palette.control_fill)
-                        .child(
-                            h_flex()
-                                .id("preview-ui-light")
-                                .h(px(22.0))
-                                .px(px(10.0))
-                                .items_center()
-                                .rounded(px(RADIUS_SM))
-                                .cursor_pointer()
-                                .when(is_light_selected, |el| el.bg(palette.accent))
-                                .on_click(move |_, window, cx| {
-                                    light_cb(UiThemeMode::Light, window, cx)
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_HELP_PX))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(if is_light_selected {
-                                            palette.on_accent
-                                        } else {
-                                            palette.ink_primary
-                                        })
-                                        .child(i18n.text("settings", "theme_light").to_string()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .id("preview-ui-dark")
-                                .h(px(22.0))
-                                .px(px(10.0))
-                                .items_center()
-                                .rounded(px(RADIUS_SM))
-                                .cursor_pointer()
-                                .when(!is_light_selected, |el| el.bg(palette.accent))
-                                .on_click(move |_, window, cx| {
-                                    dark_cb(UiThemeMode::Dark, window, cx)
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_HELP_PX))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(if !is_light_selected {
-                                            palette.on_accent
-                                        } else {
-                                            palette.ink_primary
-                                        })
-                                        .child(i18n.text("settings", "theme_dark").to_string()),
-                                ),
-                        ),
-                ),
+            div()
+                .text_size(px(FONT_LABEL_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
+                .child(i18n.text("settings", "preview_eyebrow").to_uppercase()),
         )
         .child(
             // Mini terminal window.
@@ -1237,7 +1171,6 @@ pub fn render_settings_view(
                         settings,
                         resolved_font,
                         i18n,
-                        callbacks,
                         palette,
                     ));
                 }
@@ -1349,7 +1282,6 @@ pub fn render_settings_view(
                     settings,
                     resolved_font,
                     i18n,
-                    callbacks,
                     palette,
                 ));
 

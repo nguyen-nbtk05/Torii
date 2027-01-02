@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use domain::SecretString;
 use domain::model::{
     AppSettings, BackupRestoreMode, BackupSummary, Folder, HostKeyDecision, HostKeyPrompt,
-    Identity, KnownHostsImportSummary, LocalShellProfile, MonitorSample, PortForwardRule,
-    RemoteDesktopId, RemoteDesktopProfile, ServerId, ServerProfile, Snippet, SyncReport,
-    TlsCertificateInfo, TlsTrustDecision,
+    HostKeyRecord, Identity, KnownHostsImportSummary, LocalShellProfile, MonitorSample,
+    PortForwardRule, RemoteDesktopId, RemoteDesktopProfile, ServerId, ServerProfile, Snippet,
+    SyncReport, TlsCertificateInfo, TlsTrustDecision,
 };
 use terminal::{SearchMatch, TerminalEngine};
 use tokio::sync::{mpsc, oneshot};
@@ -384,6 +384,7 @@ pub struct AppState {
     pub folders: Vec<Folder>,
     pub servers: Vec<ServerProfile>,
     pub identities: Vec<Identity>,
+    pub host_keys: Vec<HostKeyRecord>,
     pub remote_desktops: Vec<RemoteDesktopProfile>,
     pub snippets: Vec<Snippet>,
     pub port_forwards: Vec<PortForwardRule>,
@@ -531,6 +532,7 @@ impl AppState {
         prompt_id
     }
 
+    #[cfg(test)]
     pub fn has_local_tab(&self) -> bool {
         self.workspace_tabs.iter().any(|tab| tab.target.is_local())
     }

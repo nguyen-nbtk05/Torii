@@ -29,7 +29,7 @@ pub use confirm_dialog::{ConfirmDialogProps, render_confirm_dialog};
 pub use host_key_dialog::render_host_key_dialog;
 pub use password_prompt_dialog::render_ssh_password_dialog;
 pub use paste_confirm_dialog::render_paste_confirm_dialog;
-pub use privacy::{PrivacyRedactionLevel, render_redaction_banner};
+pub use privacy::PrivacyRedactionLevel;
 pub use sidebar::{
     LibraryCounts, SidebarProps, ordered_sidebar_workspace_ids, render_closed_tab_undo,
     render_sidebar,
