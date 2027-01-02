@@ -378,6 +378,7 @@ jobs:
       - name: Download built packages
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
