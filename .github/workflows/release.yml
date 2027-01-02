@@ -121,11 +121,61 @@ jobs:
           $archive = Join-Path "dist" "$pkgName.zip"
           Compress-Archive -Path $stage -DestinationPath $archive -Force
 
+      - name: Package Windows Inno Setup installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isccCandidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "Inno Setup compiler (ISCC.exe) not found after installation attempt."
+          }
+
+          $repoRoot = (Resolve-Path ".").Path
+          $pkgName = "torii-$env:VERSION-x86_64-pc-windows-msvc"
+          $stageFull = (Resolve-Path (Join-Path "dist" $pkgName)).Path
+          $distFull = (Resolve-Path "dist").Path
+          $baseVersion = ($env:VERSION -split '-')[0]
+          $numericVersion = "$baseVersion.0"
+          $outputBase = "torii-$env:VERSION-x86_64-setup"
+
+          & $iscc `
+            "/DAppVersion=$env:VERSION" `
+            "/DNumericVersion=$numericVersion" `
+            "/DRepoRoot=$repoRoot" `
+            "/DStageDir=$stageFull" `
+            "/DOutputDir=$distFull" `
+            "/DOutputBaseFilename=$outputBase" `
+            "packaging\windows\torii.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installerPath = Join-Path $distFull "$outputBase.exe"
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected installer not produced at $installerPath"
+          }
+          Get-Item $installerPath, (Join-Path $distFull "$pkgName.zip") | Select-Object Name, Length
+
       - name: Upload Windows release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
           if-no-files-found: error
 
   build-linux:
@@ -354,7 +404,7 @@ jobs:
           ls -lh dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.AppImage
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: |
@@ -376,7 +426,7 @@ jobs:
 
     steps:
       - name: Download built packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: release-assets
@@ -395,7 +445,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload combined release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ needs.resolve-version.outputs.tag }}
           path: release-assets/*
@@ -416,7 +466,7 @@ jobs:
 
             ### Runtime prerequisites
 
-            - **Windows (`x86_64` portable `.zip`):** Requires the Microsoft Visual C++ Redistributable (`x64`) if not already installed on the machine.
+            - **Windows (`x86_64` installer `-setup.exe` and portable `.zip`):** Supports per-user or per-machine setup as well as silent upgrades (`/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`). Requires the Microsoft Visual C++ Redistributable (`x64`) if not already installed on the machine.
             - **Linux (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`):** Built on Ubuntu 24.04 (`glibc` 2.39+ baseline, supporting Ubuntu 24.04+, Debian 13+, Fedora 40+, and RHEL 10+). Requires a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 client libraries (installed automatically by `.deb` and `.rpm` package dependencies).
             - **Signed Linux APT / RPM repositories:** See installation instructions in `README.md` for automatic updates via `apt upgrade` or `dnf upgrade`.
           files: release-assets/*
@@ -437,7 +487,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download Linux release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-linux-x86_64
           path: release-assets
@@ -508,7 +558,7 @@ jobs:
 
       - name: Upload dry-run repository bundle
         if: ${{ steps.build.outputs.dry_run_built == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-repos-dry-run-${{ needs.resolve-version.outputs.tag }}
           path: site

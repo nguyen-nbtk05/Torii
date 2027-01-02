@@ -37,7 +37,7 @@ sudo dnf install torii
 
 ### Standalone archives and Windows
 
-Download Linux packages (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`) or the 64-bit Windows portable `.zip` from [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), and check file hashes against `SHA256SUMS.txt`.
+Download the 64-bit Windows installer (`-setup.exe`), Windows portable `.zip`, or Linux packages (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`) from [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), and check file hashes against `SHA256SUMS.txt`.
 
 Linux builds are compiled on Ubuntu 24.04 (`glibc` 2.39+ baseline) and need a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 libraries (`.deb` and `.rpm` pull these in automatically). On Windows, install the 64-bit Microsoft Visual C++ Redistributable if it is not already on the machine.
 
