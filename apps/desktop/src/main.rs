@@ -27,6 +27,8 @@ fn main() {
         .with_target(false)
         .init();
 
+    platform::register_restart_for_updates();
+
     let runtime = match AsyncRuntime::new() {
         Ok(rt) => rt,
         Err(err) => {

@@ -149,7 +149,7 @@ jobs:
           $pkgName = "torii-$env:VERSION-x86_64-pc-windows-msvc"
           $stageFull = (Resolve-Path (Join-Path "dist" $pkgName)).Path
           $distFull = (Resolve-Path "dist").Path
-          $baseVersion = ($env:VERSION -split '-')[0]
+          $baseVersion = ($env:VERSION -split '[-+]')[0]
           $numericVersion = "$baseVersion.0"
           $outputBase = "torii-$env:VERSION-x86_64-setup"
 

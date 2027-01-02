@@ -82,6 +82,8 @@ Filename: "{app}\torii.exe"; Description: "{cm:LaunchProgram,Torii}"; Flags: now
 const
   UserEnvKey = 'Environment';
   SystemEnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  OwnershipSubKey = 'Software\Torii';
+  OwnedPathValueName = 'OwnedPathEntry';
 
 function EnvRootKey: Integer;
 begin
@@ -135,25 +137,6 @@ begin
   end;
 end;
 
-procedure AddInstallDirToPath(const InstallDir: string);
-var
-  CurrentPath, UpdatedPath: string;
-begin
-  if not RegQueryStringValue(EnvRootKey, EnvSubKey, 'Path', CurrentPath) then
-    CurrentPath := '';
-
-  if PathContainsEntry(CurrentPath, InstallDir) then
-    Exit;
-
-  if (Length(CurrentPath) > 0) and (CurrentPath[Length(CurrentPath)] <> ';') then
-    UpdatedPath := CurrentPath + ';' + InstallDir
-  else
-    UpdatedPath := CurrentPath + InstallDir;
-
-  if not RegWriteExpandStringValue(EnvRootKey, EnvSubKey, 'Path', UpdatedPath) then
-    Log('Failed to add Torii install directory to PATH.');
-end;
-
 procedure RemoveInstallDirFromPath(const InstallDir: string);
 var
   CurrentPath, UpdatedPath, Remaining, Segment, NormalizedTarget: string;
@@ -194,6 +177,51 @@ begin
     Log('Failed to remove Torii install directory from PATH.');
 end;
 
+procedure RemoveOwnedPathEntry;
+var
+  OwnedDir: string;
+begin
+  if RegQueryStringValue(EnvRootKey, OwnershipSubKey, OwnedPathValueName, OwnedDir) then
+  begin
+    if Length(Trim(OwnedDir)) > 0 then
+      RemoveInstallDirFromPath(OwnedDir);
+    RegDeleteValue(EnvRootKey, OwnershipSubKey, OwnedPathValueName);
+    RegDeleteKeyIfEmpty(EnvRootKey, OwnershipSubKey);
+  end;
+end;
+
+procedure AddInstallDirToPath(const InstallDir: string);
+var
+  CurrentPath, UpdatedPath, PreviouslyOwned: string;
+begin
+  if RegQueryStringValue(EnvRootKey, OwnershipSubKey, OwnedPathValueName, PreviouslyOwned) then
+  begin
+    if (Length(Trim(PreviouslyOwned)) > 0) and
+       (NormalizePathSegment(PreviouslyOwned) <> NormalizePathSegment(InstallDir)) then
+    begin
+      RemoveInstallDirFromPath(PreviouslyOwned);
+      RegDeleteValue(EnvRootKey, OwnershipSubKey, OwnedPathValueName);
+    end;
+  end;
+
+  if not RegQueryStringValue(EnvRootKey, EnvSubKey, 'Path', CurrentPath) then
+    CurrentPath := '';
+
+  // Do not claim ownership of a pre-existing user PATH entry (for example C:\Tools).
+  if PathContainsEntry(CurrentPath, InstallDir) then
+    Exit;
+
+  if (Length(CurrentPath) > 0) and (CurrentPath[Length(CurrentPath)] <> ';') then
+    UpdatedPath := CurrentPath + ';' + InstallDir
+  else
+    UpdatedPath := CurrentPath + InstallDir;
+
+  if RegWriteExpandStringValue(EnvRootKey, EnvSubKey, 'Path', UpdatedPath) then
+    RegWriteStringValue(EnvRootKey, OwnershipSubKey, OwnedPathValueName, InstallDir)
+  else
+    Log('Failed to add Torii install directory to PATH.');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
@@ -201,12 +229,12 @@ begin
     if WizardIsTaskSelected('addtopath') then
       AddInstallDirToPath(ExpandConstant('{app}'))
     else
-      RemoveInstallDirFromPath(ExpandConstant('{app}'));
+      RemoveOwnedPathEntry;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
-    RemoveInstallDirFromPath(ExpandConstant('{app}'));
+    RemoveOwnedPathEntry;
 end;
