@@ -13,7 +13,7 @@ Torii chia thành sáu cột mốc từ nền móng workspace đến Remote Desk
 | M2 | Công cụ tác nghiệp hằng ngày | Hoàn thành | Trình quản lý tệp SFTP chống path traversal, trình sửa mã nhẹ tích hợp lưu ngược lên máy chủ, chuyển tiếp cổng (`-L`/`-R`/`-D`) và chạy batch snippet |
 | M3 | Giám sát không cần agent và shell cục bộ | Hoàn thành | Giám sát Linux/macOS/GPU NVIDIA không cần agent qua SSH kèm biểu đồ native, cộng hỗ trợ shell cục bộ trên Windows ConPTY và Unix PTY |
 | M4 | Remote Desktop và đồng bộ E2EE | Hoàn thành | Phiên VNC và RDP native vẽ trực tiếp trên canvas GPUI, sao lưu/khôi phục mã hóa, kho bí mật cục bộ tùy chọn và đồng bộ mã hóa đầu cuối (E2EE) đa thiết bị qua WebDAV/S3/Git |
-| M5 | Hệ thống thiết kế UI/UX, kiểm thử thực chiến và sẵn sàng phát hành | Đang thực hiện | Bộ token ngữ nghĩa `DESIGN.md` và hoàn thiện UX desktop (Command Palette, Privacy Redaction, chuyển trang KeepAlive), kiểm thử thực chiến và Docker lab, đóng gói phát hành Windows/Linux cùng tự động hóa kiểm tra phụ thuộc/bảo mật |
+| M5 | Hệ thống thiết kế UI/UX, kiểm thử thực chiến và sẵn sàng phát hành | Hoàn thành | Bộ token ngữ nghĩa `DESIGN.md` và hoàn thiện UX desktop (Command Palette, Privacy Redaction, chuyển trang KeepAlive), kiểm thử thực chiến và Docker lab, đóng gói phát hành Windows/Linux (`.zip`, `.AppImage`, `.deb`, `.rpm`, `.tar.gz`) kèm kho APT/RPM có chữ ký GPG và tự động hóa kiểm tra phụ thuộc/bảo mật |
 
 ## 2. Cách đọc trạng thái cột mốc
 
@@ -54,4 +54,4 @@ Torii chia thành sáu cột mốc từ nền móng workspace đến Remote Desk
 
 - `apps/desktop` định tuyến toàn bộ màu sắc, khoảng cách, kiểu chữ và bo góc qua các token ngữ nghĩa trong `apps/desktop/src/theme/mod.rs` khớp với `DESIGN.md`, hoàn thiện Command Palette, Privacy Redaction và cơ chế chuyển trang KeepAlive, đồng thời vượt qua kiểm tra chế độ Sáng/Tối và tiếng Anh/tiếng Việt ở kích thước cửa sổ tối thiểu `940 × 600px`.
 - Các luồng tương tác thực tế gồm SSH, SFTP, trình sửa mã tích hợp, giám sát, PTY cục bộ, VNC/RDP, sao lưu/khôi phục, kho bí mật cục bộ và đồng bộ E2EE vượt qua đợt tự dùng thực chiến và xác minh trên Docker lab cục bộ có kiểm soát ở cả Windows và Linux.
-- Quy trình phát hành tự động xuất bản gói cài đặt Windows và Linux có thể kiểm chứng kèm mã băm checksum, đi cùng Dependabot, bước kiểm tra CI `cargo-audit`/`cargo-deny` và tài liệu `SECURITY.md`.
+- Quy trình phát hành tự động xuất bản gói cài đặt Windows và Linux có thể kiểm chứng kèm mã băm checksum và kho APT/RPM có chữ ký GPG, đi cùng Dependabot, bước kiểm tra CI `cargo-audit`/`cargo-deny` và tài liệu `SECURITY.md`.
