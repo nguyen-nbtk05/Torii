@@ -258,9 +258,12 @@ struct LocalEntry {
     is_hidden: bool,
 }
 
+#[cfg(any(windows, test))]
 const WINDOWS_FILE_ATTR_HIDDEN: u32 = 0x2;
+#[cfg(any(windows, test))]
 const WINDOWS_FILE_ATTR_SYSTEM: u32 = 0x4;
 
+#[cfg(any(windows, test))]
 fn is_hidden_windows_attributes(attrs: u32) -> bool {
     (attrs & (WINDOWS_FILE_ATTR_HIDDEN | WINDOWS_FILE_ATTR_SYSTEM)) != 0
 }
