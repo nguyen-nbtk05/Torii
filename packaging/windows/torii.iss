@@ -62,7 +62,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "addtopath"; Description: "Add Torii to PATH (launch torii from a terminal)"; GroupDescription: "System integration:"; Flags: checkedonce
+Name: "addtopath"; Description: "Add Torii to PATH (launch torii from a terminal)"; GroupDescription: "System integration:"
 
 [Files]
 Source: "{#StageDir}\torii.exe"; DestDir: "{app}"; Flags: ignoreversion
