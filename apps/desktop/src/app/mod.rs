@@ -2204,6 +2204,20 @@ impl ToriiApp {
     }
 
     fn focus_active_terminal_if_workspace(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // Never move keyboard focus into an active terminal while any blocking security modal or
+        // SSH password prompt is open, preventing typed credentials from reaching a remote shell.
+        match post_blocking_modal_focus_target(
+            self.state.has_blocking_modal(),
+            !self.state.pending_ssh_passwords.is_empty(),
+        ) {
+            PostDismissFocusTarget::KeepCurrentModal => return,
+            PostDismissFocusTarget::SshPasswordInput => {
+                self.ssh_password_input
+                    .update(cx, |input, input_cx| input.focus(window, input_cx));
+                return;
+            }
+            PostDismissFocusTarget::ActiveTerminal => {}
+        }
         if self.state.active_section != NavSection::Workspace {
             return;
         }
@@ -6524,13 +6538,14 @@ impl Render for ToriiApp {
                                 pending.execute_on_confirm,
                             );
                         }
-                        app.focus_active_terminal_if_workspace(window, app_cx);
+                        app.restore_focus_after_blocking_modal_dismiss(window, app_cx);
                         app_cx.notify();
                     }));
                 }),
-                Rc::new(move |_window, cx| {
+                Rc::new(move |window, cx| {
                     drop(cancel_weak.update(cx, |app, app_cx| {
                         app.state.pending_pastes.pop_front();
+                        app.restore_focus_after_blocking_modal_dismiss(window, app_cx);
                         app_cx.notify();
                     }));
                 }),
