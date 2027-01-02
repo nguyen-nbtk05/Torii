@@ -4,22 +4,22 @@
 ; for winget and future in-app updates.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.1.0.0"
+  #define NumericVersion "0.1.1.0"
 #endif
 #ifndef RepoRoot
   #define RepoRoot "..\.."
 #endif
 #ifndef StageDir
-  #define StageDir "..\..\dist\torii-0.1.0-x86_64-pc-windows-msvc"
+  #define StageDir "..\..\dist\torii-0.1.1-x86_64-pc-windows-msvc"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "torii-0.1.0-x86_64-setup"
+  #define OutputBaseFilename "torii-0.1.1-x86_64-setup"
 #endif
 
 [Setup]
