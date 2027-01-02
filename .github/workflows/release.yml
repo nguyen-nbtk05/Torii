@@ -627,3 +627,41 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  publish-winget:
+    name: Publish to WinGet
+    needs:
+      - resolve-version
+      - publish-release
+    if: ${{ needs.resolve-version.outputs.is_tag == 'true' && needs.resolve-version.outputs.is_prerelease == 'false' }}
+    runs-on: windows-latest
+    concurrency:
+      group: winget-pkgs-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check WinGet automation token
+        id: check-token
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
+            Write-Output "configured=false" >> $env:GITHUB_OUTPUT
+            Write-Output "::warning::WINGET_TOKEN secret is not configured; skipping automated WinGet package update."
+          } else {
+            Write-Output "configured=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Submit WinGet package update
+        if: ${{ steps.check-token.outputs.configured == 'true' }}
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: nguyen-nbtk05.Torii
+          version: ${{ needs.resolve-version.outputs.version }}
+          installers-regex: '-x86_64-setup\.exe$'
+          release-tag: ${{ needs.resolve-version.outputs.tag }}
+          release-notes-url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.resolve-version.outputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
