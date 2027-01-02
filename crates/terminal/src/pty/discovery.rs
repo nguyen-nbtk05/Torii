@@ -18,6 +18,11 @@ pub fn default_pty_env() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("TERM_PROGRAM".to_string(), "Torii".to_string()),
+        (
+            "TERM_PROGRAM_VERSION".to_string(),
+            env!("CARGO_PKG_VERSION").to_string(),
+        ),
     ])
 }
 
@@ -558,6 +563,11 @@ mod tests {
         let env = default_pty_env();
         assert_eq!(env.get("TERM").map(String::as_str), Some("xterm-256color"));
         assert_eq!(env.get("COLORTERM").map(String::as_str), Some("truecolor"));
+        assert_eq!(env.get("TERM_PROGRAM").map(String::as_str), Some("Torii"));
+        assert_eq!(
+            env.get("TERM_PROGRAM_VERSION").map(String::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         let profile = LocalShellProfile {
             kind: LocalShellKind::Custom,
             display_name: "sh".into(),

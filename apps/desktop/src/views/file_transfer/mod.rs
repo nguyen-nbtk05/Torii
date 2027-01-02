@@ -34,7 +34,8 @@ use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{ui_button, ui_icon};
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX,
-    FONT_TITLE_PX, RADIUS_LG, RADIUS_PILL, RADIUS_SM, SPACE_MD, SPACE_SM, SPACE_XS, UiPalette,
+    FONT_TITLE_PX, RADIUS_LG, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SPACE_MD, SPACE_SM, SPACE_XS,
+    UiPalette,
 };
 
 const BREADCRUMB_MAX_UNCOLLAPSED_SEGMENTS: usize = 5;
@@ -254,6 +255,55 @@ struct LocalEntry {
     size: u64,
     mtime_secs: Option<i64>,
     posix_mode: Option<u32>,
+    is_hidden: bool,
+}
+
+const WINDOWS_FILE_ATTR_HIDDEN: u32 = 0x2;
+const WINDOWS_FILE_ATTR_SYSTEM: u32 = 0x4;
+
+fn is_hidden_windows_attributes(attrs: u32) -> bool {
+    (attrs & (WINDOWS_FILE_ATTR_HIDDEN | WINDOWS_FILE_ATTR_SYSTEM)) != 0
+}
+
+fn is_remote_entry_hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+fn is_local_entry_hidden(name: &str, meta: &std::fs::Metadata) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        is_hidden_windows_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn discover_windows_drives() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        (b'A'..=b'Z')
+            .filter_map(|letter| {
+                let candidate = PathBuf::from(format!("{}:\\", letter as char));
+                candidate.exists().then_some(candidate)
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn format_drive_label(path: &Path) -> String {
+    let raw = path.display().to_string();
+    raw.trim_end_matches(['\\', '/']).to_string()
 }
 
 fn default_local_start_dir() -> PathBuf {
@@ -281,6 +331,7 @@ fn list_local_dir_blocking(dir: &Path) -> DomainResult<Vec<LocalEntry>> {
             Ok(meta) => meta,
             Err(_) => continue,
         };
+        let is_hidden = is_local_entry_hidden(&name, &meta);
         let file_type = meta.file_type();
         let kind = if file_type.is_symlink() {
             let target = std::fs::read_link(&path)
@@ -314,6 +365,7 @@ fn list_local_dir_blocking(dir: &Path) -> DomainResult<Vec<LocalEntry>> {
             size: meta.len(),
             mtime_secs,
             posix_mode,
+            is_hidden,
         });
     }
     Ok(entries)
@@ -349,6 +401,7 @@ enum ViewEvent {
         generation: u64,
         path: PathBuf,
         result: DomainResult<Vec<LocalEntry>>,
+        drives: Vec<PathBuf>,
     },
     OpDone {
         refresh_remote: bool,
@@ -476,6 +529,7 @@ pub struct FileTransferView {
     remote_selected: Option<RemotePath>,
     remote_sort_by: SortColumn,
     remote_sort_asc: bool,
+    show_hidden_remote: bool,
     remote_loading: bool,
     remote_generation: u64,
     remote_cancel: Option<CancellationToken>,
@@ -493,6 +547,9 @@ pub struct FileTransferView {
     local_selected: Option<PathBuf>,
     local_sort_by: SortColumn,
     local_sort_asc: bool,
+    show_hidden_local: bool,
+    local_drives: Vec<PathBuf>,
+    local_drive_picker_open: bool,
     local_loading: bool,
     local_generation: u64,
     local_inline_mkdir: bool,
@@ -637,6 +694,7 @@ impl FileTransferView {
             remote_selected: None,
             remote_sort_by: SortColumn::Name,
             remote_sort_asc: true,
+            show_hidden_remote: false,
             remote_loading: false,
             remote_generation: 0,
             remote_cancel: None,
@@ -653,6 +711,9 @@ impl FileTransferView {
             local_selected: None,
             local_sort_by: SortColumn::Name,
             local_sort_asc: true,
+            show_hidden_local: false,
+            local_drives: Vec::new(),
+            local_drive_picker_open: false,
             local_loading: false,
             local_generation: 0,
             local_inline_mkdir: false,
@@ -747,8 +808,12 @@ impl FileTransferView {
                 generation,
                 path,
                 result,
+                drives,
             } if generation == self.local_generation => {
                 self.local_loading = false;
+                if !drives.is_empty() {
+                    self.local_drives = drives;
+                }
                 match result {
                     Ok(entries) => {
                         self.local_path = path;
@@ -903,17 +968,25 @@ impl FileTransferView {
         let events = self.events.clone();
         self.services.runtime.clone().spawn(async move {
             let dir_for_blocking = path.clone();
-            let result =
-                tokio::task::spawn_blocking(move || list_local_dir_blocking(&dir_for_blocking))
-                    .await
-                    .unwrap_or_else(|err| {
-                        Err(DomainError::Storage(format!("local listing failed: {err}")))
-                    });
+            let (result, drives) = tokio::task::spawn_blocking(move || {
+                (
+                    list_local_dir_blocking(&dir_for_blocking),
+                    discover_windows_drives(),
+                )
+            })
+            .await
+            .unwrap_or_else(|err| {
+                (
+                    Err(DomainError::Storage(format!("local listing failed: {err}"))),
+                    Vec::new(),
+                )
+            });
             if events
                 .send(ViewEvent::LocalListed {
                     generation,
                     path,
                     result,
+                    drives,
                 })
                 .is_err()
             {
@@ -1509,6 +1582,29 @@ impl FileTransferView {
                             .child(Input::new(&self.local_filter_input).appearance(false)),
                     ),
             )
+            .child(pane_toggle_icon_button(
+                "sftp-local-toggle-hidden",
+                if self.show_hidden_local {
+                    IconName::Eye
+                } else {
+                    IconName::EyeOff
+                },
+                self.show_hidden_local,
+                palette,
+                cx.listener(|view, _, _, cx| {
+                    view.show_hidden_local = !view.show_hidden_local;
+                    if !view.show_hidden_local
+                        && let Some(sel) = &view.local_selected
+                        && view
+                            .local_entries
+                            .iter()
+                            .any(|e| &e.path == sel && e.is_hidden)
+                    {
+                        view.local_selected = None;
+                    }
+                    cx.notify();
+                }),
+            ))
             .child(pane_icon_button(
                 "sftp-local-mkdir-toggle",
                 IconName::FolderPlus,
@@ -1733,6 +1829,67 @@ impl FileTransferView {
                     palette,
                     cx.listener(|view, _, window, cx| view.local_go_forward(window, cx)),
                 ))
+                .when(self.local_drives.len() > 1, |row| {
+                    let active_drive = self
+                        .local_drives
+                        .iter()
+                        .find(|drive| self.local_path.starts_with(drive))
+                        .map(|drive| format_drive_label(drive))
+                        .unwrap_or_else(|| self.i18n.text("sftp", "drives").to_string());
+                    let open = self.local_drive_picker_open;
+                    row.child(
+                        h_flex()
+                            .id("sftp-local-drive-toggle")
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .gap(px(3.0))
+                            .flex_none()
+                            .items_center()
+                            .rounded(px(RADIUS_SM))
+                            .bg(if open {
+                                palette.accent_fill
+                            } else {
+                                palette.control_fill
+                            })
+                            .border(px(1.0))
+                            .border_color(if open {
+                                palette.accent
+                            } else {
+                                palette.hairline
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.local_drive_picker_open = !view.local_drive_picker_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_AXIS_PX))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(if open {
+                                        palette.accent
+                                    } else {
+                                        palette.ink_primary
+                                    })
+                                    .child(active_drive),
+                            )
+                            .child(ui_icon(
+                                if open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                },
+                                11.0,
+                                if open {
+                                    palette.accent
+                                } else {
+                                    palette.ink_tertiary
+                                },
+                            )),
+                    )
+                })
                 .child(crumbs)
                 .child(pane_icon_button(
                     "sftp-local-edit-path",
@@ -1750,6 +1907,69 @@ impl FileTransferView {
                     }),
                 ))
         };
+
+        let drive_picker_bar =
+            (self.local_drive_picker_open && self.local_drives.len() > 1).then(|| {
+                let mut strip = h_flex()
+                    .w_full()
+                    .px(px(SPACE_SM))
+                    .py(px(5.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .flex_wrap()
+                    .bg(palette.surface_sunken)
+                    .border_b(px(1.0))
+                    .border_color(palette.hairline)
+                    .child(
+                        div()
+                            .text_size(px(FONT_AXIS_PX))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.ink_tertiary)
+                            .child(self.i18n.text("sftp", "drives").to_string()),
+                    );
+                for (idx, drive) in self.local_drives.iter().enumerate() {
+                    let is_current = self.local_path.starts_with(drive);
+                    let target = drive.clone();
+                    let label = format_drive_label(drive);
+                    strip = strip.child(
+                        h_flex()
+                            .id(ElementId::Name(format!("sftp-local-drive-{idx}").into()))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .items_center()
+                            .rounded(px(RADIUS_PILL))
+                            .bg(if is_current {
+                                palette.accent
+                            } else {
+                                palette.pill
+                            })
+                            .border(px(1.0))
+                            .border_color(if is_current {
+                                palette.accent
+                            } else {
+                                palette.hairline
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.local_drive_picker_open = false;
+                                view.navigate_local(target.clone(), true, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_AXIS_PX))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(if is_current {
+                                        palette.on_accent
+                                    } else {
+                                        palette.ink_primary
+                                    })
+                                    .child(label),
+                            ),
+                    );
+                }
+                strip
+            });
 
         // 3. Optional inline mkdir bar.
         let inline_bar = self.local_inline_mkdir.then(|| {
@@ -1864,27 +2084,24 @@ impl FileTransferView {
                 .local_entries
                 .iter()
                 .filter(|entry| {
-                    filter.is_empty() || entry.name.to_ascii_lowercase().contains(&filter)
+                    (self.show_hidden_local || !entry.is_hidden)
+                        && (filter.is_empty() || entry.name.to_ascii_lowercase().contains(&filter))
                 })
                 .collect();
             if visible.is_empty() {
+                let empty_key = if !filter.is_empty() {
+                    "empty_filter"
+                } else if !self.local_entries.is_empty() && !self.show_hidden_local {
+                    "all_hidden"
+                } else {
+                    "empty_dir"
+                };
                 list = list.child(
                     div()
                         .p(px(SPACE_MD))
                         .text_size(px(FONT_HELP_PX))
                         .text_color(palette.ink_secondary)
-                        .child(
-                            self.i18n
-                                .text(
-                                    "sftp",
-                                    if filter.is_empty() {
-                                        "empty_dir"
-                                    } else {
-                                        "empty_filter"
-                                    },
-                                )
-                                .to_string(),
-                        ),
+                        .child(self.i18n.text("sftp", empty_key).to_string()),
                 );
             } else {
                 for (idx, entry) in visible.into_iter().enumerate() {
@@ -1980,6 +2197,7 @@ impl FileTransferView {
             }))
             .child(header)
             .child(nav_bar)
+            .children(drive_picker_bar)
             .children(selection_bar)
             .children(inline_bar)
             .child(table_header)
@@ -2074,6 +2292,29 @@ impl FileTransferView {
                             .child(Input::new(&self.remote_filter_input).appearance(false)),
                     ),
             )
+            .child(pane_toggle_icon_button(
+                "sftp-remote-toggle-hidden",
+                if self.show_hidden_remote {
+                    IconName::Eye
+                } else {
+                    IconName::EyeOff
+                },
+                self.show_hidden_remote,
+                palette,
+                cx.listener(|view, _, _, cx| {
+                    view.show_hidden_remote = !view.show_hidden_remote;
+                    if !view.show_hidden_remote
+                        && let Some(sel) = &view.remote_selected
+                        && view
+                            .remote_entries
+                            .iter()
+                            .any(|e| &e.path == sel && is_remote_entry_hidden(&e.name))
+                    {
+                        view.remote_selected = None;
+                    }
+                    cx.notify();
+                }),
+            ))
             .child(pane_icon_button(
                 "sftp-remote-mkdir-toggle",
                 IconName::FolderPlus,
@@ -2553,27 +2794,24 @@ impl FileTransferView {
                 .remote_entries
                 .iter()
                 .filter(|entry| {
-                    filter.is_empty() || entry.name.to_ascii_lowercase().contains(&filter)
+                    (self.show_hidden_remote || !is_remote_entry_hidden(&entry.name))
+                        && (filter.is_empty() || entry.name.to_ascii_lowercase().contains(&filter))
                 })
                 .collect();
             if visible.is_empty() {
+                let empty_key = if !filter.is_empty() {
+                    "empty_filter"
+                } else if !self.remote_entries.is_empty() && !self.show_hidden_remote {
+                    "all_hidden"
+                } else {
+                    "empty_dir"
+                };
                 list = list.child(
                     div()
                         .p(px(SPACE_MD))
                         .text_size(px(FONT_HELP_PX))
                         .text_color(palette.ink_secondary)
-                        .child(
-                            self.i18n
-                                .text(
-                                    "sftp",
-                                    if filter.is_empty() {
-                                        "empty_dir"
-                                    } else {
-                                        "empty_filter"
-                                    },
-                                )
-                                .to_string(),
-                        ),
+                        .child(self.i18n.text("sftp", empty_key).to_string()),
                 );
             } else {
                 for entry in visible {
@@ -2861,6 +3099,38 @@ fn entry_kind_rank(kind: &RemoteEntryKind) -> u8 {
     }
 }
 
+fn pane_toggle_icon_button(
+    id: &'static str,
+    icon: IconName,
+    active: bool,
+    palette: UiPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .w(px(26.0))
+        .h(px(26.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS_SM))
+        .when(active, |el| el.bg(palette.accent_fill))
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.row_hover))
+        .on_click(on_click)
+        .child(ui_icon(
+            icon,
+            13.0,
+            if active {
+                palette.accent
+            } else {
+                palette.ink_secondary
+            },
+        ))
+        .into_any_element()
+}
+
 fn pane_icon_button(
     id: &'static str,
     icon: IconName,
@@ -3115,19 +3385,21 @@ fn render_entry_row(
         RemoteEntryKind::Other => (IconName::File, palette.ink_tertiary),
     };
 
-    let mut title_line = h_flex()
+    let title_line = h_flex()
         .w_full()
         .min_w(px(0.0))
-        .gap(px(5.0))
         .items_center()
         .overflow_hidden()
         .child(
             div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .truncate()
                 .text_size(px(FONT_BODY_PX - 0.5))
+                .line_height(relative(1.3))
                 .font_weight(if is_dir {
                     gpui_kit::FontWeight::SEMIBOLD
                 } else {
@@ -3136,19 +3408,6 @@ fn render_entry_row(
                 .text_color(palette.ink_primary)
                 .child(name.to_string()),
         );
-    if let Some(badge) = symlink_badge {
-        title_line = title_line.child(
-            div()
-                .flex_none()
-                .px(px(4.0))
-                .py(px(1.0))
-                .rounded(px(RADIUS_SM))
-                .bg(palette.accent_fill)
-                .text_size(px(FONT_AXIS_PX))
-                .text_color(palette.accent)
-                .child(badge.to_string()),
-        );
-    }
 
     let mut name_col = v_flex()
         .flex_grow(1.0)
@@ -3158,14 +3417,43 @@ fn render_entry_row(
         .overflow_hidden()
         .gap(px(1.0))
         .child(title_line);
-    if !perms.is_empty() {
-        name_col = name_col.child(
-            div()
-                .font_family("JetBrains Mono")
-                .text_size(px(FONT_AXIS_PX))
-                .text_color(palette.ink_tertiary)
-                .child(perms.to_string()),
-        );
+
+    if !perms.is_empty() || symlink_badge.is_some() {
+        let mut meta_line = h_flex()
+            .w_full()
+            .min_w(px(0.0))
+            .gap(px(6.0))
+            .items_center()
+            .overflow_hidden();
+        if !perms.is_empty() {
+            meta_line = meta_line.child(
+                div()
+                    .flex_none()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(FONT_AXIS_PX))
+                    .text_color(palette.ink_tertiary)
+                    .child(perms.to_string()),
+            );
+        }
+        if let Some(badge) = symlink_badge {
+            meta_line = meta_line.child(
+                div()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w_full()
+                    .px(px(4.0))
+                    .rounded(px(RADIUS_XS))
+                    .bg(palette.accent_fill)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(FONT_AXIS_PX))
+                    .text_color(palette.accent)
+                    .child(badge.to_string()),
+            );
+        }
+        name_col = name_col.child(meta_line);
     }
 
     h_flex()
@@ -3461,5 +3749,22 @@ mod tests {
         assert!(can_drop_on_local_pane(&remote_item, 7));
         assert!(!can_drop_on_remote_pane(&remote_item, 7));
         assert!(!can_drop_on_local_pane(&remote_item, 99));
+    }
+
+    #[test]
+    fn hidden_entry_detection_filters_dotfiles_and_windows_system_flags() {
+        assert!(is_remote_entry_hidden(".bashrc"));
+        assert!(is_remote_entry_hidden(".config"));
+        assert!(!is_remote_entry_hidden("Documents"));
+
+        assert!(is_hidden_windows_attributes(WINDOWS_FILE_ATTR_HIDDEN));
+        assert!(is_hidden_windows_attributes(WINDOWS_FILE_ATTR_SYSTEM));
+        assert!(is_hidden_windows_attributes(
+            WINDOWS_FILE_ATTR_HIDDEN | WINDOWS_FILE_ATTR_SYSTEM | 0x20
+        ));
+        assert!(!is_hidden_windows_attributes(0x20)); // ARCHIVE only
+
+        assert_eq!(format_drive_label(Path::new(r"C:\")), "C:");
+        assert_eq!(format_drive_label(Path::new("D:/")), "D:");
     }
 }

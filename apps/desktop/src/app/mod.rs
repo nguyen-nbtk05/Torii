@@ -21,15 +21,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use domain::model::{
     AppSettings, AuthMethod, BackupRestoreMode, BackupSummary, CloudflareAuthMode, Folder,
-    FolderId, HostKeyDecision, HostKeyPrompt, Identity, IdentityId, KeepalivePolicy,
-    KnownHostsImportSummary, LocalShellKind, LocalShellProfile, Osc52Policy, PortForwardRule,
-    RemoteDesktopId, RemoteDesktopProfile, RemoteDesktopTransport, RemotePath, SecretKeyRef,
-    SecretKind, ServerId, ServerProfile, Snippet, SyncBackendKind, SyncReport, SyncSettings,
-    TlsCertificateInfo, TlsTrustDecision, TransportKind, UiLocale, UiThemeMode,
+    FolderId, HostKeyDecision, HostKeyId, HostKeyPrompt, HostKeyRecord, Identity, IdentityId,
+    KeepalivePolicy, KnownHostsImportSummary, LocalShellKind, LocalShellProfile, Osc52Policy,
+    PortForwardRule, RemoteDesktopId, RemoteDesktopProfile, RemoteDesktopTransport, RemotePath,
+    SecretKeyRef, SecretKind, ServerId, ServerProfile, Snippet, SyncBackendKind, SyncReport,
+    SyncSettings, TlsCertificateInfo, TlsTrustDecision, TransportKind, TrustState, UiLocale,
+    UiThemeMode,
 };
 use domain::traits::{
-    BoxFuture, FolderRepository, HostKeyVerifier, IdentityRepository, PortForwardRepository,
-    RemoteDesktopRepository, SecretStore, ServerRepository, SettingsRepository, SnippetRepository,
+    BoxFuture, FolderRepository, HostKeyRepository, HostKeyVerifier, IdentityRepository,
+    PortForwardRepository, RemoteDesktopRepository, SecretStore, ServerRepository,
+    SettingsRepository, SnippetRepository,
 };
 use domain::{DomainError, DomainResult, SecretString};
 use gpui_kit::assets::IconName;
@@ -83,9 +85,9 @@ use crate::components::{
     CommandPaletteProps, ConfirmDialogProps, LibraryCounts, PaletteAction, PaletteMode,
     PrivacyRedactionLevel, SidebarProps, build_palette_entries, ordered_sidebar_workspace_ids,
     palette_scroll_child_index, render_closed_tab_undo, render_command_palette,
-    render_confirm_dialog, render_host_key_dialog, render_paste_confirm_dialog,
-    render_redaction_banner, render_sidebar, render_ssh_password_dialog, render_tls_verify_dialog,
-    resolve_palette_enter_action, wrap_selection,
+    render_confirm_dialog, render_host_key_dialog, render_paste_confirm_dialog, render_sidebar,
+    render_ssh_password_dialog, render_tls_verify_dialog, resolve_palette_enter_action,
+    wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
 use crate::theme::fonts::{
@@ -127,6 +129,7 @@ pub enum UiEvent {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
         identities: Vec<Identity>,
+        host_keys: Vec<HostKeyRecord>,
         remote_desktops: Vec<RemoteDesktopProfile>,
         snippets: Vec<Snippet>,
         port_forwards: Vec<PortForwardRule>,
@@ -137,6 +140,7 @@ pub enum UiEvent {
         vault_initialized: bool,
         vault_unlocked: bool,
     },
+    NavigateTo(NavSection),
     ServerSaved {
         folders: Vec<Folder>,
         servers: Vec<ServerProfile>,
@@ -1046,6 +1050,13 @@ impl ToriiApp {
             // snapshot after its own commit event.
             let _settings_guard = services.settings_lock.lock().await;
             let (folders, servers, identities, settings) = Self::load_snapshot(&services).await;
+            let host_keys = match services.host_keys.list().await {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load host keys");
+                    Vec::new()
+                }
+            };
             let remote_desktops = match services.remote_desktops.list().await {
                 Ok(list) => list,
                 Err(err) => {
@@ -1081,6 +1092,7 @@ impl ToriiApp {
                 folders,
                 servers,
                 identities,
+                host_keys,
                 remote_desktops,
                 snippets,
                 port_forwards,
@@ -1098,6 +1110,7 @@ impl ToriiApp {
                 folders,
                 servers,
                 identities,
+                host_keys,
                 remote_desktops,
                 snippets,
                 port_forwards,
@@ -1109,6 +1122,7 @@ impl ToriiApp {
                 self.state.folders = folders;
                 self.state.servers = servers;
                 self.state.identities = identities;
+                self.state.host_keys = host_keys;
                 self.state.remote_desktops = remote_desktops;
                 self.state.snippets = snippets;
                 self.state.port_forwards = port_forwards;
@@ -1302,6 +1316,13 @@ impl ToriiApp {
                     drop(tab.input_tx.send(TerminalInputCommand::Bytes(response)));
                 }
             }
+            UiEvent::NavigateTo(section) => {
+                self.state.navigate_to(section);
+                if section == NavSection::Identities {
+                    Self::spawn_reload_data(self.services.clone());
+                }
+                self.sync_monitor_visibility(cx);
+            }
             UiEvent::KnownHostsImported(summary) => {
                 let imported = summary.imported.to_string();
                 let revoked = summary.revoked.to_string();
@@ -1321,6 +1342,7 @@ impl ToriiApp {
                 );
                 self.state.last_import_summary = Some(summary);
                 self.state.set_toast(ToastTone::Success, message);
+                Self::spawn_reload_data(self.services.clone());
             }
             UiEvent::KeyringStatus(available) => {
                 self.state.keyring_unavailable_notice = !available;
@@ -2371,6 +2393,9 @@ impl ToriiApp {
     }
 
     fn set_privacy_redaction(&mut self, level: PrivacyRedactionLevel, cx: &mut Context<Self>) {
+        if self.state.privacy_redaction == level {
+            return;
+        }
         self.state.privacy_redaction = level;
         self.port_forward_view
             .update(cx, |view, cx| view.set_privacy_redaction(level, cx));
@@ -2380,6 +2405,11 @@ impl ToriiApp {
         for view in self.file_views.values() {
             view.update(cx, |view, cx| view.set_privacy_redaction(level, cx));
         }
+        let level_label = self.i18n.text("privacy", level.label_key());
+        let message = self
+            .i18n
+            .format("privacy", "toast_changed", &[("level", level_label)]);
+        self.state.set_toast(ToastTone::Info, message);
     }
 
     fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -4430,6 +4460,54 @@ impl ToriiApp {
         });
     }
 
+    fn handle_revoke_host_key(&self, mut record: HostKeyRecord) {
+        record.trust_state = TrustState::Revoked;
+        record.last_seen_ms = current_epoch_ms();
+        let services = self.services.clone();
+        let toast_msg = self
+            .i18n
+            .text("identities", "host_key_revoked_toast")
+            .to_string();
+        self.services.runtime.spawn(async move {
+            match services.host_keys.save_revoked(&record).await {
+                Ok(()) => {
+                    drop(services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Warning,
+                        message: toast_msg,
+                    }));
+                    Self::spawn_reload_data(services);
+                }
+                Err(err) => drop(services.ui_tx.send(UiEvent::StatusToast {
+                    tone: ToastTone::Error,
+                    message: err.to_string(),
+                })),
+            }
+        });
+    }
+
+    fn handle_delete_host_key(&self, id: HostKeyId) {
+        let services = self.services.clone();
+        let toast_msg = self
+            .i18n
+            .text("identities", "host_key_deleted_toast")
+            .to_string();
+        self.services.runtime.spawn(async move {
+            match services.host_keys.delete(id).await {
+                Ok(()) => {
+                    drop(services.ui_tx.send(UiEvent::StatusToast {
+                        tone: ToastTone::Success,
+                        message: toast_msg,
+                    }));
+                    Self::spawn_reload_data(services);
+                }
+                Err(err) => drop(services.ui_tx.send(UiEvent::StatusToast {
+                    tone: ToastTone::Error,
+                    message: err.to_string(),
+                })),
+            }
+        });
+    }
+
     fn build_remote_desktop_callbacks(app_weak: &WeakEntity<Self>) -> RemoteDesktopEditorCallbacks {
         RemoteDesktopEditorCallbacks {
             on_open_new: {
@@ -4731,6 +4809,9 @@ impl Render for ToriiApp {
                 move |section: NavSection, window: &mut Window, cx: &mut App| {
                     drop(weak.update(cx, |app, app_cx| {
                         app.state.navigate_to(section);
+                        if section == NavSection::Identities {
+                            Self::spawn_reload_data(app.services.clone());
+                        }
                         app.sync_monitor_visibility(app_cx);
                         app.focus_active_terminal_if_workspace(window, app_cx);
                         app_cx.notify();
@@ -4797,13 +4878,31 @@ impl Render for ToriiApp {
                 i18n: &self.i18n,
                 vault_status: self.state.vault_status,
                 has_local_shells: !self.local_shells.is_empty(),
-                has_local_tab: self.state.has_local_tab(),
                 on_select: on_select_section,
                 on_open_local: {
                     let weak = app_weak.clone();
                     Rc::new(move |window, cx| {
                         drop(weak.update(cx, |app, app_cx| {
                             app.open_local_shell(Some(0), window, app_cx);
+                        }));
+                    })
+                },
+                on_cycle_privacy: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            let next = app.state.privacy_redaction.next();
+                            app.set_privacy_redaction(next, app_cx);
+                            app_cx.notify();
+                        }));
+                    })
+                },
+                on_disable_privacy: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.set_privacy_redaction(PrivacyRedactionLevel::Off, app_cx);
+                            app_cx.notify();
                         }));
                     })
                 },
@@ -5009,6 +5108,14 @@ impl Render for ToriiApp {
                         }));
                     })
                 };
+                let on_open_local = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.open_local_shell(Some(0), window, app_cx);
+                        }));
+                    })
+                };
                 render_home_view(
                     HomeViewProps {
                         form: &self.quick_connect,
@@ -5022,6 +5129,7 @@ impl Render for ToriiApp {
                         redaction: self.state.privacy_redaction,
                         container_width_px: detail_width_px,
                         servers_collapsed: self.state.home_servers_collapsed,
+                        has_local_shells: !self.local_shells.is_empty(),
                         i18n: &self.i18n,
                         on_quick_connect,
                         on_apply_suggestion,
@@ -5030,6 +5138,7 @@ impl Render for ToriiApp {
                         on_edit_server,
                         on_hover_server,
                         on_new_server,
+                        on_open_local,
                         on_show_all_servers,
                         on_toggle_servers_collapsed,
                     },
@@ -5067,16 +5176,6 @@ impl Render for ToriiApp {
                                 app.servers_search_input.update(app_cx, |input, cx| {
                                     input.set_value("", window, cx);
                                 });
-                                app_cx.notify();
-                            }));
-                        })
-                    },
-                    on_cycle_privacy: {
-                        let weak = app_weak.clone();
-                        Rc::new(move |_window, cx| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                let next = app.state.privacy_redaction.next();
-                                app.set_privacy_redaction(next, app_cx);
                                 app_cx.notify();
                             }));
                         })
@@ -5334,6 +5433,8 @@ impl Render for ToriiApp {
             NavSection::Identities => render_identities_view(
                 &self.state.identities,
                 &self.state.servers,
+                &self.state.host_keys,
+                self.state.privacy_redaction,
                 &self.i18n,
                 {
                     let weak = app_weak.clone();
@@ -5381,6 +5482,22 @@ impl Render for ToriiApp {
                     Rc::new(move |_window, cx| {
                         drop(weak.update(cx, |app, _app_cx| {
                             app.handle_import_known_hosts();
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |record, _window, cx| {
+                        drop(weak.update(cx, |app, _app_cx| {
+                            app.handle_revoke_host_key(record);
+                        }));
+                    })
+                },
+                {
+                    let weak = app_weak.clone();
+                    Rc::new(move |key_id, _window, cx| {
+                        drop(weak.update(cx, |app, _app_cx| {
+                            app.handle_delete_host_key(key_id);
                         }));
                     })
                 },
@@ -5949,31 +6066,6 @@ impl Render for ToriiApp {
             }
             None
         };
-
-        let floating_redaction_pill = render_redaction_banner(
-            self.state.privacy_redaction,
-            &self.i18n,
-            {
-                let weak = app_weak.clone();
-                Rc::new(move |_w, cx| {
-                    drop(weak.update(cx, |app, app_cx| {
-                        let next = app.state.privacy_redaction.next();
-                        app.set_privacy_redaction(next, app_cx);
-                        app_cx.notify();
-                    }));
-                })
-            },
-            {
-                let weak = app_weak.clone();
-                Rc::new(move |_w, cx| {
-                    drop(weak.update(cx, |app, app_cx| {
-                        app.set_privacy_redaction(PrivacyRedactionLevel::Off, app_cx);
-                        app_cx.notify();
-                    }));
-                })
-            },
-            cx,
-        );
 
         let section_key = match self.state.active_section {
             NavSection::Home => "home",
@@ -6569,9 +6661,7 @@ impl Render for ToriiApp {
                 }),
             )
         });
-        if let Some(overlay_stack) =
-            render_floating_overlay_stack(floating_redaction_pill, rendered_toast)
-        {
+        if let Some(overlay_stack) = render_floating_overlay_stack(None, rendered_toast) {
             shell = shell.child(overlay_stack);
         }
 
