@@ -5,7 +5,7 @@ use domain::model::{
     SnippetId,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
@@ -21,7 +21,7 @@ use crate::app::workspace::PaneTool;
 use crate::components::privacy::{
     PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
 };
-use crate::components::ui::ui_icon;
+use crate::components::ui::{ui_button, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{
@@ -647,7 +647,7 @@ pub fn render_command_palette(
                     .items_center()
                     .flex_none()
                     .child(
-                        Button::new(ElementId::Name(format!("pal-sftp-{idx}").into()))
+                        ui_button(ElementId::Name(format!("pal-sftp-{idx}").into()))
                             .ghost()
                             .label(i18n.text("workspace", "tool_sftp"))
                             .on_click(move |_ev, window, cx| {
@@ -656,7 +656,7 @@ pub fn render_command_palette(
                             }),
                     )
                     .child(
-                        Button::new(ElementId::Name(format!("pal-mon-{idx}").into()))
+                        ui_button(ElementId::Name(format!("pal-mon-{idx}").into()))
                             .ghost()
                             .label(i18n.text("workspace", "tool_monitor"))
                             .on_click(move |_ev, window, cx| {
@@ -665,7 +665,7 @@ pub fn render_command_palette(
                             }),
                     )
                     .child(
-                        Button::new(ElementId::Name(format!("pal-rd-{idx}").into()))
+                        ui_button(ElementId::Name(format!("pal-rd-{idx}").into()))
                             .ghost()
                             .label(i18n.text("workspace", "tool_remote_desktop"))
                             .on_click(move |_ev, window, cx| {

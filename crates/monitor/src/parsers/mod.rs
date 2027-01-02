@@ -5,7 +5,7 @@ pub mod linux;
 pub mod nvidia;
 pub mod sections;
 
-use domain::model::{DiskMount, MemoryUsage, RemoteOsKind, TopProcesses};
+use domain::model::{BatteryMetric, DiskMount, MemoryUsage, RemoteOsKind, TopProcesses};
 
 /// Aggregate and per-core CPU jiffy counters parsed from `/proc/stat`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,6 +83,7 @@ pub struct RawCoreSample {
     pub disks: Vec<DiskMount>,
     pub net: Vec<NetRaw>,
     pub processes: TopProcesses,
+    pub batteries: Vec<BatteryMetric>,
 }
 
 /// Parse a helper float token without panicking on malformed input.

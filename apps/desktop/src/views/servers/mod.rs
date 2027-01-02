@@ -16,7 +16,7 @@ use domain::model::{
     RemoteDesktopId, RemoteDesktopProfile, ServerId, ServerProfile, TransportKind,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -32,7 +32,9 @@ use crate::app::workspace::PaneTool;
 use crate::components::privacy::{
     PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
 };
-use crate::components::ui::{inset_hairline, primary_pill_button, render_modal_overlay, ui_icon};
+use crate::components::ui::{
+    inset_hairline, primary_pill_button, render_modal_overlay, ui_button, ui_icon,
+};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
@@ -530,7 +532,7 @@ pub fn render_servers_view(
         } else if has_active_filter {
             (
                 i18n.text("servers", "empty_filter").to_string(),
-                Button::new("srv-empty-clear-filters")
+                ui_button("srv-empty-clear-filters")
                     .primary()
                     .label(i18n.text("servers", "clear_filters"))
                     .on_click(move |_ev, window, cx| clear_filters_cb(window, cx))
@@ -543,7 +545,7 @@ pub fn render_servers_view(
                     .gap(px(SPACE_SM))
                     .items_center()
                     .child(
-                        Button::new("srv-empty-show-all")
+                        ui_button("srv-empty-show-all")
                             .ghost()
                             .label(i18n.text("home", "show_all"))
                             .on_click(move |_ev, window, cx| clear_filters_cb(window, cx)),
@@ -672,7 +674,7 @@ pub fn render_servers_view(
                             )),
                     )
                     .child(
-                        Button::new(ElementId::Name(format!("srv-rd-card-{rdid}").into()))
+                        ui_button(ElementId::Name(format!("srv-rd-card-{rdid}").into()))
                             .primary()
                             .label(i18n.text("common", "connect"))
                             .on_click(move |_ev, window, cx| connect_rd(rdid, window, cx)),
@@ -1382,7 +1384,7 @@ fn render_server_table_row(
             move |window, cx| files_cb((sid, PaneTool::Sftp), window, cx),
         )
     } else {
-        Button::new(ElementId::Name(format!("srv-files-{sid}").into()))
+        ui_button(ElementId::Name(format!("srv-files-{sid}").into()))
             .ghost()
             .compact()
             .label(files_label)
@@ -1401,7 +1403,7 @@ fn render_server_table_row(
             move |window, cx| monitor_cb((sid, PaneTool::Monitor), window, cx),
         )
     } else {
-        Button::new(ElementId::Name(format!("srv-monitor-{sid}").into()))
+        ui_button(ElementId::Name(format!("srv-monitor-{sid}").into()))
             .ghost()
             .compact()
             .label(monitor_label)
@@ -1452,7 +1454,7 @@ fn server_action_icon_button(
     label: String,
     on_click: impl Fn(&mut gpui_kit::Window, &mut App) + 'static,
 ) -> AnyElement {
-    Button::new(ElementId::Name(id.into()))
+    ui_button(ElementId::Name(id.into()))
         .ghost()
         .compact()
         .w(px(24.0))
@@ -1522,7 +1524,7 @@ pub fn render_server_editor_modal(
         )
         .child({
             let cb = callbacks.on_set_folder.clone();
-            Button::new("srv-modal-folder-none")
+            ui_button("srv-modal-folder-none")
                 .label(i18n.text("servers", "ungrouped"))
                 .when(form.selected_folder_id.is_none(), ButtonVariants::primary)
                 .when(form.selected_folder_id.is_some(), ButtonVariants::ghost)
@@ -1533,7 +1535,7 @@ pub fn render_server_editor_modal(
         let cb = callbacks.on_set_folder.clone();
         let active = form.selected_folder_id == Some(fid);
         folder_row = folder_row.child(
-            Button::new(ElementId::Name(format!("srv-modal-folder-{fid}").into()))
+            ui_button(ElementId::Name(format!("srv-modal-folder-{fid}").into()))
                 .label(folder.name.clone())
                 .when(active, ButtonVariants::primary)
                 .when(!active, ButtonVariants::ghost)
@@ -1554,7 +1556,7 @@ pub fn render_server_editor_modal(
                 .child(i18n.text("servers", "identity").to_string()),
         )
         .child(
-            Button::new("srv-id-none")
+            ui_button("srv-id-none")
                 .label(i18n.text("servers", "no_identity"))
                 .when(form.selected_identity_id.is_none(), ButtonVariants::primary)
                 .when(form.selected_identity_id.is_some(), ButtonVariants::ghost)
@@ -1565,7 +1567,7 @@ pub fn render_server_editor_modal(
         let cb = callbacks.on_set_identity.clone();
         let active = form.selected_identity_id == Some(id);
         identity_row = identity_row.child(
-            Button::new(ElementId::Name(format!("srv-id-{id}").into()))
+            ui_button(ElementId::Name(format!("srv-id-{id}").into()))
                 .label(identity.name.clone())
                 .when(active, ButtonVariants::primary)
                 .when(!active, ButtonVariants::ghost)
@@ -1595,7 +1597,7 @@ pub fn render_server_editor_modal(
         let cb = callbacks.on_set_auth.clone();
         let active = form.auth_method == method;
         auth_row = auth_row.child(
-            Button::new(id)
+            ui_button(id)
                 .label(label)
                 .when(active, ButtonVariants::primary)
                 .when(!active, ButtonVariants::ghost)
@@ -1630,7 +1632,7 @@ pub fn render_server_editor_modal(
         let cb = callbacks.on_set_transport.clone();
         let active = form.transport_choice == choice;
         transport_row = transport_row.child(
-            Button::new(id)
+            ui_button(id)
                 .label(label)
                 .when(active, ButtonVariants::primary)
                 .when(!active, ButtonVariants::ghost)
@@ -1737,7 +1739,7 @@ pub fn render_server_editor_modal(
             let cb = callbacks.on_set_jump_server.clone();
             let active = form.jump_server_id == Some(sid);
             bastion_row = bastion_row.child(
-                Button::new(ElementId::Name(format!("srv-jump-{sid}").into()))
+                ui_button(ElementId::Name(format!("srv-jump-{sid}").into()))
                     .label(server.name.clone())
                     .when(active, ButtonVariants::primary)
                     .when(!active, ButtonVariants::ghost)
@@ -1786,7 +1788,7 @@ pub fn render_server_editor_modal(
                         .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
                 )
                 .child(
-                    Button::new("srv-session-only")
+                    ui_button("srv-session-only")
                         .label(i18n.text("common", "session_only"))
                         .when(form.session_only_secret, ButtonVariants::primary)
                         .when(!form.session_only_secret, ButtonVariants::ghost)
@@ -1803,18 +1805,18 @@ pub fn render_server_editor_modal(
         .items_center()
         .justify_end()
         .child(
-            Button::new("srv-cancel-edit-btn")
+            ui_button("srv-cancel-edit-btn")
                 .ghost()
                 .label(i18n.text("common", "cancel"))
                 .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
         )
         .child(
-            Button::new("srv-save-btn")
+            ui_button("srv-save-btn")
                 .label(i18n.text("common", "save"))
                 .on_click(move |_ev, window, cx| save_cb(window, cx)),
         )
         .child(
-            Button::new("srv-save-connect-btn")
+            ui_button("srv-save-connect-btn")
                 .primary()
                 .label(i18n.text("common", "save_and_connect"))
                 .on_click(move |_ev, window, cx| save_connect_cb(window, cx)),
@@ -1872,13 +1874,13 @@ pub fn render_folder_modal(
         .gap(px(SPACE_SM))
         .justify_end()
         .child(
-            Button::new("folder-modal-cancel")
+            ui_button("folder-modal-cancel")
                 .ghost()
                 .label(i18n.text("common", "cancel"))
                 .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
         )
         .child(
-            Button::new("folder-modal-save")
+            ui_button("folder-modal-save")
                 .primary()
                 .label(i18n.text("common", "save"))
                 .on_click(move |_ev, window, cx| on_save(window, cx)),

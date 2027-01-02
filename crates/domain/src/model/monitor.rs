@@ -149,6 +149,35 @@ pub enum GpuStatus {
     },
 }
 
+/// Reported charging state for a host battery supply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryState {
+    Charging,
+    Discharging,
+    Full,
+    NotCharging,
+    #[default]
+    Unknown,
+}
+
+/// Telemetry snapshot for one host system battery supply (Linux `power_supply` or macOS `pmset`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatteryMetric {
+    pub name: String,
+    pub percent: f32,
+    pub state: BatteryState,
+    #[serde(default)]
+    pub power_watts: Option<f32>,
+    #[serde(default)]
+    pub health_percent: Option<f32>,
+    #[serde(default)]
+    pub cycle_count: Option<u32>,
+    #[serde(default)]
+    pub time_remaining_mins: Option<u32>,
+}
+
 /// One valid sampling round published by the monitor sampler.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +190,8 @@ pub struct MonitorSample {
     pub disks: Vec<DiskMount>,
     pub network: Vec<NetworkInterfaceRate>,
     pub processes: TopProcesses,
+    #[serde(default)]
+    pub batteries: Vec<BatteryMetric>,
     pub gpu: GpuStatus,
 }
 

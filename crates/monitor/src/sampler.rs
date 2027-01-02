@@ -396,6 +396,7 @@ impl MonitorSampler {
             disks: raw.disks,
             network,
             processes: raw.processes,
+            batteries: raw.batteries,
             gpu: self.latest_gpu.clone(),
         })))
     }

@@ -28,9 +28,9 @@ pub use ids::{
     ServerId, SnippetId, SyncVaultId, TransferId,
 };
 pub use monitor::{
-    CoreUsage, CpuUsage, DiskMount, GpuMetric, GpuStatus, MemoryUsage, MonitorHistoryPoint,
-    MonitorPhase, MonitorSample, NetworkInterfaceRate, RemoteOsKind, SystemSummary, TopProcess,
-    TopProcesses,
+    BatteryMetric, BatteryState, CoreUsage, CpuUsage, DiskMount, GpuMetric, GpuStatus, MemoryUsage,
+    MonitorHistoryPoint, MonitorPhase, MonitorSample, NetworkInterfaceRate, RemoteOsKind,
+    SystemSummary, TopProcess, TopProcesses,
 };
 pub use port_forward::{DEFAULT_FORWARD_BIND_HOST, ForwardKind, PortForwardRule};
 pub use pty::{LocalPtyConfig, LocalShellKind, LocalShellProfile};

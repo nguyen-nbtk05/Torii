@@ -15,7 +15,8 @@ fn push_section_header(parts: &mut Vec<String>, name: &str) {
 ///
 /// Sections are emitted in a fixed order: `platform`, optionally `hostname`
 /// and `os-release` (only when `include_static` is true), then `uptime`,
-/// `cpu`, `mem`, `loadavg`, `disks`, `net`, `procs-cpu`, `procs-mem`.
+/// `cpu`, `mem`, `loadavg`, `disks`, `mounts`, `net`, `procs-cpu`, `procs-mem`,
+/// and `battery`.
 pub fn core_probe_script(include_static: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push("OS=$(uname -s 2>/dev/null)".to_string());
@@ -80,6 +81,24 @@ pub fn core_probe_script(include_static: bool) -> String {
          elif [ \"$OS\" = \"Darwin\" ]; then ps -Aemo pid,user,%cpu,%mem,rss,args 2>/dev/null | head -n 16; fi"
             .to_string(),
     );
+    push_section_header(&mut parts, "battery");
+    parts.push(
+        "if [ \"$OS\" = \"Linux\" ]; then \
+         for b in /sys/class/power_supply/*; do \
+           [ -d \"$b\" ] || continue; \
+           t=$(cat \"$b/type\" 2>/dev/null); \
+           [ \"$t\" = \"Battery\" ] || continue; \
+           p=$(cat \"$b/present\" 2>/dev/null); \
+           [ \"$p\" = \"0\" ] && continue; \
+           printf \"===BAT===\\n\"; \
+           printf \"name=%s\\n\" \"${b##*/}\"; \
+           for k in scope status capacity power_now current_now voltage_now energy_now energy_full energy_full_design charge_now charge_full charge_full_design cycle_count; do \
+             [ -r \"$b/$k\" ] && printf \"%s=%s\\n\" \"$k\" \"$(cat \"$b/$k\" 2>/dev/null)\"; \
+           done; \
+         done; \
+         elif [ \"$OS\" = \"Darwin\" ]; then pmset -g batt 2>/dev/null; fi"
+            .to_string(),
+    );
     wrap_sh_script(&parts.join("; "))
 }
 
@@ -111,6 +130,7 @@ mod tests {
             "net",
             "procs-cpu",
             "procs-mem",
+            "battery",
         ] {
             assert!(
                 with_static.contains(&format!("===TORII_SECTION:{marker}===")),

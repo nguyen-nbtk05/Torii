@@ -139,6 +139,15 @@ pub struct TerminalTab {
     pub search_index: usize,
 }
 
+/// Pending blocking modal asking for SSH credentials after Quick Connect SSH agent fallback.
+#[derive(Debug, Clone)]
+pub struct PendingSshPasswordDialog {
+    pub prompt_id: u64,
+    pub tab_id: u64,
+    pub profile: ServerProfile,
+    pub error_message: Option<String>,
+}
+
 /// Pending host-key prompt waiting for explicit user approval.
 pub struct PendingHostKeyDialog {
     pub prompt: HostKeyPrompt,
@@ -226,6 +235,7 @@ pub struct PendingPasteDialog {
     pub preview: String,
     pub contains_control_chars: bool,
     pub has_trailing_newline: bool,
+    pub execute_on_confirm: bool,
 }
 
 /// Filter applied to the server list on the Servers view.
@@ -355,6 +365,8 @@ pub struct AppState {
     pub sidebar_resizing: bool,
     pub sidebar_resize_grab_offset_px: f32,
     pub always_show_session_tabs: bool,
+    pub home_servers_collapsed: bool,
+    pub terminal_snippets_open: bool,
     pub split_overlay_pane: Option<(u64, PaneId)>,
     pub open_terminals_menu_open: bool,
     pub ctrl_held: bool,
@@ -392,6 +404,7 @@ pub struct AppState {
     pub toast_seq: u64,
     pub last_import_summary: Option<KnownHostsImportSummary>,
     pub pending_host_keys: VecDeque<PendingHostKeyDialog>,
+    pub pending_ssh_passwords: VecDeque<PendingSshPasswordDialog>,
     pub pending_tls_verify: VecDeque<PendingTlsVerifyDialog>,
     pub pending_root_shares: VecDeque<PendingRootShareDialog>,
     pub pending_replace_backup: Option<PendingReplaceBackupDialog>,
@@ -420,6 +433,7 @@ pub struct AppState {
     pub clear_remote_desktop_form: bool,
     pub pending_connect_server_id: Option<ServerId>,
     pub pending_connect_remote_desktop_id: Option<RemoteDesktopId>,
+    pub pending_focus_terminal: bool,
     pub sync_refresh_form: bool,
     pub settings_refresh_form: bool,
 }
@@ -443,7 +457,7 @@ impl AppState {
         }
     }
 
-    /// Return true when a blocking security or destructive confirmation modal is active.
+    /// Return true when a blocking security or destructive confirmation modal (without text inputs) is active.
     pub fn has_blocking_modal(&self) -> bool {
         !self.pending_host_keys.is_empty()
             || !self.pending_tls_verify.is_empty()
@@ -491,6 +505,30 @@ impl AppState {
         let id = self.next_tab_id.saturating_add(1);
         self.next_tab_id = id;
         id
+    }
+
+    /// Queue (or replace) a Quick Connect password prompt for `tab_id` with a fresh `prompt_id`.
+    ///
+    /// Keeping a monotonic `prompt_id` lets the UI track which front dialog owns the shared
+    /// username/password inputs without resetting them when a different tab queues behind it.
+    pub fn queue_ssh_password_prompt(
+        &mut self,
+        tab_id: u64,
+        profile: ServerProfile,
+        error_message: Option<String>,
+    ) -> u64 {
+        self.next_dialog_id = self.next_dialog_id.saturating_add(1);
+        let prompt_id = self.next_dialog_id;
+        self.pending_ssh_passwords
+            .retain(|item| item.tab_id != tab_id);
+        self.pending_ssh_passwords
+            .push_back(PendingSshPasswordDialog {
+                prompt_id,
+                tab_id,
+                profile,
+                error_message,
+            });
+        prompt_id
     }
 
     pub fn has_local_tab(&self) -> bool {
@@ -573,6 +611,8 @@ impl AppState {
         let removed = self.tabs.remove(index);
         self.pending_pastes
             .retain(|paste| paste.tab_id != terminal_id);
+        self.pending_ssh_passwords
+            .retain(|prompt| prompt.tab_id != terminal_id);
         if removed.input_tx.send(TerminalInputCommand::Close).is_err() {
             tracing::debug!("terminal channel already closed");
         }
@@ -643,6 +683,8 @@ impl AppState {
         if !closed_terminal_ids.is_empty() {
             self.pending_pastes
                 .retain(|paste| !closed_terminal_ids.contains(&paste.tab_id));
+            self.pending_ssh_passwords
+                .retain(|prompt| !closed_terminal_ids.contains(&prompt.tab_id));
         }
 
         if closing_active {
@@ -1381,6 +1423,7 @@ mod tests {
             preview: "echo 1\necho 2".into(),
             contains_control_chars: false,
             has_trailing_newline: true,
+            execute_on_confirm: false,
         });
         assert!(state.has_blocking_modal());
 
@@ -1389,10 +1432,41 @@ mod tests {
         assert_eq!(state.active_tab_id, Some(1));
         assert_eq!(state.pending_pastes.len(), 1);
 
-        // Closing active tab 1 selects same-host tab 3 and prunes tab 1's pending paste.
+        // Closing active tab 1 selects same-host tab 3 and prunes tab 1's pending paste and password prompt.
+        let sample_profile = |name: &str, host: &str| ServerProfile {
+            id: ServerId::generate(),
+            folder_id: None,
+            name: name.into(),
+            host: host.into(),
+            port: 22,
+            username: Some("ops".into()),
+            identity_id: None,
+            auth_method: Some(domain::model::AuthMethod::SshAgent),
+            secret_ref: None,
+            passphrase_ref: None,
+            transport: domain::model::TransportKind::DirectTcp,
+            keepalive: domain::model::KeepalivePolicy::default(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let first_prompt_id =
+            state.queue_ssh_password_prompt(1, sample_profile("ops@10.0.0.1", "10.0.0.1"), None);
+        // Queuing a second tab behind tab 1 must keep tab 1's front prompt_id unchanged.
+        let second_prompt_id =
+            state.queue_ssh_password_prompt(3, sample_profile("ops@10.0.0.3", "10.0.0.3"), None);
+        assert_ne!(first_prompt_id, second_prompt_id);
+        assert_eq!(
+            state.pending_ssh_passwords.front().map(|p| p.prompt_id),
+            Some(first_prompt_id)
+        );
         state.close_tab(1).expect("close active tab");
         assert_eq!(state.active_tab_id, Some(3));
         assert!(state.pending_pastes.is_empty());
+        assert_eq!(
+            state.pending_ssh_passwords.front().map(|p| p.prompt_id),
+            Some(second_prompt_id)
+        );
+        state.pending_ssh_passwords.clear();
         assert!(!state.has_blocking_modal());
 
         // Closing the final workspace tab returns cleanly to last visited library section.

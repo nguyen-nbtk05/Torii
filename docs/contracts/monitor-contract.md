@@ -6,7 +6,7 @@ Status: Approved for M3.
 
 ## 1. Scope
 
-This contract covers agentless telemetry collection over SSH for Linux and macOS servers, including CPU, memory, swap, filesystem capacity, network throughput, load averages, uptime, top processes, and optional NVIDIA GPU metrics.
+This contract covers agentless telemetry collection over SSH for Linux and macOS servers, including CPU, memory, swap, filesystem capacity, network throughput, load averages, uptime, top processes, optional host battery telemetry, and optional NVIDIA GPU metrics.
 
 ## 2. Core invariants
 
@@ -23,7 +23,8 @@ This contract covers agentless telemetry collection over SSH for Linux and macOS
 `crates/monitor` runs remote commands exclusively through `domain::traits::CommandRunner` (implemented by `crates/ssh` over `PooledSession::open_exec`) so monitoring never depends directly on `crates/ssh` or GPUI and never closes a borrowed pooled SSH transport.
 
 - Every probe invokes `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c '...'` with immediate stdin EOF so non-POSIX login shells (including `csh`, `tcsh`, and `fish`) and non-English locales cannot reject the command syntax, alter output formatting, or stall the channel.
-- Core OS sections are emitted inside a single exec channel delimited by exact full-line markers `===TORII_SECTION:<name>===` (`platform`, `uptime`, `cpu`, `mem`, `loadavg`, `disks`, `net`, `procs-cpu`, `procs-mem`, plus `hostname` and `os-release` fetched once per connection until non-empty). Any stray shell preamble or MOTD lines before the first marker are ignored.
+- Core OS sections are emitted inside a single exec channel delimited by exact full-line markers `===TORII_SECTION:<name>===` (`platform`, `uptime`, `cpu`, `mem`, `loadavg`, `disks`, `mounts`, `net`, `procs-cpu`, `procs-mem`, `battery`, plus `hostname` and `os-release` fetched once per connection until non-empty). Any stray shell preamble or MOTD lines before the first marker are ignored.
+- Optional host battery telemetry is collected in the `battery` section from Linux `/sys/class/power_supply/*` (filtering to present `type=Battery` supplies and ignoring peripheral `scope=Device` batteries) and macOS `pmset -g batt`. Hosts without a system battery emit an empty `batteries` list and the desktop UI omits the battery card completely rather than showing placeholder zeroes or unavailable notices.
 - GPU telemetry runs on an independent asynchronous exec task (never blocking core OS round publication on a `join`) invoking `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c '...'` around `nvidia-smi --query-gpu=driver_version,uuid,name,memory.total,memory.used,utilization.gpu,utilization.memory,temperature.gpu,fan.speed --format=csv,noheader,nounits`, emitting the sentinel `===TORII_NO_GPU===` when `nvidia-smi` is absent. Overlapping GPU probes are prevented while an earlier probe is still in flight; once `RemoteOsKind::Darwin` or `===TORII_NO_GPU===` is observed, further GPU probes are disabled until `reset_connection()` runs after a reconnect; transient `nvidia-smi` runtime errors surface explicitly as `GpuStatus::Error` rather than misleading zeroes.
 - Each exec channel enforces a per-round timeout of `max(10s, interval * 2)` and caps combined stdout and stderr capture at `1 MiB` (`1,048,576` bytes).
 

@@ -97,15 +97,18 @@ pub const FLOATING_PILL_HEIGHT_PX: f32 = 32.0;
 pub const TOOLBAR_CAPSULE_HEIGHT_PX: f32 = 30.0;
 pub const TABLE_ROW_HEIGHT_PX: f32 = 48.0;
 pub const SERVER_CARD_MIN_WIDTH_PX: f32 = 260.0;
-pub const SERVER_CARD_HEIGHT_PX: f32 = 144.0;
+pub const SERVER_CARD_HEIGHT_PX: f32 = 156.0;
 pub const SERVER_CARD_GAP_PX: f32 = 12.0;
 pub const MONITOR_WIDE_BREAKPOINT_PX: f32 = 760.0;
-pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 188.0;
+pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 212.0;
 
-/// Strict `4px` spatial rhythm constants.
+/// Strict spatial rhythm constants (`DESIGN.md`).
+pub const SPACE_XXS: f32 = 2.0;
 pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_TIGHT: f32 = 6.0;
 pub const SPACE_SM: f32 = 8.0;
 pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_POPOVER: f32 = 14.0;
 pub const SPACE_LG: f32 = 16.0;
 pub const SPACE_XL: f32 = 20.0;
 pub const SPACE_XXL: f32 = 28.0;
@@ -124,13 +127,13 @@ pub const RADIUS_PILL: f32 = 9999.0;
 pub const FONT_DISPLAY_PX: f32 = 26.0;
 pub const FONT_METRIC_XL_PX: f32 = 26.0;
 pub const FONT_METRIC_MD_PX: f32 = 15.0;
-pub const FONT_NAV_PX: f32 = 13.5;
-pub const FONT_TITLE_PX: f32 = 13.0;
-pub const FONT_BODY_PX: f32 = 13.0;
-pub const FONT_CODE_PX: f32 = 12.0;
-pub const FONT_HELP_PX: f32 = 11.0;
-pub const FONT_LABEL_PX: f32 = 10.5;
-pub const FONT_AXIS_PX: f32 = 10.0;
+pub const FONT_NAV_PX: f32 = 14.0;
+pub const FONT_TITLE_PX: f32 = 14.0;
+pub const FONT_BODY_PX: f32 = 13.5;
+pub const FONT_CODE_PX: f32 = 12.5;
+pub const FONT_HELP_PX: f32 = 12.0;
+pub const FONT_LABEL_PX: f32 = 11.0;
+pub const FONT_AXIS_PX: f32 = 10.5;
 
 /// Monitor resource utilization threshold boundaries (`DESIGN.md`).
 pub const THRESHOLD_WARNING_PCT: f64 = 75.0;

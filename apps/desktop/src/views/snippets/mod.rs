@@ -1,6 +1,9 @@
 //! Batch snippets 3-column card grid, floating Add/Edit & Variable Preview modals,
 //! and side-by-side Parallel Batch Execution modal aligned with `DESIGN.md`.
 
+pub mod quick_drawer;
+pub use quick_drawer::{QUICK_SNIPPETS_DRAWER_WIDTH_PX, QuickSnippetsDrawer, derive_snippet_name};
+
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,8 +13,7 @@ use domain::model::{
 };
 use domain::traits::SnippetRepository;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
@@ -27,7 +29,7 @@ use tokio::sync::mpsc;
 use crate::app::i18n::I18n;
 use crate::app::state::ToastTone;
 use crate::app::{AppServices, UiEvent};
-use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
+use crate::components::ui::{inset_hairline, soft_badge, ui_button, ui_button_enabled, ui_icon};
 use crate::theme::motion::{hover_mix, mix_hsla};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
@@ -135,7 +137,8 @@ impl SnippetsView {
 
         let form = SnippetForm {
             name: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(i18n.text("snippets", "name").to_string())
+                InputState::new(window, cx)
+                    .placeholder(i18n.text("snippets", "name_optional").to_string())
             }),
             description: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -203,6 +206,11 @@ impl SnippetsView {
         cx.notify();
     }
 
+    /// Trigger a fresh SQLite snippets reload (for example after quick creation from Terminal).
+    pub fn reload_snippets(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+    }
+
     fn reload(&mut self, _cx: &mut Context<Self>) {
         let repo = self.services.snippets.clone();
         let events = self.events.clone();
@@ -243,6 +251,9 @@ impl SnippetsView {
                 self.form_open = false;
                 self.form.editing = None;
                 self.reload(cx);
+                if self.services.ui_tx.send(UiEvent::SnippetsChanged).is_err() {
+                    tracing::debug!("UI channel closed before snippets sync notification");
+                }
             }
             ViewEvent::BatchStarted { run_id, control } if run_id == self.active_run_id => {
                 self.control = Some(control);
@@ -342,17 +353,18 @@ impl SnippetsView {
         if self.saving {
             return;
         }
-        let name = self.form.name.read(cx).value().trim().to_owned();
+        let raw_name = self.form.name.read(cx).value().to_string();
         let description = self.form.description.read(cx).value().trim().to_owned();
         let command = self.form.command.read(cx).value().to_string();
-        if name.is_empty() || command.trim().is_empty() {
+        if command.trim().is_empty() {
             self.emit_toast(
                 ToastTone::Warning,
-                self.i18n.text("snippets", "validation_required").into(),
+                self.i18n.text("snippets", "command_required").into(),
             );
             cx.notify();
             return;
         }
+        let name = derive_snippet_name(&raw_name, &command);
         let tags: Vec<String> = self
             .form
             .tags
@@ -679,22 +691,11 @@ impl Render for SnippetsView {
             .pb(px(SPACE_XXL))
             .gap(px(SPACE_MD))
             .child(
-                h_flex()
-                    .items_baseline()
-                    .gap(px(SPACE_SM))
-                    .child(
-                        div()
-                            .text_size(px(FONT_DISPLAY_PX))
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(palette.ink_primary)
-                            .child(self.i18n.text("snippets", "title").to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_BODY_PX))
-                            .text_color(palette.ink_tertiary)
-                            .child(self.snippets.len().to_string()),
-                    ),
+                div()
+                    .text_size(px(FONT_DISPLAY_PX))
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .text_color(palette.ink_primary)
+                    .child(self.i18n.text("snippets", "title").to_string()),
             );
 
         // Compact target server chips.
@@ -736,12 +737,31 @@ impl Render for SnippetsView {
                             palette.hairline
                         })
                         .cursor_pointer()
+                        .hover(move |s| {
+                            if selected {
+                                s.bg(palette.accent_hover)
+                            } else {
+                                s.bg(palette.surface_elevated)
+                                    .border_color(palette.accent.opacity(0.5))
+                            }
+                        })
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if !view.selected_targets.remove(&sid) {
                                 view.selected_targets.insert(sid);
                             }
                             cx.notify();
                         }))
+                        .child(if selected {
+                            ui_icon(IconName::Check, 11.0, palette.on_accent)
+                        } else {
+                            div()
+                                .w(px(11.0))
+                                .h(px(11.0))
+                                .rounded(px(RADIUS_PILL))
+                                .border(px(1.2))
+                                .border_color(palette.ink_tertiary)
+                                .into_any_element()
+                        })
                         .child(ui_icon(
                             IconName::Server,
                             11.0,
@@ -764,6 +784,15 @@ impl Render for SnippetsView {
                         ),
                 );
             }
+            if self.selected_targets.is_empty() {
+                target_row = target_row.child(
+                    div()
+                        .pl(px(4.0))
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_tertiary)
+                        .child(self.i18n.text("snippets", "select_target").to_string()),
+                );
+            }
         }
         body = body.child(target_row);
 
@@ -778,7 +807,7 @@ impl Render for SnippetsView {
             );
             let all_active = self.folder_filter.is_none();
             filter_row = filter_row.child(
-                Button::new("snippet-filter-all")
+                ui_button("snippet-filter-all")
                     .label(self.i18n.text("snippets", "all_snippets"))
                     .when(all_active, ButtonVariants::primary)
                     .when(!all_active, ButtonVariants::ghost)
@@ -789,7 +818,7 @@ impl Render for SnippetsView {
             );
             let ungrouped_active = self.folder_filter == Some(None);
             filter_row = filter_row.child(
-                Button::new("snippet-filter-ungrouped")
+                ui_button("snippet-filter-ungrouped")
                     .label(self.i18n.text("servers", "ungrouped"))
                     .when(ungrouped_active, ButtonVariants::primary)
                     .when(!ungrouped_active, ButtonVariants::ghost)
@@ -802,7 +831,7 @@ impl Render for SnippetsView {
                 let fid = folder.id;
                 let active = self.folder_filter == Some(Some(fid));
                 filter_row = filter_row.child(
-                    Button::new(ElementId::Name(format!("snippet-filter-{fid}").into()))
+                    ui_button(ElementId::Name(format!("snippet-filter-{fid}").into()))
                         .label(folder.name.clone())
                         .when(active, ButtonVariants::primary)
                         .when(!active, ButtonVariants::ghost)
@@ -1030,19 +1059,12 @@ impl Render for SnippetsView {
                                         } else {
                                             palette.accent_muted
                                         })
+                                        .cursor_pointer()
                                         .when(can_run, |el| {
-                                            el.cursor_pointer()
-                                                .hover(move |s| s.bg(palette.accent_hover))
+                                            el.hover(move |s| s.bg(palette.accent_hover))
                                         })
                                         .on_click(cx.listener(move |view, _, window, cx| {
-                                            if !view.selected_targets.is_empty() {
-                                                view.prepare_run(
-                                                    run_item.clone(),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
+                                            view.prepare_run(run_item.clone(), false, window, cx);
                                         }))
                                         .child(ui_icon(IconName::Play, 12.0, palette.on_accent))
                                         .child(
@@ -1159,7 +1181,7 @@ impl SnippetsView {
             );
             let no_folder_active = self.form.folder_id.is_none();
             folder_row = folder_row.child(
-                Button::new("snippet-folder-none")
+                ui_button("snippet-folder-none")
                     .label(self.i18n.text("snippets", "no_folder"))
                     .when(no_folder_active, ButtonVariants::primary)
                     .when(!no_folder_active, ButtonVariants::ghost)
@@ -1172,7 +1194,7 @@ impl SnippetsView {
                 let fid = folder.id;
                 let active = self.form.folder_id == Some(fid);
                 folder_row = folder_row.child(
-                    Button::new(ElementId::Name(format!("snippet-folder-{fid}").into()))
+                    ui_button(ElementId::Name(format!("snippet-folder-{fid}").into()))
                         .label(folder.name.clone())
                         .when(active, ButtonVariants::primary)
                         .when(!active, ButtonVariants::ghost)
@@ -1246,7 +1268,35 @@ impl SnippetsView {
                         .gap(px(SPACE_MD))
                         .child(Input::new(&self.form.name))
                         .child(Input::new(&self.form.description))
-                        .child(Textarea::new(&self.form.command))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(SPACE_XS))
+                                .child(
+                                    h_flex()
+                                        .gap(px(3.0))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_HELP_PX))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.ink_secondary)
+                                                .child(
+                                                    self.i18n
+                                                        .text("snippets", "command")
+                                                        .to_string(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_HELP_PX))
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .text_color(palette.danger)
+                                                .child("*"),
+                                        ),
+                                )
+                                .child(Textarea::new(&self.form.command)),
+                        )
                         .child(Input::new(&self.form.tags))
                         .child(folder_row)
                         .child(
@@ -1254,7 +1304,7 @@ impl SnippetsView {
                                 .justify_end()
                                 .gap(px(SPACE_SM))
                                 .child(
-                                    Button::new("snippet-form-cancel")
+                                    ui_button("snippet-form-cancel")
                                         .ghost()
                                         .label(self.i18n.text("common", "cancel"))
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1264,9 +1314,8 @@ impl SnippetsView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("snippet-form-save")
+                                    ui_button_enabled("snippet-form-save", !self.saving)
                                         .primary()
-                                        .disabled(self.saving)
                                         .label(self.i18n.text("common", "save"))
                                         .on_click(cx.listener(|view, _, _, cx| view.save_form(cx))),
                                 ),
@@ -1391,7 +1440,7 @@ impl SnippetsView {
                         .justify_end()
                         .gap(px(SPACE_SM))
                         .child(
-                            Button::new("snippet-preview-cancel")
+                            ui_button("snippet-preview-cancel")
                                 .ghost()
                                 .label(self.i18n.text("common", "cancel"))
                                 .on_click(cx.listener(|view, _, _, cx| {
@@ -1400,7 +1449,7 @@ impl SnippetsView {
                                 })),
                         )
                         .child(
-                            Button::new("snippet-preview-exec")
+                            ui_button("snippet-preview-exec")
                                 .primary()
                                 .label(execute_label)
                                 .on_click(cx.listener(|view, _, _, cx| {
@@ -1506,22 +1555,69 @@ impl SnippetsView {
                 .iter()
                 .filter(|card| is_failed_batch_status(&card.status))
                 .count();
-            let has_failure = failed_count > 0;
             let effective_failed_only = self.failed_only_filter && failed_count > 0;
             let can_retry_failed =
                 !has_active && !failed_ids.is_empty() && self.last_batch_command.is_some();
 
-            let status_banner_text = if has_active {
-                self.i18n.format(
+            let summary_kind = classify_batch_summary(&self.results);
+            let status_banner_text = match summary_kind {
+                BatchSummaryKind::Running { done, total } => self.i18n.format(
                     "snippets",
                     "batch_running",
+                    &[("done", &done.to_string()), ("total", &total.to_string())],
+                ),
+                BatchSummaryKind::Succeeded => {
+                    self.i18n.text("snippets", "batch_complete").to_string()
+                }
+                BatchSummaryKind::AllFailed => {
+                    self.i18n.text("snippets", "batch_failed").to_string()
+                }
+                BatchSummaryKind::PartialFailure { failed, total } => self.i18n.format(
+                    "snippets",
+                    "batch_partial_failure",
                     &[
-                        ("done", &done_count.to_string()),
+                        ("failed", &failed.to_string()),
                         ("total", &total.to_string()),
                     ],
-                )
-            } else {
-                self.i18n.text("snippets", "batch_complete").to_string()
+                ),
+                BatchSummaryKind::AllCancelled => {
+                    self.i18n.text("snippets", "batch_cancelled").to_string()
+                }
+            };
+            let (badge_bg, badge_fg, progress_color) = match summary_kind {
+                BatchSummaryKind::Running { .. } => {
+                    (palette.accent_fill, palette.accent, palette.accent)
+                }
+                BatchSummaryKind::Succeeded => {
+                    (palette.success_halo, palette.success, palette.success)
+                }
+                BatchSummaryKind::PartialFailure { .. } => (
+                    palette.warning.opacity(0.16),
+                    palette.warning,
+                    palette.warning,
+                ),
+                BatchSummaryKind::AllFailed => {
+                    (palette.danger.opacity(0.15), palette.danger, palette.danger)
+                }
+                BatchSummaryKind::AllCancelled => (
+                    palette.control_fill,
+                    palette.ink_secondary,
+                    palette.ink_tertiary,
+                ),
+            };
+            let badge_content: AnyElement = match summary_kind {
+                BatchSummaryKind::Running { .. } => ui_icon(IconName::RefreshCw, 12.0, badge_fg),
+                BatchSummaryKind::Succeeded => ui_icon(IconName::Check, 12.0, badge_fg),
+                BatchSummaryKind::PartialFailure { .. } => div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .text_color(badge_fg)
+                    .line_height(relative(1.0))
+                    .child("!")
+                    .into_any_element(),
+                BatchSummaryKind::AllFailed | BatchSummaryKind::AllCancelled => {
+                    ui_icon(IconName::X, 12.0, badge_fg)
+                }
             };
 
             let mut columns = h_flex().gap(px(SPACE_MD)).items_stretch();
@@ -1708,7 +1804,7 @@ impl SnippetsView {
                                 .items_center()
                                 .when(can_cancel_all, |row| {
                                     row.child(
-                                        Button::new("snippet-cancel-all")
+                                        ui_button("snippet-cancel-all")
                                             .danger()
                                             .label(self.i18n.text("snippets", "cancel_all"))
                                             .on_click(cx.listener(|view, _, _, cx| {
@@ -1767,30 +1863,8 @@ impl SnippetsView {
                                                 .items_center()
                                                 .justify_center()
                                                 .rounded(px(RADIUS_PILL))
-                                                .bg(if has_active {
-                                                    palette.accent_fill
-                                                } else if has_failure {
-                                                    palette.danger.opacity(0.15)
-                                                } else {
-                                                    palette.success_halo
-                                                })
-                                                .child(ui_icon(
-                                                    if has_active {
-                                                        IconName::RefreshCw
-                                                    } else if has_failure {
-                                                        IconName::X
-                                                    } else {
-                                                        IconName::Check
-                                                    },
-                                                    12.0,
-                                                    if has_active {
-                                                        palette.accent
-                                                    } else if has_failure {
-                                                        palette.danger
-                                                    } else {
-                                                        palette.success
-                                                    },
-                                                )),
+                                                .bg(badge_bg)
+                                                .child(badge_content),
                                         )
                                         .child(
                                             div()
@@ -1819,7 +1893,7 @@ impl SnippetsView {
                                                 )
                                             };
                                             row.child(
-                                                Button::new("snippet-filter-failed")
+                                                ui_button("snippet-filter-failed")
                                                     .when(effective_failed_only, |btn| btn.danger())
                                                     .when(!effective_failed_only, |btn| btn.ghost())
                                                     .label(filter_label)
@@ -1837,7 +1911,7 @@ impl SnippetsView {
                                                 &[("count", &failed_ids.len().to_string())],
                                             );
                                             row.child(
-                                                Button::new("snippet-retry-failed")
+                                                ui_button("snippet-retry-failed")
                                                     .primary()
                                                     .label(retry_label)
                                                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1859,11 +1933,7 @@ impl SnippetsView {
                                         .h_full()
                                         .w(relative(progress_ratio))
                                         .rounded(px(RADIUS_PILL))
-                                        .bg(if has_failure {
-                                            palette.danger
-                                        } else {
-                                            palette.accent
-                                        }),
+                                        .bg(progress_color),
                                 ),
                         ),
                 )
@@ -1900,6 +1970,52 @@ impl SnippetsView {
         }
 
         layer
+    }
+}
+
+/// High-level summary classification for a parallel batch snippet execution run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchSummaryKind {
+    Running { done: usize, total: usize },
+    Succeeded,
+    PartialFailure { failed: usize, total: usize },
+    AllFailed,
+    AllCancelled,
+}
+
+/// Classify a parallel batch run into an accurate banner state so failed or cancelled runs
+/// are never misleadingly presented as `"Execution Complete"`.
+fn classify_batch_summary(results: &[ServerResultCard]) -> BatchSummaryKind {
+    let total = results.len();
+    let done = results
+        .iter()
+        .filter(|card| {
+            !matches!(
+                card.status,
+                BatchExecutionStatus::Pending | BatchExecutionStatus::Running
+            )
+        })
+        .count();
+    if done < total {
+        return BatchSummaryKind::Running { done, total };
+    }
+    if total > 0
+        && results
+            .iter()
+            .all(|card| matches!(card.status, BatchExecutionStatus::Cancelled))
+    {
+        return BatchSummaryKind::AllCancelled;
+    }
+    let failed = results
+        .iter()
+        .filter(|card| is_failed_batch_status(&card.status))
+        .count();
+    if failed == 0 {
+        BatchSummaryKind::Succeeded
+    } else if failed == total {
+        BatchSummaryKind::AllFailed
+    } else {
+        BatchSummaryKind::PartialFailure { failed, total }
     }
 }
 
@@ -2071,6 +2187,49 @@ mod tests {
         assert_eq!(
             failed_batch_server_ids(&results, &servers),
             vec![exit_nonzero_id, timeout_id]
+        );
+    }
+
+    #[test]
+    fn batch_summary_classifies_running_succeeded_partial_failed_and_cancelled() {
+        let card = |status| ServerResultCard {
+            server_id: ServerId::generate(),
+            status,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+        };
+
+        assert_eq!(
+            classify_batch_summary(&[
+                card(BatchExecutionStatus::Completed { exit_code: Some(0) }),
+                card(BatchExecutionStatus::Running),
+            ]),
+            BatchSummaryKind::Running { done: 1, total: 2 }
+        );
+        assert_eq!(
+            classify_batch_summary(&[card(BatchExecutionStatus::Completed { exit_code: Some(0) })]),
+            BatchSummaryKind::Succeeded
+        );
+        assert_eq!(
+            classify_batch_summary(&[card(BatchExecutionStatus::Failed {
+                error: DomainError::Validation("refused".into()),
+            })]),
+            BatchSummaryKind::AllFailed
+        );
+        assert_eq!(
+            classify_batch_summary(&[
+                card(BatchExecutionStatus::Completed { exit_code: Some(0) }),
+                card(BatchExecutionStatus::TimedOut),
+            ]),
+            BatchSummaryKind::PartialFailure {
+                failed: 1,
+                total: 2,
+            }
+        );
+        assert_eq!(
+            classify_batch_summary(&[card(BatchExecutionStatus::Cancelled)]),
+            BatchSummaryKind::AllCancelled
         );
     }
 }

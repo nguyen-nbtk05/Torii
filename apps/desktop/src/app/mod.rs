@@ -32,14 +32,16 @@ use domain::traits::{
     RemoteDesktopRepository, SecretStore, ServerRepository, SettingsRepository, SnippetRepository,
 };
 use domain::{DomainError, DomainResult, SecretString};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
-use gpui_kit::component::{ActiveTheme, IndexPath, v_flex};
+use gpui_kit::component::{ActiveTheme, IndexPath, h_flex, v_flex};
 use gpui_kit::{
-    AnimationExt, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle, Styled, Subscription,
-    WeakEntity, Window, div, px, relative,
+    AnimationExt, App, AppContext, ClipboardItem, Context, Decorations, ElementId, Entity,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, WindowControlArea, div,
+    px, relative,
 };
 use monitor::{MonitorControllerHandle, MonitorEvent};
 use ssh::forward::ForwardManager;
@@ -76,13 +78,13 @@ use crate::app::state::{
     StatusToast, TabStatus, TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget,
     infer_toast_tone,
 };
-use crate::components::ui::{render_floating_overlay_stack, render_status_toast};
+use crate::components::ui::{render_floating_overlay_stack, render_status_toast, ui_icon};
 use crate::components::{
     CommandPaletteProps, ConfirmDialogProps, LibraryCounts, PaletteAction, PaletteMode,
     PrivacyRedactionLevel, SidebarProps, build_palette_entries, ordered_sidebar_workspace_ids,
     palette_scroll_child_index, render_closed_tab_undo, render_command_palette,
     render_confirm_dialog, render_host_key_dialog, render_paste_confirm_dialog,
-    render_redaction_banner, render_sidebar, render_tls_verify_dialog,
+    render_redaction_banner, render_sidebar, render_ssh_password_dialog, render_tls_verify_dialog,
     resolve_palette_enter_action, wrap_selection,
 };
 use crate::platform::{OsUrlLauncher, app_data_dir, default_known_hosts_path};
@@ -95,10 +97,9 @@ use crate::theme::{SIDEBAR_COLLAPSED_PX, UiPalette, apply_ui_theme};
 use crate::views::editor::RemoteEditorView;
 use crate::views::file_transfer::FileTransferView;
 use crate::views::home::quick_connect::{
-    ParsedQuickConnect, parse_optional_port, parse_quick_connect_input, resolve_effective_username,
-    resolve_quick_connect_port,
+    ParsedQuickConnect, parse_quick_connect_input, resolve_effective_username,
 };
-use crate::views::home::{HomeViewProps, QuickConnectForm, QuickTransportMode, render_home_view};
+use crate::views::home::{HomeViewProps, QuickConnectForm, render_home_view};
 use crate::views::identities::{
     IdentityEditorForm, render_identities_view, render_identity_editor_modal,
 };
@@ -116,7 +117,7 @@ use crate::views::settings::{
     BackupForm, SecuritySyncCallbacks, SettingsCallbacks, SettingsCategory, SettingsForm, SyncForm,
     VaultForm, render_settings_view,
 };
-use crate::views::snippets::SnippetsView;
+use crate::views::snippets::{QuickSnippetsDrawer, SnippetsView};
 use crate::views::terminal::TerminalView;
 use crate::views::workspace::{WorkspaceCallbacks, render_workspace_view};
 
@@ -159,6 +160,11 @@ pub enum UiEvent {
         prompt: HostKeyPrompt,
         responder: oneshot::Sender<HostKeyDecision>,
     },
+    QuickConnectPasswordRequired {
+        tab_id: u64,
+        profile: ServerProfile,
+        retry_after_password: bool,
+    },
     TabStatusChanged {
         tab_id: u64,
         status: TabStatus,
@@ -183,6 +189,8 @@ pub enum UiEvent {
         message: String,
     },
     SendSnippetToTerminal(String),
+    SnippetsChanged,
+    SnippetsLoaded(Vec<Snippet>),
     OpenRemoteEditor {
         workspace_id: u64,
         pane_id: PaneId,
@@ -500,6 +508,9 @@ pub struct ToriiApp {
     search_input: Entity<InputState>,
     servers_search_input: Entity<InputState>,
     palette_input: Entity<InputState>,
+    ssh_password_username_input: Entity<InputState>,
+    ssh_password_input: Entity<InputState>,
+    ssh_password_prompt_synced_id: Option<u64>,
     palette_scroll_handle: ScrollHandle,
     root_focus_handle: FocusHandle,
     _input_subs: Vec<Subscription>,
@@ -520,6 +531,7 @@ pub struct ToriiApp {
     pending_editor_open: Vec<(u64, PaneId, RemotePath)>,
     port_forward_view: Entity<PortForwardView>,
     snippets_view: Entity<SnippetsView>,
+    quick_snippets_drawer: Entity<QuickSnippetsDrawer>,
     appearance_save_seq: u64,
     vault_autolock_save_seq: u64,
     last_toast_seq: u64,
@@ -565,32 +577,15 @@ impl ToriiApp {
                 InputState::new(window, cx)
                     .placeholder(i18n.text("home", "command_placeholder").to_string())
             }),
-            host: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(i18n.text("home", "host_placeholder").to_string())
-            }),
-            port: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value("22")
-                    .placeholder(i18n.text("home", "port_placeholder").to_string())
-            }),
-            username: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(i18n.text("home", "username_placeholder").to_string())
-            }),
-            password: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder(i18n.text("servers", "password_label").to_string())
-            }),
-            cf_hostname: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(i18n.text("servers", "cf_hostname").to_string())
-            }),
-            mode: QuickTransportMode::DirectTcp,
-            selected_jump_server: None,
-            options_expanded: false,
         };
+        let ssh_password_username_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n.text("servers", "username").to_string())
+        });
+        let ssh_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(i18n.text("servers", "password_label").to_string())
+        });
 
         let server_form = ServerEditorForm {
             folder_name: cx.new(|cx| {
@@ -821,8 +816,34 @@ impl ToriiApp {
             cx.new(|cx| PortForwardView::new(services.clone(), i18n.clone(), window, cx));
         let snippets_view =
             cx.new(|cx| SnippetsView::new(services.clone(), i18n.clone(), window, cx));
+        let app_weak_for_drawer = cx.entity().downgrade();
+        let quick_snippets_drawer = cx.new(|cx| {
+            let close_weak = app_weak_for_drawer.clone();
+            let manager_weak = app_weak_for_drawer;
+            QuickSnippetsDrawer::new(
+                services.clone(),
+                i18n.clone(),
+                Rc::new(move |window, app_cx| {
+                    drop(close_weak.update(app_cx, |app, inner_cx| {
+                        app.state.terminal_snippets_open = false;
+                        app.focus_active_terminal_if_workspace(window, inner_cx);
+                        inner_cx.notify();
+                    }));
+                }),
+                Rc::new(move |_window, app_cx| {
+                    drop(manager_weak.update(app_cx, |app, inner_cx| {
+                        app.state.navigate_to(NavSection::Snippets);
+                        app.sync_monitor_visibility(inner_cx);
+                        inner_cx.notify();
+                    }));
+                }),
+                window,
+                cx,
+            )
+        });
         let port_forward_obs = cx.observe(&port_forward_view, |_app, _view, cx| cx.notify());
         let snippets_obs = cx.observe(&snippets_view, |_app, _view, cx| cx.notify());
+        let quick_snippets_obs = cx.observe(&quick_snippets_drawer, |_app, _view, cx| cx.notify());
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n.text("palette", "placeholder_command").to_string())
@@ -847,13 +868,22 @@ impl ToriiApp {
                 _ => {}
             },
         );
-        let qc_port_sub = cx.subscribe_in(
-            &quick_connect.port,
+        let ssh_pw_user_sub = cx.subscribe_in(
+            &ssh_password_username_input,
             window,
-            |app, _input, event, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => app.handle_quick_connect(window, cx),
-                _ => {}
+            |app, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.submit_ssh_password_prompt(window, cx);
+                }
+            },
+        );
+        let ssh_pw_sub = cx.subscribe_in(
+            &ssh_password_input,
+            window,
+            |app, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.submit_ssh_password_prompt(window, cx);
+                }
             },
         );
         let srv_search_sub = cx.subscribe(&servers_search_input, |_app, _input, event, cx| {
@@ -908,12 +938,16 @@ impl ToriiApp {
             search_input,
             servers_search_input,
             palette_input,
+            ssh_password_username_input,
+            ssh_password_input,
+            ssh_password_prompt_synced_id: None,
             palette_scroll_handle: ScrollHandle::new(),
             root_focus_handle,
             _input_subs: vec![
                 palette_sub,
                 qc_cmd_sub,
-                qc_port_sub,
+                ssh_pw_user_sub,
+                ssh_pw_sub,
                 srv_search_sub,
                 settings_search_sub,
                 font_family_sub,
@@ -921,6 +955,7 @@ impl ToriiApp {
                 scrollback_sub,
                 port_forward_obs,
                 snippets_obs,
+                quick_snippets_obs,
                 window_activation_sub,
             ],
             terminal_views: HashMap::new(),
@@ -940,6 +975,7 @@ impl ToriiApp {
             pending_editor_open: Vec::new(),
             port_forward_view,
             snippets_view,
+            quick_snippets_drawer,
             appearance_save_seq: 0,
             vault_autolock_save_seq: 0,
             last_toast_seq: 0,
@@ -1203,6 +1239,18 @@ impl ToriiApp {
                         responder: Some(responder),
                     });
             }
+            UiEvent::QuickConnectPasswordRequired {
+                tab_id,
+                profile,
+                retry_after_password,
+            } => {
+                if self.state.tabs.iter().any(|tab| tab.id == tab_id) {
+                    let error_message = retry_after_password
+                        .then(|| self.i18n.text("ssh_auth", "retry_failed_hint").to_string());
+                    self.state
+                        .queue_ssh_password_prompt(tab_id, profile, error_message);
+                }
+            }
             UiEvent::TabStatusChanged { tab_id, status } => {
                 self.state.set_tab_status(tab_id, status.clone());
                 if status == TabStatus::Connected
@@ -1423,13 +1471,39 @@ impl ToriiApp {
                 {
                     self.state.active_section = NavSection::Workspace;
                     self.sync_monitor_visibility(cx);
-                    self.handle_paste_request(id, text, cx);
+                    self.handle_snippet_terminal_run(id, text, cx);
+                    if self.state.pending_pastes.is_empty() {
+                        self.state.pending_focus_terminal = true;
+                    }
                 } else {
                     self.state.set_toast(
                         ToastTone::Warning,
                         self.i18n.text("snippets", "no_active_terminal").to_string(),
                     );
                 }
+            }
+            UiEvent::SnippetsChanged => {
+                self.snippets_view
+                    .update(cx, |view, view_cx| view.reload_snippets(view_cx));
+                let repo = self.services.snippets.clone();
+                let ui_tx = self.services.ui_tx.clone();
+                self.services.runtime.spawn(async move {
+                    match repo.list().await {
+                        Ok(list) => {
+                            if ui_tx.send(UiEvent::SnippetsLoaded(list)).is_err() {
+                                tracing::debug!("UI closed before reloaded snippets arrived");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to reload snippets list");
+                        }
+                    }
+                });
+            }
+            UiEvent::SnippetsLoaded(snippets) => {
+                self.state.snippets = snippets.clone();
+                self.quick_snippets_drawer
+                    .update(cx, |view, view_cx| view.set_snippets(snippets, view_cx));
             }
             UiEvent::RemoteDesktopProfilesUpdated(profiles) => {
                 self.state.remote_desktops = profiles;
@@ -1647,43 +1721,24 @@ impl ToriiApp {
 
     fn refresh_input_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
         let i18n = &self.i18n;
-        self.quick_connect.host.update(cx, |input, input_cx| {
-            input.set_placeholder(
-                i18n.text("home", "host_placeholder").to_string(),
-                window,
-                input_cx,
-            );
+        self.quick_snippets_drawer.update(cx, |drawer, drawer_cx| {
+            drawer.set_locale(i18n, window, drawer_cx)
         });
-        self.quick_connect.port.update(cx, |input, input_cx| {
-            input.set_placeholder(
-                i18n.text("home", "port_placeholder").to_string(),
-                window,
-                input_cx,
-            );
-        });
-        self.quick_connect.username.update(cx, |input, input_cx| {
-            input.set_placeholder(
-                i18n.text("home", "username_placeholder").to_string(),
-                window,
-                input_cx,
-            );
-        });
-        self.quick_connect.password.update(cx, |input, input_cx| {
+        self.ssh_password_username_input
+            .update(cx, |input, input_cx| {
+                input.set_placeholder(
+                    i18n.text("servers", "username").to_string(),
+                    window,
+                    input_cx,
+                );
+            });
+        self.ssh_password_input.update(cx, |input, input_cx| {
             input.set_placeholder(
                 i18n.text("servers", "password_label").to_string(),
                 window,
                 input_cx,
             );
         });
-        self.quick_connect
-            .cf_hostname
-            .update(cx, |input, input_cx| {
-                input.set_placeholder(
-                    i18n.text("servers", "cf_hostname").to_string(),
-                    window,
-                    input_cx,
-                );
-            });
         self.server_form.folder_name.update(cx, |input, input_cx| {
             input.set_placeholder(
                 i18n.text("servers", "folder_name").to_string(),
@@ -2149,6 +2204,20 @@ impl ToriiApp {
     }
 
     fn focus_active_terminal_if_workspace(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // Never move keyboard focus into an active terminal while any blocking security modal or
+        // SSH password prompt is open, preventing typed credentials from reaching a remote shell.
+        match post_blocking_modal_focus_target(
+            self.state.has_blocking_modal(),
+            !self.state.pending_ssh_passwords.is_empty(),
+        ) {
+            PostDismissFocusTarget::KeepCurrentModal => return,
+            PostDismissFocusTarget::SshPasswordInput => {
+                self.ssh_password_input
+                    .update(cx, |input, input_cx| input.focus(window, input_cx));
+                return;
+            }
+            PostDismissFocusTarget::ActiveTerminal => {}
+        }
         if self.state.active_section != NavSection::Workspace {
             return;
         }
@@ -2257,88 +2326,15 @@ impl ToriiApp {
     fn spawn_quick_connect_parsed(
         &mut self,
         parsed: ParsedQuickConnect,
-        source: QuickConnectSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let form_port_raw = (source == QuickConnectSource::HomeForm)
-            .then(|| self.quick_connect.port.read(cx).value().to_string());
-        let port = match resolve_quick_connect_port(&parsed, form_port_raw.as_deref()) {
-            Ok(port) => port,
-            Err(_) => {
-                self.state.set_toast(
-                    ToastTone::Warning,
-                    self.i18n.text("home", "invalid_port").into(),
-                );
-                cx.notify();
-                return false;
-            }
-        };
-        let form_user = (source == QuickConnectSource::HomeForm).then(|| {
-            self.quick_connect
-                .username
-                .read(cx)
-                .value()
-                .trim()
-                .to_string()
-        });
         let env_user = std::env::var("USER")
             .ok()
             .filter(|u| !u.is_empty())
             .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()));
-        let username = resolve_effective_username(
-            parsed.username.as_deref(),
-            form_user.as_deref(),
-            env_user.as_deref(),
-        );
-        let password = if source == QuickConnectSource::HomeForm {
-            self.quick_connect.password.read(cx).value().to_string()
-        } else {
-            String::new()
-        };
-        let cf_hostname = if source == QuickConnectSource::HomeForm {
-            self.quick_connect
-                .cf_hostname
-                .read(cx)
-                .value()
-                .trim()
-                .to_string()
-        } else {
-            String::new()
-        };
-
-        let transport = if source == QuickConnectSource::Isolated {
-            TransportKind::DirectTcp
-        } else {
-            match self.quick_connect.mode {
-                QuickTransportMode::DirectTcp => TransportKind::DirectTcp,
-                QuickTransportMode::ProxyJump => {
-                    if let Some(jump_id) = self.quick_connect.selected_jump_server {
-                        TransportKind::ProxyJump {
-                            jump_server_id: jump_id,
-                        }
-                    } else {
-                        self.state.set_toast(
-                            ToastTone::Warning,
-                            self.i18n.text("home", "validation_bastion").into(),
-                        );
-                        cx.notify();
-                        return false;
-                    }
-                }
-                QuickTransportMode::CloudflareAccessWs => TransportKind::CloudflareAccessWs {
-                    hostname: if cf_hostname.is_empty() {
-                        parsed.host.clone()
-                    } else {
-                        cf_hostname
-                    },
-                    auth: CloudflareAuthMode::InteractiveSso {
-                        jwt_ref: None,
-                        jwt_expires_at_ms: None,
-                    },
-                },
-            }
-        };
+        let username =
+            resolve_effective_username(parsed.username.as_deref(), None, env_user.as_deref());
 
         self.state.record_quick_connect(parsed.raw);
         let server_id = ServerId::generate();
@@ -2347,35 +2343,22 @@ impl ToriiApp {
             folder_id: None,
             name: format!("{username}@{}", parsed.host),
             host: parsed.host,
-            port,
+            port: parsed.port,
             username: Some(username.clone()),
             identity_id: None,
-            auth_method: Some(if password.is_empty() {
-                AuthMethod::SshAgent
-            } else {
-                AuthMethod::Password
-            }),
+            auth_method: Some(AuthMethod::SshAgent),
             secret_ref: None,
             passphrase_ref: None,
-            transport,
+            transport: TransportKind::DirectTcp,
             keepalive: KeepalivePolicy::default(),
             created_at_ms: current_epoch_ms(),
             updated_at_ms: current_epoch_ms(),
         };
         let creds = ResolvedCredentials {
             username,
-            auth: if password.is_empty() {
-                ResolvedAuth::SshAgent
-            } else {
-                ResolvedAuth::Password(SecretString::new(password))
-            },
+            auth: ResolvedAuth::SshAgent,
         };
         let title = profile.name.clone();
-        if source == QuickConnectSource::HomeForm {
-            self.quick_connect
-                .password
-                .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-        }
         self.spawn_terminal_tab(
             server_id,
             title,
@@ -2392,6 +2375,9 @@ impl ToriiApp {
         self.port_forward_view
             .update(cx, |view, cx| view.set_privacy_redaction(level, cx));
         for view in self.monitor_views.values() {
+            view.update(cx, |view, cx| view.set_privacy_redaction(level, cx));
+        }
+        for view in self.file_views.values() {
             view.update(cx, |view, cx| view.set_privacy_redaction(level, cx));
         }
     }
@@ -2469,7 +2455,7 @@ impl ToriiApp {
                 self.open_local_shell(Some(idx), window, cx);
             }
             PaletteAction::QuickConnect(parsed) => {
-                self.spawn_quick_connect_parsed(parsed, QuickConnectSource::Isolated, window, cx);
+                self.spawn_quick_connect_parsed(parsed, window, cx);
             }
             PaletteAction::Navigate(section) => {
                 self.state.navigate_to(section);
@@ -2555,6 +2541,7 @@ impl ToriiApp {
         cx: &mut Context<Self>,
     ) {
         let has_overlay = self.state.has_blocking_modal()
+            || !self.state.pending_ssh_passwords.is_empty()
             || self.state.palette_mode.is_some()
             || self.state.server_editor_open
             || self.state.folder_modal_open
@@ -2578,6 +2565,7 @@ impl ToriiApp {
                         .await;
                     drop(this.update(cx, |app, app_cx| {
                         let blocked = app.state.has_blocking_modal()
+                            || !app.state.pending_ssh_passwords.is_empty()
                             || app.state.palette_mode.is_some()
                             || app.state.server_editor_open
                             || app.state.folder_modal_open
@@ -2639,10 +2627,21 @@ impl ToriiApp {
                 } else if self.state.pending_delete_identity.take().is_some() {
                     // Dismissed referenced-identity delete confirmation without deleting.
                 }
-                self.focus_active_terminal_if_workspace(window, cx);
+                self.restore_focus_after_blocking_modal_dismiss(window, cx);
                 cx.notify();
             }
             cx.stop_propagation();
+            return;
+        }
+
+        // Interactive SSH password prompt owns text inputs: allow normal typing and input
+        // bindings to reach `EntityInputHandler`, only handling `Escape` and suppressing global
+        // workspace shortcuts while the prompt is open.
+        if !self.state.pending_ssh_passwords.is_empty() {
+            if key == "escape" && !event.is_held {
+                self.cancel_ssh_password_prompt(window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
 
@@ -2872,131 +2871,149 @@ impl ToriiApp {
             .value()
             .trim()
             .to_string();
-        if !raw_cmd.is_empty() {
-            if let Some(parsed) = parse_quick_connect_input(&raw_cmd) {
-                if self.spawn_quick_connect_parsed(parsed, QuickConnectSource::HomeForm, window, cx)
-                {
-                    self.quick_connect
-                        .command
-                        .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-                }
-            } else {
-                self.state.set_toast(
-                    ToastTone::Warning,
-                    self.i18n.text("home", "invalid_command").into(),
-                );
-                cx.notify();
-            }
-            return;
-        }
-        let host = self.quick_connect.host.read(cx).value().trim().to_string();
-        let raw_port = self.quick_connect.port.read(cx).value().to_string();
-        let port = match parse_optional_port(&raw_port) {
-            Ok(port) => port,
-            Err(_) => {
-                self.state.set_toast(
-                    ToastTone::Warning,
-                    self.i18n.text("home", "invalid_port").into(),
-                );
-                cx.notify();
-                return;
-            }
-        };
-        let username = self
-            .quick_connect
-            .username
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let password = self.quick_connect.password.read(cx).value().to_string();
-        let cf_hostname = self
-            .quick_connect
-            .cf_hostname
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-
-        if host.is_empty() || username.is_empty() {
+        if raw_cmd.is_empty() {
             self.state.set_toast(
                 ToastTone::Warning,
-                self.i18n.text("home", "validation_required").into(),
+                self.i18n.text("home", "invalid_command").into(),
             );
             cx.notify();
             return;
         }
-
-        let transport = match self.quick_connect.mode {
-            QuickTransportMode::DirectTcp => TransportKind::DirectTcp,
-            QuickTransportMode::ProxyJump => {
-                if let Some(jump_id) = self.quick_connect.selected_jump_server {
-                    TransportKind::ProxyJump {
-                        jump_server_id: jump_id,
-                    }
-                } else {
-                    self.state.set_toast(
-                        ToastTone::Warning,
-                        self.i18n.text("home", "validation_bastion").into(),
-                    );
-                    cx.notify();
-                    return;
-                }
+        if let Some(parsed) = parse_quick_connect_input(&raw_cmd) {
+            if self.spawn_quick_connect_parsed(parsed, window, cx) {
+                self.quick_connect
+                    .command
+                    .update(cx, |input, input_cx| input.set_value("", window, input_cx));
             }
-            QuickTransportMode::CloudflareAccessWs => TransportKind::CloudflareAccessWs {
-                hostname: if cf_hostname.is_empty() {
-                    host.clone()
-                } else {
-                    cf_hostname
-                },
-                auth: CloudflareAuthMode::InteractiveSso {
-                    jwt_ref: None,
-                    jwt_expires_at_ms: None,
-                },
-            },
-        };
+        } else {
+            self.state.set_toast(
+                ToastTone::Warning,
+                self.i18n.text("home", "invalid_command").into(),
+            );
+            cx.notify();
+        }
+    }
 
-        let server_id = ServerId::generate();
-        let profile = ServerProfile {
-            id: server_id,
-            folder_id: None,
-            name: format!("{username}@{host}"),
-            host,
-            port,
-            username: Some(username.clone()),
-            identity_id: None,
-            auth_method: Some(if password.is_empty() {
-                AuthMethod::SshAgent
-            } else {
-                AuthMethod::Password
-            }),
-            secret_ref: None,
-            passphrase_ref: None,
-            transport,
-            keepalive: KeepalivePolicy::default(),
-            created_at_ms: current_epoch_ms(),
-            updated_at_ms: current_epoch_ms(),
+    fn restore_focus_after_blocking_modal_dismiss(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match post_blocking_modal_focus_target(
+            self.state.has_blocking_modal(),
+            !self.state.pending_ssh_passwords.is_empty(),
+        ) {
+            PostDismissFocusTarget::KeepCurrentModal => {}
+            PostDismissFocusTarget::SshPasswordInput => {
+                self.ssh_password_input
+                    .update(cx, |input, input_cx| input.focus(window, input_cx));
+            }
+            PostDismissFocusTarget::ActiveTerminal => {
+                self.focus_active_terminal_if_workspace(window, cx);
+            }
+        }
+    }
+
+    fn cancel_ssh_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ssh_password_input
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+        self.ssh_password_prompt_synced_id = None;
+        if let Some(pending) = self.state.pending_ssh_passwords.pop_front() {
+            self.state.set_tab_status(
+                pending.tab_id,
+                TabStatus::Error(self.i18n.text("common", "status_disconnected").to_string()),
+            );
+        }
+        self.restore_focus_after_blocking_modal_dismiss(window, cx);
+        cx.notify();
+    }
+
+    fn submit_ssh_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut pending) = self.state.pending_ssh_passwords.pop_front() else {
+            return;
         };
+        let username = self
+            .ssh_password_username_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let password = self.ssh_password_input.read(cx).value().to_string();
+        self.ssh_password_input
+            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+
+        if username.is_empty() {
+            pending.error_message = Some(self.i18n.text("home", "validation_required").to_string());
+            self.ssh_password_prompt_synced_id = Some(pending.prompt_id);
+            self.state.pending_ssh_passwords.push_front(pending);
+            cx.notify();
+            return;
+        }
+        self.ssh_password_prompt_synced_id = None;
+
+        pending.profile.username = Some(username.clone());
+        pending.profile.name = format!("{username}@{}", pending.profile.host);
+        pending.profile.auth_method = Some(AuthMethod::Password);
         let creds = ResolvedCredentials {
             username,
-            auth: if password.is_empty() {
-                ResolvedAuth::SshAgent
-            } else {
-                ResolvedAuth::Password(SecretString::new(password))
-            },
+            auth: ResolvedAuth::Password(SecretString::new(password)),
         };
-        let title = profile.name.clone();
-        self.quick_connect
-            .password
-            .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-        self.spawn_terminal_tab(
-            server_id,
-            title,
-            Some((profile, Some(creds))),
-            None,
-            window,
-            cx,
+        self.retry_ephemeral_ssh_tab(pending.tab_id, pending.profile, creds, window, cx);
+    }
+
+    fn retry_ephemeral_ssh_tab(
+        &mut self,
+        tab_id: u64,
+        profile: ServerProfile,
+        creds: ResolvedCredentials,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.state.tabs.iter_mut().find(|item| item.id == tab_id) else {
+            return;
+        };
+        tab.cancel.cancel();
+        let new_cancel = CancellationToken::new();
+        let (output_tx, output_rx) =
+            bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
+        tab.cancel = new_cancel.clone();
+        tab.input_tx = input_tx.clone();
+        tab.status = TabStatus::Connecting;
+        let engine = tab.engine.clone();
+        let server_id = profile.id;
+        let updated_title = profile.name.clone();
+
+        self.state.set_tab_title(tab_id, updated_title);
+        self.state.set_tab_status(tab_id, TabStatus::Connecting);
+
+        if let Some(view) = self.terminal_views.get(&tab_id).cloned() {
+            view.update(cx, |term_view, term_cx| {
+                term_view.set_input_tx(input_tx.clone(), term_cx);
+                term_view.focus(window, term_cx);
+            });
+        }
+
+        let services = self.services.clone();
+        Self::spawn_terminal_output_tasks(
+            &services,
+            tab_id,
+            engine,
+            input_tx,
+            output_rx,
+            new_cancel.clone(),
         );
+        self.spawn_ssh_tab_io(
+            tab_id,
+            server_id,
+            Some((profile, Some(creds))),
+            true,
+            true,
+            output_tx,
+            input_rx,
+            new_cancel,
+        );
+        cx.notify();
     }
 
     fn spawn_terminal_tab(
@@ -3026,7 +3043,7 @@ impl ToriiApp {
                 .any(|tab| tab.id == workspace_id && tab.target.is_ephemeral());
         let (output_tx, output_rx) =
             bounded_output_channel(DEFAULT_OUTPUT_QUEUE_CAPACITY, DEFAULT_OUTPUT_BYTE_CEILING);
-        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<TerminalInputCommand>();
         let cancel = CancellationToken::new();
 
         let app_weak_for_paste = cx.entity().downgrade();
@@ -3110,10 +3127,41 @@ impl ToriiApp {
             output_rx,
             cancel.clone(),
         );
+        self.spawn_ssh_tab_io(
+            tab_id,
+            server_id,
+            target,
+            is_ephemeral,
+            workspace.is_some(),
+            output_tx,
+            input_rx,
+            cancel,
+        );
+        cx.notify();
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_ssh_tab_io(
+        &self,
+        tab_id: u64,
+        server_id: ServerId,
+        target: Option<(ServerProfile, Option<ResolvedCredentials>)>,
+        is_ephemeral: bool,
+        is_split_pane: bool,
+        output_tx: terminal::OutputSender,
+        mut input_rx: mpsc::UnboundedReceiver<TerminalInputCommand>,
+        io_cancel: CancellationToken,
+    ) {
         let io_services = self.services.clone();
-        let io_cancel = cancel.clone();
         self.services.runtime.spawn(async move {
+            let ephemeral_context = target.as_ref().and_then(|(profile, creds)| {
+                creds.as_ref().map(|resolved| {
+                    (
+                        profile.clone(),
+                        matches!(resolved.auth, ResolvedAuth::Password(_)),
+                    )
+                })
+            });
             let session_result = match target {
                 Some((profile, Some(creds))) => {
                     io_services
@@ -3127,6 +3175,20 @@ impl ToriiApp {
             let session = match session_result {
                 Ok(session) => session,
                 Err(err) => {
+                    if let (DomainError::AuthFailed(_), Some((profile, retry_after_password))) =
+                        (&err, ephemeral_context)
+                    {
+                        drop(
+                            io_services
+                                .ui_tx
+                                .send(UiEvent::QuickConnectPasswordRequired {
+                                    tab_id,
+                                    profile,
+                                    retry_after_password,
+                                }),
+                        );
+                        return;
+                    }
                     let message = err.to_string();
                     drop(io_services.ui_tx.send(UiEvent::TabStatusChanged {
                         tab_id,
@@ -3169,7 +3231,7 @@ impl ToriiApp {
                 tab_id,
                 status: TabStatus::Connected,
             }));
-            if workspace.is_none() && !is_ephemeral {
+            if !is_split_pane && !is_ephemeral {
                 let manager = io_services.forward_manager.clone();
                 let tx = io_services.ui_tx.clone();
                 // Use an independent token so closing this terminal tab does not stop
@@ -3263,8 +3325,6 @@ impl ToriiApp {
                 status: TabStatus::Disconnected,
             }));
         });
-
-        cx.notify();
     }
 
     /// Open a local shell tab (optionally attached to a split pane) reusing the
@@ -3574,9 +3634,28 @@ impl ToriiApp {
     }
 
     fn handle_paste_request(&mut self, tab_id: u64, text: String, cx: &mut Context<Self>) {
+        self.dispatch_terminal_paste(tab_id, text, false, cx);
+    }
+
+    fn handle_snippet_terminal_run(&mut self, tab_id: u64, text: String, cx: &mut Context<Self>) {
+        self.dispatch_terminal_paste(tab_id, text, true, cx);
+    }
+
+    fn dispatch_terminal_paste(
+        &mut self,
+        tab_id: u64,
+        text: String,
+        execute_after: bool,
+        cx: &mut Context<Self>,
+    ) {
         match evaluate_paste(&text, self.state.settings.terminal.paste_protection) {
             PasteDecision::Allow => {
-                self.send_encoded_paste(tab_id, &text);
+                let payload = if execute_after {
+                    text.trim_end_matches(['\r', '\n'])
+                } else {
+                    text.as_str()
+                };
+                self.send_encoded_paste(tab_id, payload, execute_after);
             }
             PasteDecision::PromptRequired {
                 line_count,
@@ -3600,13 +3679,14 @@ impl ToriiApp {
                     preview,
                     contains_control_chars,
                     has_trailing_newline,
+                    execute_on_confirm: execute_after,
                 });
                 cx.notify();
             }
         }
     }
 
-    fn send_encoded_paste(&mut self, tab_id: u64, text: &str) {
+    fn send_encoded_paste(&mut self, tab_id: u64, text: &str, execute_after: bool) {
         if let Some(tab) = self
             .state
             .tabs
@@ -3616,6 +3696,12 @@ impl ToriiApp {
         {
             let encoded = guard.encode_paste(text);
             drop(tab.input_tx.send(TerminalInputCommand::Bytes(encoded)));
+            if execute_after {
+                drop(
+                    tab.input_tx
+                        .send(TerminalInputCommand::Bytes(b"\r".to_vec())),
+                );
+            }
         } else {
             self.state.set_toast(
                 ToastTone::Warning,
@@ -4617,6 +4703,15 @@ impl Render for ToriiApp {
                 }));
             });
         }
+        if self.state.pending_focus_terminal {
+            self.state.pending_focus_terminal = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                drop(weak.update(cx, |app, app_cx| {
+                    app.focus_active_terminal_if_workspace(window, app_cx);
+                }));
+            });
+        }
         if !self.pending_editor_open.is_empty() {
             let pending = std::mem::take(&mut self.pending_editor_open);
             let weak = cx.entity().downgrade();
@@ -4701,7 +4796,17 @@ impl Render for ToriiApp {
                 sync_ui: &self.state.sync_ui,
                 i18n: &self.i18n,
                 vault_status: self.state.vault_status,
+                has_local_shells: !self.local_shells.is_empty(),
+                has_local_tab: self.state.has_local_tab(),
                 on_select: on_select_section,
+                on_open_local: {
+                    let weak = app_weak.clone();
+                    Rc::new(move |window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.open_local_shell(Some(0), window, app_cx);
+                        }));
+                    })
+                },
                 on_select_workspace: {
                     let weak = app_weak.clone();
                     Rc::new(move |ws_id: u64, window, cx| {
@@ -4804,27 +4909,6 @@ impl Render for ToriiApp {
 
         let content = match self.state.active_section {
             NavSection::Home => {
-                let on_select_mode = {
-                    let weak = app_weak.clone();
-                    Rc::new(
-                        move |mode: QuickTransportMode, _window: &mut Window, cx: &mut App| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.quick_connect.mode = mode;
-                                app_cx.notify();
-                            }));
-                        },
-                    )
-                };
-                let on_toggle_options = {
-                    let weak = app_weak.clone();
-                    Rc::new(move |_window: &mut Window, cx: &mut App| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.quick_connect.options_expanded =
-                                !app.quick_connect.options_expanded;
-                            app_cx.notify();
-                        }));
-                    })
-                };
                 let on_quick_connect = {
                     let weak = app_weak.clone();
                     Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -4838,12 +4922,7 @@ impl Render for ToriiApp {
                     Rc::new(move |cmd: String, window: &mut Window, cx: &mut App| {
                         drop(weak.update(cx, |app, app_cx| {
                             if let Some(parsed) = parse_quick_connect_input(&cmd) {
-                                app.spawn_quick_connect_parsed(
-                                    parsed,
-                                    QuickConnectSource::Isolated,
-                                    window,
-                                    app_cx,
-                                );
+                                app.spawn_quick_connect_parsed(parsed, window, app_cx);
                             }
                         }));
                     })
@@ -4860,33 +4939,14 @@ impl Render for ToriiApp {
                         },
                     )
                 };
-                let on_select_jump = {
-                    let weak = app_weak.clone();
-                    Rc::new(
-                        move |jump_id: Option<ServerId>, _window: &mut Window, cx: &mut App| {
-                            drop(weak.update(cx, |app, app_cx| {
-                                app.quick_connect.selected_jump_server = jump_id;
-                                app_cx.notify();
-                            }));
-                        },
-                    )
-                };
                 let on_apply_suggestion = {
                     let weak = app_weak.clone();
                     Rc::new(
                         move |suggested: String, window: &mut Window, cx: &mut App| {
                             drop(weak.update(cx, |app, app_cx| {
-                                let explicit_port = parse_quick_connect_input(&suggested)
-                                    .filter(|parsed| parsed.port_explicit)
-                                    .map(|parsed| parsed.port.to_string());
                                 app.quick_connect.command.update(app_cx, |input, cx| {
                                     input.set_value(suggested, window, cx);
                                 });
-                                if let Some(port_text) = explicit_port {
-                                    app.quick_connect.port.update(app_cx, |input, cx| {
-                                        input.set_value(port_text, window, cx);
-                                    });
-                                }
                                 app_cx.notify();
                             }));
                         },
@@ -4922,14 +4982,6 @@ impl Render for ToriiApp {
                         }));
                     })
                 };
-                let on_open_local = {
-                    let weak = app_weak.clone();
-                    Rc::new(move |index: usize, window: &mut Window, cx: &mut App| {
-                        drop(weak.update(cx, |app, app_cx| {
-                            app.open_local_shell(Some(index), window, app_cx);
-                        }));
-                    })
-                };
                 let on_hover_server = {
                     let weak = app_weak.clone();
                     Rc::new(
@@ -4948,6 +5000,15 @@ impl Render for ToriiApp {
                         },
                     )
                 };
+                let on_toggle_servers_collapsed: crate::components::ActionCallback = {
+                    let weak = app_weak.clone();
+                    Rc::new(move |_window, cx| {
+                        drop(weak.update(cx, |app, app_cx| {
+                            app.state.home_servers_collapsed = !app.state.home_servers_collapsed;
+                            app_cx.notify();
+                        }));
+                    })
+                };
                 render_home_view(
                     HomeViewProps {
                         form: &self.quick_connect,
@@ -4957,15 +5018,11 @@ impl Render for ToriiApp {
                         connected_servers: &connected_servers,
                         latest_samples: &self.state.latest_monitor_samples,
                         recent_commands: &self.state.recent_quick_connects,
-                        local_shells: &self.local_shells,
-                        has_local_tab: self.state.has_local_tab(),
                         hovered_server_id: self.state.hovered_server_id,
                         redaction: self.state.privacy_redaction,
                         container_width_px: detail_width_px,
+                        servers_collapsed: self.state.home_servers_collapsed,
                         i18n: &self.i18n,
-                        on_select_mode,
-                        on_select_jump,
-                        on_toggle_options,
                         on_quick_connect,
                         on_apply_suggestion,
                         on_run_recent_command,
@@ -4974,7 +5031,7 @@ impl Render for ToriiApp {
                         on_hover_server,
                         on_new_server,
                         on_show_all_servers,
-                        on_open_local,
+                        on_toggle_servers_collapsed,
                     },
                     window,
                     cx,
@@ -5472,6 +5529,15 @@ impl Render for ToriiApp {
                     },
                 };
                 let pane_content = self.render_workspace_panes(cx);
+                let active_pane_is_terminal = self
+                    .state
+                    .active_tab_id
+                    .and_then(|ws_id| self.state.workspace_layouts.get(&ws_id))
+                    .and_then(|layout| layout.root.pane(layout.active))
+                    .is_some_and(|pane| pane.tool == PaneTool::Terminal);
+                let snippets_drawer_visible =
+                    self.state.terminal_snippets_open && active_pane_is_terminal;
+                let snippets_drawer = Some(self.quick_snippets_drawer.clone().into_any_element());
                 let transfer_drawer = self.render_transfer_drawer(cx);
                 let show_session_tabs =
                     self.state.sidebar_collapsed || self.state.always_show_session_tabs;
@@ -5486,10 +5552,13 @@ impl Render for ToriiApp {
                     &self.state.servers,
                     &self.state.remote_desktops,
                     pane_content,
+                    snippets_drawer,
+                    snippets_drawer_visible,
                     transfer_drawer,
                     &self.search_input,
                     &self.i18n,
                     &callbacks,
+                    window,
                     cx,
                 )
                 .into_any_element()
@@ -5975,6 +6044,43 @@ impl Render for ToriiApp {
             .child(sidebar)
             .child(main_area);
 
+        if let Some(dialog) = self.state.pending_ssh_passwords.front().cloned() {
+            if self.ssh_password_prompt_synced_id != Some(dialog.prompt_id) {
+                let default_user = dialog.profile.username.clone().unwrap_or_default();
+                self.ssh_password_username_input
+                    .update(cx, |input, input_cx| {
+                        input.set_value(default_user, window, input_cx);
+                    });
+                self.ssh_password_input.update(cx, |input, input_cx| {
+                    input.set_value("", window, input_cx);
+                    input.focus(window, input_cx);
+                });
+                self.ssh_password_prompt_synced_id = Some(dialog.prompt_id);
+            }
+            let submit_weak = app_weak.clone();
+            let cancel_weak = app_weak.clone();
+            shell = shell.child(render_ssh_password_dialog(
+                &dialog,
+                &self.ssh_password_username_input,
+                &self.ssh_password_input,
+                self.state.privacy_redaction,
+                &self.i18n,
+                Rc::new(move |window, cx| {
+                    drop(submit_weak.update(cx, |app, app_cx| {
+                        app.submit_ssh_password_prompt(window, app_cx);
+                    }));
+                }),
+                Rc::new(move |window, cx| {
+                    drop(cancel_weak.update(cx, |app, app_cx| {
+                        app.cancel_ssh_password_prompt(window, app_cx);
+                    }));
+                }),
+                cx,
+            ));
+        } else {
+            self.ssh_password_prompt_synced_id = None;
+        }
+
         if let Some(dialog) = self.state.pending_host_keys.front() {
             let on_decision = {
                 let weak = app_weak.clone();
@@ -6418,17 +6524,28 @@ impl Render for ToriiApp {
                 dialog,
                 self.state.privacy_redaction,
                 &self.i18n,
-                Rc::new(move |_window, cx| {
+                Rc::new(move |window, cx| {
                     drop(confirm_weak.update(cx, |app, app_cx| {
                         if let Some(pending) = app.state.pending_pastes.pop_front() {
-                            app.send_encoded_paste(pending.tab_id, &pending.text);
+                            let payload = if pending.execute_on_confirm {
+                                pending.text.trim_end_matches(['\r', '\n'])
+                            } else {
+                                pending.text.as_str()
+                            };
+                            app.send_encoded_paste(
+                                pending.tab_id,
+                                payload,
+                                pending.execute_on_confirm,
+                            );
                         }
+                        app.restore_focus_after_blocking_modal_dismiss(window, app_cx);
                         app_cx.notify();
                     }));
                 }),
-                Rc::new(move |_window, cx| {
+                Rc::new(move |window, cx| {
                     drop(cancel_weak.update(cx, |app, app_cx| {
                         app.state.pending_pastes.pop_front();
+                        app.restore_focus_after_blocking_modal_dismiss(window, app_cx);
                         app_cx.notify();
                     }));
                 }),
@@ -6458,7 +6575,122 @@ impl Render for ToriiApp {
             shell = shell.child(overlay_stack);
         }
 
-        shell
+        let is_client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
+        if is_client_decorated {
+            let is_maximized = window.is_maximized();
+            let csd_bar = h_flex()
+                .id("csd-titlebar")
+                .w_full()
+                .h(px(32.0))
+                .flex_none()
+                .items_center()
+                .bg(shell_palette.sidebar)
+                .border_b(px(1.0))
+                .border_color(shell_palette.hairline)
+                .child(
+                    h_flex()
+                        .id("csd-titlebar-drag")
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .h_full()
+                        .px(px(12.0))
+                        .items_center()
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                            if event.click_count >= 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .h_full()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("csd-window-min")
+                                .w(px(36.0))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .window_control_area(WindowControlArea::Min)
+                                .hover(move |s| s.bg(shell_palette.row_hover))
+                                .on_click(|_ev, window, _cx| window.minimize_window())
+                                .child(ui_icon(
+                                    IconName::WindowMinimize,
+                                    13.0,
+                                    shell_palette.ink_secondary,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("csd-window-max")
+                                .w(px(36.0))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .window_control_area(WindowControlArea::Max)
+                                .hover(move |s| s.bg(shell_palette.row_hover))
+                                .on_click(|_ev, window, _cx| window.zoom_window())
+                                .child(ui_icon(
+                                    if is_maximized {
+                                        IconName::WindowRestore
+                                    } else {
+                                        IconName::WindowMaximize
+                                    },
+                                    13.0,
+                                    shell_palette.ink_secondary,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("csd-window-close")
+                                .w(px(38.0))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .window_control_area(WindowControlArea::Close)
+                                .hover(move |s| {
+                                    s.bg(shell_palette.danger)
+                                        .text_color(shell_palette.on_accent)
+                                })
+                                .on_click(|_ev, window, _cx| window.remove_window())
+                                .child(ui_icon(
+                                    IconName::WindowClose,
+                                    13.0,
+                                    shell_palette.ink_secondary,
+                                )),
+                        ),
+                );
+            v_flex()
+                .size_full()
+                .bg(shell_palette.window)
+                .overflow_hidden()
+                .child(csd_bar)
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0))
+                        .w_full()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(shell),
+                )
+                .into_any_element()
+        } else {
+            shell.into_any_element()
+        }
     }
 }
 
@@ -6518,15 +6750,6 @@ pub(crate) fn should_intercept_plain_ctrl_shortcut(
     !(terminal_focused && ctrl && !platform && collides_with_shell)
 }
 
-/// Identifies where a Quick Connect command originated so drafts remain strictly isolated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuickConnectSource {
-    /// Initiated from the Home Quick Connect pill, opting into Home's expanded options.
-    HomeForm,
-    /// Initiated from Command Palette or a Recent chip; never inherits Home password/route.
-    Isolated,
-}
-
 /// Identifies which independent save family produced an asynchronous `SettingsSaved` acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAckKind {
@@ -6557,6 +6780,27 @@ fn apply_settings_save_ack(
             }
             current.local_vault_auto_lock_mins = saved.local_vault_auto_lock_mins;
         }
+    }
+}
+
+/// Target that should receive keyboard focus after dismissing a blocking security/confirmation modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostDismissFocusTarget {
+    KeepCurrentModal,
+    SshPasswordInput,
+    ActiveTerminal,
+}
+
+fn post_blocking_modal_focus_target(
+    has_blocking_modal: bool,
+    has_pending_ssh_passwords: bool,
+) -> PostDismissFocusTarget {
+    if has_blocking_modal {
+        PostDismissFocusTarget::KeepCurrentModal
+    } else if has_pending_ssh_passwords {
+        PostDismissFocusTarget::SshPasswordInput
+    } else {
+        PostDismissFocusTarget::ActiveTerminal
     }
 }
 
@@ -6726,5 +6970,25 @@ mod settings_ack_tests {
         assert!(!should_arm_ctrl_hint(true, false, true, false, false));
         assert!(!should_arm_ctrl_hint(true, false, false, false, true));
         assert!(!should_arm_ctrl_hint(false, false, false, false, false));
+    }
+
+    #[test]
+    fn dismissing_host_key_modal_while_ssh_password_prompt_is_open_keeps_focus_on_password_input() {
+        // Blocking modal still remains (e.g. second host-key prompt) -> do not steal focus.
+        assert_eq!(
+            post_blocking_modal_focus_target(true, true),
+            PostDismissFocusTarget::KeepCurrentModal
+        );
+        // Host-key prompt dismissed via Escape while SSH password prompt stays open (CWE-200 guard):
+        // focus must stay on the SSH password input and NEVER return to an active terminal.
+        assert_eq!(
+            post_blocking_modal_focus_target(false, true),
+            PostDismissFocusTarget::SshPasswordInput
+        );
+        // Only when neither blocking modals nor SSH password prompts remain may terminal regain focus.
+        assert_eq!(
+            post_blocking_modal_focus_target(false, false),
+            PostDismissFocusTarget::ActiveTerminal
+        );
     }
 }

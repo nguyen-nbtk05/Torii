@@ -3,6 +3,7 @@
 //! snap overlay, and always-dark scrollback Find bar.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use domain::model::{MonitorSample, RemoteDesktopProfile, ServerProfile};
 use gpui_kit::assets::IconName;
@@ -12,7 +13,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnimationExt, AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, px, relative, rems,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
 };
 
 use crate::app::i18n::I18n;
@@ -26,11 +27,12 @@ use crate::components::privacy::{
 use crate::components::sidebar::compact_session_title;
 use crate::components::ui::ui_icon;
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::motion::page_arrival_animation;
+use crate::theme::motion::{DURATION_MOVE_MS, ease_arrival, page_arrival_animation};
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_LG,
     RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACE_SM, SPACE_XS, TOOLBAR_CAPSULE_HEIGHT_PX, UiPalette,
 };
+use crate::views::snippets::QUICK_SNIPPETS_DRAWER_WIDTH_PX;
 
 /// Callbacks injected into the Workspace view.
 pub struct WorkspaceCallbacks {
@@ -180,6 +182,7 @@ pub fn render_pane_tree(
     can_reconnect: bool,
     inline_load: Option<&InlineServerLoadDisplay>,
     split_overlay_pane: Option<PaneId>,
+    snippets_drawer_open: bool,
     content: &mut dyn FnMut(&WorkspacePane) -> AnyElement,
     on_action: &ValueCallback<PaneAction>,
     i18n: &I18n,
@@ -195,6 +198,7 @@ pub fn render_pane_tree(
         can_reconnect,
         inline_load,
         split_overlay_pane,
+        snippets_drawer_open,
         content,
         on_action,
         i18n,
@@ -212,6 +216,7 @@ fn render_pane_node(
     can_reconnect: bool,
     inline_load: Option<&InlineServerLoadDisplay>,
     split_overlay_pane: Option<PaneId>,
+    snippets_drawer_open: bool,
     content: &mut dyn FnMut(&WorkspacePane) -> AnyElement,
     on_action: &ValueCallback<PaneAction>,
     i18n: &I18n,
@@ -240,6 +245,7 @@ fn render_pane_node(
                     can_reconnect,
                     inline_load,
                     split_overlay_pane,
+                    snippets_drawer_open,
                     content,
                     on_action,
                     i18n,
@@ -254,6 +260,7 @@ fn render_pane_node(
                     can_reconnect,
                     inline_load,
                     split_overlay_pane,
+                    snippets_drawer_open,
                     content,
                     on_action,
                     i18n,
@@ -668,9 +675,27 @@ fn render_pane_node(
                                 .rounded(px(RADIUS_PILL))
                                 .cursor_pointer()
                                 .text_size(px(FONT_HELP_PX))
-                                .text_color(palette.ink_secondary)
+                                .font_weight(if snippets_drawer_open {
+                                    gpui_kit::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .bg(if snippets_drawer_open {
+                                    palette.accent_fill
+                                } else {
+                                    gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+                                })
+                                .text_color(if snippets_drawer_open {
+                                    palette.accent
+                                } else {
+                                    palette.ink_secondary
+                                })
                                 .hover(move |s| {
-                                    s.bg(palette.row_hover).text_color(palette.ink_primary)
+                                    if snippets_drawer_open {
+                                        s
+                                    } else {
+                                        s.bg(palette.row_hover).text_color(palette.ink_primary)
+                                    }
                                 })
                                 .on_click(move |_, window, cx| {
                                     snippets_cb(PaneAction::OpenSnippets, window, cx)
@@ -881,11 +906,14 @@ pub fn render_workspace_view(
     servers: &[ServerProfile],
     remote_desktops: &[RemoteDesktopProfile],
     pane_content: Option<AnyElement>,
-    transfer_drawer: AnyElement,
+    snippets_drawer: Option<AnyElement>,
+    snippets_drawer_visible: bool,
+    transfer_drawer: Option<AnyElement>,
     search_input: &Entity<InputState>,
     i18n: &I18n,
     callbacks: &WorkspaceCallbacks,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let palette = UiPalette::of(cx);
 
@@ -1332,18 +1360,63 @@ pub fn render_workspace_view(
         );
     }
 
+    let drawer_progress = gpui_kit::base::motion::transition(
+        "workspace-quick-snippets-drawer",
+        if snippets_drawer_visible && snippets_drawer.is_some() {
+            1.0_f32
+        } else {
+            0.0_f32
+        },
+        gpui_kit::base::motion::Transition::new(Duration::from_millis(DURATION_MOVE_MS))
+            .ease(ease_arrival),
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
     if let Some(view) = pane_content {
-        body = body.child(
-            div()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .flex_basis(relative(0.0))
-                .size_full()
-                .child(view),
-        );
+        let mut center_row = h_flex()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .flex_basis(relative(0.0))
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(view),
+            );
+        if drawer_progress > 0.005
+            && let Some(drawer) = snippets_drawer
+        {
+            center_row = center_row.child(
+                div()
+                    .h_full()
+                    .w(px(QUICK_SNIPPETS_DRAWER_WIDTH_PX * drawer_progress))
+                    .flex_none()
+                    .overflow_hidden()
+                    .opacity(drawer_progress)
+                    .child(
+                        div()
+                            .w(px(QUICK_SNIPPETS_DRAWER_WIDTH_PX))
+                            .h_full()
+                            .child(drawer),
+                    ),
+            );
+        }
+        body = body.child(center_row);
     }
 
-    body = body.child(transfer_drawer);
+    if let Some(drawer) = transfer_drawer {
+        body = body.child(drawer);
+    }
 
     body.into_any_element()
 }

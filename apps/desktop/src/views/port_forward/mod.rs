@@ -10,8 +10,7 @@ use domain::model::{
 use domain::traits::PortForwardRepository;
 use domain::{DomainError, DomainResult};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
@@ -28,7 +27,7 @@ use crate::app::i18n::I18n;
 use crate::app::state::ToastTone;
 use crate::app::{AppServices, UiEvent};
 use crate::components::PrivacyRedactionLevel;
-use crate::components::ui::{inset_hairline, soft_badge, ui_icon};
+use crate::components::ui::{inset_hairline, soft_badge, ui_button, ui_button_enabled, ui_icon};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX, FONT_HELP_PX,
     FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL,
@@ -602,7 +601,7 @@ impl PortForwardView {
         let mut server_options = h_flex().gap(px(SPACE_XS)).flex_wrap();
         for server in &self.servers {
             let id = server.id;
-            let button = Button::new(ElementId::Name(format!("forward-server-{id}").into()))
+            let button = ui_button(ElementId::Name(format!("forward-server-{id}").into()))
                 .label(server.name.clone());
             let button = if self.form.selected_server == Some(id) {
                 button.primary()
@@ -629,7 +628,7 @@ impl PortForwardView {
             (ForwardKind::Remote, "remote"),
             (ForwardKind::DynamicSocks5, "dynamic"),
         ] {
-            let button = Button::new(ElementId::Name(
+            let button = ui_button(ElementId::Name(
                 format!("forward-kind-{}", kind.as_str()).into(),
             ))
             .label(self.i18n.text("port_forward", key));
@@ -706,7 +705,7 @@ impl PortForwardView {
             );
         }
         let auto_button =
-            Button::new("forward-auto-start").label(self.i18n.text("port_forward", "auto_start"));
+            ui_button("forward-auto-start").label(self.i18n.text("port_forward", "auto_start"));
         let auto_button = if self.form.auto_start {
             auto_button.primary()
         } else {
@@ -817,10 +816,9 @@ impl PortForwardView {
             .border_color(palette.hairline)
             .bg(palette.surface_elevated)
             .child(
-                Button::new("forward-form-cancel")
+                ui_button_enabled("forward-form-cancel", !self.saving)
                     .ghost()
                     .label(self.i18n.text("common", "cancel"))
-                    .disabled(self.saving)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.form_open = false;
                         view.form.editing = None;
@@ -828,11 +826,13 @@ impl PortForwardView {
                     })),
             )
             .child(
-                Button::new("forward-form-save")
-                    .primary()
-                    .label(self.i18n.text("common", "save"))
-                    .disabled(self.saving || self.servers.is_empty())
-                    .on_click(cx.listener(|view, _, _, cx| view.submit_form(cx))),
+                ui_button_enabled(
+                    "forward-form-save",
+                    !self.saving && !self.servers.is_empty(),
+                )
+                .primary()
+                .label(self.i18n.text("common", "save"))
+                .on_click(cx.listener(|view, _, _, cx| view.submit_form(cx))),
             );
 
         div()
@@ -1142,48 +1142,54 @@ impl PortForwardView {
             .items_center()
             .flex_wrap()
             .child(
-                Button::new(ElementId::Name(format!("forward-start-{id}").into()))
-                    .primary()
-                    .label(self.i18n.text("port_forward", "start"))
-                    .disabled(busy || running)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.request(ForwardAction::Start(start_rule.clone()), cx)
-                    })),
+                ui_button_enabled(
+                    ElementId::Name(format!("forward-start-{id}").into()),
+                    !busy && !running,
+                )
+                .primary()
+                .label(self.i18n.text("port_forward", "start"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.request(ForwardAction::Start(start_rule.clone()), cx)
+                })),
             )
             .child(
-                Button::new(ElementId::Name(format!("forward-stop-{id}").into()))
-                    .ghost()
-                    .label(self.i18n.text("port_forward", "stop"))
-                    .disabled(!running)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.busy.contains(&id) {
-                            let manager = view.services.forward_manager.clone();
-                            let events = view.events.clone();
-                            view.services.runtime.spawn(async move {
-                                let result = manager.stop(id).await;
-                                if events
-                                    .send(ViewEvent::Finished {
-                                        action: ForwardAction::Stop(id),
-                                        result,
-                                    })
-                                    .is_err()
-                                {
-                                    tracing::debug!("forwarding view closed before stop completed");
-                                }
-                            });
-                        } else {
-                            view.request(ForwardAction::Stop(id), cx);
-                        }
-                    })),
+                ui_button_enabled(
+                    ElementId::Name(format!("forward-stop-{id}").into()),
+                    running,
+                )
+                .ghost()
+                .label(self.i18n.text("port_forward", "stop"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.busy.contains(&id) {
+                        let manager = view.services.forward_manager.clone();
+                        let events = view.events.clone();
+                        view.services.runtime.spawn(async move {
+                            let result = manager.stop(id).await;
+                            if events
+                                .send(ViewEvent::Finished {
+                                    action: ForwardAction::Stop(id),
+                                    result,
+                                })
+                                .is_err()
+                            {
+                                tracing::debug!("forwarding view closed before stop completed");
+                            }
+                        });
+                    } else {
+                        view.request(ForwardAction::Stop(id), cx);
+                    }
+                })),
             )
             .child(
-                Button::new(ElementId::Name(format!("forward-restart-{id}").into()))
-                    .ghost()
-                    .label(self.i18n.text("port_forward", "restart"))
-                    .disabled(busy)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.request(ForwardAction::Restart(restart_rule.clone()), cx)
-                    })),
+                ui_button_enabled(
+                    ElementId::Name(format!("forward-restart-{id}").into()),
+                    !busy,
+                )
+                .ghost()
+                .label(self.i18n.text("port_forward", "restart"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.request(ForwardAction::Restart(restart_rule.clone()), cx)
+                })),
             )
             .child(
                 div()
@@ -1305,7 +1311,7 @@ impl PortForwardView {
                             .justify_end()
                             .gap(px(SPACE_SM))
                             .child(
-                                Button::new("forward-warning-cancel")
+                                ui_button("forward-warning-cancel")
                                     .ghost()
                                     .label(self.i18n.text("common", "cancel"))
                                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1314,7 +1320,7 @@ impl PortForwardView {
                                     })),
                             )
                             .child(
-                                Button::new("forward-warning-confirm")
+                                ui_button("forward-warning-confirm")
                                     .danger()
                                     .label(self.i18n.text("port_forward", "confirm"))
                                     .on_click(cx.listener(|view, _, _, cx| {

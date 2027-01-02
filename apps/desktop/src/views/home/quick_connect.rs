@@ -186,33 +186,6 @@ pub fn compute_grid_columns(container_width_px: f32, min_card_width_px: f32, gap
     cols.max(1)
 }
 
-/// Parse an optional port field shared by both Quick Connect command tokens and the expanded form.
-///
-/// Only an empty input defaults to port `22`; `0`, values above `65535`, or non-numeric strings
-/// are rejected explicitly rather than silently falling back to `22`.
-pub fn parse_optional_port(raw: &str) -> Result<u16, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(22);
-    }
-    parse_port(trimmed).ok_or("invalid_port")
-}
-
-/// Resolve the effective SSH port for a parsed Quick Connect command, honoring an explicit
-/// command port first and falling back to the validated drawer port when the command omits one.
-pub fn resolve_quick_connect_port(
-    parsed: &ParsedQuickConnect,
-    form_port_raw: Option<&str>,
-) -> Result<u16, &'static str> {
-    if parsed.port_explicit {
-        return Ok(parsed.port);
-    }
-    match form_port_raw {
-        Some(raw) => parse_optional_port(raw),
-        None => Ok(parsed.port),
-    }
-}
-
 /// Resolve the effective SSH username deterministically for a Quick Connect request.
 pub fn resolve_effective_username(
     parsed_user: Option<&str>,
@@ -439,19 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn optional_port_validation_defaults_only_blank_and_rejects_invalid_values() {
-        assert_eq!(parse_optional_port(""), Ok(22));
-        assert_eq!(parse_optional_port("   "), Ok(22));
-        assert_eq!(parse_optional_port("22"), Ok(22));
-        assert_eq!(parse_optional_port("2222"), Ok(2222));
-        assert_eq!(parse_optional_port("65535"), Ok(65535));
-        assert!(parse_optional_port("0").is_err());
-        assert!(parse_optional_port("65536").is_err());
-        assert!(parse_optional_port("abc").is_err());
-        assert!(parse_optional_port("-22").is_err());
-    }
-
-    #[test]
     fn redacted_quick_connect_suggestions_never_leak_saved_addresses() {
         let full = "ssh deploy@203.0.113.10 -p 2222";
         assert_eq!(
@@ -489,24 +449,16 @@ mod tests {
     }
 
     #[test]
-    fn quick_connect_port_honors_drawer_port_when_command_omits_port() {
+    fn quick_connect_suggestions_preserve_explicit_server_port() {
         let omitted = parse_quick_connect_input("ssh ops@10.0.0.5").expect("omitted port");
         assert!(!omitted.port_explicit);
-        assert_eq!(resolve_quick_connect_port(&omitted, Some("2222")), Ok(2222));
-        assert_eq!(resolve_quick_connect_port(&omitted, Some("")), Ok(22));
-        assert!(resolve_quick_connect_port(&omitted, Some("0")).is_err());
-        assert_eq!(resolve_quick_connect_port(&omitted, None), Ok(22));
+        assert_eq!(omitted.port, 22);
 
         let explicit =
             parse_quick_connect_input("ssh ops@10.0.0.5 -p 2200").expect("explicit port");
         assert!(explicit.port_explicit);
-        assert_eq!(
-            resolve_quick_connect_port(&explicit, Some("2222")),
-            Ok(2200)
-        );
-        assert_eq!(resolve_quick_connect_port(&explicit, Some("bad")), Ok(2200));
+        assert_eq!(explicit.port, 2200);
 
-        // Saved-server suggestions keep an explicit `-p 22` so drawer overrides never hijack them.
         let default_port_server = ServerProfile {
             id: domain::model::ServerId::generate(),
             folder_id: None,
@@ -528,9 +480,6 @@ mod tests {
         assert_eq!(suggested, "ssh ops@198.51.100.22 -p 22");
         let parsed_suggested = parse_quick_connect_input(&suggested).expect("parsed suggestion");
         assert!(parsed_suggested.port_explicit);
-        assert_eq!(
-            resolve_quick_connect_port(&parsed_suggested, Some("2222")),
-            Ok(22)
-        );
+        assert_eq!(parsed_suggested.port, 22);
     }
 }

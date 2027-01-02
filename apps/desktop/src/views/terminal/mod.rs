@@ -46,6 +46,19 @@ pub enum ResizeAction {
     CancelPending,
 }
 
+fn send_current_dimensions_on_channel(
+    dims: (u16, u16),
+    input_tx: &mpsc::UnboundedSender<TerminalInputCommand>,
+) -> bool {
+    let (cols, rows) = dims;
+    if cols == 0 || rows == 0 {
+        return false;
+    }
+    input_tx
+        .send(TerminalInputCommand::Resize { cols, rows })
+        .is_ok()
+}
+
 /// Decide how to handle a measured `(cols, rows)` grid against active engine dimensions.
 pub fn plan_terminal_resize(
     initial_resize_applied: bool,
@@ -210,6 +223,23 @@ impl TerminalView {
             );
             cx.notify();
         }
+    }
+
+    /// Replace the outgoing input/resize channel after reconnecting an existing terminal tab.
+    pub fn set_input_tx(
+        &mut self,
+        input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_tx = input_tx;
+        if let Ok(mut tracker) = self.resize_tracker.lock() {
+            tracker.initial_applied = false;
+            tracker.pending = None;
+        }
+        if let Ok(engine) = self.engine.lock() {
+            send_current_dimensions_on_channel(engine.dimensions(), &self.input_tx);
+        }
+        cx.notify();
     }
 
     /// Update the localized template shown when scrolled above the bottom of history.
@@ -1210,5 +1240,20 @@ mod tests {
         let native_nf = split_nerd_font_runs(prompt, &primary, None, color, None);
         assert_eq!(native_nf.len(), 1);
         assert_eq!(native_nf[0].len, prompt.len());
+    }
+
+    #[test]
+    fn replacement_channel_immediately_receives_current_engine_dimensions() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(!send_current_dimensions_on_channel((0, 30), &tx));
+        assert!(rx.try_recv().is_err());
+
+        assert!(send_current_dimensions_on_channel((120, 40), &tx));
+        match rx.try_recv().expect("queued resize on replacement channel") {
+            TerminalInputCommand::Resize { cols, rows } => {
+                assert_eq!((cols, rows), (120, 40));
+            }
+            other => panic!("expected Resize command, got {other:?}"),
+        }
     }
 }

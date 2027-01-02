@@ -1,12 +1,13 @@
 //! Host-key verification and MITM mismatch warning dialog.
 
 use domain::model::{HostKeyCheckResult, HostKeyDecision, HostKeyPrompt};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{AnimationExt, App, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::app::i18n::I18n;
 use crate::components::ValueCallback;
+use crate::components::ui::ui_button;
 use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{RADIUS_LG, RADIUS_MD, UiPalette};
 
@@ -86,7 +87,7 @@ pub fn render_host_key_dialog(
 
     let reject_cb = on_decision.clone();
     let mut actions = h_flex().gap(rems(0.5)).justify_end().child(
-        Button::new("host-key-reject")
+        ui_button("host-key-reject")
             .label(i18n.text("host_key", "reject"))
             .on_click(move |_event, window, cx| reject_cb(HostKeyDecision::Reject, window, cx)),
     );
@@ -94,7 +95,7 @@ pub fn render_host_key_dialog(
     if is_mismatch {
         let replace_cb = on_decision;
         actions = actions.child(
-            Button::new("host-key-replace")
+            ui_button("host-key-replace")
                 .danger()
                 .label(i18n.text("host_key", "replace_stored"))
                 .on_click(move |_event, window, cx| {
@@ -106,14 +107,14 @@ pub fn render_host_key_dialog(
         let save_cb = on_decision;
         actions = actions
             .child(
-                Button::new("host-key-once")
+                ui_button("host-key-once")
                     .label(i18n.text("host_key", "trust_once"))
                     .on_click(move |_event, window, cx| {
                         once_cb(HostKeyDecision::TrustOnce, window, cx)
                     }),
             )
             .child(
-                Button::new("host-key-save")
+                ui_button("host-key-save")
                     .primary()
                     .label(i18n.text("host_key", "trust_and_save"))
                     .on_click(move |_event, window, cx| {

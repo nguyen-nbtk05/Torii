@@ -6,7 +6,7 @@ Trạng thái: Đã phê duyệt cho M3.
 
 ## 1. Phạm vi
 
-Hợp đồng này quy định cơ chế thu thập thông số máy chủ Linux và macOS qua SSH mà không cần cài agent, gồm CPU, bộ nhớ RAM, swap, dung lượng ổ đĩa, lưu lượng mạng, tải hệ thống (load average), thời gian hoạt động (uptime), tiến trình tiêu tốn tài nguyên cao nhất và tùy chọn thông số GPU NVIDIA.
+Hợp đồng này quy định cơ chế thu thập thông số máy chủ Linux và macOS qua SSH mà không cần cài agent, gồm CPU, bộ nhớ RAM, swap, dung lượng ổ đĩa, lưu lượng mạng, tải hệ thống (load average), thời gian hoạt động (uptime), tiến trình tiêu tốn tài nguyên cao nhất, tùy chọn thông số pin hệ thống và tùy chọn thông số GPU NVIDIA.
 
 ## 2. Các bất biến cốt lõi
 
@@ -23,7 +23,8 @@ Hợp đồng này quy định cơ chế thu thập thông số máy chủ Linux
 `crates/monitor` thực thi lệnh từ xa duy nhất thông qua `domain::traits::CommandRunner` (do `crates/ssh` triển khai trên `PooledSession::open_exec`), nhờ đó tầng giám sát không bao giờ phụ thuộc trực tiếp vào `crates/ssh` hay GPUI và không bao giờ tự đóng kết nối SSH dùng chung đang mượn.
 
 - Mọi lệnh thu thập đều chạy dưới dạng `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c '...'` và đóng stdin ngay lập tức (EOF) để các shell đăng nhập không chuẩn POSIX (kể cả `csh`, `tcsh` và `fish`) hay ngôn ngữ hệ thống khác tiếng Anh không làm lỗi cú pháp lệnh, sai định dạng đầu ra hay gây treo kênh.
-- Toàn bộ các mục thông số hệ điều hành cốt lõi nằm trong một kênh exec duy nhất, phân tách bởi dấu mốc trọn dòng chính xác `===TORII_SECTION:<name>===` (`platform`, `uptime`, `cpu`, `mem`, `loadavg`, `disks`, `net`, `procs-cpu`, `procs-mem`, kèm `hostname` và `os-release` chỉ đọc một lần mỗi kết nối cho tới khi có giá trị khác rỗng). Mọi dòng nhiễu từ shell hoặc MOTD trước dấu mốc đầu tiên đều bị bỏ qua.
+- Toàn bộ các mục thông số hệ điều hành cốt lõi nằm trong một kênh exec duy nhất, phân tách bởi dấu mốc trọn dòng chính xác `===TORII_SECTION:<name>===` (`platform`, `uptime`, `cpu`, `mem`, `loadavg`, `disks`, `mounts`, `net`, `procs-cpu`, `procs-mem`, `battery`, kèm `hostname` và `os-release` chỉ đọc một lần mỗi kết nối cho tới khi có giá trị khác rỗng). Mọi dòng nhiễu từ shell hoặc MOTD trước dấu mốc đầu tiên đều bị bỏ qua.
+- Thông số pin hệ thống tùy chọn được thu thập trong mục `battery` từ `/sys/class/power_supply/*` trên Linux (chỉ lấy nguồn có `type=Battery` đang gắn và bỏ qua pin thiết bị ngoại vi có `scope=Device`) và `pmset -g batt` trên macOS. Các máy chủ không có pin hệ thống trả về danh sách `batteries` rỗng và giao diện desktop ẩn hoàn toàn thẻ Pin thay vì hiển thị số 0 giả hoặc thông báo không khả dụng.
 - Thông số GPU chạy trên một tác vụ exec bất đồng bộ độc lập (không bao giờ chặn việc phát kết quả thông số hệ điều hành cốt lõi bằng lệnh `join`) dưới dạng `/usr/bin/env LC_ALL=C LANG=C /bin/sh -c '...'` gọi `nvidia-smi --query-gpu=driver_version,uuid,name,memory.total,memory.used,utilization.gpu,utilization.memory,temperature.gpu,fan.speed --format=csv,noheader,nounits`, xuất dấu hiệu `===TORII_NO_GPU===` khi máy chủ không có `nvidia-smi`. Hệ thống không mở chồng thêm lượt probe GPU mới khi lượt trước còn đang chạy; ngay khi ghi nhận `RemoteOsKind::Darwin` hoặc `===TORII_NO_GPU===`, bộ giám sát ngừng gọi probe GPU cho tới khi `reset_connection()` chạy sau lần kết nối lại; lỗi thực thi tạm thời của `nvidia-smi` được báo tường minh qua `GpuStatus::Error` thay vì biến thành số 0 gây hiểu nhầm.
 - Mỗi kênh exec áp dụng giới hạn timeout mỗi vòng là `max(10s, interval * 2)` và giới hạn dung lượng thu thập tổng stdout cộng stderr ở mức `1 MiB` (`1.048.576` byte).
 

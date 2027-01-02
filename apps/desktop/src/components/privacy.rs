@@ -7,7 +7,7 @@
 use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
 
 use crate::app::i18n::I18n;
@@ -131,6 +131,7 @@ pub fn render_redactable_text(
         let mut el = div()
             .min_w(px(0.0))
             .text_size(px(font_size_px))
+            .line_height(relative(1.35))
             .text_color(text_color)
             .whitespace_nowrap()
             .overflow_hidden()

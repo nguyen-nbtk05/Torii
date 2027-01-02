@@ -8,8 +8,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use domain::model::{GpuStatus, MonitorHistoryPoint, MonitorPhase, MonitorSample};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use domain::model::{BatteryState, GpuStatus, MonitorHistoryPoint, MonitorPhase, MonitorSample};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::chart::{AreaChart, LineChart};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
@@ -24,11 +24,13 @@ use crate::app::i18n::I18n;
 use crate::app::workspace::PaneId;
 use crate::components::ActionCallback;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::ui::ui_button;
 use crate::theme::motion::spring_meter;
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_METRIC_MD_PX,
     FONT_METRIC_XL_PX, FONT_TITLE_PX, MONITOR_WIDE_BREAKPOINT_PX, RADIUS_CARD, RADIUS_MICRO,
-    RADIUS_PILL, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, UiPalette,
+    RADIUS_PILL, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_TIGHT, SPACE_XL, SPACE_XS,
+    SPACE_XXS, UiPalette,
 };
 
 const COLLAPSED_CORE_LIMIT: usize = 16;
@@ -207,6 +209,63 @@ pub fn format_uptime(total_secs: u64) -> String {
     }
 }
 
+/// Format an estimated battery duration compactly (`2h 05m`, `45m`, ...).
+pub fn format_battery_duration(total_mins: u32) -> String {
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Select the semantic bar/status color for a battery supply (inverted vs CPU/RAM thresholds).
+pub fn battery_level_color(percent: f32, state: BatteryState, palette: UiPalette) -> Hsla {
+    if matches!(state, BatteryState::Charging | BatteryState::Full) {
+        return palette.success;
+    }
+    let clamped = percent.clamp(0.0, 100.0);
+    if clamped <= 15.0 {
+        palette.danger
+    } else if clamped <= 30.0 {
+        palette.warning
+    } else {
+        palette.success
+    }
+}
+
+fn battery_state_locale_key(state: BatteryState) -> &'static str {
+    match state {
+        BatteryState::Charging => "battery_charging",
+        BatteryState::Discharging => "battery_discharging",
+        BatteryState::Full => "battery_full",
+        BatteryState::NotCharging => "battery_not_charging",
+        BatteryState::Unknown => "battery_unknown",
+    }
+}
+
+fn battery_status_badge(label: &str, color: Hsla, palette: UiPalette) -> AnyElement {
+    h_flex()
+        .gap(px(SPACE_TIGHT))
+        .items_center()
+        .child(
+            div()
+                .w(px(7.0))
+                .h(px(7.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(color),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
+                .child(label.to_string()),
+        )
+        .into_any_element()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ChartPoint {
     index: usize,
@@ -363,18 +422,27 @@ fn usage_bar(id: String, percent: f64, color: Hsla, palette: UiPalette) -> AnyEl
 }
 
 fn metric_xl(value: String, unit: Option<String>, palette: UiPalette) -> AnyElement {
-    let mut row = h_flex().items_baseline().gap(px(6.0)).child(
-        div()
-            .font_family("JetBrains Mono")
-            .text_size(px(FONT_METRIC_XL_PX))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(palette.ink_primary)
-            .child(value),
-    );
+    let mut row = h_flex()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_wrap()
+        .items_end()
+        .gap(px(SPACE_SM))
+        .child(
+            div()
+                .font_family("JetBrains Mono")
+                .text_size(px(FONT_METRIC_XL_PX))
+                .line_height(relative(1.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette.ink_primary)
+                .child(value),
+        );
     if let Some(u) = unit {
         row = row.child(
             div()
+                .pb(px(SPACE_XXS))
                 .text_size(px(FONT_TITLE_PX))
+                .line_height(relative(1.0))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.ink_secondary)
                 .child(u),
@@ -385,7 +453,7 @@ fn metric_xl(value: String, unit: Option<String>, palette: UiPalette) -> AnyElem
 
 fn sub_metric(label: &str, value: String, palette: UiPalette) -> AnyElement {
     v_flex()
-        .gap(px(2.0))
+        .gap(px(SPACE_XXS))
         .child(
             div()
                 .text_size(px(FONT_LABEL_PX))
@@ -412,6 +480,7 @@ fn monitor_card(
 ) -> AnyElement {
     let mut head = h_flex()
         .w_full()
+        .min_w(px(0.0))
         .min_h(px(22.0))
         .items_center()
         .justify_between()
@@ -428,6 +497,7 @@ fn monitor_card(
     }
     v_flex()
         .w_full()
+        .min_w(px(0.0))
         .p(px(SPACE_LG))
         .gap(px(SPACE_MD))
         .rounded(px(RADIUS_CARD))
@@ -541,7 +611,7 @@ impl Render for MonitorView {
             );
         for interval in monitor_interval_presets(state.interval_secs) {
             let active = state.interval_secs == interval;
-            let btn = Button::new(gpui_kit::ElementId::Name(
+            let btn = ui_button(gpui_kit::ElementId::Name(
                 format!("{id_prefix}-interval-{interval}").into(),
             ))
             .label(format!("{interval}s"))
@@ -571,7 +641,7 @@ impl Render for MonitorView {
         };
         toolbar = toolbar
             .child(
-                Button::new(gpui_kit::ElementId::Name(
+                ui_button(gpui_kit::ElementId::Name(
                     format!("{id_prefix}-pause").into(),
                 ))
                 .ghost()
@@ -595,7 +665,7 @@ impl Render for MonitorView {
                 })),
             )
             .child(
-                Button::new(gpui_kit::ElementId::Name(
+                ui_button(gpui_kit::ElementId::Name(
                     format!("{id_prefix}-retry").into(),
                 ))
                 .ghost()
@@ -730,7 +800,7 @@ impl Render for MonitorView {
                         i18n.format("monitor", "show_all_cores", &[("count", &count_text)])
                     };
                     trailing_toggle = Some(
-                        Button::new(ElementId::Name(format!("{id_prefix}-toggle-cores").into()))
+                        ui_button(ElementId::Name(format!("{id_prefix}-toggle-cores").into()))
                             .ghost()
                             .label(toggle_label)
                             .on_click(cx.listener(|view, _event, _window, cx| {
@@ -1026,11 +1096,18 @@ impl Render for MonitorView {
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .min_w(px(0.0))
                                     .justify_between()
                                     .items_center()
                                     .gap(px(SPACE_SM))
                                     .child(
                                         div()
+                                            .flex_grow(1.0)
+                                            .flex_shrink(1.0)
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .font_family("JetBrains Mono")
                                             .text_size(px(FONT_BODY_PX))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1039,6 +1116,8 @@ impl Render for MonitorView {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .font_family("JetBrains Mono")
                                             .text_size(px(FONT_HELP_PX))
                                             .text_color(if pct >= 75.0 {
@@ -1066,6 +1145,114 @@ impl Render for MonitorView {
             left_cards.push(monitor_card(
                 i18n.text("monitor", "disks"),
                 None,
+                body.into_any_element(),
+                palette,
+            ));
+        }
+
+        // 4b. Right: Optional Battery card (rendered only when the remote host reports a battery).
+        if let Some(sample) = &state.sample
+            && !sample.batteries.is_empty()
+        {
+            let multi_battery = sample.batteries.len() > 1;
+            let header_trailing = if !multi_battery {
+                sample.batteries.first().map(|bat| {
+                    let color = battery_level_color(bat.percent, bat.state, palette);
+                    let label = i18n.text("monitor", battery_state_locale_key(bat.state));
+                    battery_status_badge(label, color, palette)
+                })
+            } else {
+                None
+            };
+
+            let mut body = v_flex().gap(px(SPACE_MD));
+            for (index, bat) in sample.batteries.iter().enumerate() {
+                if index > 0 {
+                    body = body.child(div().w_full().h(px(1.0)).bg(palette.hairline));
+                }
+                let pct = bat.percent.clamp(0.0, 100.0);
+                let bar_color = battery_level_color(pct, bat.state, palette);
+                let state_label = i18n.text("monitor", battery_state_locale_key(bat.state));
+                let time_unit = bat
+                    .time_remaining_mins
+                    .filter(|mins| *mins > 0)
+                    .map(|mins| {
+                        let formatted = format_battery_duration(mins);
+                        let key = if bat.state == BatteryState::Charging {
+                            "battery_time_to_full"
+                        } else {
+                            "battery_time_left"
+                        };
+                        i18n.format("monitor", key, &[("time", &formatted)])
+                    });
+
+                let mut bat_box = v_flex().gap(px(SPACE_SM));
+                if multi_battery {
+                    bat_box = bat_box.child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_HELP_PX))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.ink_primary)
+                                    .child(bat.name.clone()),
+                            )
+                            .child(battery_status_badge(state_label, bar_color, palette)),
+                    );
+                }
+                bat_box = bat_box
+                    .child(metric_xl(format!("{pct:.0}%"), time_unit, palette))
+                    .child(usage_bar(
+                        format!("{id_prefix}-battery-bar-{}", bat.name),
+                        f64::from(pct),
+                        bar_color,
+                        palette,
+                    ));
+
+                let mut sub_row = h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .pt(px(SPACE_XXS))
+                    .gap(px(SPACE_XL));
+                let mut has_sub_metrics = false;
+                if let Some(watts) = bat.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
+                    sub_row = sub_row.child(sub_metric(
+                        i18n.text("monitor", "battery_power"),
+                        format!("{watts:.1} W"),
+                        palette,
+                    ));
+                    has_sub_metrics = true;
+                }
+                if let Some(health) = bat.health_percent.filter(|h| h.is_finite() && *h > 0.0) {
+                    sub_row = sub_row.child(sub_metric(
+                        i18n.text("monitor", "battery_health"),
+                        format!("{:.0}%", health.clamp(0.0, 100.0)),
+                        palette,
+                    ));
+                    has_sub_metrics = true;
+                }
+                if let Some(cycles) = bat.cycle_count.filter(|c| *c > 0) {
+                    sub_row = sub_row.child(sub_metric(
+                        i18n.text("monitor", "battery_cycles"),
+                        cycles.to_string(),
+                        palette,
+                    ));
+                    has_sub_metrics = true;
+                }
+                if has_sub_metrics {
+                    bat_box = bat_box.child(sub_row);
+                }
+                body = body.child(bat_box);
+            }
+
+            right_cards.push(monitor_card(
+                i18n.text("monitor", "battery"),
+                header_trailing,
                 body.into_any_element(),
                 palette,
             ));
@@ -1157,6 +1344,8 @@ impl Render for MonitorView {
                     body = body.child(
                         h_flex()
                             .w_full()
+                            .min_w(px(0.0))
+                            .gap(px(SPACE_SM))
                             .justify_between()
                             .items_center()
                             .py(px(2.0))
@@ -1164,6 +1353,12 @@ impl Render for MonitorView {
                             .border_color(palette.hairline)
                             .child(
                                 div()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .font_family("JetBrains Mono")
                                     .text_size(px(FONT_HELP_PX))
                                     .text_color(palette.ink_primary)
@@ -1171,6 +1366,7 @@ impl Render for MonitorView {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .font_family("JetBrains Mono")
                                     .text_size(px(FONT_HELP_PX))
                                     .text_color(palette.ink_secondary)
@@ -1196,7 +1392,7 @@ impl Render for MonitorView {
             let sort_controls = h_flex()
                 .gap(px(SPACE_XS))
                 .child(
-                    Button::new(gpui_kit::ElementId::Name(
+                    ui_button(gpui_kit::ElementId::Name(
                         format!("{id_prefix}-procs-cpu").into(),
                     ))
                     .label(i18n.text("monitor", "by_cpu"))
@@ -1208,7 +1404,7 @@ impl Render for MonitorView {
                     })),
                 )
                 .child(
-                    Button::new(gpui_kit::ElementId::Name(
+                    ui_button(gpui_kit::ElementId::Name(
                         format!("{id_prefix}-procs-memory").into(),
                     ))
                     .label(i18n.text("monitor", "by_memory"))
@@ -1221,11 +1417,12 @@ impl Render for MonitorView {
                 )
                 .into_any_element();
 
-            let mut body = v_flex().w_full().gap(px(2.0));
+            let mut body = v_flex().w_full().min_w(px(0.0)).gap(px(2.0));
             if let Some(sample) = &state.sample {
                 body = body.child(
                     h_flex()
                         .w_full()
+                        .min_w(px(0.0))
                         .pb(px(6.0))
                         .gap(px(SPACE_SM))
                         .items_center()
@@ -1236,6 +1433,8 @@ impl Render for MonitorView {
                                 .flex_grow(1.0)
                                 .flex_shrink(1.0)
                                 .flex_basis(relative(0.0))
+                                .min_w(px(0.0))
+                                .overflow_hidden()
                                 .text_size(px(FONT_LABEL_PX))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.ink_tertiary)
@@ -1244,6 +1443,7 @@ impl Render for MonitorView {
                         .child(
                             div()
                                 .w(px(52.0))
+                                .flex_none()
                                 .flex()
                                 .justify_end()
                                 .text_size(px(FONT_LABEL_PX))
@@ -1262,6 +1462,7 @@ impl Render for MonitorView {
                         .child(
                             div()
                                 .w(px(72.0))
+                                .flex_none()
                                 .flex()
                                 .justify_end()
                                 .text_size(px(FONT_LABEL_PX))
@@ -1296,6 +1497,7 @@ impl Render for MonitorView {
                     body = body.child(
                         h_flex()
                             .w_full()
+                            .min_w(px(0.0))
                             .min_h(px(30.0))
                             .py(px(4.0))
                             .gap(px(SPACE_SM))
@@ -1307,6 +1509,7 @@ impl Render for MonitorView {
                                     .flex_grow(1.0)
                                     .flex_shrink(1.0)
                                     .flex_basis(relative(0.0))
+                                    .min_w(px(0.0))
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -1315,6 +1518,7 @@ impl Render for MonitorView {
                                             .text_color(palette.ink_primary)
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .truncate()
                                             .child(process.command.clone()),
                                     )
                                     .when(show_user_pid, |col| {
@@ -1323,6 +1527,9 @@ impl Render for MonitorView {
                                                 .font_family("JetBrains Mono")
                                                 .text_size(px(FONT_AXIS_PX))
                                                 .text_color(palette.ink_secondary)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
                                                 .child(format!(
                                                     "{} · {}",
                                                     process.user, process.pid
@@ -1333,6 +1540,7 @@ impl Render for MonitorView {
                             .child(
                                 div()
                                     .w(px(52.0))
+                                    .flex_none()
                                     .flex()
                                     .justify_end()
                                     .font_family("JetBrains Mono")
@@ -1352,6 +1560,7 @@ impl Render for MonitorView {
                             .child(
                                 div()
                                     .w(px(72.0))
+                                    .flex_none()
                                     .flex()
                                     .justify_end()
                                     .font_family("JetBrains Mono")
@@ -1619,6 +1828,7 @@ impl Render for MonitorView {
 
         let mut dashboard = v_flex()
             .w_full()
+            .min_w(px(0.0))
             .p(px(SPACE_LG))
             .gap(px(SPACE_LG))
             .bg(palette.window)
@@ -1628,6 +1838,7 @@ impl Render for MonitorView {
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
+                .min_w(px(0.0))
                 .gap(px(SPACE_LG));
             for card in left_cards {
                 left = left.child(card);
@@ -1636,6 +1847,7 @@ impl Render for MonitorView {
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
+                .min_w(px(0.0))
                 .gap(px(SPACE_LG));
             for card in right_cards {
                 right = right.child(card);
@@ -1643,13 +1855,14 @@ impl Render for MonitorView {
             dashboard = dashboard.child(
                 h_flex()
                     .w_full()
+                    .min_w(px(0.0))
                     .gap(px(SPACE_LG))
                     .items_start()
                     .child(left)
                     .child(right),
             );
         } else {
-            let mut column = v_flex().w_full().gap(px(SPACE_LG));
+            let mut column = v_flex().w_full().min_w(px(0.0)).gap(px(SPACE_LG));
             for card in left_cards.into_iter().chain(right_cards) {
                 column = column.child(card);
             }
@@ -1658,8 +1871,10 @@ impl Render for MonitorView {
 
         let width_cell = self.last_pane_width.clone();
         let view_weak = cx.entity().downgrade();
-        div()
+        v_flex()
             .size_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .bg(palette.window)
             .on_children_prepainted(move |children_bounds, window, _cx| {
                 if let Some(bounds) = children_bounds.first() {
@@ -1675,7 +1890,16 @@ impl Render for MonitorView {
                     }
                 }
             })
-            .child(dashboard.overflow_y_scrollbar())
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(dashboard)
+                    .overflow_y_scrollbar(),
+            )
             .into_any_element()
     }
 }
@@ -1845,5 +2069,49 @@ mod tests {
         // Negative / out-of-range inputs are safely clamped.
         assert_eq!(clamp_memory_bar_fractions(-10.0, 150.0), (0.0, 1.0));
         assert_eq!(clamp_memory_bar_fractions(120.0, 20.0), (1.0, 0.0));
+    }
+
+    #[test]
+    fn battery_helpers_format_duration_and_apply_inverted_thresholds() {
+        assert_eq!(format_battery_duration(45), "45m");
+        assert_eq!(format_battery_duration(60), "1h 00m");
+        assert_eq!(format_battery_duration(125), "2h 05m");
+
+        for palette in [UiPalette::light(), UiPalette::dark()] {
+            // Charging and Full always render green even at low charge levels.
+            assert_eq!(
+                battery_level_color(10.0, BatteryState::Charging, palette),
+                palette.success
+            );
+            assert_eq!(
+                battery_level_color(100.0, BatteryState::Full, palette),
+                palette.success
+            );
+            // Discharging / NotCharging use inverted low-battery thresholds.
+            assert_eq!(
+                battery_level_color(12.0, BatteryState::Discharging, palette),
+                palette.danger
+            );
+            assert_eq!(
+                battery_level_color(15.0, BatteryState::Discharging, palette),
+                palette.danger
+            );
+            assert_eq!(
+                battery_level_color(25.0, BatteryState::Discharging, palette),
+                palette.warning
+            );
+            assert_eq!(
+                battery_level_color(30.0, BatteryState::Discharging, palette),
+                palette.warning
+            );
+            assert_eq!(
+                battery_level_color(60.0, BatteryState::NotCharging, palette),
+                palette.success
+            );
+            assert_eq!(
+                battery_level_color(85.0, BatteryState::Discharging, palette),
+                palette.success
+            );
+        }
     }
 }

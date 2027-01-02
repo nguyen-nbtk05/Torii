@@ -1,6 +1,6 @@
 //! Multi-line paste protection confirmation modal.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -14,6 +14,7 @@ use crate::components::ActionCallback;
 use crate::components::privacy::{
     PrivacyRedactionLevel, render_redactable_text, should_mask_remote_title,
 };
+use crate::components::ui::ui_button;
 use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{
     FONT_HELP_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_XS, UiPalette,
@@ -124,12 +125,12 @@ pub fn render_paste_confirm_dialog(
                 .gap(rems(0.5))
                 .justify_end()
                 .child(
-                    Button::new("paste-cancel")
+                    ui_button("paste-cancel")
                         .label(i18n.text("common", "cancel"))
                         .on_click(move |_event, window, cx| on_cancel(window, cx)),
                 )
                 .child(
-                    Button::new("paste-confirm")
+                    ui_button("paste-confirm")
                         .primary()
                         .label(i18n.text("terminal", "paste_send"))
                         .on_click(move |_event, window, cx| on_confirm(window, cx)),
