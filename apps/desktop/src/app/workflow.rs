@@ -1142,16 +1142,11 @@ impl ToriiApp {
                             ),
                     );
                 if let Some(error) = &row.error {
-                    let lower = error.to_ascii_lowercase();
-                    let error_text = if lower.contains("atomic write unavailable")
-                        || lower.contains("permission denied")
-                    {
-                        self.i18n
-                            .text("transfer", "permission_denied_hint")
-                            .to_string()
-                    } else {
-                        error.clone()
-                    };
+                    let error_text = crate::app::transfers::format_transfer_error_text(
+                        &row.label,
+                        error,
+                        self.i18n.text("transfer", "permission_denied_hint"),
+                    );
                     card = card.child(
                         div()
                             .w_full()

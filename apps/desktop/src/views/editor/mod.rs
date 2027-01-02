@@ -99,6 +99,7 @@ enum EditorModal {
 enum ViewEvent {
     Opened {
         path: RemotePath,
+        sftp_acquired: bool,
         result: DomainResult<RemoteDocumentSession>,
     },
     Saved {
@@ -119,6 +120,14 @@ enum ViewEvent {
 
 fn event_clears_busy(event: &ViewEvent) -> bool {
     !matches!(event, ViewEvent::SftpReady(_))
+}
+
+fn resolve_sftp_state_after_open(sftp_acquired: bool, error: Option<&str>) -> SftpWarmupState {
+    if sftp_acquired {
+        SftpWarmupState::Ready
+    } else {
+        SftpWarmupState::Failed(error.unwrap_or_default().to_string())
+    }
 }
 
 /// Multi-document remote editor pane using verified SFTP save-back.
@@ -312,16 +321,26 @@ impl RemoteEditorView {
         let events = self.events.clone();
         let path_clone = path.clone();
         services.runtime.clone().spawn(async move {
-            let result = async {
-                let cancel = CancellationToken::new();
-                let store = services
-                    .remote_file_store(server_id, cancel.clone())
-                    .await?;
-                let signal = SftpCancellation(cancel);
-                RemoteDocumentSession::open(&store, path_clone, max_bytes, &signal).await
-            }
-            .await;
-            if events.send(ViewEvent::Opened { path, result }).is_err() {
+            let cancel = CancellationToken::new();
+            let (sftp_acquired, result) =
+                match services.remote_file_store(server_id, cancel.clone()).await {
+                    Ok(store) => {
+                        let signal = SftpCancellation(cancel);
+                        let open_result =
+                            RemoteDocumentSession::open(&store, path_clone, max_bytes, &signal)
+                                .await;
+                        (true, open_result)
+                    }
+                    Err(err) => (false, Err(err)),
+                };
+            if events
+                .send(ViewEvent::Opened {
+                    path,
+                    sftp_acquired,
+                    result,
+                })
+                .is_err()
+            {
                 tracing::debug!("editor pane closed before open completed");
             }
         });
@@ -333,7 +352,11 @@ impl RemoteEditorView {
             self.busy = false;
         }
         match event {
-            ViewEvent::Opened { path, result } => {
+            ViewEvent::Opened {
+                path,
+                sftp_acquired,
+                result,
+            } => {
                 self.loading_path = None;
                 match result {
                     Ok(session) => {
@@ -375,7 +398,7 @@ impl RemoteEditorView {
                             _change_sub: change_sub,
                         });
                         self.active_index = Some(self.documents.len() - 1);
-                        self.sftp_state = SftpWarmupState::Ready;
+                        self.sftp_state = resolve_sftp_state_after_open(sftp_acquired, None);
                         self.last_open_error = None;
                         self.find_cursor = 0;
                         self.status = None;
@@ -383,12 +406,13 @@ impl RemoteEditorView {
                     Err(err) => {
                         tracing::warn!(path = %path, error = %err, "failed to open remote file in editor");
                         self.status = None;
+                        let message = err.to_string();
+                        self.sftp_state =
+                            resolve_sftp_state_after_open(sftp_acquired, Some(&message));
                         if let Some(modal) = classify_open_error(path, &err) {
-                            self.sftp_state = SftpWarmupState::Ready;
                             self.last_open_error = None;
                             self.modal = Some(modal);
                         } else {
-                            let message = err.to_string();
                             self.last_open_error = Some(message.clone());
                             self.emit_toast(ToastTone::Error, message);
                         }
@@ -1707,5 +1731,23 @@ mod tests {
         assert!(event_clears_busy(&ViewEvent::DownloadError(
             "download failed".into()
         )));
+    }
+
+    #[test]
+    fn initial_open_error_settles_sftp_state_based_on_store_acquisition() {
+        assert!(matches!(
+            resolve_sftp_state_after_open(true, None),
+            SftpWarmupState::Ready
+        ));
+        // Store succeeded, file open failed (e.g. NotFound): SFTP is still Ready, not Connecting.
+        assert!(matches!(
+            resolve_sftp_state_after_open(true, Some("not found: /missing.conf")),
+            SftpWarmupState::Ready
+        ));
+        // Store acquisition itself failed: SFTP transitions to Failed so Reconnect becomes available.
+        assert!(matches!(
+            resolve_sftp_state_after_open(false, Some("connection refused")),
+            SftpWarmupState::Failed(ref msg) if msg == "connection refused"
+        ));
     }
 }

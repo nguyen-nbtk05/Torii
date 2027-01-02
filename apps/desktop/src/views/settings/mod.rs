@@ -39,8 +39,8 @@ use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
     FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_LG,
     RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SETTINGS_SIDEBAR_WIDTH_PX, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XS, SPACE_XXL, SYMBOLS_NERD_FONT_FAMILY, TOP_BAR_HEIGHT_PX, UiPalette,
-    rgb_u8_to_hsla,
+    SPACE_POPOVER, SPACE_SM, SPACE_XS, SPACE_XXL, SYMBOLS_NERD_FONT_FAMILY, TOP_BAR_HEIGHT_PX,
+    UiPalette, rgb_u8_to_hsla,
 };
 
 pub use security_sync_cards::{
@@ -297,7 +297,7 @@ fn settings_help_button(title: &str, help: SettingsHelp<'_>, palette: UiPalette)
         .arrow(true)
         .overlay_closable(true)
         .w(px(292.0))
-        .p(px(14.0))
+        .p(px(SPACE_POPOVER))
         .bg(palette.surface_elevated)
         .border(px(1.0))
         .border_color(palette.hairline)

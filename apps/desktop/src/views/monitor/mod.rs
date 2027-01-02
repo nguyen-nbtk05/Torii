@@ -29,7 +29,8 @@ use crate::theme::motion::spring_meter;
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_METRIC_MD_PX,
     FONT_METRIC_XL_PX, FONT_TITLE_PX, MONITOR_WIDE_BREAKPOINT_PX, RADIUS_CARD, RADIUS_MICRO,
-    RADIUS_PILL, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, UiPalette,
+    RADIUS_PILL, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_TIGHT, SPACE_XL, SPACE_XS,
+    SPACE_XXS, UiPalette,
 };
 
 const COLLAPSED_CORE_LIMIT: usize = 16;
@@ -246,7 +247,7 @@ fn battery_state_locale_key(state: BatteryState) -> &'static str {
 
 fn battery_status_badge(label: &str, color: Hsla, palette: UiPalette) -> AnyElement {
     h_flex()
-        .gap(px(6.0))
+        .gap(px(SPACE_TIGHT))
         .items_center()
         .child(
             div()
@@ -426,7 +427,7 @@ fn metric_xl(value: String, unit: Option<String>, palette: UiPalette) -> AnyElem
         .min_w(px(0.0))
         .flex_wrap()
         .items_end()
-        .gap(px(8.0))
+        .gap(px(SPACE_SM))
         .child(
             div()
                 .font_family("JetBrains Mono")
@@ -439,7 +440,7 @@ fn metric_xl(value: String, unit: Option<String>, palette: UiPalette) -> AnyElem
     if let Some(u) = unit {
         row = row.child(
             div()
-                .pb(px(2.5))
+                .pb(px(SPACE_XXS))
                 .text_size(px(FONT_TITLE_PX))
                 .line_height(relative(1.0))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -452,7 +453,7 @@ fn metric_xl(value: String, unit: Option<String>, palette: UiPalette) -> AnyElem
 
 fn sub_metric(label: &str, value: String, palette: UiPalette) -> AnyElement {
     v_flex()
-        .gap(px(2.0))
+        .gap(px(SPACE_XXS))
         .child(
             div()
                 .text_size(px(FONT_LABEL_PX))
@@ -1213,7 +1214,11 @@ impl Render for MonitorView {
                         palette,
                     ));
 
-                let mut sub_row = h_flex().w_full().flex_wrap().pt(px(2.0)).gap(px(SPACE_XL));
+                let mut sub_row = h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .pt(px(SPACE_XXS))
+                    .gap(px(SPACE_XL));
                 let mut has_sub_metrics = false;
                 if let Some(watts) = bat.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
                     sub_row = sub_row.child(sub_metric(

@@ -39,7 +39,14 @@ use crate::theme::{
 pub const QUICK_SNIPPETS_DRAWER_WIDTH_PX: f32 = 296.0;
 
 enum DrawerEvent {
-    Saved(DomainResult<()>),
+    Saved {
+        generation: u64,
+        result: DomainResult<()>,
+    },
+}
+
+fn should_clear_draft_after_save(current_generation: u64, completed_generation: u64) -> bool {
+    current_generation == completed_generation
 }
 
 enum DrawerMode {
@@ -117,7 +124,8 @@ pub struct QuickSnippetsDrawer {
     create_command: Entity<TextareaState>,
     create_tags: Entity<InputState>,
     mode: DrawerMode,
-    saving: bool,
+    draft_generation: u64,
+    saving_generation: Option<u64>,
     on_close: ActionCallback,
     on_open_manager: ActionCallback,
     events: mpsc::UnboundedSender<DrawerEvent>,
@@ -183,7 +191,8 @@ impl QuickSnippetsDrawer {
             create_command,
             create_tags,
             mode: DrawerMode::Browse,
-            saving: false,
+            draft_generation: 0,
+            saving_generation: None,
             on_close,
             on_open_manager,
             events,
@@ -250,15 +259,22 @@ impl QuickSnippetsDrawer {
 
     fn handle_event(&mut self, event: DrawerEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            DrawerEvent::Saved(Ok(())) => {
-                self.saving = false;
-                self.create_name
-                    .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-                self.create_command
-                    .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-                self.create_tags
-                    .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-                self.mode = DrawerMode::Browse;
+            DrawerEvent::Saved {
+                generation,
+                result: Ok(()),
+            } => {
+                if self.saving_generation == Some(generation) {
+                    self.saving_generation = None;
+                }
+                if should_clear_draft_after_save(self.draft_generation, generation) {
+                    self.create_name
+                        .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+                    self.create_command
+                        .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+                    self.create_tags
+                        .update(cx, |input, input_cx| input.set_value("", window, input_cx));
+                    self.mode = DrawerMode::Browse;
+                }
                 if self.services.ui_tx.send(UiEvent::SnippetsChanged).is_err() {
                     tracing::debug!("UI channel closed before snippets reload event");
                 }
@@ -267,15 +283,25 @@ impl QuickSnippetsDrawer {
                     self.i18n.text("snippets", "saved_toast").to_string(),
                 );
             }
-            DrawerEvent::Saved(Err(err)) => {
-                self.saving = false;
+            DrawerEvent::Saved {
+                generation,
+                result: Err(err),
+            } => {
+                if self.saving_generation == Some(generation) {
+                    self.saving_generation = None;
+                }
                 self.emit_toast(ToastTone::Error, err.to_string());
             }
         }
         cx.notify();
     }
 
+    fn is_current_draft_saving(&self) -> bool {
+        self.saving_generation == Some(self.draft_generation)
+    }
+
     fn enter_create_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft_generation = self.draft_generation.saturating_add(1);
         self.create_name
             .update(cx, |input, input_cx| input.set_value("", window, input_cx));
         self.create_command
@@ -289,7 +315,7 @@ impl QuickSnippetsDrawer {
     }
 
     fn save_new_snippet(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.is_current_draft_saving() {
             return;
         }
         let raw_name = self.create_name.read(cx).value().to_string();
@@ -324,12 +350,16 @@ impl QuickSnippetsDrawer {
             cx.notify();
             return;
         }
-        self.saving = true;
+        let generation = self.draft_generation;
+        self.saving_generation = Some(generation);
         let repo = self.services.snippets.clone();
         let events = self.events.clone();
         self.services.runtime.clone().spawn(async move {
             let result = repo.save(&snippet).await;
-            if events.send(DrawerEvent::Saved(result)).is_err() {
+            if events
+                .send(DrawerEvent::Saved { generation, result })
+                .is_err()
+            {
                 tracing::debug!("quick snippets drawer closed before save finished");
             }
         });
@@ -709,6 +739,7 @@ impl QuickSnippetsDrawer {
                         IconName::ChevronLeft,
                         palette,
                         cx.listener(|view, _, _, cx| {
+                            view.draft_generation = view.draft_generation.saturating_add(1);
                             view.mode = DrawerMode::Browse;
                             cx.notify();
                         }),
@@ -722,10 +753,13 @@ impl QuickSnippetsDrawer {
                     ),
             )
             .child(
-                ui_button_enabled("quick-snippets-create-save", !self.saving)
-                    .primary()
-                    .label(self.i18n.text("common", "save"))
-                    .on_click(cx.listener(|view, _, _, cx| view.save_new_snippet(cx))),
+                ui_button_enabled(
+                    "quick-snippets-create-save",
+                    !self.is_current_draft_saving(),
+                )
+                .primary()
+                .label(self.i18n.text("common", "save"))
+                .on_click(cx.listener(|view, _, _, cx| view.save_new_snippet(cx))),
             );
 
         let form = v_flex()
@@ -1044,5 +1078,12 @@ mod tests {
         let derived = derive_snippet_name("", &long_cmd);
         assert_eq!(derived.chars().count(), 49);
         assert!(derived.ends_with('…'));
+    }
+
+    #[test]
+    fn stale_save_completion_never_clears_a_newer_snippet_draft() {
+        assert!(should_clear_draft_after_save(1, 1));
+        assert!(!should_clear_draft_after_save(2, 1));
+        assert!(!should_clear_draft_after_save(3, 1));
     }
 }

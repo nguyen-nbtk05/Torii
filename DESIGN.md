@@ -80,39 +80,39 @@ typography:
     fontFeature: "tnum"
   nav:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
-    fontSize: "13.5px"
+    fontSize: "14px"
     fontWeight: 500
     lineHeight: 1.3
   title:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
-    fontSize: "13px"
+    fontSize: "14px"
     fontWeight: 600
     lineHeight: 1.35
   body:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
-    fontSize: "13px"
+    fontSize: "13.5px"
     fontWeight: 400
     lineHeight: 1.4
   help:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
-    fontSize: "11px"
+    fontSize: "12px"
     fontWeight: 400
     lineHeight: 1.35
   label:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
-    fontSize: "10.5px"
+    fontSize: "11px"
     fontWeight: 500
     lineHeight: 1.2
     letterSpacing: "0.48px"
   axis:
     fontFamily: "Segoe UI, Inter, Noto Sans, sans-serif"
-    fontSize: "10px"
+    fontSize: "10.5px"
     fontWeight: 400
     lineHeight: 1.2
     fontFeature: "tnum"
   code:
     fontFamily: "JetBrains Mono, Cascadia Mono, Consolas, monospace"
-    fontSize: "12px"
+    fontSize: "12.5px"
     fontWeight: 400
     lineHeight: 1.45
 rounded:
@@ -123,9 +123,12 @@ rounded:
   panel: "14px"
   card: "16px"
 spacing:
+  xxs: "2px"
   xs: "4px"
+  tight: "6px"
   sm: "8px"
   md: "12px"
+  popover: "14px"
   lg: "16px"
   xl: "20px"
   xxl: "28px"
@@ -160,13 +163,13 @@ components:
     backgroundColor: "{colors.surface-light}"
     textColor: "{colors.ink-primary-light}"
     rounded: "{rounded.card}"
-    height: "144px"
+    height: "156px"
     padding: "16px"
   card-dashed-new:
     backgroundColor: "transparent"
     textColor: "{colors.ink-secondary-light}"
     rounded: "{rounded.card}"
-    height: "144px"
+    height: "156px"
   quick-connect-pill:
     backgroundColor: "{colors.surface-light}"
     textColor: "{colors.ink-primary-light}"
@@ -252,10 +255,10 @@ UI font: `Segoe UI` (Windows) or `Inter, Noto Sans` (Linux). Monospace font: `Je
 - **Quick Connect Hero** (Monospace `16px`): Large borderless input text (`user@host:22`) centered inside the `54px` pill.
 - **Headline Metric (`metric-xl`)** (Semibold `600`, `26px`, `tnum`): One primary figure per Monitor card.
 - **Sidebar Nav** (Medium `500` / Semibold `600` active, `13.5px`): Left navigation labels paired with `16px` Lucide icons.
-- **Title / Row Primary** (Semibold `600`, `13px`): Card titles, server names, and Settings row titles.
-- **Body / Controls** (Regular `400` / Medium `500`, `12.5–13px`): Table cells, pill buttons, and Settings controls.
-- **Help / Subtitle** (Regular `400`, `11px`, `ink-secondary`): One-line Settings descriptions and secondary server notes.
-- **Eyebrow / Table Header (`CapsLabel`)** (Medium `500`, `10.5px`, UPPERCASE, tracking `+0.48px`): Placed outside above Settings cards (`FONT`, `CLIPBOARD`), on `Servers` column headers (`NAME`, `ADDRESS`), and on `ServerCard` metadata labels (`LAST USED`, `IDENTITY`).
+- **Title / Row Primary** (Semibold `600`, `14px`): Card titles, server names, and Settings row titles.
+- **Body / Controls** (Regular `400` / Medium `500`, `13.5px`): Table cells, pill buttons, and Settings controls.
+- **Help / Subtitle** (Regular `400`, `12px`, `ink-secondary`): One-line Settings descriptions and secondary server notes.
+- **Eyebrow / Table Header (`CapsLabel`)** (Medium `500`, `11px`, UPPERCASE, tracking `+0.48px`): Placed outside above Settings cards (`FONT`, `CLIPBOARD`), on `Servers` column headers (`NAME`, `ADDRESS`), and on `ServerCard` metadata labels (`LAST USED`, `IDENTITY`).
 - **Group Label** (Medium `500`, `11px`, sentence case, `ink-tertiary`): Used for sidebar groups (`Manage`, `Sessions`, `Torii`, `Terminal`) and inline folder group headers inside the `Servers` table (`CI`, `Home Lab`, `Production`).
 
 ## Layout
@@ -265,10 +268,10 @@ Torii uses a persistent collapsible Main Sidebar plus flexible Detail Stage with
 - **Window dimensions:** Minimum `940 × 600px`; default unmaximized `1040 × 660px` centered so the full workbench fits comfortably on 1080p high-DPI (`125%`–`150%`) displays.
 - **Main Sidebar:** `196px` default (drag-resizable `176–320px`, collapsed `56px` via `PanelLeft` button or `Ctrl+B`), `34px` rows (`r=9px`, `px=10px`). Active `Sessions` automatically elevate above `Manage` whenever open workspaces exist.
 - **Top Floating Pill Bar:** `52px` uniform header band sharing the `window` backdrop, holding `32px` rounded-pill clusters (`Privacy | Open Terminals...`, `+ New Server`, `Search` pill, Settings `< >` / `Reset` / `Preview`).
-- **Home view:** Two clean states—when no servers are saved, centers a white `68×68px` rounded-`16px` Torii emblem card, `54px` Quick Connect pill (`maxWidth 556px`), smart `"Did you mean ...?"` suggestion slot, single `Open Local Terminal` pill, and subtle version footer; when servers exist, anchors the Quick Connect pill near the top above a responsive `3`-column `ServerCard` grid (`minWidth 260px`, `h=144px`, `gap=12px`, `r=16px`, fitting 3 columns cleanly at `1040px`) finishing with a dashed-border `+ New Server` ghost card.
+- **Home view:** Two clean states—when no servers are saved, centers a white `68×68px` rounded-`16px` Torii emblem card, `54px` Quick Connect pill (`maxWidth 556px`), smart `"Did you mean ...?"` suggestion slot, single `Open Local Terminal` pill, and subtle version footer; when servers exist, anchors the Quick Connect pill near the top above a responsive `3`-column `ServerCard` grid (`minWidth 260px`, `h=156px`, `gap=12px`, `r=16px`, fitting 3 columns cleanly at `1040px`) finishing with a dashed-border `+ New Server` ghost card.
 - **Servers view:** Single elevated `r=16px` paper table card grouping servers under inline folder headers (`CI`, `Home Lab`, `Production`) with right-aligned folder counts, `48px` two-line rows, flat `Files` / `Monitor` text actions, and a soft pill `Connect` button (accented on hover); Local Shell launches cleanly from `Open Terminals...` in the top pill bar.
 - **Snippets view:** Top title + `+ Add Snippet` / `Search` pill bar above a `3`-column `r=16px` card grid previewing `3–4` lines of monospace code per snippet, plus a centered **Parallel Batch Execution Modal** displaying a Vermilion progress bar and side-by-side server output columns.
-- **Settings view:** Three-column shell keeping the Main Sidebar (`Settings` solid Vermilion at bottom), a borderless `188px` Sub-Sidebar (`Torii`: General, Backup & Vault, E2EE Sync, Monitor; `Terminal`: Text, Colors, Behavior & Shell, Keyboard; `About`) with neutral `sub-selected` (`#D7D3CD` / `rgba(255,245,238,0.10)`) active pills and Vermilion-tinted active icons, and a scrollable Detail column of `r=16px` paper cards with inset `1px` hairlines, live `Colors` terminal playground + theme preview grid, and elevated `Keycap` shortcut rows.
+- **Settings view:** Three-column shell keeping the Main Sidebar (`Settings` solid Vermilion at bottom), a borderless `212px` Sub-Sidebar (`Torii`: General, Backup & Vault, E2EE Sync, Monitor; `Terminal`: Text, Colors, Behavior & Shell, Keyboard; `About`) with neutral `sub-selected` (`#D7D3CD` / `rgba(255,245,238,0.10)`) active pills and Vermilion-tinted active icons, and a scrollable Detail column of `r=16px` paper cards with inset `1px` hairlines, live `Colors` terminal playground + theme preview grid, and elevated `Keycap` shortcut rows.
 - **Monitor Dashboard breakpoint:** `>= 760px` renders 2 columns (`16px` gap) with `CoreTile` 8/16 grids (`75%`/`90%` thresholds, WCAG AA ink above `70%`), `15%` peak headroom two-series charts, compact 3-line Multi-GPU blocks, and right-aligned tabular process columns.
 
 ## Elevation and depth

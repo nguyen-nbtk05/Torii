@@ -50,7 +50,9 @@ use crate::app::state::{TabStatus, ToastTone};
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
 use crate::components::ui::{ui_button, ui_button_enabled};
-use crate::theme::{FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_XS, UiPalette};
+use crate::theme::{
+    FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_TIGHT, SPACE_XS, UiPalette,
+};
 
 pub use profile_panel::{
     RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_editor_modal,
@@ -1502,9 +1504,9 @@ impl Render for RemoteDesktopView {
             .min_h(px(44.0))
             .flex_wrap()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(SPACE_TIGHT))
             .px(px(SPACE_SM))
-            .py(px(6.0))
+            .py(px(SPACE_TIGHT))
             .bg(palette.surface)
             .border_b(px(1.0))
             .border_color(palette.hairline)

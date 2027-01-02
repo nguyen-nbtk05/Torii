@@ -74,9 +74,9 @@ use crate::app::i18n::I18n;
 use crate::app::runtime::AsyncRuntime;
 use crate::app::state::{
     AppState, CTRL_HINT_DELAY_MS, FolderFilter, NavSection, PendingDeleteIdentityDialog,
-    PendingHostKeyDialog, PendingPasteDialog, PendingRebootstrapSyncDialog,
-    PendingSshPasswordDialog, PendingTlsVerifyDialog, StatusToast, TabStatus, TerminalInputCommand,
-    TerminalTab, ToastTone, WorkspaceTabTarget, infer_toast_tone,
+    PendingHostKeyDialog, PendingPasteDialog, PendingRebootstrapSyncDialog, PendingTlsVerifyDialog,
+    StatusToast, TabStatus, TerminalInputCommand, TerminalTab, ToastTone, WorkspaceTabTarget,
+    infer_toast_tone,
 };
 use crate::components::ui::{render_floating_overlay_stack, render_status_toast, ui_icon};
 use crate::components::{
@@ -510,7 +510,7 @@ pub struct ToriiApp {
     palette_input: Entity<InputState>,
     ssh_password_username_input: Entity<InputState>,
     ssh_password_input: Entity<InputState>,
-    ssh_password_prompt_synced: bool,
+    ssh_password_prompt_synced_id: Option<u64>,
     palette_scroll_handle: ScrollHandle,
     root_focus_handle: FocusHandle,
     _input_subs: Vec<Subscription>,
@@ -940,7 +940,7 @@ impl ToriiApp {
             palette_input,
             ssh_password_username_input,
             ssh_password_input,
-            ssh_password_prompt_synced: false,
+            ssh_password_prompt_synced_id: None,
             palette_scroll_handle: ScrollHandle::new(),
             root_focus_handle,
             _input_subs: vec![
@@ -1248,16 +1248,7 @@ impl ToriiApp {
                     let error_message = retry_after_password
                         .then(|| self.i18n.text("ssh_auth", "retry_failed_hint").to_string());
                     self.state
-                        .pending_ssh_passwords
-                        .retain(|item| item.tab_id != tab_id);
-                    self.state
-                        .pending_ssh_passwords
-                        .push_back(PendingSshPasswordDialog {
-                            tab_id,
-                            profile,
-                            error_message,
-                        });
-                    self.ssh_password_prompt_synced = false;
+                        .queue_ssh_password_prompt(tab_id, profile, error_message);
                 }
             }
             UiEvent::TabStatusChanged { tab_id, status } => {
@@ -2892,7 +2883,7 @@ impl ToriiApp {
     fn cancel_ssh_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ssh_password_input
             .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-        self.ssh_password_prompt_synced = false;
+        self.ssh_password_prompt_synced_id = None;
         if let Some(pending) = self.state.pending_ssh_passwords.pop_front() {
             self.state.set_tab_status(
                 pending.tab_id,
@@ -2916,14 +2907,15 @@ impl ToriiApp {
         let password = self.ssh_password_input.read(cx).value().to_string();
         self.ssh_password_input
             .update(cx, |input, input_cx| input.set_value("", window, input_cx));
-        self.ssh_password_prompt_synced = false;
 
         if username.is_empty() {
             pending.error_message = Some(self.i18n.text("home", "validation_required").to_string());
+            self.ssh_password_prompt_synced_id = Some(pending.prompt_id);
             self.state.pending_ssh_passwords.push_front(pending);
             cx.notify();
             return;
         }
+        self.ssh_password_prompt_synced_id = None;
 
         pending.profile.username = Some(username.clone());
         pending.profile.name = format!("{username}@{}", pending.profile.host);
@@ -6019,7 +6011,7 @@ impl Render for ToriiApp {
             .child(main_area);
 
         if let Some(dialog) = self.state.pending_ssh_passwords.front().cloned() {
-            if !self.ssh_password_prompt_synced {
+            if self.ssh_password_prompt_synced_id != Some(dialog.prompt_id) {
                 let default_user = dialog.profile.username.clone().unwrap_or_default();
                 self.ssh_password_username_input
                     .update(cx, |input, input_cx| {
@@ -6029,7 +6021,7 @@ impl Render for ToriiApp {
                     input.set_value("", window, input_cx);
                     input.focus(window, input_cx);
                 });
-                self.ssh_password_prompt_synced = true;
+                self.ssh_password_prompt_synced_id = Some(dialog.prompt_id);
             }
             let submit_weak = app_weak.clone();
             let cancel_weak = app_weak.clone();
@@ -6052,7 +6044,7 @@ impl Render for ToriiApp {
                 cx,
             ));
         } else {
-            self.ssh_password_prompt_synced = false;
+            self.ssh_password_prompt_synced_id = None;
         }
 
         if let Some(dialog) = self.state.pending_host_keys.front() {

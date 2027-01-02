@@ -35,8 +35,8 @@ use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::motion::{spring_move, toast_rise_animation};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_NAV_PX, RADIUS_LG, RADIUS_MD,
-    RADIUS_PILL, RADIUS_XS, SIDEBAR_COLLAPSED_PX, SIDEBAR_ROW_HEIGHT_PX, SPACE_MD, SPACE_SM,
-    SPACE_XS, TOP_BAR_HEIGHT_PX, UiPalette,
+    RADIUS_PILL, RADIUS_XS, SIDEBAR_COLLAPSED_PX, SIDEBAR_ROW_HEIGHT_PX, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_TIGHT, SPACE_XS, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Live item counts shown right-aligned beside `Manage` rows when non-zero.
@@ -323,8 +323,8 @@ pub fn render_closed_tab_undo(
     v_flex()
         .id("closed-tab-undo-notice")
         .w_full()
-        .p(px(8.0))
-        .gap(px(6.0))
+        .p(px(SPACE_SM))
+        .gap(px(SPACE_TIGHT))
         .rounded(px(RADIUS_LG))
         .bg(palette.surface_elevated)
         .border(px(1.0))
@@ -383,8 +383,8 @@ pub fn render_closed_tab_undo(
                 .id("undo-reopen-tab")
                 .w_full()
                 .h(px(26.0))
-                .px(px(8.0))
-                .gap(px(5.0))
+                .px(px(SPACE_SM))
+                .gap(px(SPACE_TIGHT))
                 .items_center()
                 .justify_center()
                 .rounded(px(RADIUS_MD))
@@ -1035,8 +1035,8 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         bottom_anchor = bottom_anchor.child(
             h_flex()
                 .w_full()
-                .px(px(if collapsed { 10.0 } else { 16.0 }))
-                .pb(px(6.0))
+                .px(px(if collapsed { 10.0 } else { SPACE_LG }))
+                .pb(px(SPACE_TIGHT))
                 .gap(px(SPACE_XS))
                 .items_center()
                 .when(collapsed, |row| row.justify_center())
@@ -1100,7 +1100,13 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
 
     bottom_anchor = bottom_anchor
         .child(div().w_full().h(px(1.0)).bg(palette.hairline))
-        .child(div().w_full().px(px(10.0)).pt(px(8.0)).child(settings_row));
+        .child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .pt(px(SPACE_SM))
+                .child(settings_row),
+        );
 
     let mut rail = v_flex()
         .relative()

@@ -102,10 +102,13 @@ pub const SERVER_CARD_GAP_PX: f32 = 12.0;
 pub const MONITOR_WIDE_BREAKPOINT_PX: f32 = 760.0;
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 212.0;
 
-/// Strict `4px` spatial rhythm constants.
+/// Strict spatial rhythm constants (`DESIGN.md`).
+pub const SPACE_XXS: f32 = 2.0;
 pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_TIGHT: f32 = 6.0;
 pub const SPACE_SM: f32 = 8.0;
 pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_POPOVER: f32 = 14.0;
 pub const SPACE_LG: f32 = 16.0;
 pub const SPACE_XL: f32 = 20.0;
 pub const SPACE_XXL: f32 = 28.0;

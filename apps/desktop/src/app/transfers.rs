@@ -86,6 +86,27 @@ pub fn format_transfer_bytes(bytes: u64) -> String {
     }
 }
 
+/// Format a transfer failure while always preserving the underlying diagnosis,
+/// adding the remote upload-permission hint only for confirmed remote upload permission failures.
+pub fn format_transfer_error_text(
+    label: &str,
+    error: &str,
+    upload_permission_hint: &str,
+) -> String {
+    let is_upload = label.trim_start().starts_with('↑');
+    let lower = error.to_ascii_lowercase();
+    let is_local_io = lower.contains("local file transfer");
+    let is_remote_upload_permission_denied = is_upload
+        && !is_local_io
+        && (lower.contains("remote directory denied creation of a sibling temporary file")
+            || lower.contains("permission denied"));
+    if is_remote_upload_permission_denied {
+        format!("{upload_permission_hint} ({error})")
+    } else {
+        error.to_string()
+    }
+}
+
 #[derive(Default)]
 pub struct TransferDrawer {
     pub open: bool,
@@ -208,5 +229,46 @@ mod tests {
         drawer.clear_finished();
         assert!(!drawer.open);
         assert!(drawer.rows.is_empty());
+    }
+
+    #[test]
+    fn transfer_error_preserves_diagnosis_and_scopes_permission_hint_to_remote_uploads() {
+        let hint = "Upload denied: no write permission in this remote directory.";
+
+        // Confirmed remote upload permission failures keep the original error alongside the hint.
+        let sibling_denied = "atomic write unavailable: remote directory denied creation of a sibling temporary file";
+        let formatted_sibling = format_transfer_error_text("↑ app.conf", sibling_denied, hint);
+        assert!(formatted_sibling.contains(hint));
+        assert!(formatted_sibling.contains(sibling_denied));
+
+        let sftp_denied = "SFTP protocol error: Permission denied";
+        let formatted_sftp = format_transfer_error_text("↑ app.conf", sftp_denied, hint);
+        assert!(formatted_sftp.contains(hint));
+        assert!(formatted_sftp.contains(sftp_denied));
+
+        // Non-permission AtomicWriteUnavailable reasons must not be mislabeled as permission errors.
+        let no_posix_rename = "atomic write unavailable: server lacks posix-rename@openssh.com";
+        assert_eq!(
+            format_transfer_error_text("↑ app.conf", no_posix_rename, hint),
+            no_posix_rename
+        );
+
+        let symlink_dest =
+            "atomic write unavailable: destination is a symbolic link or non-regular file";
+        assert_eq!(
+            format_transfer_error_text("↑ app.conf", symlink_dest, hint),
+            symlink_dest
+        );
+
+        // Local download/upload filesystem permission errors must keep their original message.
+        let local_denied = "local file transfer: Permission denied (os error 13)";
+        assert_eq!(
+            format_transfer_error_text("↓ backup.tar", local_denied, hint),
+            local_denied
+        );
+        assert_eq!(
+            format_transfer_error_text("↑ local.txt", local_denied, hint),
+            local_denied
+        );
     }
 }
