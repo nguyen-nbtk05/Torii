@@ -6,8 +6,7 @@ use domain::model::{
     SyncSettings,
 };
 use domain::{DomainError, DomainResult};
-use gpui_kit::base::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -19,10 +18,52 @@ use gpui_kit::{
 use crate::app::i18n::I18n;
 use crate::app::state::{BackupUiState, SyncUiState};
 use crate::app::vault_store::VaultUiStatus;
+use crate::components::ui::{ui_button, ui_button_enabled};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
-    FONT_HELP_PX, FONT_LABEL_PX, RADIUS_CARD, SPACE_LG, SPACE_MD, SPACE_XS, UiPalette,
+    FONT_HELP_PX, FONT_LABEL_PX, RADIUS_CARD, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, UiPalette,
 };
+
+fn labeled_field(
+    label: &str,
+    min_width_px: f32,
+    input: AnyElement,
+    palette: UiPalette,
+) -> AnyElement {
+    v_flex()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .flex_basis(relative(0.0))
+        .min_w(px(min_width_px))
+        .gap(px(SPACE_XS))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
+                .child(label.to_string()),
+        )
+        .child(input)
+        .into_any_element()
+}
+
+fn full_width_labeled_field(label: &str, input: AnyElement, palette: UiPalette) -> AnyElement {
+    v_flex()
+        .w_full()
+        .min_w(px(0.0))
+        .gap(px(SPACE_XS))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
+                .child(label.to_string()),
+        )
+        .child(input)
+        .into_any_element()
+}
 
 /// Form inputs for encrypted `.torii-backup` export and restore.
 pub struct BackupForm {
@@ -782,48 +823,46 @@ pub fn render_backup_card(
                 .text_color(palette.ink_secondary)
                 .child(i18n.text("backup", "description").to_string()),
         )
-        .child(
-            v_flex()
-                .gap(rems(0.25))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(i18n.text("backup", "file_path").to_string()),
-                )
-                .child(Input::new(&form.path)),
-        )
+        .child(full_width_labeled_field(
+            i18n.text("backup", "file_path"),
+            Input::new(&form.path).into_any_element(),
+            palette,
+        ))
         .child(
             h_flex()
-                .gap(rems(0.5))
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .child(Input::new(&form.passphrase).mask_toggle()),
-                )
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .child(Input::new(&form.confirm_passphrase).mask_toggle()),
-                ),
+                .w_full()
+                .gap(px(SPACE_MD))
+                .flex_wrap()
+                .child(labeled_field(
+                    i18n.text("backup", "passphrase"),
+                    210.0,
+                    Input::new(&form.passphrase)
+                        .mask_toggle()
+                        .into_any_element(),
+                    palette,
+                ))
+                .child(labeled_field(
+                    i18n.text("backup", "confirm_passphrase"),
+                    210.0,
+                    Input::new(&form.confirm_passphrase)
+                        .mask_toggle()
+                        .into_any_element(),
+                    palette,
+                )),
         )
         .child(
             h_flex()
                 .gap(rems(0.5))
                 .flex_wrap()
                 .child(
-                    Button::new("backup-include-secrets")
+                    ui_button("backup-include-secrets")
                         .label(i18n.text("backup", "include_secrets"))
                         .when(backup_ui.include_secrets, ButtonVariants::primary)
                         .when(!backup_ui.include_secrets, ButtonVariants::ghost)
                         .on_click(move |_e, w, cx| toggle_sec(w, cx)),
                 )
                 .child(
-                    Button::new("backup-mode-merge")
+                    ui_button("backup-mode-merge")
                         .label(i18n.text("backup", "mode_merge"))
                         .when(
                             backup_ui.mode == BackupRestoreMode::Merge,
@@ -836,7 +875,7 @@ pub fn render_backup_card(
                         .on_click(move |_e, w, cx| merge_cb(BackupRestoreMode::Merge, w, cx)),
                 )
                 .child(
-                    Button::new("backup-mode-replace")
+                    ui_button("backup-mode-replace")
                         .label(i18n.text("backup", "mode_replace"))
                         .when(
                             backup_ui.mode == BackupRestoreMode::Replace,
@@ -854,16 +893,14 @@ pub fn render_backup_card(
                 .gap(rems(0.5))
                 .justify_end()
                 .child(
-                    Button::new("backup-import-btn")
+                    ui_button_enabled("backup-import-btn", !backup_ui.in_progress)
                         .ghost()
-                        .disabled(backup_ui.in_progress)
                         .label(i18n.text("backup", "import_button"))
                         .on_click(move |_e, w, cx| import_cb(w, cx)),
                 )
                 .child(
-                    Button::new("backup-export-btn")
+                    ui_button_enabled("backup-export-btn", !backup_ui.in_progress)
                         .primary()
-                        .disabled(backup_ui.in_progress)
                         .label(i18n.text("backup", "export_button"))
                         .on_click(move |_e, w, cx| export_cb(w, cx)),
                 ),
@@ -980,20 +1017,28 @@ pub fn render_vault_card(
                 .child(i18n.text("vault", "description").to_string()),
         )
         .child(
+            h_flex().w_full().items_center().flex_wrap().child(
+                ui_button("vault-enable-toggle")
+                    .label(i18n.text("vault", "enable_toggle"))
+                    .when(settings.use_local_vault, ButtonVariants::primary)
+                    .when(!settings.use_local_vault, ButtonVariants::ghost)
+                    .on_click(move |_e, w, cx| toggle_cb(w, cx)),
+            ),
+        )
+        .child(
             h_flex()
-                .gap(rems(0.5))
-                .items_center()
+                .w_full()
+                .gap(px(SPACE_SM))
+                .items_end()
                 .flex_wrap()
+                .child(labeled_field(
+                    i18n.text("vault", "auto_lock_mins"),
+                    210.0,
+                    Input::new(&form.auto_lock_mins).into_any_element(),
+                    palette,
+                ))
                 .child(
-                    Button::new("vault-enable-toggle")
-                        .label(i18n.text("vault", "enable_toggle"))
-                        .when(settings.use_local_vault, ButtonVariants::primary)
-                        .when(!settings.use_local_vault, ButtonVariants::ghost)
-                        .on_click(move |_e, w, cx| toggle_cb(w, cx)),
-                )
-                .child(div().w(px(180.0)).child(Input::new(&form.auto_lock_mins)))
-                .child(
-                    Button::new("vault-save-autolock")
+                    ui_button("vault-save-autolock")
                         .ghost()
                         .label(i18n.text("common", "save"))
                         .on_click(move |_e, w, cx| auto_lock_cb(w, cx)),
@@ -1001,43 +1046,54 @@ pub fn render_vault_card(
         );
 
     if !local_vault_initialized {
-        card = card.child(
-            h_flex()
-                .gap(rems(0.5))
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .child(Input::new(&form.master_password).mask_toggle()),
-                )
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .child(Input::new(&form.confirm_password).mask_toggle()),
-                )
-                .child(
-                    Button::new("vault-create-btn")
+        card = card
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(SPACE_MD))
+                    .flex_wrap()
+                    .child(labeled_field(
+                        i18n.text("vault", "master_password"),
+                        210.0,
+                        Input::new(&form.master_password)
+                            .mask_toggle()
+                            .into_any_element(),
+                        palette,
+                    ))
+                    .child(labeled_field(
+                        i18n.text("vault", "confirm_password"),
+                        210.0,
+                        Input::new(&form.confirm_password)
+                            .mask_toggle()
+                            .into_any_element(),
+                        palette,
+                    )),
+            )
+            .child(
+                h_flex().w_full().justify_end().child(
+                    ui_button("vault-create-btn")
                         .primary()
                         .label(i18n.text("vault", "create_button"))
                         .on_click(move |_e, w, cx| create_cb(w, cx)),
                 ),
-        );
+            );
     } else if !local_vault_unlocked {
         card = card.child(
             h_flex()
-                .gap(rems(0.5))
+                .w_full()
+                .gap(px(SPACE_SM))
+                .items_end()
+                .flex_wrap()
+                .child(labeled_field(
+                    i18n.text("vault", "master_password"),
+                    210.0,
+                    Input::new(&form.master_password)
+                        .mask_toggle()
+                        .into_any_element(),
+                    palette,
+                ))
                 .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .child(Input::new(&form.master_password).mask_toggle()),
-                )
-                .child(
-                    Button::new("vault-unlock-btn")
+                    ui_button("vault-unlock-btn")
                         .primary()
                         .label(i18n.text("vault", "unlock_button"))
                         .on_click(move |_e, w, cx| unlock_cb(w, cx)),
@@ -1047,42 +1103,48 @@ pub fn render_vault_card(
         card = card
             .child(
                 h_flex().justify_end().child(
-                    Button::new("vault-lock-btn")
+                    ui_button("vault-lock-btn")
                         .danger()
                         .label(i18n.text("vault", "lock_button"))
                         .on_click(move |_e, w, cx| lock_cb(w, cx)),
                 ),
             )
+            .child(full_width_labeled_field(
+                i18n.text("vault", "current_password"),
+                Input::new(&form.current_password)
+                    .mask_toggle()
+                    .into_any_element(),
+                palette,
+            ))
             .child(
                 h_flex()
-                    .gap(rems(0.5))
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.current_password).mask_toggle()),
-                    )
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.new_password).mask_toggle()),
-                    )
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.confirm_password).mask_toggle()),
-                    )
-                    .child(
-                        Button::new("vault-rotate-btn")
-                            .ghost()
-                            .label(i18n.text("vault", "rotate_button"))
-                            .on_click(move |_e, w, cx| rotate_cb(w, cx)),
-                    ),
+                    .w_full()
+                    .gap(px(SPACE_MD))
+                    .flex_wrap()
+                    .child(labeled_field(
+                        i18n.text("vault", "new_password"),
+                        210.0,
+                        Input::new(&form.new_password)
+                            .mask_toggle()
+                            .into_any_element(),
+                        palette,
+                    ))
+                    .child(labeled_field(
+                        i18n.text("vault", "confirm_password"),
+                        210.0,
+                        Input::new(&form.confirm_password)
+                            .mask_toggle()
+                            .into_any_element(),
+                        palette,
+                    )),
+            )
+            .child(
+                h_flex().w_full().justify_end().child(
+                    ui_button("vault-rotate-btn")
+                        .ghost()
+                        .label(i18n.text("vault", "rotate_button"))
+                        .on_click(move |_e, w, cx| rotate_cb(w, cx)),
+                ),
             );
     }
 
@@ -1116,7 +1178,7 @@ pub fn render_sync_card(
         let cb = callbacks.on_set_sync_backend_kind.clone();
         let active = form.backend_kind == kind;
         kind_row = kind_row.child(
-            Button::new(id)
+            ui_button(id)
                 .label(i18n.text("sync", key))
                 .when(active, ButtonVariants::primary)
                 .when(!active, ButtonVariants::ghost)
@@ -1144,7 +1206,7 @@ pub fn render_sync_card(
                         .child(i18n.text("sync", "title").to_uppercase()),
                 )
                 .child(
-                    Button::new("sync-enabled-toggle")
+                    ui_button("sync-enabled-toggle")
                         .label(i18n.text("sync", "enabled_toggle"))
                         .when(settings.sync.enabled, ButtonVariants::primary)
                         .when(!settings.sync.enabled, ButtonVariants::ghost)
@@ -1161,91 +1223,130 @@ pub fn render_sync_card(
 
     match form.backend_kind {
         SyncBackendKind::WebDav => {
-            card = card.child(
-                h_flex()
-                    .gap(rems(0.5))
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.endpoint)),
-                    )
-                    .child(div().w(px(180.0)).child(Input::new(&form.username)))
-                    .child(
-                        div()
-                            .w(px(220.0))
-                            .child(Input::new(&form.backend_secret).mask_toggle()),
-                    ),
-            );
+            card = card
+                .child(full_width_labeled_field(
+                    i18n.text("sync", "endpoint"),
+                    Input::new(&form.endpoint).into_any_element(),
+                    palette,
+                ))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(SPACE_MD))
+                        .flex_wrap()
+                        .child(labeled_field(
+                            i18n.text("sync", "username"),
+                            210.0,
+                            Input::new(&form.username).into_any_element(),
+                            palette,
+                        ))
+                        .child(labeled_field(
+                            i18n.text("sync", "secret_label"),
+                            210.0,
+                            Input::new(&form.backend_secret)
+                                .mask_toggle()
+                                .into_any_element(),
+                            palette,
+                        )),
+                );
         }
         SyncBackendKind::S3 => {
             card = card
+                .child(full_width_labeled_field(
+                    i18n.text("sync", "endpoint"),
+                    Input::new(&form.endpoint).into_any_element(),
+                    palette,
+                ))
                 .child(
                     h_flex()
-                        .gap(rems(0.5))
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .child(Input::new(&form.endpoint)),
-                        )
-                        .child(div().w(px(140.0)).child(Input::new(&form.region)))
-                        .child(div().w(px(160.0)).child(Input::new(&form.bucket))),
+                        .w_full()
+                        .gap(px(SPACE_MD))
+                        .flex_wrap()
+                        .child(labeled_field(
+                            i18n.text("sync", "region"),
+                            140.0,
+                            Input::new(&form.region).into_any_element(),
+                            palette,
+                        ))
+                        .child(labeled_field(
+                            i18n.text("sync", "bucket"),
+                            150.0,
+                            Input::new(&form.bucket).into_any_element(),
+                            palette,
+                        ))
+                        .child(labeled_field(
+                            i18n.text("sync", "prefix"),
+                            150.0,
+                            Input::new(&form.prefix).into_any_element(),
+                            palette,
+                        )),
                 )
                 .child(
                     h_flex()
-                        .gap(rems(0.5))
-                        .items_center()
-                        .child(div().w(px(150.0)).child(Input::new(&form.prefix)))
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .child(Input::new(&form.access_key_id)),
-                        )
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .child(Input::new(&form.backend_secret).mask_toggle()),
-                        )
-                        .child(
-                            Button::new("sync-s3-path-style")
-                                .label(i18n.text("sync", "path_style"))
-                                .when(form.path_style, ButtonVariants::primary)
-                                .when(!form.path_style, ButtonVariants::ghost)
-                                .on_click(move |_e, w, cx| toggle_path_style(w, cx)),
-                        ),
+                        .w_full()
+                        .gap(px(SPACE_MD))
+                        .flex_wrap()
+                        .child(labeled_field(
+                            i18n.text("sync", "access_key_id"),
+                            210.0,
+                            Input::new(&form.access_key_id).into_any_element(),
+                            palette,
+                        ))
+                        .child(labeled_field(
+                            i18n.text("sync", "secret_label"),
+                            210.0,
+                            Input::new(&form.backend_secret)
+                                .mask_toggle()
+                                .into_any_element(),
+                            palette,
+                        )),
+                )
+                .child(
+                    h_flex().w_full().items_center().child(
+                        ui_button("sync-s3-path-style")
+                            .label(i18n.text("sync", "path_style"))
+                            .when(form.path_style, ButtonVariants::primary)
+                            .when(!form.path_style, ButtonVariants::ghost)
+                            .on_click(move |_e, w, cx| toggle_path_style(w, cx)),
+                    ),
                 );
         }
         SyncBackendKind::Git => {
             card = card
+                .child(full_width_labeled_field(
+                    i18n.text("sync", "remote_url"),
+                    Input::new(&form.remote_url).into_any_element(),
+                    palette,
+                ))
                 .child(
                     h_flex()
-                        .gap(rems(0.5))
-                        .child(
-                            div()
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .flex_basis(relative(0.0))
-                                .child(Input::new(&form.remote_url)),
-                        )
-                        .child(div().w(px(120.0)).child(Input::new(&form.branch)))
-                        .child(div().w(px(180.0)).child(Input::new(&form.local_directory)))
-                        .child(
-                            div()
-                                .w(px(200.0))
-                                .child(Input::new(&form.backend_secret).mask_toggle()),
-                        ),
+                        .w_full()
+                        .gap(px(SPACE_MD))
+                        .flex_wrap()
+                        .child(labeled_field(
+                            i18n.text("sync", "branch"),
+                            150.0,
+                            Input::new(&form.branch).into_any_element(),
+                            palette,
+                        ))
+                        .child(labeled_field(
+                            i18n.text("sync", "local_directory"),
+                            230.0,
+                            Input::new(&form.local_directory).into_any_element(),
+                            palette,
+                        )),
                 )
+                .child(full_width_labeled_field(
+                    i18n.text("sync", "secret_label"),
+                    Input::new(&form.backend_secret)
+                        .mask_toggle()
+                        .into_any_element(),
+                    palette,
+                ))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_secondary)
                         .child(i18n.text("sync", "git_credential_hint").to_string()),
                 );
         }
@@ -1254,19 +1355,23 @@ pub fn render_sync_card(
     card = card
         .child(
             h_flex()
-                .gap(rems(0.5))
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .child(Input::new(&form.passphrase).mask_toggle()),
-                )
-                .child(
-                    div()
-                        .w(px(220.0))
-                        .child(Input::new(&form.auto_interval_mins)),
-                ),
+                .w_full()
+                .gap(px(SPACE_MD))
+                .flex_wrap()
+                .child(labeled_field(
+                    i18n.text("sync", "passphrase"),
+                    220.0,
+                    Input::new(&form.passphrase)
+                        .mask_toggle()
+                        .into_any_element(),
+                    palette,
+                ))
+                .child(labeled_field(
+                    i18n.text("sync", "auto_interval_mins"),
+                    220.0,
+                    Input::new(&form.auto_interval_mins).into_any_element(),
+                    palette,
+                )),
         )
         .child(
             h_flex()
@@ -1274,30 +1379,26 @@ pub fn render_sync_card(
                 .justify_end()
                 .flex_wrap()
                 .child(
-                    Button::new("sync-save-btn")
+                    ui_button_enabled("sync-save-btn", !sync_ui.in_progress)
                         .ghost()
-                        .disabled(sync_ui.in_progress)
                         .label(i18n.text("sync", "save_config"))
                         .on_click(move |_e, w, cx| save_cb(w, cx)),
                 )
                 .child(
-                    Button::new("sync-test-btn")
+                    ui_button_enabled("sync-test-btn", !sync_ui.in_progress)
                         .ghost()
-                        .disabled(sync_ui.in_progress)
                         .label(i18n.text("sync", "test_connection"))
                         .on_click(move |_e, w, cx| test_cb(w, cx)),
                 )
                 .child(
-                    Button::new("sync-rebootstrap-btn")
+                    ui_button_enabled("sync-rebootstrap-btn", !sync_ui.in_progress)
                         .danger()
-                        .disabled(sync_ui.in_progress)
                         .label(i18n.text("sync", "rebootstrap"))
                         .on_click(move |_e, w, cx| rebootstrap_cb(w, cx)),
                 )
                 .child(
-                    Button::new("sync-now-btn")
+                    ui_button_enabled("sync-now-btn", !sync_ui.in_progress)
                         .primary()
-                        .disabled(sync_ui.in_progress)
                         .label(i18n.text("sync", "sync_now"))
                         .on_click(move |_e, w, cx| sync_cb(w, cx)),
                 ),

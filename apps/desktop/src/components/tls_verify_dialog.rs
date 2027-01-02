@@ -1,13 +1,14 @@
 //! RDP TLS certificate trust-on-first-use (TOFU) verification dialog.
 
 use domain::model::TlsTrustDecision;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{AnimationExt, App, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::app::i18n::I18n;
 use crate::app::state::PendingTlsVerifyDialog;
 use crate::components::ValueCallback;
+use crate::components::ui::ui_button;
 use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{RADIUS_LG, RADIUS_MD, UiPalette};
 
@@ -72,21 +73,21 @@ pub fn render_tls_verify_dialog(
                 .gap(rems(0.5))
                 .justify_end()
                 .child(
-                    Button::new("rdp-tls-reject")
+                    ui_button("rdp-tls-reject")
                         .label(i18n.text("remote_desktop", "tls_reject"))
                         .on_click(move |_event, window, cx| {
                             reject_cb(TlsTrustDecision::Reject, window, cx)
                         }),
                 )
                 .child(
-                    Button::new("rdp-tls-once")
+                    ui_button("rdp-tls-once")
                         .label(i18n.text("remote_desktop", "tls_trust_once"))
                         .on_click(move |_event, window, cx| {
                             once_cb(TlsTrustDecision::TrustOnce, window, cx)
                         }),
                 )
                 .child(
-                    Button::new("rdp-tls-save")
+                    ui_button("rdp-tls-save")
                         .primary()
                         .label(i18n.text("remote_desktop", "tls_trust_save"))
                         .on_click(move |_event, window, cx| {

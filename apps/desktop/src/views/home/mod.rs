@@ -2,20 +2,18 @@
 //!
 //! - **Empty state** (no saved servers): calm centered white rounded Torii logo card on the
 //!   warm mineral window canvas, borderless Quick Connect pill, `"Did you mean ...?"`
-//!   autocomplete suggestion chip, single `Open Local Terminal` pill, and subtle version footer.
-//! - **Populated state**: floating `+ New Server` top pill, borderless Quick Connect pill,
-//!   `Servers N` + `Show All` header, shadow-lifted `r=16px` `ServerCard` grid (`h=144px`), and
-//!   final dashed `+ New Server` ghost card.
+//!   autocomplete suggestion chip, and subtle version footer.
+//! - **Populated state**: floating `+ New Server` top pill, compact centered Torii logo card +
+//!   Quick Connect pill, `Servers N` + `Show All` header, shadow-lifted `r=16px` `ServerCard`
+//!   grid (`h=144px`), and final dashed `+ New Server` ghost card.
 
 pub mod quick_connect;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
-use domain::model::{
-    Folder, Identity, LocalShellProfile, MonitorSample, ServerId, ServerProfile, TransportKind,
-};
+use domain::model::{Folder, Identity, MonitorSample, ServerId, ServerProfile, TransportKind};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
@@ -27,14 +25,16 @@ use gpui_kit::{
 
 use self::quick_connect::{
     compute_grid_columns, format_redacted_suggestion, parse_quick_connect_input,
-    resolve_quick_connect_port, suggest_quick_connect,
+    suggest_quick_connect,
 };
 use crate::app::i18n::I18n;
 use crate::app::workspace::PaneTool;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{primary_pill_button, torii_svg_mark, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
-use crate::theme::motion::{hover_mix, mix_hsla, page_arrival_animation, spring_meter};
+use crate::theme::motion::{
+    DURATION_MOVE_MS, ease_arrival, hover_mix, mix_hsla, page_arrival_animation, spring_meter,
+};
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_TITLE_PX,
     PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SERVER_CARD_GAP_PX,
@@ -42,25 +42,9 @@ use crate::theme::{
     SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
-/// Selected Quick Connect transport mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuickTransportMode {
-    DirectTcp,
-    ProxyJump,
-    CloudflareAccessWs,
-}
-
-/// Form input entities owned by the Home Quick Connect view.
+/// Form input entity owned by the Home Quick Connect view.
 pub struct QuickConnectForm {
     pub command: Entity<InputState>,
-    pub host: Entity<InputState>,
-    pub port: Entity<InputState>,
-    pub username: Entity<InputState>,
-    pub password: Entity<InputState>,
-    pub cf_hostname: Entity<InputState>,
-    pub mode: QuickTransportMode,
-    pub selected_jump_server: Option<ServerId>,
-    pub options_expanded: bool,
 }
 
 /// Props passed to [`render_home_view`].
@@ -72,15 +56,11 @@ pub struct HomeViewProps<'a> {
     pub connected_servers: &'a HashSet<ServerId>,
     pub latest_samples: &'a HashMap<ServerId, MonitorSample>,
     pub recent_commands: &'a VecDeque<String>,
-    pub local_shells: &'a [LocalShellProfile],
-    pub has_local_tab: bool,
     pub hovered_server_id: Option<ServerId>,
     pub redaction: PrivacyRedactionLevel,
     pub container_width_px: f32,
+    pub servers_collapsed: bool,
     pub i18n: &'a I18n,
-    pub on_select_mode: ValueCallback<QuickTransportMode>,
-    pub on_select_jump: ValueCallback<Option<ServerId>>,
-    pub on_toggle_options: ActionCallback,
     pub on_quick_connect: ActionCallback,
     pub on_apply_suggestion: ValueCallback<String>,
     pub on_run_recent_command: ValueCallback<String>,
@@ -89,7 +69,56 @@ pub struct HomeViewProps<'a> {
     pub on_hover_server: ValueCallback<(ServerId, bool)>,
     pub on_new_server: ActionCallback,
     pub on_show_all_servers: ActionCallback,
-    pub on_open_local: ValueCallback<usize>,
+    pub on_toggle_servers_collapsed: ActionCallback,
+}
+
+/// Synchronized interpolated geometry for Home's smooth Hide/Show Servers transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomeHeroMetrics {
+    pub logo_box_px: f32,
+    pub logo_svg_px: f32,
+    pub hero_top_pad_px: f32,
+    pub grid_top_gap_px: f32,
+    pub grid_height_px: f32,
+    pub grid_opacity: f32,
+    pub collapsed_pill_opacity: f32,
+}
+
+/// Compute synchronized hero centering, logo scale, and grid reveal geometry for `reveal ∈ [0, 1]`.
+pub fn compute_home_hero_metrics(
+    viewport_h_px: f32,
+    reveal: f32,
+    row_count: usize,
+) -> HomeHeroMetrics {
+    let t = reveal.clamp(0.0, 1.0);
+    let logo_box_px = 68.0 - 12.0 * t;
+    let logo_svg_px = 38.0 - 6.0 * t;
+    let avail_h = (viewport_h_px - TOP_BAR_HEIGHT_PX - 40.0).max(280.0);
+    let centered_top = ((avail_h - 210.0) * 0.44).max(20.0);
+    let hero_top_pad_px = centered_top * (1.0 - t) + SPACE_XS * t;
+    let full_grid_h = if row_count == 0 {
+        0.0
+    } else {
+        SPACE_XL
+            + 28.0
+            + SPACE_MD
+            + (row_count as f32) * SERVER_CARD_HEIGHT_PX
+            + (row_count.saturating_sub(1) as f32) * SERVER_CARD_GAP_PX
+            + 28.0
+    };
+    let grid_height_px = full_grid_h * t;
+    let grid_opacity = ((t - 0.12) / 0.88).clamp(0.0, 1.0);
+    let grid_top_gap_px = SPACE_XL * t;
+    let collapsed_pill_opacity = ((0.88 - t) / 0.88).clamp(0.0, 1.0);
+    HomeHeroMetrics {
+        logo_box_px,
+        logo_svg_px,
+        hero_top_pad_px,
+        grid_top_gap_px,
+        grid_height_px,
+        grid_opacity,
+        collapsed_pill_opacity,
+    }
 }
 
 /// Shared shadow-lifted `ServerCard` (`minWidth 260px`, `h=144px`, `r=16px`) reused across
@@ -190,7 +219,8 @@ pub fn render_server_card(
         .flex_basis(relative(0.0))
         .min_w(px(SERVER_CARD_MIN_WIDTH_PX))
         .h(px(SERVER_CARD_HEIGHT_PX))
-        .p(px(14.0))
+        .px(px(12.0))
+        .py(px(14.0))
         .justify_between()
         .rounded(px(RADIUS_CARD))
         .bg(card_bg)
@@ -279,14 +309,14 @@ pub fn render_server_card(
             // Action pill row: Indigo `Connect` + soft `Files` + soft `Monitor`.
             h_flex()
                 .w_full()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .items_center()
                 .child(
                     h_flex()
                         .id(ElementId::Name(format!("{id_prefix}-term-{sid}").into()))
                         .h(px(28.0))
-                        .px(px(12.0))
-                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .gap(px(4.0))
                         .items_center()
                         .justify_center()
                         .rounded(px(RADIUS_PILL))
@@ -299,9 +329,10 @@ pub fn render_server_card(
                         .child(ui_icon(IconName::SquareTerminal, 13.0, palette.on_accent))
                         .child(
                             div()
-                                .text_size(px(FONT_HELP_PX + 0.5))
+                                .text_size(px(FONT_HELP_PX - 0.5))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.on_accent)
+                                .whitespace_nowrap()
                                 .child(i18n.text("common", "connect").to_string()),
                         ),
                 )
@@ -362,8 +393,8 @@ fn card_secondary_pill(
     h_flex()
         .id(ElementId::Name(id.into()))
         .h(px(28.0))
-        .px(px(10.0))
-        .gap(px(5.0))
+        .px(px(8.0))
+        .gap(px(4.0))
         .items_center()
         .justify_center()
         .rounded(px(RADIUS_PILL))
@@ -374,9 +405,10 @@ fn card_secondary_pill(
         .child(ui_icon(icon, 13.0, palette.ink_secondary))
         .child(
             div()
-                .text_size(px(FONT_HELP_PX + 0.5))
+                .text_size(px(FONT_HELP_PX - 0.5))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.ink_primary)
+                .whitespace_nowrap()
                 .child(label.to_string()),
         )
 }
@@ -480,15 +512,11 @@ pub fn render_home_view(
         connected_servers,
         latest_samples,
         recent_commands,
-        local_shells,
-        has_local_tab,
         hovered_server_id,
         redaction,
         container_width_px,
+        servers_collapsed,
         i18n,
-        on_select_mode,
-        on_select_jump,
-        on_toggle_options,
         on_quick_connect,
         on_apply_suggestion,
         on_run_recent_command,
@@ -497,16 +525,12 @@ pub fn render_home_view(
         on_hover_server,
         on_new_server,
         on_show_all_servers,
-        on_open_local,
+        on_toggle_servers_collapsed,
     } = props;
 
     let palette = UiPalette::of(cx);
     let cmd_value = form.command.read(cx).value().to_string();
-    let drawer_port_value = form.port.read(cx).value().to_string();
     let parsed = parse_quick_connect_input(&cmd_value);
-    let resolved_port = parsed
-        .as_ref()
-        .map(|p| resolve_quick_connect_port(p, Some(&drawer_port_value)));
     let has_text = !cmd_value.trim().is_empty();
     let suggestion = suggest_quick_connect(&cmd_value, recent_commands, servers);
     let is_empty = servers.is_empty();
@@ -529,11 +553,6 @@ pub fn render_home_view(
 
     // Borderless floating Quick Connect Hero Pill (`max_w=556px`, `h=54px`, `r=9999px`).
     let connect_cb = on_quick_connect;
-    let pill_bg = if is_empty {
-        palette.surface_elevated
-    } else {
-        palette.surface
-    };
     let hero_capsule = h_flex()
         .w_full()
         .max_w(px(556.0))
@@ -543,7 +562,7 @@ pub fn render_home_view(
         .gap(px(10.0))
         .items_center()
         .rounded(px(RADIUS_PILL))
-        .bg(pill_bg)
+        .bg(palette.surface_elevated)
         .border(px(if parsed.is_some() { 1.5 } else { 1.0 }))
         .border_color(if parsed.is_some() {
             palette.accent
@@ -613,56 +632,12 @@ pub fn render_home_view(
             palette.series_secondary,
             palette,
         ));
-        match resolved_port {
-            Some(Ok(effective_port)) => {
-                feedback_slot = feedback_slot.child(token_pill(
-                    i18n.text("home", "pill_port"),
-                    &effective_port.to_string(),
-                    palette.ink_secondary,
-                    palette,
-                ));
-            }
-            Some(Err(_)) => {
-                feedback_slot = feedback_slot.child(token_pill(
-                    i18n.text("home", "pill_port"),
-                    i18n.text("home", "invalid_port"),
-                    palette.warning,
-                    palette,
-                ));
-            }
-            None => {}
-        }
-        match form.mode {
-            QuickTransportMode::DirectTcp => {}
-            QuickTransportMode::ProxyJump => {
-                let bastion_name = form
-                    .selected_jump_server
-                    .and_then(|id| servers.iter().find(|s| s.id == id))
-                    .map(|s| {
-                        if redaction.hides_names() {
-                            "••••••"
-                        } else {
-                            s.name.as_str()
-                        }
-                    })
-                    .unwrap_or("?");
-                let route_label = i18n.format("home", "route_via", &[("bastion", bastion_name)]);
-                feedback_slot = feedback_slot.child(token_pill(
-                    i18n.text("home", "pill_route"),
-                    &route_label,
-                    palette.warning,
-                    palette,
-                ));
-            }
-            QuickTransportMode::CloudflareAccessWs => {
-                feedback_slot = feedback_slot.child(token_pill(
-                    i18n.text("home", "pill_route"),
-                    i18n.text("home", "transport_cloudflare"),
-                    palette.warning,
-                    palette,
-                ));
-            }
-        }
+        feedback_slot = feedback_slot.child(token_pill(
+            i18n.text("home", "pill_port"),
+            &parsed.port.to_string(),
+            palette.ink_secondary,
+            palette,
+        ));
     }
 
     if let Some(suggested) = &suggestion {
@@ -705,271 +680,88 @@ pub fn render_home_view(
                 .text_color(palette.warning)
                 .child(i18n.text("home", "invalid_command").to_string()),
         );
-    } else if !has_text && is_empty && !local_shells.is_empty() {
-        let open_local_cb = on_open_local;
-        feedback_slot = feedback_slot.child(
-            h_flex()
-                .id("home-open-local-terminal")
-                .h(px(30.0))
-                .px(px(12.0))
-                .gap(px(6.0))
-                .items_center()
-                .rounded(px(RADIUS_MD))
-                .bg(palette.pill)
-                .border(px(1.0))
-                .border_color(palette.hairline)
-                .shadow(palette.pill_shadow())
-                .cursor_pointer()
-                .hover(move |s| s.bg(palette.surface_elevated))
-                .on_click(move |_ev, window, cx| open_local_cb(0, window, cx))
-                .when(has_local_tab, |row| {
-                    row.child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(palette.success),
-                    )
-                })
-                .child(ui_icon(IconName::Terminal, 13.0, palette.ink_primary))
-                .child(
-                    div()
-                        .text_size(px(FONT_HELP_PX + 0.5))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.ink_primary)
-                        .child(i18n.text("home", "open_local_terminal").to_string()),
-                ),
-        );
     }
 
-    feedback_slot = feedback_slot.child(
-        h_flex()
-            .id("qc-toggle-options")
-            .h(px(26.0))
-            .px(px(10.0))
-            .gap(px(5.0))
-            .items_center()
-            .rounded(px(RADIUS_PILL))
-            .cursor_pointer()
-            .hover(move |s| s.bg(palette.row_hover))
-            .on_click(move |_ev, window, cx| on_toggle_options(window, cx))
-            .child(ui_icon(
-                IconName::SlidersHorizontal,
-                12.0,
-                palette.ink_tertiary,
-            ))
-            .child(
-                div()
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.ink_secondary)
-                    .child(i18n.text("home", "options_toggle").to_string()),
-            ),
+    let version_label = i18n.format(
+        "home",
+        "version_footer",
+        &[("version", env!("CARGO_PKG_VERSION"))],
     );
 
-    // Expandable transport / password drawer shared by empty and populated states.
-    let options_drawer: Option<AnyElement> = if form.options_expanded
-        || form.mode != QuickTransportMode::DirectTcp
-    {
-        let mut mode_row = h_flex().gap(px(SPACE_SM)).items_center().flex_wrap();
-        for (mode, id, label) in [
-            (
-                QuickTransportMode::DirectTcp,
-                "qc-mode-direct",
-                i18n.text("home", "transport_direct"),
-            ),
-            (
-                QuickTransportMode::ProxyJump,
-                "qc-mode-jump",
-                i18n.text("home", "transport_proxy_jump"),
-            ),
-            (
-                QuickTransportMode::CloudflareAccessWs,
-                "qc-mode-cf",
-                i18n.text("home", "transport_cloudflare"),
-            ),
-        ] {
-            let cb = on_select_mode.clone();
-            let active = form.mode == mode;
-            let btn = Button::new(id)
-                .label(label)
-                .when(active, ButtonVariants::primary)
-                .when(!active, ButtonVariants::ghost);
-            mode_row = mode_row.child(btn.on_click(move |_ev, window, cx| cb(mode, window, cx)));
-        }
-
-        let mut drawer = v_flex()
-            .w_full()
-            .max_w(px(556.0))
-            .p(px(SPACE_MD))
-            .gap(px(SPACE_SM))
-            .rounded(px(RADIUS_CARD))
-            .bg(palette.surface)
-            .border(px(1.0))
-            .border_color(palette.hairline)
-            .shadow(palette.card_shadow())
-            .child(mode_row)
-            .child(
-                h_flex()
-                    .gap(px(SPACE_SM))
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.host)),
-                    )
-                    .child(div().w(px(76.0)).child(Input::new(&form.port)))
-                    .child(div().w(px(120.0)).child(Input::new(&form.username)))
-                    .child(
-                        div()
-                            .w(px(140.0))
-                            .child(Input::new(&form.password).mask_toggle()),
-                    ),
-            );
-
-        if form.mode == QuickTransportMode::ProxyJump {
-            let mut bastion_row = h_flex().gap(px(SPACE_SM)).items_center().flex_wrap().child(
-                div()
-                    .text_size(px(FONT_HELP_PX))
-                    .text_color(palette.ink_secondary)
-                    .child(i18n.text("servers", "jump_server").to_string()),
-            );
-            for server in servers {
-                let sid = server.id;
-                let cb = on_select_jump.clone();
-                let active = form.selected_jump_server == Some(sid);
-                let btn = Button::new(ElementId::Name(format!("qc-jump-{sid}").into()))
-                    .label(server.name.clone())
-                    .when(active, ButtonVariants::primary)
-                    .when(!active, ButtonVariants::ghost);
-                bastion_row = bastion_row
-                    .child(btn.on_click(move |_ev, window, cx| cb(Some(sid), window, cx)));
-            }
-            drawer = drawer.child(bastion_row);
-        }
-
-        if form.mode == QuickTransportMode::CloudflareAccessWs {
-            drawer = drawer.child(
-                h_flex()
-                    .gap(px(SPACE_SM))
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_secondary)
-                            .child(i18n.text("servers", "cf_hostname").to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .flex_basis(relative(0.0))
-                            .child(Input::new(&form.cf_hostname)),
-                    ),
-            );
-        }
-        Some(
-            drawer
-                .with_animation(
-                    "qc-options-drawer-reveal",
-                    page_arrival_animation(),
-                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 4.0)),
-                )
-                .into_any_element(),
-        )
+    // Sample a single synchronized transition scalar (`1.0` = Servers expanded, `0.0` = centered
+    // calm hero) so the logo scale, vertical position, grid collapse, and restore pill glide
+    // together with zero snap or layout jitter.
+    let target_reveal = if !is_empty && !servers_collapsed {
+        1.0_f32
     } else {
-        None
+        0.0_f32
     };
+    let reveal = gpui_kit::base::motion::transition(
+        "home-servers-reveal",
+        target_reveal,
+        gpui_kit::base::motion::Transition::new(Duration::from_millis(DURATION_MOVE_MS))
+            .ease(ease_arrival),
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
 
-    // Empty Home State: calm centered hero on the clean window canvas (zero distracting particles).
-    if is_empty {
-        let version_label = i18n.format(
-            "home",
-            "version_footer",
-            &[("version", env!("CARGO_PKG_VERSION"))],
-        );
+    let cols = compute_grid_columns(
+        (container_width_px - 2.0 * PAGE_PADDING_X_PX).max(SERVER_CARD_MIN_WIDTH_PX),
+        SERVER_CARD_MIN_WIDTH_PX,
+        SERVER_CARD_GAP_PX,
+    );
+    let total_tiles = if is_empty {
+        0
+    } else {
+        servers.len().min(11) + 1
+    };
+    let row_count = total_tiles.div_ceil(cols.max(1));
+    let viewport_h = f32::from(window.viewport_size().height).max(520.0);
+    let metrics = compute_home_hero_metrics(viewport_h, reveal, row_count);
 
-        let empty_canvas = v_flex()
-            .relative()
-            .size_full()
-            .bg(palette.window)
-            .overflow_hidden();
-
-        let mut center_hero = v_flex()
-            .flex_grow(1.0)
-            .w_full()
-            .px(px(SPACE_XXL))
-            .items_center()
-            .justify_center()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .w(px(68.0))
-                    .h(px(68.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_CARD))
-                    .bg(palette.surface_elevated)
-                    .border(px(1.0))
-                    .border_color(palette.hairline)
-                    .shadow(palette.hero_shadow())
-                    .child(torii_svg_mark(38.0, palette.accent)),
-            )
-            .child(
-                div()
-                    .text_size(px(FONT_TITLE_PX))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(palette.ink_primary)
-                    .child(i18n.text("home", "title").to_string()),
-            )
-            .child(hero_capsule)
-            .child(feedback_slot);
-
-        if let Some(drawer) = options_drawer {
-            center_hero = center_hero.child(drawer);
-        }
-
-        return empty_canvas
-            .child(top_bar)
-            .child(center_hero)
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(34.0))
-                    .items_center()
-                    .justify_center()
-                    .flex_none()
-                    .child(
-                        div()
-                            .text_size(px(FONT_HELP_PX))
-                            .text_color(palette.ink_tertiary)
-                            .child(version_label),
-                    ),
-            )
-            .into_any_element();
-    }
-
-    // Populated Home State (Fork 2026 clean cool-mist canvas + 3-col ServerCard grid + dashed ghost card).
+    let has_feedback = parsed.is_some() || suggestion.is_some() || has_text;
     let mut hero_stack = v_flex()
         .w_full()
+        .px(px(PAGE_PADDING_X_PX))
         .items_center()
-        .gap(px(SPACE_SM + 2.0))
-        .pt(px(SPACE_XS))
+        .gap(px(10.0 + 4.0 * (1.0 - reveal)))
+        .pt(px(metrics.hero_top_pad_px))
+        .child(
+            div()
+                .w(px(metrics.logo_box_px))
+                .h(px(metrics.logo_box_px))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_CARD))
+                .bg(palette.surface_elevated)
+                .border(px(1.0))
+                .border_color(palette.hairline)
+                .shadow(palette.hero_shadow())
+                .child(torii_svg_mark(metrics.logo_svg_px, palette.accent)),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_TITLE_PX))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette.ink_primary)
+                .child(i18n.text("home", "title").to_string()),
+        )
         .child(hero_capsule)
-        .child(feedback_slot);
+        .when(has_feedback || is_empty || servers_collapsed, |stack| {
+            stack.child(feedback_slot)
+        });
 
-    if let Some(drawer) = options_drawer {
-        hero_stack = hero_stack.child(drawer);
-    }
-
-    if !recent_commands.is_empty() {
+    if !is_empty && !recent_commands.is_empty() && metrics.grid_opacity > 0.02 {
         let mut chips = h_flex()
             .w_full()
             .max_w(px(556.0))
             .gap(px(SPACE_XS))
             .flex_wrap()
             .items_center()
-            .justify_center();
+            .justify_center()
+            .opacity(metrics.grid_opacity);
         for (idx, cmd) in recent_commands.iter().enumerate() {
             let cmd_owned = cmd.clone();
             let cb = on_run_recent_command.clone();
@@ -999,33 +791,28 @@ pub fn render_home_view(
         hero_stack = hero_stack.child(chips);
     }
 
-    let identity_map: HashMap<_, _> = identities.iter().map(|i| (i.id, i.name.as_str())).collect();
-
     let mut scroll_body = v_flex()
         .w_full()
-        .px(px(PAGE_PADDING_X_PX))
         .pt(px(SPACE_SM))
         .pb(px(SPACE_XXL))
-        .gap(px(SPACE_XL))
         .child(hero_stack);
 
-    // Section header: `Servers  N` left + `Show All` right.
-    let folder_map: HashMap<_, _> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();
-    let cols = compute_grid_columns(
-        (container_width_px - 2.0 * PAGE_PADDING_X_PX).max(SERVER_CARD_MIN_WIDTH_PX),
-        SERVER_CARD_MIN_WIDTH_PX,
-        SERVER_CARD_GAP_PX,
-    );
+    if !is_empty && reveal > 0.004 {
+        let identity_map: HashMap<_, _> =
+            identities.iter().map(|i| (i.id, i.name.as_str())).collect();
+        let folder_map: HashMap<_, _> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();
+        let hide_cb = on_toggle_servers_collapsed.clone();
 
-    let mut grid_section = v_flex().w_full().gap(px(SPACE_MD)).child(
-        h_flex()
+        let mut grid_section = v_flex()
             .w_full()
-            .items_center()
-            .justify_between()
+            .px(px(PAGE_PADDING_X_PX))
+            .pb(px(28.0))
+            .gap(px(SPACE_MD))
             .child(
                 h_flex()
-                    .gap(px(SPACE_SM))
-                    .items_baseline()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
                             .text_size(px(18.0))
@@ -1034,79 +821,171 @@ pub fn render_home_view(
                             .child(i18n.text("nav", "servers").to_string()),
                     )
                     .child(
-                        div()
-                            .text_size(px(FONT_BODY_PX))
-                            .text_color(palette.ink_tertiary)
-                            .child(servers.len().to_string()),
+                        h_flex()
+                            .gap(px(SPACE_SM))
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .id("home-hide-servers")
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .gap(px(4.0))
+                                    .items_center()
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_HELP_PX + 0.5))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.ink_secondary)
+                                    .hover(move |s| {
+                                        s.bg(palette.row_hover).text_color(palette.ink_primary)
+                                    })
+                                    .on_click(move |_ev, window, cx| hide_cb(window, cx))
+                                    .child(ui_icon(
+                                        IconName::ChevronDown,
+                                        13.0,
+                                        palette.ink_secondary,
+                                    ))
+                                    .child(i18n.text("home", "hide_servers").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("home-show-all-servers")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.row_hover))
+                                    .on_click(move |_ev, window, cx| {
+                                        on_show_all_servers(window, cx)
+                                    })
+                                    .text_size(px(FONT_BODY_PX))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.accent)
+                                    .child(i18n.text("home", "show_all").to_string()),
+                            ),
                     ),
-            )
-            .child(
-                div()
-                    .id("home-show-all-servers")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(RADIUS_SM))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.row_hover))
-                    .on_click(move |_ev, window, cx| on_show_all_servers(window, cx))
-                    .text_size(px(FONT_BODY_PX))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(palette.accent)
-                    .child(i18n.text("home", "show_all").to_string()),
-            ),
-    );
-
-    let mut cards: Vec<AnyElement> = servers
-        .iter()
-        .take(11)
-        .map(|server| {
-            let folder_name = server.folder_id.and_then(|id| folder_map.get(&id).copied());
-            let missing_id = server
-                .identity_id
-                .is_some_and(|id| !identity_map.contains_key(&id));
-            let identity_label = server
-                .identity_id
-                .and_then(|id| identity_map.get(&id).copied())
-                .unwrap_or_else(|| i18n.text("servers", "identity_automatic"));
-            render_server_card(
-                "home",
-                server,
-                folder_name,
-                identity_label,
-                missing_id,
-                connected_servers.contains(&server.id),
-                hovered_server_id == Some(server.id),
-                latest_samples.get(&server.id),
-                redaction,
-                i18n,
-                on_connect_server_tool.clone(),
-                on_edit_server.clone(),
-                on_hover_server.clone(),
-                window,
-                cx,
-            )
-        })
-        .collect();
-    cards.push(render_new_server_ghost_card(i18n, palette, on_new_server));
-
-    while !cards.is_empty() {
-        let take = cols.min(cards.len());
-        let mut row = h_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
-        for card in cards.drain(..take) {
-            row = row.child(card);
-        }
-        for _ in take..cols {
-            row = row.child(
-                div()
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .flex_basis(relative(0.0)),
             );
+
+        let mut cards: Vec<AnyElement> = servers
+            .iter()
+            .take(11)
+            .map(|server| {
+                let folder_name = server.folder_id.and_then(|id| folder_map.get(&id).copied());
+                let missing_id = server
+                    .identity_id
+                    .is_some_and(|id| !identity_map.contains_key(&id));
+                let identity_label = server
+                    .identity_id
+                    .and_then(|id| identity_map.get(&id).copied())
+                    .unwrap_or_else(|| i18n.text("servers", "identity_automatic"));
+                render_server_card(
+                    "home",
+                    server,
+                    folder_name,
+                    identity_label,
+                    missing_id,
+                    connected_servers.contains(&server.id),
+                    hovered_server_id == Some(server.id),
+                    latest_samples.get(&server.id),
+                    redaction,
+                    i18n,
+                    on_connect_server_tool.clone(),
+                    on_edit_server.clone(),
+                    on_hover_server.clone(),
+                    window,
+                    cx,
+                )
+            })
+            .collect();
+        cards.push(render_new_server_ghost_card(i18n, palette, on_new_server));
+
+        while !cards.is_empty() {
+            let take = cols.min(cards.len());
+            let mut row = h_flex().w_full().gap(px(SERVER_CARD_GAP_PX));
+            for card in cards.drain(..take) {
+                row = row.child(card);
+            }
+            for _ in take..cols {
+                row = row.child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0)),
+                );
+            }
+            grid_section = grid_section.child(row);
         }
-        grid_section = grid_section.child(row);
+
+        let animating_grid = reveal < 0.999;
+        scroll_body = scroll_body.child(
+            div()
+                .w_full()
+                .pt(px(metrics.grid_top_gap_px))
+                .when(animating_grid, |el| {
+                    el.h(px(metrics.grid_height_px)).overflow_hidden()
+                })
+                .opacity(metrics.grid_opacity)
+                .child(grid_section),
+        );
     }
 
-    scroll_body = scroll_body.child(grid_section);
+    let server_count_text = servers.len().to_string();
+    let show_servers_label = i18n.format(
+        "home",
+        "show_servers_count",
+        &[("count", &server_count_text)],
+    );
+    let expand_cb = on_toggle_servers_collapsed;
+    let footer = div()
+        .relative()
+        .w_full()
+        .h(px(44.0))
+        .flex_none()
+        .child(h_flex().size_full().items_center().justify_center().when(
+            !is_empty && metrics.collapsed_pill_opacity > 0.01,
+            |center| {
+                center.child(
+                    h_flex()
+                        .id("home-expand-servers-pill")
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .gap(px(6.0))
+                        .items_center()
+                        .rounded(px(RADIUS_PILL))
+                        .bg(palette.pill)
+                        .border(px(1.0))
+                        .border_color(palette.hairline)
+                        .shadow(palette.pill_shadow())
+                        .opacity(metrics.collapsed_pill_opacity)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.surface_elevated))
+                        .on_click(move |_ev, window, cx| expand_cb(window, cx))
+                        .child(ui_icon(IconName::Server, 13.0, palette.accent))
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX + 0.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.ink_primary)
+                                .child(show_servers_label),
+                        )
+                        .child(ui_icon(IconName::ChevronUp, 13.0, palette.ink_secondary)),
+                )
+            },
+        ))
+        .child(
+            h_flex()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .right(px(PAGE_PADDING_X_PX))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(palette.ink_tertiary)
+                        .child(version_label),
+                ),
+        );
 
     v_flex()
         .size_full()
@@ -1119,9 +998,11 @@ pub fn render_home_view(
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
                 .w_full()
+                .min_h(px(0.0))
                 .child(scroll_body)
                 .overflow_y_scrollbar(),
         )
+        .child(footer)
         .into_any_element()
 }
 
@@ -1155,4 +1036,27 @@ fn token_pill(
                 .text_color(palette.ink_primary)
                 .child(value.to_string()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_hero_metrics_interpolate_smoothly_between_centered_and_expanded_states() {
+        let collapsed = compute_home_hero_metrics(720.0, 0.0, 2);
+        let mid = compute_home_hero_metrics(720.0, 0.5, 2);
+        let expanded = compute_home_hero_metrics(720.0, 1.0, 2);
+
+        assert!((collapsed.logo_box_px - 68.0).abs() < 1e-4);
+        assert!((expanded.logo_box_px - 56.0).abs() < 1e-4);
+        assert!(collapsed.hero_top_pad_px > mid.hero_top_pad_px);
+        assert!(mid.hero_top_pad_px > expanded.hero_top_pad_px);
+        assert_eq!(collapsed.grid_height_px, 0.0);
+        assert!(mid.grid_height_px > 0.0 && mid.grid_height_px < expanded.grid_height_px);
+        assert_eq!(collapsed.grid_opacity, 0.0);
+        assert_eq!(expanded.grid_opacity, 1.0);
+        assert_eq!(collapsed.collapsed_pill_opacity, 1.0);
+        assert_eq!(expanded.collapsed_pill_opacity, 0.0);
+    }
 }

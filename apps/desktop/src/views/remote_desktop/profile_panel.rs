@@ -6,7 +6,7 @@ use domain::model::{
 };
 use domain::{DomainError, DomainResult};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
@@ -21,7 +21,7 @@ use remote::rdp::drives::is_root_shared_path_str;
 use crate::app::i18n::I18n;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{
-    inset_hairline, primary_pill_button, render_modal_overlay, soft_badge, ui_icon,
+    inset_hairline, primary_pill_button, render_modal_overlay, soft_badge, ui_button, ui_icon,
 };
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
@@ -687,7 +687,7 @@ pub fn render_remote_desktop_editor_modal(
     let protocol_row = h_flex()
         .gap(rems(0.5))
         .child(
-            Button::new("rd-proto-rdp")
+            ui_button("rd-proto-rdp")
                 .label(i18n.text("remote_desktop", "rdp"))
                 .when(
                     form.protocol == RemoteDesktopProtocol::Rdp,
@@ -700,7 +700,7 @@ pub fn render_remote_desktop_editor_modal(
                 .on_click(move |_e, w, cx| rdp_cb(RemoteDesktopProtocol::Rdp, w, cx)),
         )
         .child(
-            Button::new("rd-proto-vnc")
+            ui_button("rd-proto-vnc")
                 .label(i18n.text("remote_desktop", "vnc"))
                 .when(
                     form.protocol == RemoteDesktopProtocol::Vnc,
@@ -716,14 +716,14 @@ pub fn render_remote_desktop_editor_modal(
     let transport_row = h_flex()
         .gap(rems(0.5))
         .child(
-            Button::new("rd-transport-direct")
+            ui_button("rd-transport-direct")
                 .label(i18n.text("remote_desktop", "transport_direct"))
                 .when(!form.use_ssh_tunnel, ButtonVariants::primary)
                 .when(form.use_ssh_tunnel, ButtonVariants::ghost)
                 .on_click(move |_e, w, cx| direct_cb(false, w, cx)),
         )
         .child(
-            Button::new("rd-transport-tunnel")
+            ui_button("rd-transport-tunnel")
                 .label(i18n.text("remote_desktop", "transport_ssh_tunnel"))
                 .when(form.use_ssh_tunnel, ButtonVariants::primary)
                 .when(!form.use_ssh_tunnel, ButtonVariants::ghost)
@@ -731,7 +731,7 @@ pub fn render_remote_desktop_editor_modal(
         );
 
     let mut server_row = h_flex().gap(rems(0.5)).flex_wrap().child(
-        Button::new("rd-server-none")
+        ui_button("rd-server-none")
             .label(i18n.text("remote_desktop", "standalone"))
             .when(form.selected_server_id.is_none(), ButtonVariants::primary)
             .when(form.selected_server_id.is_some(), ButtonVariants::ghost)
@@ -745,7 +745,7 @@ pub fn render_remote_desktop_editor_modal(
         let cb = callbacks.on_select_server.clone();
         let active = form.selected_server_id == Some(sid);
         server_row = server_row.child(
-            Button::new(ElementId::Name(format!("rd-server-{sid}").into()))
+            ui_button(ElementId::Name(format!("rd-server-{sid}").into()))
                 .label(server.name.clone())
                 .when(active, ButtonVariants::primary)
                 .when(!active, ButtonVariants::ghost)
@@ -757,21 +757,21 @@ pub fn render_remote_desktop_editor_modal(
         .gap(rems(0.5))
         .flex_wrap()
         .child(
-            Button::new("rd-opt-clip")
+            ui_button("rd-opt-clip")
                 .label(i18n.text("remote_desktop", "options_clipboard"))
                 .when(form.enable_clipboard, ButtonVariants::primary)
                 .when(!form.enable_clipboard, ButtonVariants::ghost)
                 .on_click(move |_e, w, cx| toggle_clip(w, cx)),
         )
         .child(
-            Button::new("rd-opt-audio")
+            ui_button("rd-opt-audio")
                 .label(i18n.text("remote_desktop", "options_audio"))
                 .when(form.enable_audio, ButtonVariants::primary)
                 .when(!form.enable_audio, ButtonVariants::ghost)
                 .on_click(move |_e, w, cx| toggle_audio(w, cx)),
         )
         .child(
-            Button::new("rd-opt-resize")
+            ui_button("rd-opt-resize")
                 .label(i18n.text("remote_desktop", "options_dynamic_resize"))
                 .when(form.enable_dynamic_resize, ButtonVariants::primary)
                 .when(!form.enable_dynamic_resize, ButtonVariants::ghost)
@@ -872,7 +872,7 @@ pub fn render_remote_desktop_editor_modal(
                             .child(fingerprint.clone()),
                     )
                     .child(
-                        Button::new("rd-clear-certificate")
+                        ui_button("rd-clear-certificate")
                             .ghost()
                             .label(i18n.text("remote_desktop", "tls_clear_certificate"))
                             .on_click(move |_, window, cx| clear(window, cx)),
@@ -925,7 +925,7 @@ pub fn render_remote_desktop_editor_modal(
                                 .child(format!("{} -> {} ({ro_text})", rule.name, rule.local_path)),
                         )
                         .child(
-                            Button::new(ElementId::Name(format!("rd-share-rm-{idx}").into()))
+                            ui_button(ElementId::Name(format!("rd-share-rm-{idx}").into()))
                                 .ghost()
                                 .label(i18n.text("remote_desktop", "remove_share"))
                                 .on_click(move |_e, w, cx| remove_cb(idx, w, cx)),
@@ -961,14 +961,14 @@ pub fn render_remote_desktop_editor_modal(
                                 .child(Input::new(&form.share_path)),
                         )
                         .child(
-                            Button::new("rd-share-ro")
+                            ui_button("rd-share-ro")
                                 .label(i18n.text("remote_desktop", "share_read_only"))
                                 .when(form.share_read_only, ButtonVariants::primary)
                                 .when(!form.share_read_only, ButtonVariants::ghost)
                                 .on_click(move |_e, w, cx| toggle_ro(w, cx)),
                         )
                         .child(
-                            Button::new("rd-share-add")
+                            ui_button("rd-share-add")
                                 .label(i18n.text("remote_desktop", "add_share"))
                                 .on_click(move |_e, w, cx| add_share(w, cx)),
                         ),
@@ -988,7 +988,7 @@ pub fn render_remote_desktop_editor_modal(
                         .child(i18n.text("app", "keyring_unavailable_notice").to_string()),
                 )
                 .child(
-                    Button::new("rd-session-only")
+                    ui_button("rd-session-only")
                         .label(i18n.text("remote_desktop", "session_only_password"))
                         .when(form.session_only_password, ButtonVariants::primary)
                         .when(!form.session_only_password, ButtonVariants::ghost)
@@ -1004,18 +1004,18 @@ pub fn render_remote_desktop_editor_modal(
         .items_center()
         .justify_end()
         .child(
-            Button::new("rd-cancel-edit")
+            ui_button("rd-cancel-edit")
                 .ghost()
                 .label(i18n.text("common", "cancel"))
                 .on_click(move |_e, w, cx| cancel_cb(w, cx)),
         )
         .child(
-            Button::new("rd-save-profile")
+            ui_button("rd-save-profile")
                 .label(i18n.text("common", "save"))
                 .on_click(move |_e, w, cx| save_cb(w, cx)),
         )
         .child(
-            Button::new("rd-save-connect-profile")
+            ui_button("rd-save-connect-profile")
                 .primary()
                 .label(i18n.text("common", "save_and_connect"))
                 .on_click(move |_e, w, cx| save_connect_cb(w, cx)),

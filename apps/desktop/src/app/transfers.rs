@@ -150,6 +150,14 @@ impl TransferDrawer {
             TransferEvent::Cancelled { .. } => row.phase = TransferPhase::Cancelled,
         }
     }
+
+    /// Remove completed, failed, and cancelled transfer rows while retaining live transfers.
+    pub fn clear_finished(&mut self) {
+        self.rows.retain(|row| row.phase.is_live());
+        if self.rows.is_empty() {
+            self.open = false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -172,5 +180,33 @@ mod tests {
         assert_eq!(format_transfer_bytes(512), "512 B");
         assert_eq!(format_transfer_bytes(1536), "1.5 KiB");
         assert_eq!(format_transfer_bytes(2 * 1024 * 1024), "2.0 MiB");
+    }
+
+    #[test]
+    fn clear_finished_removes_settled_rows_and_closes_drawer_when_empty() {
+        let mut drawer = TransferDrawer::default();
+        let active_id = TransferId::generate();
+        let done_id = TransferId::generate();
+        drawer.apply(
+            "upload.bin".into(),
+            TransferEvent::Running { id: active_id },
+        );
+        drawer.apply("notes.txt".into(), TransferEvent::Running { id: done_id });
+        drawer.apply("notes.txt".into(), TransferEvent::Cancelled { id: done_id });
+        assert!(drawer.open);
+        assert_eq!(drawer.rows.len(), 2);
+
+        drawer.clear_finished();
+        assert!(drawer.open);
+        assert_eq!(drawer.rows.len(), 1);
+        assert_eq!(drawer.rows[0].id, active_id);
+
+        drawer.apply(
+            "upload.bin".into(),
+            TransferEvent::Cancelled { id: active_id },
+        );
+        drawer.clear_finished();
+        assert!(!drawer.open);
+        assert!(drawer.rows.is_empty());
     }
 }

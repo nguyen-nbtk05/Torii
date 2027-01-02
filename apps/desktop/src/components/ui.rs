@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 
 use gpui_kit::assets::{Assets, IconName, icon_assets};
+use gpui_kit::base::Disableable;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
@@ -31,18 +33,25 @@ icon_assets!(
         ArrowLeftRight,
         ArrowRight,
         Check,
+        ChevronDown,
         ChevronLeft,
         ChevronRight,
+        ChevronUp,
         CircleQuestionMark,
+        ClipboardPaste,
         Cloud,
         CodeXml,
         Copy,
         Cpu,
+        Download,
         Ellipsis,
+        ExternalLink,
         Eye,
         EyeOff,
+        File,
         FileCode,
         Folder,
+        FolderPlus,
         Gauge,
         Globe,
         HardDrive,
@@ -53,8 +62,11 @@ icon_assets!(
         Laptop,
         LayoutGrid,
         LayoutList,
+        Link,
         Lock,
         LockOpen,
+        Maximize,
+        Minimize,
         Monitor,
         Palette,
         PanelLeft,
@@ -75,7 +87,10 @@ icon_assets!(
         Trash,
         Type,
         Undo,
+        Upload,
         UserRoundKey,
+        Volume,
+        VolumeX,
         X,
     ]
 );
@@ -113,6 +128,25 @@ pub fn ui_icon(name: IconName, size_px: f32, color: Hsla) -> AnyElement {
         .size(px(size_px))
         .text_color(color)
         .into_any_element()
+}
+
+/// Construct a `gpui-kit` `Button` with a pointing-hand hover cursor enabled by default.
+///
+/// Upstream `gpui-component` applies `cursor_default()` to non-link buttons; Torii constructs
+/// buttons through this helper so interactive controls consistently display a pointer cursor.
+pub fn ui_button(id: impl Into<gpui_kit::ElementId>) -> Button {
+    Button::new(id).cursor_pointer()
+}
+
+/// Construct a `gpui-kit` `Button` whose hover cursor tracks its enabled state: pointing hand
+/// when clickable and not-allowed when disabled.
+pub fn ui_button_enabled(id: impl Into<gpui_kit::ElementId>, enabled: bool) -> Button {
+    let button = Button::new(id).disabled(!enabled);
+    if enabled {
+        button.cursor_pointer()
+    } else {
+        button.cursor_not_allowed()
+    }
 }
 
 /// Render Torii's native SVG gate emblem tinted cleanly to `color`.
@@ -366,7 +400,6 @@ pub fn render_modal_overlay(
                 .justify_end()
                 .border_t(px(1.0))
                 .border_color(palette.hairline)
-                .bg(palette.surface_elevated)
                 .child(footer_content),
         );
     }
@@ -391,6 +424,7 @@ pub fn render_modal_overlay(
 
     // Keep the outer overlay container at opacity 1.0 with `scrim` and `panel` as siblings so
     // modal text never suffers nested `p²` alpha attenuation or layout-thrashing margin shifts.
+    // `.occlude()` prevents mouse clicks from hitting underlying Terminal/RDP panes behind the modal.
     div()
         .id(gpui_kit::ElementId::Name(
             format!("{id_prefix}-scrim").into(),
@@ -399,6 +433,7 @@ pub fn render_modal_overlay(
         .top(px(0.0))
         .left(px(0.0))
         .size_full()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
@@ -434,4 +469,47 @@ pub fn soft_badge(label: String, text_color: Hsla, bg: Hsla) -> AnyElement {
         .text_color(text_color)
         .child(label)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_desktop_buttons_use_pointer_cursor_helpers() {
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let ui_file = src_root.join("components").join("ui.rs");
+        let mut files = Vec::new();
+        collect_rs_files(&src_root, &mut files);
+        let mut violations = Vec::new();
+        for file in files {
+            if file == ui_file {
+                continue;
+            }
+            let content = fs::read_to_string(&file).unwrap_or_default();
+            for (idx, line) in content.lines().enumerate() {
+                if line.contains("Button::new(") {
+                    violations.push(format!("{}:{}", file.display(), idx + 1));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "use components::ui::ui_button or ui_button_enabled instead of raw Button::new so buttons always get pointer cursors: {violations:?}"
+        );
+    }
 }

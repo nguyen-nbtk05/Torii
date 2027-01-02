@@ -5,11 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use domain::model::{MonitorPhase, RemotePath, ServerId, TransferId};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, IntoElement, ParentElement, Styled, Window, div, px, relative,
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use monitor::{MonitorController, MonitorEvent};
 use ssh::PooledCommandRunner;
@@ -19,11 +22,14 @@ use super::ToriiApp;
 use super::UiEvent;
 use super::state::{NavSection, WorkspaceTabTarget};
 use super::transfers::{TransferPhase, format_transfer_bytes, truncate_middle};
-use super::workspace::{PaneId, PaneTool, SplitAxis, SplitPlacement, WorkspacePane};
+use super::workspace::{
+    PaneId, PaneTool, SplitAxis, SplitPlacement, WorkspaceLayout, WorkspacePane,
+};
 use crate::components::ActionCallback;
+use crate::components::ui::{ui_button, ui_icon};
 use crate::theme::{
-    FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_LG, RADIUS_PILL, SPACE_SM, SPACE_XS,
-    UiPalette,
+    FONT_BODY_PX, FONT_CODE_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
+    SPACE_SM, SPACE_XS, UiPalette,
 };
 use crate::views::editor::{RemoteEditorView, should_auto_init_sftp_context};
 use crate::views::file_transfer::FileTransferView;
@@ -56,6 +62,10 @@ impl ToriiApp {
         });
         self.snippets_view.update(cx, |view, cx| {
             view.set_context(servers, folders, &self.i18n, cx)
+        });
+        let snippets_snapshot = self.state.snippets.clone();
+        self.quick_snippets_drawer.update(cx, |view, cx| {
+            view.set_snippets(snippets_snapshot, cx);
         });
         for view in self.file_views.values() {
             view.update(cx, |view, cx| view.set_locale(&self.i18n, cx));
@@ -138,6 +148,21 @@ impl ToriiApp {
                 if !self.file_views.contains_key(&key) {
                     let services = self.services.clone();
                     let i18n = self.i18n.clone();
+                    let remote_label = self
+                        .state
+                        .servers
+                        .iter()
+                        .find(|srv| srv.id == server_id)
+                        .map(|srv| srv.host.clone())
+                        .or_else(|| {
+                            self.state
+                                .workspace_tabs
+                                .iter()
+                                .find(|tab| tab.id == workspace_id)
+                                .map(|tab| tab.title.clone())
+                        })
+                        .unwrap_or_else(|| i18n.text("sftp", "remote_pane").to_string());
+                    let privacy_redaction = self.state.privacy_redaction;
                     self.file_views.insert(
                         key,
                         cx.new(|cx| {
@@ -146,6 +171,8 @@ impl ToriiApp {
                                 server_id,
                                 workspace_id,
                                 pane_id,
+                                remote_label,
+                                privacy_redaction,
                                 i18n,
                                 window,
                                 cx,
@@ -155,41 +182,7 @@ impl ToriiApp {
                 }
             }
             (PaneTool::Editor, target @ WorkspaceTabTarget::Remote { .. }) => {
-                if let Some(server_id) =
-                    should_auto_init_sftp_context(self.editor_views.contains_key(&key), &target)
-                {
-                    let services = self.services.clone();
-                    let i18n = self.i18n.clone();
-                    let weak = cx.entity().downgrade();
-                    let on_browse_sftp: ActionCallback = Rc::new(move |window, cx| {
-                        if weak
-                            .update(cx, |app, cx| {
-                                app.handle_pane_action(
-                                    workspace_id,
-                                    PaneAction::Switch(pane_id, PaneTool::Sftp),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .is_err()
-                        {
-                            tracing::debug!("workspace released before editor browse SFTP action");
-                        }
-                    });
-                    self.editor_views.insert(
-                        key,
-                        cx.new(|cx| {
-                            RemoteEditorView::new(
-                                services,
-                                server_id,
-                                i18n,
-                                Some(on_browse_sftp),
-                                window,
-                                cx,
-                            )
-                        }),
-                    );
-                }
+                self.ensure_editor_pane(workspace_id, pane_id, &target, true, window, cx);
             }
             (PaneTool::Monitor, WorkspaceTabTarget::Remote { server_id, .. }) => {
                 if !self.monitor_views.contains_key(&key) {
@@ -527,8 +520,14 @@ impl ToriiApp {
                 }
             }
             PaneAction::OpenSnippets => {
-                self.state.navigate_to(NavSection::Snippets);
-                self.sync_monitor_visibility(cx);
+                self.state.terminal_snippets_open = !self.state.terminal_snippets_open;
+                if self.state.terminal_snippets_open {
+                    self.quick_snippets_drawer.update(cx, |drawer, drawer_cx| {
+                        drawer.focus_search(window, drawer_cx)
+                    });
+                } else {
+                    self.focus_active_terminal_if_workspace(window, cx);
+                }
             }
             PaneAction::ToggleFind => {
                 let mut closed_search = false;
@@ -653,6 +652,54 @@ impl ToriiApp {
         }
     }
 
+    fn ensure_editor_pane(
+        &mut self,
+        workspace_id: u64,
+        pane_id: PaneId,
+        target: &WorkspaceTabTarget,
+        auto_warm_sftp: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (workspace_id, pane_id);
+        if let Some(server_id) =
+            should_auto_init_sftp_context(self.editor_views.contains_key(&key), target)
+        {
+            let services = self.services.clone();
+            let i18n = self.i18n.clone();
+            let weak = cx.entity().downgrade();
+            let on_browse_sftp: ActionCallback = Rc::new(move |window, cx| {
+                if weak
+                    .update(cx, |app, cx| {
+                        app.handle_pane_action(
+                            workspace_id,
+                            PaneAction::Switch(pane_id, PaneTool::Sftp),
+                            window,
+                            cx,
+                        );
+                    })
+                    .is_err()
+                {
+                    tracing::debug!("workspace released before editor browse SFTP action");
+                }
+            });
+            self.editor_views.insert(
+                key,
+                cx.new(|cx| {
+                    RemoteEditorView::new(
+                        services,
+                        server_id,
+                        i18n,
+                        Some(on_browse_sftp),
+                        auto_warm_sftp,
+                        window,
+                        cx,
+                    )
+                }),
+            );
+        }
+    }
+
     pub(super) fn open_remote_editor(
         &mut self,
         workspace_id: u64,
@@ -661,25 +708,29 @@ impl ToriiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(layout) = self.state.workspace_layouts.get_mut(&workspace_id) else {
+        let Some(target) = self
+            .state
+            .workspace_tabs
+            .iter()
+            .find(|tab| tab.id == workspace_id)
+            .map(|tab| tab.target.clone())
+        else {
             return;
         };
-        if layout.root.pane(source).is_none() {
-            return;
-        }
-        let pane_id = layout
-            .root
-            .first_tool(PaneTool::Editor)
-            .or_else(|| layout.split(source, SplitAxis::Horizontal, PaneTool::Editor));
-        let Some(pane_id) = pane_id else {
+        let Some(pane_id) = self
+            .state
+            .workspace_layouts
+            .get_mut(&workspace_id)
+            .and_then(|layout| switch_pane_to_remote_editor(layout, source))
+        else {
             return;
         };
-        layout.select(pane_id);
+        self.state.sync_workspace_status(workspace_id);
         self.state.active_tab_id = Some(workspace_id);
         self.state.active_section = NavSection::Workspace;
-        self.ensure_pane(workspace_id, pane_id, PaneTool::Editor, window, cx);
+        self.ensure_editor_pane(workspace_id, pane_id, &target, false, window, cx);
         self.sync_monitor_visibility(cx);
-        if let Some(view) = self.editor_views.get(&(workspace_id, pane_id)) {
+        if let Some(view) = self.editor_views.get(&(workspace_id, pane_id)).cloned() {
             view.update(cx, |view, cx| view.open(path, window, cx));
         }
         cx.notify();
@@ -804,6 +855,7 @@ impl ToriiApp {
             can_reconnect,
             inline_load.as_ref(),
             split_overlay_pane,
+            self.state.terminal_snippets_open,
             &mut content,
             &on_action,
             &self.i18n,
@@ -825,35 +877,105 @@ impl ToriiApp {
         cx.notify();
     }
 
-    pub(super) fn render_transfer_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_transfer_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.transfer_drawer.rows.is_empty() {
+            return None;
+        }
         let palette = UiPalette::of(cx);
-        let count = self
+        let live_count = self
             .transfer_drawer
             .rows
             .iter()
             .filter(|row| row.phase.is_live())
             .count();
-        let title = format!("{} ({count})", self.i18n.text("transfer", "title"));
+        let total_count = self.transfer_drawer.rows.len();
+        let has_finished = total_count > live_count;
+        let badge_count = if live_count > 0 {
+            live_count
+        } else {
+            total_count
+        };
+        let chevron_icon = if self.transfer_drawer.open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+
         let mut drawer = v_flex()
             .flex_none()
             .w_full()
             .border_t(px(1.0))
             .border_color(palette.hairline)
-            .bg(palette.window)
+            .bg(palette.surface)
             .child(
                 h_flex()
+                    .w_full()
+                    .h(px(36.0))
                     .px(px(SPACE_SM))
-                    .py(px(SPACE_XS))
                     .items_center()
+                    .justify_between()
                     .child(
-                        Button::new("transfer-queue-toggle")
-                            .ghost()
-                            .label(title)
+                        h_flex()
+                            .id("transfer-queue-toggle")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .gap(px(6.0))
+                            .items_center()
+                            .rounded(px(RADIUS_MD))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.row_hover))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.transfer_drawer.open = !app.transfer_drawer.open;
                                 cx.notify();
-                            })),
-                    ),
+                            }))
+                            .child(ui_icon(
+                                IconName::ArrowLeftRight,
+                                13.0,
+                                if live_count > 0 {
+                                    palette.accent
+                                } else {
+                                    palette.ink_secondary
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_BODY_PX - 0.5))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.ink_primary)
+                                    .child(self.i18n.text("transfer", "title").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(if live_count > 0 {
+                                        palette.accent_fill
+                                    } else {
+                                        palette.control_fill
+                                    })
+                                    .text_size(px(FONT_HELP_PX - 0.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if live_count > 0 {
+                                        palette.accent
+                                    } else {
+                                        palette.ink_secondary
+                                    })
+                                    .child(badge_count.to_string()),
+                            )
+                            .child(ui_icon(chevron_icon, 13.0, palette.ink_tertiary)),
+                    )
+                    .when(has_finished, |bar| {
+                        bar.child(
+                            ui_button("transfer-clear-finished")
+                                .ghost()
+                                .label(self.i18n.text("transfer", "clear_finished"))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.transfer_drawer.clear_finished();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         if self.transfer_drawer.open {
             let mut rows = v_flex().w_full().gap(px(6.0)).p(px(SPACE_SM));
@@ -897,7 +1019,7 @@ impl ToriiApp {
                     controls =
                         controls
                             .child(
-                                Button::new(gpui_kit::ElementId::Name(
+                                ui_button(gpui_kit::ElementId::Name(
                                     format!("transfer-{id}-{text}").into(),
                                 ))
                                 .ghost()
@@ -907,7 +1029,7 @@ impl ToriiApp {
                                 )),
                             )
                             .child(
-                                Button::new(gpui_kit::ElementId::Name(
+                                ui_button(gpui_kit::ElementId::Name(
                                     format!("transfer-{id}-cancel").into(),
                                 ))
                                 .ghost()
@@ -927,9 +1049,11 @@ impl ToriiApp {
                     TransferPhase::Cancelled => palette.ink_tertiary,
                 };
                 let mut card = v_flex()
+                    .flex_none()
                     .w_full()
-                    .p(px(10.0))
-                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .gap(px(5.0))
                     .rounded(px(RADIUS_LG))
                     .bg(palette.surface)
                     .border(px(1.0))
@@ -937,20 +1061,30 @@ impl ToriiApp {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_h(px(22.0))
                             .items_center()
                             .justify_between()
                             .gap(px(SPACE_SM))
                             .child(
-                                v_flex()
+                                h_flex()
                                     .flex_grow(1.0)
                                     .flex_shrink(1.0)
                                     .flex_basis(relative(0.0))
-                                    .gap(px(2.0))
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .overflow_hidden()
                                     .child(
                                         div()
-                                            .text_size(px(FONT_LABEL_PX))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .flex_none()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(phase_color.opacity(0.14))
+                                            .text_size(px(FONT_LABEL_PX - 0.5))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(phase_color)
+                                            .whitespace_nowrap()
                                             .child(
                                                 self.i18n
                                                     .text("transfer", row.phase.key())
@@ -959,25 +1093,36 @@ impl ToriiApp {
                                     )
                                     .child(
                                         div()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .font_family("JetBrains Mono")
                                             .text_size(px(FONT_CODE_PX))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(palette.ink_primary)
                                             .child(display_name),
-                                    )
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
                                     .child(
                                         div()
                                             .font_family("JetBrains Mono")
-                                            .text_size(px(FONT_HELP_PX))
+                                            .text_size(px(FONT_HELP_PX - 0.5))
                                             .text_color(palette.ink_secondary)
+                                            .whitespace_nowrap()
                                             .child(progress_summary),
-                                    ),
-                            )
-                            .child(controls),
+                                    )
+                                    .child(controls),
+                            ),
                     )
                     .child(
                         div()
-                            .h(px(4.0))
+                            .h(px(3.0))
                             .w_full()
                             .rounded(px(RADIUS_PILL))
                             .bg(palette.surface_sunken)
@@ -997,23 +1142,103 @@ impl ToriiApp {
                             ),
                     );
                 if let Some(error) = &row.error {
+                    let lower = error.to_ascii_lowercase();
+                    let error_text = if lower.contains("atomic write unavailable")
+                        || lower.contains("permission denied")
+                    {
+                        self.i18n
+                            .text("transfer", "permission_denied_hint")
+                            .to_string()
+                    } else {
+                        error.clone()
+                    };
                     card = card.child(
                         div()
-                            .text_size(px(FONT_HELP_PX))
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(FONT_HELP_PX - 0.5))
                             .text_color(palette.danger)
-                            .child(error.clone()),
+                            .child(error_text),
                     );
                 }
                 rows = rows.child(card);
             }
-            drawer = drawer.child(
+            let newest_has_error = self
+                .transfer_drawer
+                .rows
+                .last()
+                .is_some_and(|row| row.error.is_some());
+            let single_card_viewport_h = if newest_has_error { 92.0 } else { 68.0 };
+            let list_container: AnyElement = if total_count > 1 {
                 div()
                     .w_full()
-                    .max_h(px(210.0))
+                    .h(px(single_card_viewport_h))
+                    .border_t(px(1.0))
+                    .border_color(palette.hairline)
+                    .bg(palette.window)
                     .child(rows)
-                    .overflow_y_scrollbar(),
-            );
+                    .overflow_y_scrollbar()
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .border_t(px(1.0))
+                    .border_color(palette.hairline)
+                    .bg(palette.window)
+                    .child(rows)
+                    .into_any_element()
+            };
+            drawer = drawer.child(list_container);
         }
-        drawer.into_any_element()
+        Some(drawer.into_any_element())
+    }
+}
+
+/// Switch the invoking workspace pane directly to full-pane `PaneTool::Editor` instead of
+/// splitting the workspace, preserving the existing SFTP view for instant return.
+pub(super) fn switch_pane_to_remote_editor(
+    layout: &mut WorkspaceLayout,
+    source: PaneId,
+) -> Option<PaneId> {
+    layout.switch(source, PaneTool::Editor).then_some(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_remote_editor_switches_in_place_without_splitting() {
+        let mut layout = WorkspaceLayout::new_with_kind(1, false);
+        assert!(layout.switch(1, PaneTool::Sftp));
+        assert!(!layout.is_split());
+
+        let target = switch_pane_to_remote_editor(&mut layout, 1);
+        assert_eq!(target, Some(1));
+        assert!(!layout.is_split());
+        assert_eq!(
+            layout.root.pane(1).map(|pane| pane.tool),
+            Some(PaneTool::Editor)
+        );
+
+        // Returning to SFTP and opening another file must keep reusing the full pane.
+        assert!(layout.switch(1, PaneTool::Sftp));
+        let second = switch_pane_to_remote_editor(&mut layout, 1);
+        assert_eq!(second, Some(1));
+        assert!(!layout.is_split());
+        assert_eq!(
+            layout.root.pane(1).map(|pane| pane.tool),
+            Some(PaneTool::Editor)
+        );
+    }
+
+    #[test]
+    fn opening_remote_editor_rejects_local_or_missing_panes() {
+        let mut local = WorkspaceLayout::new_with_kind(1, true);
+        assert_eq!(switch_pane_to_remote_editor(&mut local, 1), None);
+        assert_eq!(switch_pane_to_remote_editor(&mut local, 99), None);
     }
 }

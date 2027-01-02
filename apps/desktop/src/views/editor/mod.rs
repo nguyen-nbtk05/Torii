@@ -5,8 +5,7 @@ use domain::{DomainError, DomainResult};
 use editor::buffer::DEFAULT_MAX_OPEN_BYTES;
 use editor::search::{SearchDirection, SearchQuery, find_next, replace_all};
 use editor::sync_back::{ConflictPolicy, RemoteDocumentSession, WriteMode};
-use gpui_kit::base::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -23,6 +22,7 @@ use crate::app::i18n::I18n;
 use crate::app::state::{ToastTone, WorkspaceTabTarget};
 use crate::app::{AppServices, UiEvent};
 use crate::components::ActionCallback;
+use crate::components::ui::{ui_button, ui_button_enabled};
 use crate::platform::downloads_dir;
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_BODY_PX, FONT_HELP_PX, RADIUS_LG, RADIUS_MD, RADIUS_PILL, SPACE_SM,
@@ -126,6 +126,7 @@ pub struct RemoteEditorView {
     services: AppServices,
     server_id: ServerId,
     i18n: I18n,
+    synced_locale: domain::model::UiLocale,
     documents: Vec<OpenDocument>,
     next_doc_id: u64,
     active_index: Option<usize>,
@@ -139,30 +140,31 @@ pub struct RemoteEditorView {
     sftp_state: SftpWarmupState,
     on_browse_sftp: Option<ActionCallback>,
     busy: bool,
+    loading_path: Option<RemotePath>,
+    last_open_error: Option<String>,
     status: Option<String>,
     modal: Option<EditorModal>,
-    pending_events: Vec<ViewEvent>,
     events: mpsc::UnboundedSender<ViewEvent>,
 }
 
 impl RemoteEditorView {
-    /// Construct a new remote editor pane bound to `server_id` and automatically warm up the
-    /// pooled `SftpFileStore` context so files can be opened/saved without visiting SFTP first.
+    /// Construct a new remote editor pane bound to `server_id` and optionally warm up the
+    /// pooled `SftpFileStore` context when no file open is queued immediately.
     pub fn new(
         services: AppServices,
         server_id: ServerId,
         i18n: I18n,
         on_browse_sftp: Option<ActionCallback>,
+        auto_warm_sftp: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let (events, mut incoming) = mpsc::unbounded_channel();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = incoming.recv().await {
                 if this
-                    .update(cx, |view, cx| {
-                        view.pending_events.push(event);
-                        cx.notify();
+                    .update_in(cx, |view, window, cx| {
+                        view.handle_event(event, window, cx);
                     })
                     .is_err()
                 {
@@ -186,10 +188,12 @@ impl RemoteEditorView {
             },
         );
 
+        let synced_locale = i18n.locale();
         let mut view = Self {
             services,
             server_id,
             i18n: i18n.clone(),
+            synced_locale,
             documents: Vec::new(),
             next_doc_id: 1,
             active_index: None,
@@ -212,12 +216,15 @@ impl RemoteEditorView {
             sftp_state: SftpWarmupState::Connecting,
             on_browse_sftp,
             busy: false,
+            loading_path: None,
+            last_open_error: None,
             status: None,
             modal: None,
-            pending_events: Vec::new(),
             events,
         };
-        view.warm_sftp_context();
+        if auto_warm_sftp {
+            view.warm_sftp_context();
+        }
         view
     }
 
@@ -296,7 +303,10 @@ impl RemoteEditorView {
         cx: &mut Context<Self>,
     ) {
         self.busy = true;
+        self.loading_path = Some(path.clone());
+        self.last_open_error = None;
         self.status = Some(self.i18n.text("editor", "loading").to_string());
+        tracing::debug!(path = %path, "opening remote file in editor");
         let services = self.services.clone();
         let server_id = self.server_id;
         let events = self.events.clone();
@@ -323,57 +333,68 @@ impl RemoteEditorView {
             self.busy = false;
         }
         match event {
-            ViewEvent::Opened { path, result } => match result {
-                Ok(session) => {
-                    let text = session.buffer().text().to_owned();
-                    let language = session.language();
-                    let initial_text = text.clone();
-                    let editor = cx.new(|cx| {
-                        EditorState::new(window, cx)
-                            .language(language)
-                            .line_number(true)
-                            .searchable(true)
-                            .default_value(initial_text)
-                    });
-                    let id = self.next_doc_id;
-                    self.next_doc_id = self.next_doc_id.saturating_add(1);
-                    let change_sub =
-                        cx.subscribe(&editor, move |view, editor_entity, event, cx| {
-                            if matches!(event, InputEvent::Change)
-                                && let Some(doc) =
-                                    view.documents.iter_mut().find(|doc| doc.id == id)
-                            {
-                                let next_dirty = is_text_dirty(
-                                    editor_entity.read(cx).value().as_ref(),
-                                    &doc.saved_text,
-                                );
-                                if doc.dirty != next_dirty {
-                                    doc.dirty = next_dirty;
-                                    cx.notify();
-                                }
-                            }
+            ViewEvent::Opened { path, result } => {
+                self.loading_path = None;
+                match result {
+                    Ok(session) => {
+                        let text = session.buffer().text().to_owned();
+                        let language = session.language();
+                        let initial_text = text.clone();
+                        let editor = cx.new(|cx| {
+                            EditorState::new(window, cx)
+                                .language(language)
+                                .line_number(true)
+                                .searchable(true)
+                                .default_value(initial_text)
                         });
-                    self.documents.push(OpenDocument {
-                        id,
-                        session,
-                        editor,
-                        saved_text: text,
-                        dirty: false,
-                        _change_sub: change_sub,
-                    });
-                    self.active_index = Some(self.documents.len() - 1);
-                    self.find_cursor = 0;
-                    self.status = None;
-                }
-                Err(err) => {
-                    self.status = None;
-                    if let Some(modal) = classify_open_error(path, &err) {
-                        self.modal = Some(modal);
-                    } else {
-                        self.emit_toast(ToastTone::Error, err.to_string());
+                        editor.update(cx, |ed, ed_cx| ed.focus(window, ed_cx));
+                        let id = self.next_doc_id;
+                        self.next_doc_id = self.next_doc_id.saturating_add(1);
+                        let change_sub =
+                            cx.subscribe(&editor, move |view, editor_entity, event, cx| {
+                                if matches!(event, InputEvent::Change)
+                                    && let Some(doc) =
+                                        view.documents.iter_mut().find(|doc| doc.id == id)
+                                {
+                                    let next_dirty = is_text_dirty(
+                                        editor_entity.read(cx).value().as_ref(),
+                                        &doc.saved_text,
+                                    );
+                                    if doc.dirty != next_dirty {
+                                        doc.dirty = next_dirty;
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        self.documents.push(OpenDocument {
+                            id,
+                            session,
+                            editor,
+                            saved_text: text,
+                            dirty: false,
+                            _change_sub: change_sub,
+                        });
+                        self.active_index = Some(self.documents.len() - 1);
+                        self.sftp_state = SftpWarmupState::Ready;
+                        self.last_open_error = None;
+                        self.find_cursor = 0;
+                        self.status = None;
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %path, error = %err, "failed to open remote file in editor");
+                        self.status = None;
+                        if let Some(modal) = classify_open_error(path, &err) {
+                            self.sftp_state = SftpWarmupState::Ready;
+                            self.last_open_error = None;
+                            self.modal = Some(modal);
+                        } else {
+                            let message = err.to_string();
+                            self.last_open_error = Some(message.clone());
+                            self.emit_toast(ToastTone::Error, message);
+                        }
                     }
                 }
-            },
+            }
             ViewEvent::Saved {
                 doc_id,
                 path,
@@ -734,20 +755,32 @@ impl RemoteEditorView {
 
 impl Render for RemoteEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.pending_events.is_empty() {
-            let events = std::mem::take(&mut self.pending_events);
-            let weak = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| {
-                drop(weak.update(cx, |view, cx| {
-                    for event in events {
-                        view.handle_event(event, window, cx);
-                    }
-                }));
-            });
+        if self.synced_locale != self.i18n.locale() {
+            self.synced_locale = self.i18n.locale();
+            let open_ph = self
+                .i18n
+                .text("editor", "open_path_placeholder")
+                .to_string();
+            let save_as_ph = self.i18n.text("editor", "save_as_placeholder").to_string();
+            let find_ph = self.i18n.text("editor", "find_placeholder").to_string();
+            let replace_ph = self.i18n.text("editor", "replace_placeholder").to_string();
+            self.open_path_input
+                .update(cx, |i, cx| i.set_placeholder(open_ph, window, cx));
+            self.save_as_input
+                .update(cx, |i, cx| i.set_placeholder(save_as_ph, window, cx));
+            self.find_input
+                .update(cx, |i, cx| i.set_placeholder(find_ph, window, cx));
+            self.replace_input
+                .update(cx, |i, cx| i.set_placeholder(replace_ph, window, cx));
         }
         let palette = UiPalette::of(cx);
-        let mut root = v_flex()
-            .size_full()
+        let mut card = v_flex()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .flex_basis(relative(0.0))
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .overflow_hidden()
             .bg(palette.surface)
             .border(px(1.0))
@@ -768,11 +801,12 @@ impl Render for RemoteEditorView {
         // `36px` file tab strip (`h=26px`, `maxWidth 180px`, `7px` dirty dot morphing to `×` on hover).
         let mut tab_bar = h_flex()
             .w_full()
+            .min_w(px(0.0))
             .h(px(36.0))
+            .flex_none()
             .px(px(SPACE_SM))
             .gap(px(SPACE_XS))
             .items_center()
-            .bg(palette.window)
             .border_b(px(1.0))
             .border_color(palette.hairline);
         for (idx, doc) in self.documents.iter().enumerate() {
@@ -887,10 +921,25 @@ impl Render for RemoteEditorView {
                     ),
             );
         }
-        root = root.child(tab_bar);
+        if let Some(browse_cb) = self.on_browse_sftp.clone() {
+            tab_bar = tab_bar
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(relative(0.0)),
+                )
+                .child(
+                    ui_button("ed-tab-browse-sftp")
+                        .ghost()
+                        .label(self.i18n.text("editor", "browse_sftp"))
+                        .on_click(move |_, window, cx| browse_cb(window, cx)),
+                );
+        }
+        card = card.child(tab_bar);
 
         if let Some(modal) = &self.modal {
-            let card = match modal {
+            let modal_card = match modal {
                 EditorModal::Conflict {
                     doc_id,
                     path,
@@ -921,7 +970,7 @@ impl Render for RemoteEditorView {
                                 .gap(rems(0.35))
                                 .justify_end()
                                 .child(
-                                    Button::new("ed-conflict-cancel")
+                                    ui_button("ed-conflict-cancel")
                                         .ghost()
                                         .label(self.i18n.text("common", "cancel"))
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -930,7 +979,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-conflict-reload")
+                                    ui_button("ed-conflict-reload")
                                         .label(self.i18n.text("editor", "reload_remote"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.modal = None;
@@ -938,7 +987,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-conflict-save-as")
+                                    ui_button("ed-conflict-save-as")
                                         .label(self.i18n.text("editor", "save_as_new_path"))
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.modal = None;
@@ -956,7 +1005,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-conflict-overwrite")
+                                    ui_button("ed-conflict-overwrite")
                                         .danger()
                                         .label(self.i18n.text("editor", "overwrite_remote"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -998,7 +1047,7 @@ impl Render for RemoteEditorView {
                                 .gap(rems(0.35))
                                 .justify_end()
                                 .child(
-                                    Button::new("ed-inplace-cancel")
+                                    ui_button("ed-inplace-cancel")
                                         .ghost()
                                         .label(self.i18n.text("common", "cancel"))
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1007,7 +1056,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-inplace-confirm")
+                                    ui_button("ed-inplace-confirm")
                                         .danger()
                                         .label(self.i18n.text("editor", "write_in_place"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1050,7 +1099,7 @@ impl Render for RemoteEditorView {
                                 .gap(rems(0.35))
                                 .justify_end()
                                 .child(
-                                    Button::new("ed-large-cancel")
+                                    ui_button("ed-large-cancel")
                                         .ghost()
                                         .label(self.i18n.text("common", "cancel"))
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1059,7 +1108,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-large-download")
+                                    ui_button("ed-large-download")
                                         .label(self.i18n.text("sftp", "download"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.modal = None;
@@ -1067,7 +1116,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-large-confirm")
+                                    ui_button("ed-large-confirm")
                                         .primary()
                                         .label(self.i18n.text("editor", "open_anyway"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1089,7 +1138,7 @@ impl Render for RemoteEditorView {
                                 .gap(rems(0.35))
                                 .justify_end()
                                 .child(
-                                    Button::new("ed-binary-cancel")
+                                    ui_button("ed-binary-cancel")
                                         .ghost()
                                         .label(self.i18n.text("common", "cancel"))
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1098,7 +1147,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-binary-download")
+                                    ui_button("ed-binary-download")
                                         .primary()
                                         .label(self.i18n.text("sftp", "download"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1122,7 +1171,7 @@ impl Render for RemoteEditorView {
                                 .gap(rems(0.35))
                                 .justify_end()
                                 .child(
-                                    Button::new("ed-dirty-cancel")
+                                    ui_button("ed-dirty-cancel")
                                         .ghost()
                                         .label(self.i18n.text("common", "cancel"))
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1131,7 +1180,7 @@ impl Render for RemoteEditorView {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-dirty-discard")
+                                    ui_button("ed-dirty-discard")
                                         .danger()
                                         .label(self.i18n.text("editor", "discard"))
                                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1149,7 +1198,7 @@ impl Render for RemoteEditorView {
                 }
             };
             let palette = UiPalette::of(cx);
-            root = root.child(
+            card = card.child(
                 div()
                     .m(rems(0.5))
                     .p(rems(0.75))
@@ -1157,12 +1206,50 @@ impl Render for RemoteEditorView {
                     .border(px(1.5))
                     .border_color(palette.warning)
                     .bg(palette.surface_elevated)
-                    .child(card),
+                    .child(modal_card),
             );
         }
 
         let Some(active_doc) = self.active_index.and_then(|idx| self.documents.get(idx)) else {
             let palette = UiPalette::of(cx);
+            if let Some(loading_path) = &self.loading_path {
+                let loading_body = v_flex()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .p(rems(1.5))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(palette.pill)
+                            .border(px(1.0))
+                            .border_color(palette.hairline)
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.warning)
+                            .child(self.i18n.text("editor", "loading").to_string()),
+                    )
+                    .child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(FONT_BODY_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(loading_path.as_str().to_string()),
+                    );
+                return v_flex()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .p(px(SPACE_SM))
+                    .bg(palette.window)
+                    .overflow_hidden()
+                    .child(card.child(loading_body))
+                    .into_any_element();
+            }
+
             let (sftp_badge_text, sftp_badge_color) = match &self.sftp_state {
                 SftpWarmupState::Connecting => (
                     self.i18n.text("editor", "sftp_connecting").to_string(),
@@ -1178,82 +1265,101 @@ impl Render for RemoteEditorView {
                 ),
             };
             let browse_cb = self.on_browse_sftp.clone();
-            return root
+            let last_error = self.last_open_error.clone();
+            let empty_body = v_flex()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .p(rems(1.5))
                 .child(
-                    v_flex()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .flex_basis(relative(0.0))
-                        .items_center()
-                        .justify_center()
-                        .gap(px(12.0))
-                        .p(rems(1.5))
-                        .child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(palette.pill)
-                                .border(px(1.0))
-                                .border_color(palette.hairline)
-                                .text_size(px(FONT_HELP_PX))
-                                .text_color(sftp_badge_color)
-                                .child(sftp_badge_text),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(FONT_BODY_PX))
-                                .text_color(palette.ink_secondary)
-                                .child(self.i18n.text("editor", "empty").to_string()),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .max_w(px(460.0))
-                                .gap(px(SPACE_SM))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_grow(1.0)
-                                        .flex_shrink(1.0)
-                                        .flex_basis(relative(0.0))
-                                        .h(px(CONTROL_HEIGHT_PX))
-                                        .rounded(px(RADIUS_MD))
-                                        .child(Input::new(&self.open_path_input)),
-                                )
-                                .child(
-                                    Button::new("ed-direct-open")
-                                        .primary()
-                                        .label(self.i18n.text("editor", "open_file"))
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.open_from_path_input(window, cx);
-                                        })),
-                                )
-                                .when_some(browse_cb, |row, cb| {
-                                    row.child(
-                                        Button::new("ed-browse-sftp")
-                                            .ghost()
-                                            .label(self.i18n.text("editor", "browse_sftp"))
-                                            .on_click(move |_, window, cx| cb(window, cx)),
-                                    )
-                                }),
-                        )
-                        .when(
-                            matches!(self.sftp_state, SftpWarmupState::Failed(_)),
-                            |col| {
-                                col.child(
-                                    Button::new("ed-retry-sftp")
-                                        .ghost()
-                                        .label(self.i18n.text("common", "reconnect"))
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.warm_sftp_context();
-                                            cx.notify();
-                                        })),
-                                )
-                            },
-                        ),
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(palette.pill)
+                        .border(px(1.0))
+                        .border_color(palette.hairline)
+                        .text_size(px(FONT_HELP_PX))
+                        .text_color(sftp_badge_color)
+                        .child(sftp_badge_text),
                 )
+                .when_some(last_error, |col, err| {
+                    col.child(
+                        div()
+                            .max_w(px(520.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(RADIUS_MD))
+                            .bg(palette.danger.opacity(0.1))
+                            .border(px(1.0))
+                            .border_color(palette.danger.opacity(0.4))
+                            .text_size(px(FONT_HELP_PX))
+                            .text_color(palette.danger)
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(self.i18n.text("editor", "empty").to_string()),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .max_w(px(460.0))
+                        .gap(px(SPACE_SM))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .flex_basis(relative(0.0))
+                                .h(px(CONTROL_HEIGHT_PX))
+                                .rounded(px(RADIUS_MD))
+                                .child(Input::new(&self.open_path_input)),
+                        )
+                        .child(
+                            ui_button_enabled("ed-direct-open", !self.busy)
+                                .primary()
+                                .label(self.i18n.text("editor", "open_file"))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_from_path_input(window, cx);
+                                })),
+                        )
+                        .when_some(browse_cb, |row, cb| {
+                            row.child(
+                                ui_button("ed-browse-sftp")
+                                    .ghost()
+                                    .label(self.i18n.text("editor", "browse_sftp"))
+                                    .on_click(move |_, window, cx| cb(window, cx)),
+                            )
+                        }),
+                )
+                .when(
+                    matches!(self.sftp_state, SftpWarmupState::Failed(_)),
+                    |col| {
+                        col.child(
+                            ui_button("ed-retry-sftp")
+                                .ghost()
+                                .label(self.i18n.text("common", "reconnect"))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.warm_sftp_context();
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                );
+            return v_flex()
+                .size_full()
+                .min_w(px(0.0))
+                .p(px(SPACE_SM))
+                .bg(palette.window)
+                .overflow_hidden()
+                .child(card.child(empty_body))
                 .into_any_element();
         };
 
@@ -1265,22 +1371,23 @@ impl Render for RemoteEditorView {
         let line_count = active_text.lines().count().max(1);
         let editor_entity = active_doc.editor.clone();
 
-        root = root
+        card = card
             .child(
                 h_flex()
                     .w_full()
+                    .min_w(px(0.0))
+                    .flex_none()
+                    .flex_wrap()
                     .px(px(SPACE_SM))
                     .py(px(SPACE_XS))
                     .gap(px(6.0))
                     .items_center()
-                    .bg(palette.surface)
                     .border_b(px(1.0))
                     .border_color(palette.hairline)
                     .child(
-                        Button::new("ed-save")
+                        ui_button_enabled("ed-save", !self.busy)
                             .primary()
                             .label(self.i18n.text("editor", "save"))
-                            .disabled(self.busy)
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.save_active(
                                     ConflictPolicy::Check,
@@ -1290,28 +1397,25 @@ impl Render for RemoteEditorView {
                             })),
                     )
                     .child(
-                        Button::new("ed-reload")
+                        ui_button_enabled("ed-reload", !self.busy)
                             .ghost()
                             .label(self.i18n.text("editor", "reload"))
-                            .disabled(self.busy)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.reload_doc(active_doc_id, cx);
                             })),
                     )
-                    .child(div().w(px(160.0)).child(Input::new(&self.save_as_input)))
+                    .child(div().w(px(150.0)).child(Input::new(&self.save_as_input)))
                     .child(
-                        Button::new("ed-save-as")
+                        ui_button_enabled("ed-save-as", !self.busy)
                             .ghost()
                             .label(self.i18n.text("editor", "save_as"))
-                            .disabled(self.busy)
                             .on_click(cx.listener(|view, _, _, cx| view.save_as_active(cx))),
                     )
-                    .child(div().w(px(150.0)).child(Input::new(&self.open_path_input)))
+                    .child(div().w(px(140.0)).child(Input::new(&self.open_path_input)))
                     .child(
-                        Button::new("ed-open-more")
+                        ui_button_enabled("ed-open-more", !self.busy)
                             .ghost()
                             .label(self.i18n.text("editor", "open_file"))
-                            .disabled(self.busy)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_from_path_input(window, cx);
                             })),
@@ -1322,16 +1426,16 @@ impl Render for RemoteEditorView {
                             .flex_shrink(1.0)
                             .flex_basis(relative(0.0)),
                     )
-                    .child(div().w(px(120.0)).child(Input::new(&self.find_input)))
-                    .child(div().w(px(120.0)).child(Input::new(&self.replace_input)))
+                    .child(div().w(px(110.0)).child(Input::new(&self.find_input)))
+                    .child(div().w(px(110.0)).child(Input::new(&self.replace_input)))
                     .child(
-                        Button::new("ed-find")
+                        ui_button("ed-find")
                             .ghost()
                             .label(self.i18n.text("editor", "find"))
                             .on_click(cx.listener(|view, _, _, cx| view.run_find(cx))),
                     )
                     .child(
-                        Button::new("ed-replace-all")
+                        ui_button("ed-replace-all")
                             .ghost()
                             .label(self.i18n.text("editor", "replace_all"))
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -1344,17 +1448,21 @@ impl Render for RemoteEditorView {
                     .flex_grow(1.0)
                     .flex_shrink(1.0)
                     .flex_basis(relative(0.0))
-                    .size_full()
-                    .child(Editor::new(&editor_entity)),
+                    .w_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(Editor::new(&editor_entity).h(relative(1.0)).bordered(false)),
             )
             .child(
                 h_flex()
                     .w_full()
+                    .min_w(px(0.0))
                     .h(px(26.0))
+                    .flex_none()
                     .px(px(SPACE_SM))
                     .gap(px(12.0))
                     .items_center()
-                    .bg(palette.window)
                     .border_t(px(1.0))
                     .border_color(palette.hairline)
                     .font_family("JetBrains Mono")
@@ -1392,7 +1500,14 @@ impl Render for RemoteEditorView {
                     .child(self.status.clone().unwrap_or_default()),
             );
 
-        root.into_any_element()
+        v_flex()
+            .size_full()
+            .min_w(px(0.0))
+            .p(px(SPACE_SM))
+            .bg(palette.window)
+            .overflow_hidden()
+            .child(card)
+            .into_any_element()
     }
 }
 

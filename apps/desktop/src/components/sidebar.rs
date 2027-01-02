@@ -12,7 +12,6 @@ use std::collections::HashMap;
 
 use domain::model::{RemoteDesktopProfile, ServerProfile};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -293,7 +292,10 @@ pub struct SidebarProps<'a> {
     pub sync_ui: &'a SyncUiState,
     pub i18n: &'a I18n,
     pub vault_status: VaultUiStatus,
+    pub has_local_shells: bool,
+    pub has_local_tab: bool,
     pub on_select: ValueCallback<NavSection>,
+    pub on_open_local: ActionCallback,
     pub on_select_workspace: ValueCallback<u64>,
     pub on_select_pane: ValueCallback<(u64, PaneId)>,
     pub on_close_workspace: ValueCallback<u64>,
@@ -318,14 +320,11 @@ pub fn render_closed_tab_undo(
     let palette = UiPalette::of(cx);
     let display_title = compact_session_title(&entry.title);
     let hidden = should_mask_remote_title(redaction, entry.target.is_local(), &display_title);
-    h_flex()
+    v_flex()
         .id("closed-tab-undo-notice")
         .w_full()
-        .px(px(SPACE_SM))
-        .py(px(6.0))
-        .gap(px(SPACE_XS))
-        .items_center()
-        .justify_between()
+        .p(px(8.0))
+        .gap(px(6.0))
         .rounded(px(RADIUS_LG))
         .bg(palette.surface_elevated)
         .border(px(1.0))
@@ -333,44 +332,42 @@ pub fn render_closed_tab_undo(
         .shadow(palette.pill_shadow())
         .child(
             h_flex()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
+                .w_full()
                 .min_w(px(0.0))
+                .pl(px(2.0))
                 .gap(px(SPACE_XS))
                 .items_center()
-                .overflow_hidden()
+                .justify_between()
                 .child(
-                    div()
-                        .text_size(px(FONT_HELP_PX))
-                        .text_color(palette.ink_secondary)
-                        .flex_none()
-                        .child(i18n.text("sidebar", "closed_prefix").to_string()),
-                )
-                .child(render_redactable_text(
-                    &display_title,
-                    hidden,
-                    FONT_HELP_PX,
-                    palette.ink_primary,
-                    true,
-                    palette,
-                )),
-        )
-        .child(
-            h_flex()
-                .gap(px(2.0))
-                .items_center()
-                .flex_none()
-                .child(
-                    Button::new("undo-reopen-tab")
-                        .ghost()
-                        .label(i18n.text("sidebar", "reopen"))
-                        .on_click(move |_ev, window, cx| on_reopen(window, cx)),
+                    h_flex()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .gap(px(SPACE_XS))
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(FONT_HELP_PX))
+                                .text_color(palette.ink_secondary)
+                                .flex_none()
+                                .child(i18n.text("sidebar", "closed_prefix").to_string()),
+                        )
+                        .child(render_redactable_text(
+                            &display_title,
+                            hidden,
+                            FONT_HELP_PX,
+                            palette.ink_primary,
+                            true,
+                            palette,
+                        )),
                 )
                 .child(
                     div()
                         .id("undo-dismiss-tab")
-                        .w(px(22.0))
-                        .h(px(22.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -378,7 +375,32 @@ pub fn render_closed_tab_undo(
                         .cursor_pointer()
                         .hover(move |s| s.bg(palette.row_hover))
                         .on_click(move |_ev, window, cx| on_dismiss(window, cx))
-                        .child(ui_icon(IconName::X, 12.0, palette.ink_secondary)),
+                        .child(ui_icon(IconName::X, 11.0, palette.ink_secondary)),
+                ),
+        )
+        .child(
+            h_flex()
+                .id("undo-reopen-tab")
+                .w_full()
+                .h(px(26.0))
+                .px(px(8.0))
+                .gap(px(5.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_MD))
+                .bg(palette.accent_fill)
+                .border(px(1.0))
+                .border_color(palette.accent.opacity(0.18))
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.accent.opacity(0.18)))
+                .on_click(move |_ev, window, cx| on_reopen(window, cx))
+                .child(ui_icon(IconName::RotateCcw, 12.0, palette.accent))
+                .child(
+                    div()
+                        .text_size(px(FONT_HELP_PX))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.accent)
+                        .child(i18n.text("sidebar", "reopen").to_string()),
                 ),
         )
         .with_animation(
@@ -487,7 +509,10 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         sync_ui,
         i18n,
         vault_status,
+        has_local_shells,
+        has_local_tab,
         on_select,
+        on_open_local,
         on_select_workspace,
         on_select_pane,
         on_close_workspace,
@@ -508,12 +533,12 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
     };
 
     // 1. Top bar: aligned pixel-for-pixel (`52px` band, `32px` pill) with every detail top bar,
-    //    and flush on the right edge (`pr=0`) with the `Home` / `Settings` pills below.
+    //    with the collapse toggle hugging the right edge of the sidebar rail.
     let top_bar = h_flex()
         .w_full()
         .h(px(TOP_BAR_HEIGHT_PX))
-        .pl(px(if collapsed { 0.0 } else { 10.0 }))
-        .pr(px(0.0))
+        .pl(px(if collapsed { 0.0 } else { 14.0 }))
+        .pr(px(if collapsed { 0.0 } else { 8.0 }))
         .items_center()
         .justify_between()
         .flex_none()
@@ -553,7 +578,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                 .child(ui_icon(IconName::PanelLeft, 15.0, palette.ink_primary)),
         );
 
-    // 2. Primary `Home` row + `Manage` group (top-to-bottom natural hierarchy).
+    // 2. Primary `Home` row + `Local Terminal` quick launcher + `Manage` group.
     let select_home = on_select.clone();
     let home_row = nav_row(
         "nav-item-home",
@@ -565,6 +590,48 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         palette,
         move |window, cx| select_home(NavSection::Home, window, cx),
     );
+    let local_terminal_row: Option<AnyElement> = has_local_shells.then(|| {
+        let open_local_cb = on_open_local;
+        h_flex()
+            .id("nav-item-local-terminal")
+            .w_full()
+            .h(px(SIDEBAR_ROW_HEIGHT_PX))
+            .px(px(if collapsed { 0.0 } else { 10.0 }))
+            .gap(px(10.0))
+            .items_center()
+            .when(collapsed, |el| el.justify_center())
+            .rounded(px(RADIUS_MD))
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.row_hover))
+            .on_click(move |_ev, window, cx| open_local_cb(window, cx))
+            .child(ui_icon(IconName::SquareTerminal, 16.0, palette.accent))
+            .when(!collapsed, |el| {
+                el.child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(FONT_NAV_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("sidebar", "local_terminal").to_string()),
+                )
+                .when(has_local_tab, |row| {
+                    row.child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_none()
+                            .rounded(px(RADIUS_PILL))
+                            .bg(palette.success),
+                    )
+                })
+            })
+            .into_any_element()
+    });
 
     let manage_items = [
         (
@@ -642,11 +709,11 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
 
     let mut middle_scroll = v_flex()
         .w_full()
-        .flex_grow(1.0)
-        .flex_shrink(1.0)
-        .flex_basis(relative(0.0))
+        .pl(px(10.0))
+        .pr(px(if collapsed { 10.0 } else { 14.0 }))
         .gap(px(2.0))
-        .child(home_row);
+        .child(home_row)
+        .children(local_terminal_row);
 
     if !session_groups.is_empty() {
         let mut sessions_col = v_flex().w_full().pt(px(SPACE_MD)).gap(px(2.0));
@@ -837,6 +904,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(RADIUS_XS))
+                                .cursor_pointer()
                                 .opacity(if is_selected { 0.85 } else { 0.4 })
                                 .hover(move |s| s.opacity(1.0).bg(palette.row_hover))
                                 .on_click(move |_ev, window, cx| {
@@ -948,16 +1016,18 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         move |window, cx| select_settings(NavSection::Settings, window, cx),
     );
 
-    let mut bottom_anchor = v_flex().w_full().flex_none().gap(px(SPACE_XS));
+    let mut bottom_anchor = v_flex().w_full().flex_none();
 
     if !collapsed && let Some(closed) = closed_tab_undo {
-        bottom_anchor = bottom_anchor.child(render_closed_tab_undo(
-            closed,
-            redaction,
-            i18n,
-            on_reopen_closed_tab,
-            on_dismiss_closed_tab,
-            cx,
+        bottom_anchor = bottom_anchor.child(div().w_full().px(px(10.0)).pb(px(6.0)).child(
+            render_closed_tab_undo(
+                closed,
+                redaction,
+                i18n,
+                on_reopen_closed_tab,
+                on_dismiss_closed_tab,
+                cx,
+            ),
         ));
     }
 
@@ -965,7 +1035,8 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         bottom_anchor = bottom_anchor.child(
             h_flex()
                 .w_full()
-                .px(px(if collapsed { 0.0 } else { 6.0 }))
+                .px(px(if collapsed { 10.0 } else { 16.0 }))
+                .pb(px(6.0))
                 .gap(px(SPACE_XS))
                 .items_center()
                 .when(collapsed, |row| row.justify_center())
@@ -1027,14 +1098,15 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         );
     }
 
-    bottom_anchor = bottom_anchor.child(settings_row);
+    bottom_anchor = bottom_anchor
+        .child(div().w_full().h(px(1.0)).bg(palette.hairline))
+        .child(div().w_full().px(px(10.0)).pt(px(8.0)).child(settings_row));
 
     let mut rail = v_flex()
         .relative()
         .h_full()
         .flex_none()
         .overflow_hidden()
-        .px(px(10.0))
         .pb(px(10.0))
         .pt(px(0.0))
         .gap(px(SPACE_XS))
@@ -1042,7 +1114,16 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .border_r(px(1.0))
         .border_color(palette.hairline)
         .child(top_bar)
-        .child(middle_scroll.overflow_y_scrollbar())
+        .child(
+            div()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(relative(0.0))
+                .w_full()
+                .min_h(px(0.0))
+                .child(middle_scroll)
+                .overflow_y_scrollbar(),
+        )
         .child(bottom_anchor);
 
     if !collapsed {

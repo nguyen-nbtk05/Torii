@@ -18,8 +18,9 @@ use domain::model::{
 };
 use domain::traits::{BoxFuture, SecretStore};
 use domain::{DomainError, DomainResult};
-use gpui_kit::base::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -48,9 +49,8 @@ use crate::app::i18n::I18n;
 use crate::app::state::{TabStatus, ToastTone};
 use crate::app::workspace::PaneId;
 use crate::app::{AppServices, UiEvent};
-use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_XS, UiPalette,
-};
+use crate::components::ui::{ui_button, ui_button_enabled};
+use crate::theme::{FONT_HELP_PX, RADIUS_MD, RADIUS_PILL, SPACE_SM, SPACE_XS, UiPalette};
 
 pub use profile_panel::{
     RemoteDesktopEditorCallbacks, RemoteDesktopForm, render_remote_desktop_editor_modal,
@@ -1446,7 +1446,7 @@ impl Render for RemoteDesktopView {
                 label.push_str(" ★");
             }
             profile_bar = profile_bar.child(
-                Button::new(ElementId::Name(
+                ui_button(ElementId::Name(
                     format!("rd-pane-{}-{}-pick-{pid}", self.workspace_id, self.pane_id).into(),
                 ))
                 .label(label)
@@ -1476,22 +1476,43 @@ impl Render for RemoteDesktopView {
             RemoteDesktopPhase::Failed => palette.danger,
             RemoteDesktopPhase::Closed => palette.ink_tertiary,
         };
+        let toolbar_divider = || {
+            div()
+                .w(px(1.0))
+                .h(px(18.0))
+                .mx(px(2.0))
+                .flex_none()
+                .bg(palette.hairline)
+        };
+        let refresh_label = i18n.text("remote_desktop", "refresh_frame").to_string();
+        let clipboard_label = i18n.text("remote_desktop", "send_clipboard").to_string();
+        let fullscreen_label = i18n
+            .text(
+                "remote_desktop",
+                if fullscreen_active {
+                    "exit_fullscreen"
+                } else {
+                    "fullscreen"
+                },
+            )
+            .to_string();
+
         let mut toolbar = h_flex()
             .w_full()
-            .min_h(px(CONTROL_HEIGHT_PX + 8.0))
+            .min_h(px(44.0))
             .flex_wrap()
             .items_center()
-            .gap(px(SPACE_XS))
+            .gap(px(5.0))
             .px(px(SPACE_SM))
-            .py(px(SPACE_XS))
+            .py(px(6.0))
             .bg(palette.surface)
             .border_b(px(1.0))
             .border_color(palette.hairline)
             .child(
                 h_flex()
-                    .h(px(CONTROL_HEIGHT_PX))
-                    .px(px(8.0))
-                    .gap(px(5.0))
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
                     .items_center()
                     .rounded(px(RADIUS_PILL))
                     .bg(palette.pill)
@@ -1509,29 +1530,35 @@ impl Render for RemoteDesktopView {
                             .text_size(px(FONT_HELP_PX))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(palette.ink_primary)
+                            .whitespace_nowrap()
                             .child(self.phase_label()),
                     ),
             )
             .child(
-                Button::new(ElementId::Name(format!("{id_base}-connect").into()))
-                    .label(if is_active {
-                        i18n.text("remote_desktop", "disconnect")
+                ui_button_enabled(
+                    ElementId::Name(format!("{id_base}-connect").into()),
+                    active_profile.is_some(),
+                )
+                .compact()
+                .label(if is_active {
+                    i18n.text("remote_desktop", "disconnect")
+                } else {
+                    i18n.text("remote_desktop", "connect")
+                })
+                .when(!is_active, ButtonVariants::primary)
+                .when(is_active, ButtonVariants::danger)
+                .on_click(cx.listener(move |view, _e, window, cx| {
+                    if is_active {
+                        view.disconnect(window, cx);
                     } else {
-                        i18n.text("remote_desktop", "connect")
-                    })
-                    .when(!is_active, ButtonVariants::primary)
-                    .when(is_active, ButtonVariants::danger)
-                    .disabled(active_profile.is_none())
-                    .on_click(cx.listener(move |view, _e, window, cx| {
-                        if is_active {
-                            view.disconnect(window, cx);
-                        } else {
-                            view.connect_selected(cx);
-                        }
-                    })),
+                        view.connect_selected(cx);
+                    }
+                })),
             )
+            .child(toolbar_divider())
             .child(
-                Button::new(ElementId::Name(format!("{id_base}-fit").into()))
+                ui_button(ElementId::Name(format!("{id_base}-fit").into()))
+                    .compact()
                     .label(i18n.text("remote_desktop", "fit_mode"))
                     .when(
                         self.scale_mode == CanvasScaleMode::Fit,
@@ -1548,7 +1575,8 @@ impl Render for RemoteDesktopView {
                     })),
             )
             .child(
-                Button::new(ElementId::Name(format!("{id_base}-native").into()))
+                ui_button(ElementId::Name(format!("{id_base}-native").into()))
+                    .compact()
                     .label(i18n.text("remote_desktop", "native_mode"))
                     .when(
                         self.scale_mode == CanvasScaleMode::Native,
@@ -1563,113 +1591,149 @@ impl Render for RemoteDesktopView {
                         cx.notify();
                     })),
             )
+            .child(toolbar_divider())
             .child(
-                Button::new(ElementId::Name(format!("{id_base}-cad").into()))
-                    .ghost()
-                    .disabled(!is_connected)
-                    .label(i18n.text("remote_desktop", "ctrl_alt_del"))
-                    .on_click(cx.listener(|view, _e, _w, _cx| {
-                        if let Some(handle) = &view.handle {
-                            drop(handle.send_ctrl_alt_del());
-                        }
-                    })),
-            )
-            .child(
-                Button::new(ElementId::Name(format!("{id_base}-refresh").into()))
-                    .ghost()
-                    .disabled(!is_connected)
-                    .label(i18n.text("remote_desktop", "refresh_frame"))
-                    .on_click(cx.listener(|view, _e, _w, _cx| {
-                        if let Some(handle) = &view.handle {
-                            drop(handle.request_refresh());
-                        }
-                    })),
-            )
-            .child(
-                Button::new(ElementId::Name(format!("{id_base}-clip").into()))
-                    .ghost()
-                    .disabled(!is_connected)
-                    .label(i18n.text("remote_desktop", "send_clipboard"))
-                    .on_click(cx.listener(|view, _e, _w, cx| {
-                        if let Some(handle) = &view.handle
-                            && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
-                        {
-                            drop(handle.send_clipboard(text));
-                        }
-                    })),
-            )
-            .child(
-                Button::new(ElementId::Name(format!("{id_base}-fullscreen").into()))
-                    .ghost()
-                    .label(i18n.text(
-                        "remote_desktop",
-                        if fullscreen_active {
-                            "exit_fullscreen"
-                        } else {
-                            "fullscreen"
-                        },
-                    ))
-                    .on_click(|_e, window, _cx| {
-                        window.toggle_fullscreen();
-                    }),
+                ui_button_enabled(
+                    ElementId::Name(format!("{id_base}-cad").into()),
+                    is_connected,
+                )
+                .compact()
+                .ghost()
+                .label(i18n.text("remote_desktop", "ctrl_alt_del"))
+                .on_click(cx.listener(|view, _e, _w, _cx| {
+                    if let Some(handle) = &view.handle {
+                        drop(handle.send_ctrl_alt_del());
+                    }
+                })),
             );
 
         if is_rdp {
-            toolbar = toolbar
-                .child(
-                    Button::new(ElementId::Name(format!("{id_base}-mute").into()))
-                        .label(i18n.text(
-                            "remote_desktop",
-                            if self.audio_muted {
-                                "unmute_audio"
-                            } else {
-                                "mute_audio"
-                            },
-                        ))
-                        .when(self.audio_muted, ButtonVariants::primary)
-                        .when(!self.audio_muted, ButtonVariants::ghost)
-                        .on_click(cx.listener(|view, _e, _w, cx| {
-                            view.audio_muted = !view.audio_muted;
-                            if let Some(handle) = &view.handle {
-                                drop(handle.set_audio_muted(view.audio_muted));
-                            }
-                            cx.notify();
-                        })),
+            toolbar = toolbar.child(
+                ui_button_enabled(
+                    ElementId::Name(format!("{id_base}-dynresize").into()),
+                    !is_active || self.session_dynamic_resize_supported,
                 )
-                .child(
-                    Button::new(ElementId::Name(format!("{id_base}-dynresize").into()))
-                        .label(i18n.text("remote_desktop", "dynamic_resize"))
-                        .disabled(is_active && !self.session_dynamic_resize_supported)
-                        .when(self.dynamic_resize, ButtonVariants::primary)
-                        .when(!self.dynamic_resize, ButtonVariants::ghost)
-                        .on_click(cx.listener(move |view, _e, _w, cx| {
-                            if is_active && !view.session_dynamic_resize_supported {
-                                return;
-                            }
-                            view.dynamic_resize = !view.dynamic_resize;
-                            view.last_resize_sent = None;
-                            cx.notify();
-                        })),
-                );
-            if shared_count > 0 {
-                let count_text = shared_count.to_string();
-                toolbar = toolbar.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(palette.pill)
-                        .border(px(1.0))
-                        .border_color(palette.hairline)
-                        .text_size(px(FONT_HELP_PX))
-                        .text_color(palette.ink_primary)
-                        .child(i18n.format(
-                            "remote_desktop",
-                            "shared_badge",
-                            &[("count", &count_text)],
-                        )),
-                );
-            }
+                .compact()
+                .label(i18n.text("remote_desktop", "dynamic_resize"))
+                .when(self.dynamic_resize, ButtonVariants::primary)
+                .when(!self.dynamic_resize, ButtonVariants::ghost)
+                .on_click(cx.listener(move |view, _e, _w, cx| {
+                    if is_active && !view.session_dynamic_resize_supported {
+                        return;
+                    }
+                    view.dynamic_resize = !view.dynamic_resize;
+                    view.last_resize_sent = None;
+                    cx.notify();
+                })),
+            );
+        }
+
+        toolbar = toolbar
+            .child(toolbar_divider())
+            .child(
+                ui_button_enabled(
+                    ElementId::Name(format!("{id_base}-refresh").into()),
+                    is_connected,
+                )
+                .ghost()
+                .icon(Icon::new(IconName::RefreshCw).size(px(15.0)))
+                .accessibility_label(refresh_label.clone())
+                .tooltip(refresh_label)
+                .on_click(cx.listener(|view, _e, _w, _cx| {
+                    if let Some(handle) = &view.handle {
+                        drop(handle.request_refresh());
+                    }
+                })),
+            )
+            .child(
+                ui_button_enabled(
+                    ElementId::Name(format!("{id_base}-clip").into()),
+                    is_connected,
+                )
+                .ghost()
+                .icon(Icon::new(IconName::ClipboardPaste).size(px(15.0)))
+                .accessibility_label(clipboard_label.clone())
+                .tooltip(clipboard_label)
+                .on_click(cx.listener(|view, _e, _w, cx| {
+                    if let Some(handle) = &view.handle
+                        && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    {
+                        drop(handle.send_clipboard(text));
+                    }
+                })),
+            );
+
+        if is_rdp {
+            let audio_label = i18n
+                .text(
+                    "remote_desktop",
+                    if self.audio_muted {
+                        "unmute_audio"
+                    } else {
+                        "mute_audio"
+                    },
+                )
+                .to_string();
+            toolbar = toolbar.child(
+                ui_button(ElementId::Name(format!("{id_base}-mute").into()))
+                    .icon(
+                        Icon::new(if self.audio_muted {
+                            IconName::VolumeX
+                        } else {
+                            IconName::Volume
+                        })
+                        .size(px(15.0)),
+                    )
+                    .accessibility_label(audio_label.clone())
+                    .tooltip(audio_label)
+                    .when(self.audio_muted, ButtonVariants::primary)
+                    .when(!self.audio_muted, ButtonVariants::ghost)
+                    .on_click(cx.listener(|view, _e, _w, cx| {
+                        view.audio_muted = !view.audio_muted;
+                        if let Some(handle) = &view.handle {
+                            drop(handle.set_audio_muted(view.audio_muted));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        toolbar = toolbar.child(
+            ui_button(ElementId::Name(format!("{id_base}-fullscreen").into()))
+                .ghost()
+                .icon(
+                    Icon::new(if fullscreen_active {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    })
+                    .size(px(15.0)),
+                )
+                .accessibility_label(fullscreen_label.clone())
+                .tooltip(fullscreen_label)
+                .on_click(|_e, window, _cx| {
+                    window.toggle_fullscreen();
+                }),
+        );
+
+        if is_rdp && shared_count > 0 {
+            let count_text = shared_count.to_string();
+            toolbar = toolbar.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(palette.pill)
+                    .border(px(1.0))
+                    .border_color(palette.hairline)
+                    .text_size(px(FONT_HELP_PX))
+                    .text_color(palette.ink_primary)
+                    .child(i18n.format(
+                        "remote_desktop",
+                        "shared_badge",
+                        &[("count", &count_text)],
+                    )),
+            );
         }
 
         if let Some(AudioStatus::Unavailable { reason }) = &self.audio_status {

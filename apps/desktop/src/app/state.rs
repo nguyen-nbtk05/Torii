@@ -139,6 +139,14 @@ pub struct TerminalTab {
     pub search_index: usize,
 }
 
+/// Pending blocking modal asking for SSH credentials after Quick Connect SSH agent fallback.
+#[derive(Debug, Clone)]
+pub struct PendingSshPasswordDialog {
+    pub tab_id: u64,
+    pub profile: ServerProfile,
+    pub error_message: Option<String>,
+}
+
 /// Pending host-key prompt waiting for explicit user approval.
 pub struct PendingHostKeyDialog {
     pub prompt: HostKeyPrompt,
@@ -226,6 +234,7 @@ pub struct PendingPasteDialog {
     pub preview: String,
     pub contains_control_chars: bool,
     pub has_trailing_newline: bool,
+    pub execute_on_confirm: bool,
 }
 
 /// Filter applied to the server list on the Servers view.
@@ -355,6 +364,8 @@ pub struct AppState {
     pub sidebar_resizing: bool,
     pub sidebar_resize_grab_offset_px: f32,
     pub always_show_session_tabs: bool,
+    pub home_servers_collapsed: bool,
+    pub terminal_snippets_open: bool,
     pub split_overlay_pane: Option<(u64, PaneId)>,
     pub open_terminals_menu_open: bool,
     pub ctrl_held: bool,
@@ -392,6 +403,7 @@ pub struct AppState {
     pub toast_seq: u64,
     pub last_import_summary: Option<KnownHostsImportSummary>,
     pub pending_host_keys: VecDeque<PendingHostKeyDialog>,
+    pub pending_ssh_passwords: VecDeque<PendingSshPasswordDialog>,
     pub pending_tls_verify: VecDeque<PendingTlsVerifyDialog>,
     pub pending_root_shares: VecDeque<PendingRootShareDialog>,
     pub pending_replace_backup: Option<PendingReplaceBackupDialog>,
@@ -420,6 +432,7 @@ pub struct AppState {
     pub clear_remote_desktop_form: bool,
     pub pending_connect_server_id: Option<ServerId>,
     pub pending_connect_remote_desktop_id: Option<RemoteDesktopId>,
+    pub pending_focus_terminal: bool,
     pub sync_refresh_form: bool,
     pub settings_refresh_form: bool,
 }
@@ -443,7 +456,7 @@ impl AppState {
         }
     }
 
-    /// Return true when a blocking security or destructive confirmation modal is active.
+    /// Return true when a blocking security or destructive confirmation modal (without text inputs) is active.
     pub fn has_blocking_modal(&self) -> bool {
         !self.pending_host_keys.is_empty()
             || !self.pending_tls_verify.is_empty()
@@ -573,6 +586,8 @@ impl AppState {
         let removed = self.tabs.remove(index);
         self.pending_pastes
             .retain(|paste| paste.tab_id != terminal_id);
+        self.pending_ssh_passwords
+            .retain(|prompt| prompt.tab_id != terminal_id);
         if removed.input_tx.send(TerminalInputCommand::Close).is_err() {
             tracing::debug!("terminal channel already closed");
         }
@@ -643,6 +658,8 @@ impl AppState {
         if !closed_terminal_ids.is_empty() {
             self.pending_pastes
                 .retain(|paste| !closed_terminal_ids.contains(&paste.tab_id));
+            self.pending_ssh_passwords
+                .retain(|prompt| !closed_terminal_ids.contains(&prompt.tab_id));
         }
 
         if closing_active {
@@ -1381,6 +1398,7 @@ mod tests {
             preview: "echo 1\necho 2".into(),
             contains_control_chars: false,
             has_trailing_newline: true,
+            execute_on_confirm: false,
         });
         assert!(state.has_blocking_modal());
 
@@ -1389,10 +1407,34 @@ mod tests {
         assert_eq!(state.active_tab_id, Some(1));
         assert_eq!(state.pending_pastes.len(), 1);
 
-        // Closing active tab 1 selects same-host tab 3 and prunes tab 1's pending paste.
+        // Closing active tab 1 selects same-host tab 3 and prunes tab 1's pending paste and password prompt.
+        state
+            .pending_ssh_passwords
+            .push_back(PendingSshPasswordDialog {
+                tab_id: 1,
+                profile: ServerProfile {
+                    id: ServerId::generate(),
+                    folder_id: None,
+                    name: "ops@10.0.0.1".into(),
+                    host: "10.0.0.1".into(),
+                    port: 22,
+                    username: Some("ops".into()),
+                    identity_id: None,
+                    auth_method: Some(domain::model::AuthMethod::SshAgent),
+                    secret_ref: None,
+                    passphrase_ref: None,
+                    transport: domain::model::TransportKind::DirectTcp,
+                    keepalive: domain::model::KeepalivePolicy::default(),
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+                error_message: None,
+            });
+        assert!(!state.pending_ssh_passwords.is_empty());
         state.close_tab(1).expect("close active tab");
         assert_eq!(state.active_tab_id, Some(3));
         assert!(state.pending_pastes.is_empty());
+        assert!(state.pending_ssh_passwords.is_empty());
         assert!(!state.has_blocking_modal());
 
         // Closing the final workspace tab returns cleanly to last visited library section.

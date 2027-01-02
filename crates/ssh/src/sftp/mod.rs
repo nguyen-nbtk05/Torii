@@ -114,6 +114,14 @@ impl SftpFileStore {
         )
     }
 
+    /// Resolve the remote user's initial SFTP working/home directory via `SSH_FXP_REALPATH "."`.
+    pub async fn home_dir(&self, cancel: &dyn CancellationSignal) -> DomainResult<RemotePath> {
+        let canonical = self.request(cancel, self.session.canonicalize(".")).await?;
+        RemotePath::new(canonical.to_str().map_err(|_| {
+            DomainError::SftpProtocol("server returned a non-UTF-8 home path".into())
+        })?)
+    }
+
     async fn list(
         &self,
         path: &RemotePath,

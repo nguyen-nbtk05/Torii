@@ -2,7 +2,7 @@
 
 use domain::model::{AuthMethod, Identity, IdentityId, ServerProfile};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::app::i18n::I18n;
 use crate::components::ui::{
-    inset_hairline, primary_pill_button, render_modal_overlay, soft_badge, ui_icon,
+    inset_hairline, primary_pill_button, render_modal_overlay, soft_badge, ui_button, ui_icon,
 };
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
@@ -325,7 +325,7 @@ pub fn render_identity_editor_modal(
         let cb = on_set_auth.clone();
         let active = form.auth_method == method;
         auth_row = auth_row.child(
-            Button::new(id)
+            ui_button(id)
                 .label(label)
                 .when(active, ButtonVariants::primary)
                 .when(!active, ButtonVariants::ghost)
@@ -411,13 +411,13 @@ pub fn render_identity_editor_modal(
         .gap(px(SPACE_SM))
         .justify_end()
         .child(
-            Button::new("id-modal-cancel")
+            ui_button("id-modal-cancel")
                 .ghost()
                 .label(i18n.text("common", "cancel"))
                 .on_click(move |_ev, window, cx| cancel_cb(window, cx)),
         )
         .child(
-            Button::new("id-save-btn")
+            ui_button("id-save-btn")
                 .primary()
                 .label(i18n.text("common", "save"))
                 .on_click(move |_ev, window, cx| on_save_identity(window, cx)),

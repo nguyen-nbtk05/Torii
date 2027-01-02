@@ -270,6 +270,7 @@ impl WorkspaceLayout {
         true
     }
 
+    #[cfg(test)]
     pub fn split(&mut self, id: PaneId, axis: SplitAxis, tool: PaneTool) -> Option<PaneId> {
         let placement = match axis {
             SplitAxis::Horizontal => SplitPlacement::Right,

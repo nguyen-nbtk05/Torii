@@ -1,11 +1,12 @@
 //! Reusable confirmation modal overlay for destructive or high-privilege operations
 //! (RDPDR root-path sharing, Replace backup restore, and stale-device E2EE sync rebootstrap).
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{AnimationExt, App, ElementId, IntoElement, ParentElement, Styled, div, px, rems};
 
 use crate::components::ActionCallback;
+use crate::components::ui::ui_button;
 use crate::theme::motion::modal_reveal_animation;
 use crate::theme::{RADIUS_LG, UiPalette};
 
@@ -34,7 +35,7 @@ pub fn render_confirm_dialog(
     };
     let cancel_id = ElementId::Name(format!("{}-cancel", props.id_prefix).into());
     let confirm_id = ElementId::Name(format!("{}-confirm", props.id_prefix).into());
-    let confirm_btn = Button::new(confirm_id).label(props.confirm_label);
+    let confirm_btn = ui_button(confirm_id).label(props.confirm_label);
     let confirm_btn = if props.danger {
         confirm_btn.danger()
     } else {
@@ -70,7 +71,7 @@ pub fn render_confirm_dialog(
                 .gap(rems(0.5))
                 .justify_end()
                 .child(
-                    Button::new(cancel_id)
+                    ui_button(cancel_id)
                         .label(props.cancel_label)
                         .on_click(move |_event, window, cx| on_cancel(window, cx)),
                 )

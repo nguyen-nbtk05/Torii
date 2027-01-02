@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use domain::model::{GpuStatus, MonitorHistoryPoint, MonitorPhase, MonitorSample};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::chart::{AreaChart, LineChart};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex};
@@ -24,6 +24,7 @@ use crate::app::i18n::I18n;
 use crate::app::workspace::PaneId;
 use crate::components::ActionCallback;
 use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
+use crate::components::ui::ui_button;
 use crate::theme::motion::spring_meter;
 use crate::theme::{
     CONTROL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, FONT_METRIC_MD_PX,
@@ -363,18 +364,27 @@ fn usage_bar(id: String, percent: f64, color: Hsla, palette: UiPalette) -> AnyEl
 }
 
 fn metric_xl(value: String, unit: Option<String>, palette: UiPalette) -> AnyElement {
-    let mut row = h_flex().items_baseline().gap(px(6.0)).child(
-        div()
-            .font_family("JetBrains Mono")
-            .text_size(px(FONT_METRIC_XL_PX))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(palette.ink_primary)
-            .child(value),
-    );
+    let mut row = h_flex()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_wrap()
+        .items_end()
+        .gap(px(8.0))
+        .child(
+            div()
+                .font_family("JetBrains Mono")
+                .text_size(px(FONT_METRIC_XL_PX))
+                .line_height(relative(1.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette.ink_primary)
+                .child(value),
+        );
     if let Some(u) = unit {
         row = row.child(
             div()
+                .pb(px(2.5))
                 .text_size(px(FONT_TITLE_PX))
+                .line_height(relative(1.0))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.ink_secondary)
                 .child(u),
@@ -412,6 +422,7 @@ fn monitor_card(
 ) -> AnyElement {
     let mut head = h_flex()
         .w_full()
+        .min_w(px(0.0))
         .min_h(px(22.0))
         .items_center()
         .justify_between()
@@ -428,6 +439,7 @@ fn monitor_card(
     }
     v_flex()
         .w_full()
+        .min_w(px(0.0))
         .p(px(SPACE_LG))
         .gap(px(SPACE_MD))
         .rounded(px(RADIUS_CARD))
@@ -541,7 +553,7 @@ impl Render for MonitorView {
             );
         for interval in monitor_interval_presets(state.interval_secs) {
             let active = state.interval_secs == interval;
-            let btn = Button::new(gpui_kit::ElementId::Name(
+            let btn = ui_button(gpui_kit::ElementId::Name(
                 format!("{id_prefix}-interval-{interval}").into(),
             ))
             .label(format!("{interval}s"))
@@ -571,7 +583,7 @@ impl Render for MonitorView {
         };
         toolbar = toolbar
             .child(
-                Button::new(gpui_kit::ElementId::Name(
+                ui_button(gpui_kit::ElementId::Name(
                     format!("{id_prefix}-pause").into(),
                 ))
                 .ghost()
@@ -595,7 +607,7 @@ impl Render for MonitorView {
                 })),
             )
             .child(
-                Button::new(gpui_kit::ElementId::Name(
+                ui_button(gpui_kit::ElementId::Name(
                     format!("{id_prefix}-retry").into(),
                 ))
                 .ghost()
@@ -730,7 +742,7 @@ impl Render for MonitorView {
                         i18n.format("monitor", "show_all_cores", &[("count", &count_text)])
                     };
                     trailing_toggle = Some(
-                        Button::new(ElementId::Name(format!("{id_prefix}-toggle-cores").into()))
+                        ui_button(ElementId::Name(format!("{id_prefix}-toggle-cores").into()))
                             .ghost()
                             .label(toggle_label)
                             .on_click(cx.listener(|view, _event, _window, cx| {
@@ -1026,11 +1038,18 @@ impl Render for MonitorView {
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .min_w(px(0.0))
                                     .justify_between()
                                     .items_center()
                                     .gap(px(SPACE_SM))
                                     .child(
                                         div()
+                                            .flex_grow(1.0)
+                                            .flex_shrink(1.0)
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .font_family("JetBrains Mono")
                                             .text_size(px(FONT_BODY_PX))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1039,6 +1058,8 @@ impl Render for MonitorView {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .font_family("JetBrains Mono")
                                             .text_size(px(FONT_HELP_PX))
                                             .text_color(if pct >= 75.0 {
@@ -1157,6 +1178,8 @@ impl Render for MonitorView {
                     body = body.child(
                         h_flex()
                             .w_full()
+                            .min_w(px(0.0))
+                            .gap(px(SPACE_SM))
                             .justify_between()
                             .items_center()
                             .py(px(2.0))
@@ -1164,6 +1187,12 @@ impl Render for MonitorView {
                             .border_color(palette.hairline)
                             .child(
                                 div()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .font_family("JetBrains Mono")
                                     .text_size(px(FONT_HELP_PX))
                                     .text_color(palette.ink_primary)
@@ -1171,6 +1200,7 @@ impl Render for MonitorView {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .font_family("JetBrains Mono")
                                     .text_size(px(FONT_HELP_PX))
                                     .text_color(palette.ink_secondary)
@@ -1196,7 +1226,7 @@ impl Render for MonitorView {
             let sort_controls = h_flex()
                 .gap(px(SPACE_XS))
                 .child(
-                    Button::new(gpui_kit::ElementId::Name(
+                    ui_button(gpui_kit::ElementId::Name(
                         format!("{id_prefix}-procs-cpu").into(),
                     ))
                     .label(i18n.text("monitor", "by_cpu"))
@@ -1208,7 +1238,7 @@ impl Render for MonitorView {
                     })),
                 )
                 .child(
-                    Button::new(gpui_kit::ElementId::Name(
+                    ui_button(gpui_kit::ElementId::Name(
                         format!("{id_prefix}-procs-memory").into(),
                     ))
                     .label(i18n.text("monitor", "by_memory"))
@@ -1221,11 +1251,12 @@ impl Render for MonitorView {
                 )
                 .into_any_element();
 
-            let mut body = v_flex().w_full().gap(px(2.0));
+            let mut body = v_flex().w_full().min_w(px(0.0)).gap(px(2.0));
             if let Some(sample) = &state.sample {
                 body = body.child(
                     h_flex()
                         .w_full()
+                        .min_w(px(0.0))
                         .pb(px(6.0))
                         .gap(px(SPACE_SM))
                         .items_center()
@@ -1236,6 +1267,8 @@ impl Render for MonitorView {
                                 .flex_grow(1.0)
                                 .flex_shrink(1.0)
                                 .flex_basis(relative(0.0))
+                                .min_w(px(0.0))
+                                .overflow_hidden()
                                 .text_size(px(FONT_LABEL_PX))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.ink_tertiary)
@@ -1244,6 +1277,7 @@ impl Render for MonitorView {
                         .child(
                             div()
                                 .w(px(52.0))
+                                .flex_none()
                                 .flex()
                                 .justify_end()
                                 .text_size(px(FONT_LABEL_PX))
@@ -1262,6 +1296,7 @@ impl Render for MonitorView {
                         .child(
                             div()
                                 .w(px(72.0))
+                                .flex_none()
                                 .flex()
                                 .justify_end()
                                 .text_size(px(FONT_LABEL_PX))
@@ -1296,6 +1331,7 @@ impl Render for MonitorView {
                     body = body.child(
                         h_flex()
                             .w_full()
+                            .min_w(px(0.0))
                             .min_h(px(30.0))
                             .py(px(4.0))
                             .gap(px(SPACE_SM))
@@ -1307,6 +1343,7 @@ impl Render for MonitorView {
                                     .flex_grow(1.0)
                                     .flex_shrink(1.0)
                                     .flex_basis(relative(0.0))
+                                    .min_w(px(0.0))
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -1315,6 +1352,7 @@ impl Render for MonitorView {
                                             .text_color(palette.ink_primary)
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .truncate()
                                             .child(process.command.clone()),
                                     )
                                     .when(show_user_pid, |col| {
@@ -1323,6 +1361,9 @@ impl Render for MonitorView {
                                                 .font_family("JetBrains Mono")
                                                 .text_size(px(FONT_AXIS_PX))
                                                 .text_color(palette.ink_secondary)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
                                                 .child(format!(
                                                     "{} · {}",
                                                     process.user, process.pid
@@ -1333,6 +1374,7 @@ impl Render for MonitorView {
                             .child(
                                 div()
                                     .w(px(52.0))
+                                    .flex_none()
                                     .flex()
                                     .justify_end()
                                     .font_family("JetBrains Mono")
@@ -1352,6 +1394,7 @@ impl Render for MonitorView {
                             .child(
                                 div()
                                     .w(px(72.0))
+                                    .flex_none()
                                     .flex()
                                     .justify_end()
                                     .font_family("JetBrains Mono")
@@ -1619,6 +1662,7 @@ impl Render for MonitorView {
 
         let mut dashboard = v_flex()
             .w_full()
+            .min_w(px(0.0))
             .p(px(SPACE_LG))
             .gap(px(SPACE_LG))
             .bg(palette.window)
@@ -1628,6 +1672,7 @@ impl Render for MonitorView {
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
+                .min_w(px(0.0))
                 .gap(px(SPACE_LG));
             for card in left_cards {
                 left = left.child(card);
@@ -1636,6 +1681,7 @@ impl Render for MonitorView {
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .flex_basis(relative(0.0))
+                .min_w(px(0.0))
                 .gap(px(SPACE_LG));
             for card in right_cards {
                 right = right.child(card);
@@ -1643,13 +1689,14 @@ impl Render for MonitorView {
             dashboard = dashboard.child(
                 h_flex()
                     .w_full()
+                    .min_w(px(0.0))
                     .gap(px(SPACE_LG))
                     .items_start()
                     .child(left)
                     .child(right),
             );
         } else {
-            let mut column = v_flex().w_full().gap(px(SPACE_LG));
+            let mut column = v_flex().w_full().min_w(px(0.0)).gap(px(SPACE_LG));
             for card in left_cards.into_iter().chain(right_cards) {
                 column = column.child(card);
             }
@@ -1658,8 +1705,10 @@ impl Render for MonitorView {
 
         let width_cell = self.last_pane_width.clone();
         let view_weak = cx.entity().downgrade();
-        div()
+        v_flex()
             .size_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .bg(palette.window)
             .on_children_prepainted(move |children_bounds, window, _cx| {
                 if let Some(bounds) = children_bounds.first() {
@@ -1675,7 +1724,16 @@ impl Render for MonitorView {
                     }
                 }
             })
-            .child(dashboard.overflow_y_scrollbar())
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(relative(0.0))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(dashboard)
+                    .overflow_y_scrollbar(),
+            )
             .into_any_element()
     }
 }

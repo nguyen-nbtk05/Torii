@@ -12,16 +12,18 @@ pub mod security_sync_cards;
 
 use domain::model::{AppSettings, Osc52Policy, UiLocale, UiThemeMode};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SearchableVec, Select, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnimationExt, AnyElement, App, ElementId, Entity, Font, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, div, px, relative,
+    Anchor, AnimationExt, AnyElement, App, ElementId, Entity, Font, InteractiveElement,
+    IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use terminal::{BUNDLED_THEMES, TerminalColorScheme, resolve_bundled_theme};
 
@@ -29,7 +31,7 @@ use crate::app::i18n::I18n;
 use crate::app::state::{BackupUiState, SyncUiState};
 use crate::app::vault_store::VaultUiStatus;
 use crate::components::privacy::PrivacyRedactionLevel;
-use crate::components::ui::{inset_hairline, ui_icon};
+use crate::components::ui::{inset_hairline, ui_button, ui_icon};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::fonts::{ResolvedTerminalFont, TerminalFontOption};
 use crate::theme::motion::page_arrival_animation;
@@ -267,14 +269,157 @@ fn settings_card(eyebrow: &str, body: AnyElement, palette: UiPalette) -> AnyElem
         .into_any_element()
 }
 
+/// Structured help popover metadata attached to a Settings row's `?` icon button.
+struct SettingsHelp<'a> {
+    id: &'static str,
+    body: &'a str,
+    tooltip: &'a str,
+}
+
+impl<'a> SettingsHelp<'a> {
+    fn from_i18n(id: &'static str, locale_key: &'a str, i18n: &'a I18n) -> Self {
+        Self {
+            id,
+            body: i18n.text("settings", locale_key),
+            tooltip: i18n.text("settings", "help_tooltip"),
+        }
+    }
+}
+
+fn settings_help_button(title: &str, help: SettingsHelp<'_>, palette: UiPalette) -> AnyElement {
+    let title_owned = title.to_string();
+    let body_owned = help.body.to_string();
+    let tooltip_owned = help.tooltip.to_string();
+    let trigger_title = title_owned.clone();
+
+    Popover::new(ElementId::Name(format!("settings-help-{}", help.id).into()))
+        .anchor(Anchor::TopRight)
+        .arrow(true)
+        .overlay_closable(true)
+        .w(px(292.0))
+        .p(px(14.0))
+        .bg(palette.surface_elevated)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .rounded(px(RADIUS_LG))
+        .trigger(
+            ui_button(ElementId::Name(
+                format!("settings-help-btn-{}", help.id).into(),
+            ))
+            .ghost()
+            .compact()
+            .w(px(24.0))
+            .h(px(24.0))
+            .p(px(0.0))
+            .rounded(px(RADIUS_PILL))
+            .icon(
+                Icon::new(IconName::CircleQuestionMark)
+                    .size(px(15.0))
+                    .text_color(palette.ink_tertiary),
+            )
+            .accessibility_label(trigger_title)
+            .tooltip(tooltip_owned),
+        )
+        .content(move |_state, _window, _cx| {
+            v_flex()
+                .w_full()
+                .gap(px(6.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui_icon(IconName::Info, 14.0, palette.accent))
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .text_size(px(FONT_BODY_PX))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.ink_primary)
+                                .child(title_owned.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(FONT_HELP_PX + 0.5))
+                        .line_height(relative(1.45))
+                        .text_color(palette.ink_secondary)
+                        .child(body_owned.clone()),
+                )
+        })
+        .into_any_element()
+}
+
 fn settings_row(
     title: &str,
     subtitle: Option<&str>,
     control: AnyElement,
-    show_help_badge: bool,
+    help: Option<SettingsHelp<'_>>,
     palette: UiPalette,
 ) -> AnyElement {
     let mut left = v_flex()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .min_w(px(150.0))
+        .gap(px(2.0))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(FONT_BODY_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_primary)
+                .child(title.to_string()),
+        );
+    if let Some(sub) = subtitle {
+        left = left.child(
+            div()
+                .w_full()
+                .text_size(px(FONT_HELP_PX))
+                .text_color(palette.ink_secondary)
+                .child(sub.to_string()),
+        );
+    }
+
+    h_flex()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(54.0))
+        .px(px(18.0))
+        .py(px(10.0))
+        .gap_x(px(SPACE_MD))
+        .gap_y(px(SPACE_SM))
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .overflow_hidden()
+        .child(left)
+        .child(
+            h_flex()
+                .flex_none()
+                .max_w_full()
+                .gap(px(8.0))
+                .items_center()
+                .child(control)
+                .when_some(help, |row, help| {
+                    row.child(settings_help_button(title, help, palette))
+                }),
+        )
+        .into_any_element()
+}
+
+/// Stacked setting row for wide multi-option controls (Privacy Redaction, OSC 52 policy) so
+/// labels never get squeezed vertically when three verbose option pills sit beside them.
+fn settings_stacked_row(
+    title: &str,
+    subtitle: Option<&str>,
+    control: AnyElement,
+    help: Option<SettingsHelp<'_>>,
+    palette: UiPalette,
+) -> AnyElement {
+    let mut header_left = v_flex()
         .flex_grow(1.0)
         .flex_shrink(1.0)
         .min_w(px(0.0))
@@ -287,41 +432,35 @@ fn settings_row(
                 .text_color(palette.ink_primary)
                 .child(title.to_string()),
         );
-    if let Some(help) = subtitle {
-        left = left.child(
+    if let Some(sub) = subtitle {
+        header_left = header_left.child(
             div()
                 .w_full()
                 .text_size(px(FONT_HELP_PX))
                 .text_color(palette.ink_secondary)
-                .child(help.to_string()),
+                .child(sub.to_string()),
         );
     }
 
-    h_flex()
+    v_flex()
         .w_full()
         .min_w(px(0.0))
-        .min_h(px(54.0))
         .px(px(18.0))
-        .py(px(10.0))
-        .gap(px(SPACE_MD))
-        .items_center()
-        .justify_between()
-        .overflow_hidden()
-        .child(left)
+        .py(px(12.0))
+        .gap(px(SPACE_SM))
         .child(
             h_flex()
-                .flex_none()
-                .gap(px(10.0))
+                .w_full()
+                .min_w(px(0.0))
+                .gap(px(SPACE_MD))
                 .items_center()
-                .child(control)
-                .when(show_help_badge, |row| {
-                    row.child(ui_icon(
-                        IconName::CircleQuestionMark,
-                        15.0,
-                        palette.ink_tertiary,
-                    ))
+                .justify_between()
+                .child(header_left)
+                .when_some(help, |row, help| {
+                    row.child(settings_help_button(title, help, palette))
                 }),
         )
+        .child(control)
         .into_any_element()
 }
 
@@ -844,6 +983,9 @@ pub fn render_settings_view(
             ))
             .child(
                 div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_size(px(FONT_BODY_PX))
                     .font_weight(if active {
                         gpui_kit::FontWeight::MEDIUM
@@ -853,6 +995,7 @@ pub fn render_settings_view(
                     .text_color(palette.ink_primary)
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .truncate()
                     .child(i18n.text("settings", cat.locale_key()).to_string()),
             )
     };
@@ -964,14 +1107,14 @@ pub fn render_settings_view(
                 let locale_row = h_flex()
                     .gap(px(SPACE_XS))
                     .child(
-                        Button::new("lang-en")
+                        ui_button("lang-en")
                             .label(i18n.text("settings", "language_en"))
                             .when(settings.ui_locale == UiLocale::En, ButtonVariants::primary)
                             .when(settings.ui_locale != UiLocale::En, ButtonVariants::ghost)
                             .on_click(move |_event, window, cx| en_cb(UiLocale::En, window, cx)),
                     )
                     .child(
-                        Button::new("lang-vi")
+                        ui_button("lang-vi")
                             .label(i18n.text("settings", "language_vi"))
                             .when(settings.ui_locale == UiLocale::Vi, ButtonVariants::primary)
                             .when(settings.ui_locale != UiLocale::Vi, ButtonVariants::ghost)
@@ -1000,7 +1143,7 @@ pub fn render_settings_view(
                     let cb = callbacks.on_set_theme_mode.clone();
                     let active = settings.ui_theme == mode;
                     theme_row = theme_row.child(
-                        Button::new(id)
+                        ui_button(id)
                             .label(label)
                             .when(active, ButtonVariants::primary)
                             .when(!active, ButtonVariants::ghost)
@@ -1017,7 +1160,7 @@ pub fn render_settings_view(
                     let cb = callbacks.on_set_privacy_redaction.clone();
                     let active = privacy_redaction == level;
                     privacy_row = privacy_row.child(
-                        Button::new(ElementId::Name(
+                        ui_button(ElementId::Name(
                             format!("settings-privacy-{}", level.label_key()).into(),
                         ))
                         .label(i18n.text("privacy", level.label_key()))
@@ -1029,6 +1172,7 @@ pub fn render_settings_view(
 
                 let tabs_cb = callbacks.on_toggle_always_show_session_tabs.clone();
                 let tabs_switch = Switch::new("settings-always-show-tabs")
+                    .cursor_pointer()
                     .checked(always_show_session_tabs)
                     .color(palette.accent)
                     .on_click(move |_checked, window, cx| tabs_cb(window, cx))
@@ -1042,7 +1186,7 @@ pub fn render_settings_view(
                             i18n.text("settings", "language"),
                             None,
                             locale_row,
-                            true,
+                            Some(SettingsHelp::from_i18n("language", "help_language", i18n)),
                             palette,
                         ))
                         .child(inset_hairline(palette))
@@ -1050,15 +1194,19 @@ pub fn render_settings_view(
                             i18n.text("settings", "ui_theme"),
                             None,
                             theme_row.into_any_element(),
-                            true,
+                            Some(SettingsHelp::from_i18n("ui-theme", "help_ui_theme", i18n)),
                             palette,
                         ))
                         .child(inset_hairline(palette))
-                        .child(settings_row(
+                        .child(settings_stacked_row(
                             i18n.text("settings", "privacy_redaction"),
                             None,
                             privacy_row.into_any_element(),
-                            true,
+                            Some(SettingsHelp::from_i18n(
+                                "privacy-redaction",
+                                "help_privacy_redaction",
+                                i18n,
+                            )),
                             palette,
                         ))
                         .child(inset_hairline(palette))
@@ -1066,7 +1214,11 @@ pub fn render_settings_view(
                             i18n.text("settings", "always_show_session_tabs"),
                             Some(i18n.text("settings", "workspace_section")),
                             tabs_switch,
-                            true,
+                            Some(SettingsHelp::from_i18n(
+                                "always-show-session-tabs",
+                                "help_always_show_session_tabs",
+                                i18n,
+                            )),
                             palette,
                         ))
                         .into_any_element(),
@@ -1108,6 +1260,7 @@ pub fn render_settings_view(
                     .child(
                         div().w(px(216.0)).child(
                             Select::new(&form.font_family)
+                                .cursor_pointer()
                                 .menu_width(px(250.0))
                                 .menu_max_h(px(300.0))
                                 .search_placeholder(
@@ -1137,7 +1290,11 @@ pub fn render_settings_view(
                         i18n.text("settings", "font_family"),
                         Some(&font_subtitle),
                         font_control.into_any_element(),
-                        true,
+                        Some(SettingsHelp::from_i18n(
+                            "font-family",
+                            "help_font_family",
+                            i18n,
+                        )),
                         palette,
                     ))
                     .child(inset_hairline(palette))
@@ -1148,7 +1305,7 @@ pub fn render_settings_view(
                             .w(px(110.0))
                             .child(Input::new(&form.font_size))
                             .into_any_element(),
-                        true,
+                        Some(SettingsHelp::from_i18n("font-size", "help_font_size", i18n)),
                         palette,
                     ))
                     .child(inset_hairline(palette))
@@ -1159,13 +1316,17 @@ pub fn render_settings_view(
                             .w(px(140.0))
                             .child(Input::new(&form.scrollback_lines))
                             .into_any_element(),
-                        true,
+                        Some(SettingsHelp::from_i18n(
+                            "scrollback-lines",
+                            "help_scrollback_lines",
+                            i18n,
+                        )),
                         palette,
                     ))
                     .child(inset_hairline(palette))
                     .child(
                         h_flex().px(px(18.0)).py(px(12.0)).justify_end().child(
-                            Button::new("save-terminal-settings")
+                            ui_button("save-terminal-settings")
                                 .primary()
                                 .label(i18n.text("common", "save"))
                                 .on_click(move |_, window, cx| save_cb(window, cx)),
@@ -1359,6 +1520,7 @@ pub fn render_settings_view(
             SettingsCategory::TerminalBehavior => {
                 let paste_cb = callbacks.on_toggle_paste_guard.clone();
                 let paste_switch = Switch::new("toggle-paste-guard")
+                    .cursor_pointer()
                     .checked(settings.terminal.paste_protection)
                     .color(palette.accent)
                     .on_click(move |_checked, window, cx| paste_cb(window, cx))
@@ -1385,7 +1547,7 @@ pub fn render_settings_view(
                     let cb = callbacks.on_set_osc52_policy.clone();
                     let active = settings.terminal.osc52_policy == policy;
                     osc_row = osc_row.child(
-                        Button::new(id)
+                        ui_button(id)
                             .label(label)
                             .when(active, ButtonVariants::primary)
                             .when(!active, ButtonVariants::ghost)
@@ -1403,15 +1565,23 @@ pub fn render_settings_view(
                                 i18n.text("settings", "paste_protection"),
                                 None,
                                 paste_switch,
-                                true,
+                                Some(SettingsHelp::from_i18n(
+                                    "paste-protection",
+                                    "help_paste_protection",
+                                    i18n,
+                                )),
                                 palette,
                             ))
                             .child(inset_hairline(palette))
-                            .child(settings_row(
+                            .child(settings_stacked_row(
                                 i18n.text("settings", "osc52_policy"),
                                 None,
                                 osc_row.into_any_element(),
-                                true,
+                                Some(SettingsHelp::from_i18n(
+                                    "osc52-policy",
+                                    "help_osc52_policy",
+                                    i18n,
+                                )),
                                 palette,
                             ))
                             .into_any_element(),
@@ -1421,20 +1591,24 @@ pub fn render_settings_view(
                         i18n.text("settings", "local_shell_program"),
                         v_flex()
                             .w_full()
-                            .child(settings_row(
+                            .child(settings_stacked_row(
                                 i18n.text("settings", "local_shell_program"),
                                 Some(i18n.text("settings", "local_shell_auto")),
                                 div()
-                                    .w(px(240.0))
+                                    .w_full()
                                     .child(Input::new(&form.local_shell_program))
                                     .into_any_element(),
-                                true,
+                                Some(SettingsHelp::from_i18n(
+                                    "local-shell-program",
+                                    "help_local_shell_program",
+                                    i18n,
+                                )),
                                 palette,
                             ))
                             .child(inset_hairline(palette))
                             .child(
                                 h_flex().px(px(18.0)).py(px(12.0)).justify_end().child(
-                                    Button::new("save-shell-settings")
+                                    ui_button("save-shell-settings")
                                         .primary()
                                         .label(i18n.text("common", "save"))
                                         .on_click(move |_, window, cx| save_cb(window, cx)),
@@ -1451,7 +1625,11 @@ pub fn render_settings_view(
                         i18n.text("settings", "monitor_interval"),
                         Some(i18n.text("settings", "monitor_thresholds_hint")),
                         monitor_interval_row(settings, callbacks).into_any_element(),
-                        true,
+                        Some(SettingsHelp::from_i18n(
+                            "monitor-interval",
+                            "help_monitor_interval",
+                            i18n,
+                        )),
                         palette,
                     ))
                     .into_any_element();
@@ -1508,7 +1686,7 @@ pub fn render_settings_view(
                         i18n.text("settings", key),
                         None,
                         keycap(binding, palette),
-                        false,
+                        None,
                         palette,
                     ));
                 }
@@ -1538,7 +1716,7 @@ pub fn render_settings_view(
                         i18n.text("settings", key),
                         None,
                         keycap(binding, palette),
-                        false,
+                        None,
                         palette,
                     ));
                 }
@@ -1588,7 +1766,7 @@ pub fn render_settings_view(
                             .text_color(palette.ink_primary)
                             .child(version.to_string())
                             .into_any_element(),
-                        false,
+                        None,
                         palette,
                     ))
                     .child(inset_hairline(palette))
@@ -1601,7 +1779,7 @@ pub fn render_settings_view(
                             .text_color(palette.ink_secondary)
                             .child("MIT")
                             .into_any_element(),
-                        false,
+                        None,
                         palette,
                     ));
                 content = content.child(settings_card(
@@ -1750,7 +1928,7 @@ fn monitor_interval_row(settings: &AppSettings, callbacks: &SettingsCallbacks) -
     {
         let cb = callbacks.on_set_monitor_interval.clone();
         let active = settings.monitor.interval_secs == interval_secs;
-        let btn = Button::new(ElementId::Name(
+        let btn = ui_button(ElementId::Name(
             format!("monitor-interval-{interval_secs}").into(),
         ))
         .label(format!("{interval_secs}s"))
@@ -1889,5 +2067,33 @@ mod tests {
         assert!(!is_compact_settings_layout(
             SETTINGS_COMPACT_WIDTH_THRESHOLD_PX
         ));
+    }
+
+    #[test]
+    fn settings_help_popovers_have_non_empty_bilingual_copy() {
+        let help_keys = [
+            "help_tooltip",
+            "help_language",
+            "help_ui_theme",
+            "help_privacy_redaction",
+            "help_always_show_session_tabs",
+            "help_font_family",
+            "help_font_size",
+            "help_scrollback_lines",
+            "help_paste_protection",
+            "help_osc52_policy",
+            "help_local_shell_program",
+            "help_monitor_interval",
+        ];
+        for locale in [UiLocale::En, UiLocale::Vi] {
+            let i18n = I18n::new(locale);
+            for key in help_keys {
+                let text = i18n.text("settings", key);
+                assert!(
+                    !text.trim().is_empty() && text != key,
+                    "missing or empty settings help text for {locale:?}::{key}"
+                );
+            }
+        }
     }
 }

@@ -212,6 +212,20 @@ impl TerminalView {
         }
     }
 
+    /// Replace the outgoing input/resize channel after reconnecting an existing terminal tab.
+    pub fn set_input_tx(
+        &mut self,
+        input_tx: mpsc::UnboundedSender<TerminalInputCommand>,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_tx = input_tx;
+        if let Ok(mut tracker) = self.resize_tracker.lock() {
+            tracker.initial_applied = false;
+            tracker.pending = None;
+        }
+        cx.notify();
+    }
+
     /// Update the localized template shown when scrolled above the bottom of history.
     pub fn set_scrolled_up_template(&mut self, template: String, cx: &mut Context<Self>) {
         self.scrolled_up_template = template;
