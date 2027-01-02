@@ -131,7 +131,7 @@ jobs:
   build-linux:
     name: Build Linux (x86_64)
     needs: resolve-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -140,7 +140,7 @@ jobs:
       - name: Install Linux native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config rpm libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1 libasound2-dev
+          sudo apt-get install -y build-essential pkg-config rpm desktop-file-utils libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1 libasound2-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -174,6 +174,29 @@ jobs:
 
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
 
+          if ldd target/release/torii | grep -q 'not found'; then
+            echo "Unresolved shared library detected in target/release/torii:" >&2
+            ldd target/release/torii >&2
+            exit 1
+          fi
+
+          MAX_GLIBC="$(
+            readelf -V target/release/torii \
+              | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+              | sed 's/^GLIBC_//' \
+              | sort -V \
+              | tail -n 1
+          )"
+          if [[ -z "${MAX_GLIBC}" ]]; then
+            echo "Failed to determine required GLIBC symbol version from target/release/torii" >&2
+            exit 1
+          fi
+          echo "Detected Linux glibc baseline from ELF version table: ${MAX_GLIBC}"
+          if ! dpkg --compare-versions "${MAX_GLIBC}" le "2.39"; then
+            echo "Binary requires glibc ${MAX_GLIBC}, exceeding documented 2.39 baseline" >&2
+            exit 1
+          fi
+
           DEB_ROOT="dist/deb-root"
           mkdir -p \
             "${DEB_ROOT}/DEBIAN" \
@@ -199,7 +222,7 @@ jobs:
           Architecture: amd64
           Maintainer: Torii Contributors <https://github.com/nguyen-nbtk05/Torii>
           Homepage: https://github.com/nguyen-nbtk05/Torii
-          Depends: libc6, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libx11-xcb1, libwayland-client0, libvulkan1, libasound2t64 | libasound2, libssl3t64 | libssl3, libzstd1
+          Depends: libc6 (>= ${MAX_GLIBC}), libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libx11-xcb1, libwayland-client0, libvulkan1, libasound2t64 | libasound2, libssl3t64 | libssl3, libzstd1
           Description: Native GPU-accelerated SSH and server management workspace
            Torii combines an SSH/SFTP client, built-in remote code editor,
            agentless server monitor, local PTY terminal, and VNC/RDP viewer
@@ -220,6 +243,7 @@ jobs:
           License:        MIT
           URL:            https://github.com/nguyen-nbtk05/Torii
           AutoReqProv:    no
+          Requires:       libc.so.6(GLIBC_${MAX_GLIBC})(64bit)
           Requires:       libfontconfig.so.1()(64bit)
           Requires:       libxkbcommon.so.0()(64bit)
           Requires:       libxkbcommon-x11.so.0()(64bit)
@@ -265,6 +289,70 @@ jobs:
 
           cp "${RPM_TOPDIR}/RPMS/x86_64/torii-${RPM_VERSION}-1.x86_64.rpm" "dist/"
 
+      - name: Package Linux AppImage
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          APPIMAGETOOL_VERSION: "1.9.1"
+          APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          APPIMAGE_RUNTIME_VERSION: "20251108"
+          APPIMAGE_RUNTIME_SHA256: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+        run: |
+          set -euo pipefail
+          APPDIR="dist/Torii.AppDir"
+          rm -rf "${APPDIR}"
+          mkdir -p \
+            "${APPDIR}/usr/bin" \
+            "${APPDIR}/usr/share/applications" \
+            "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
+            "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
+            "${APPDIR}/usr/share/doc/torii/licenses/fonts"
+
+          install -m 0755 target/release/torii "${APPDIR}/usr/bin/torii"
+          install -m 0644 packaging/linux/torii.desktop "${APPDIR}/usr/share/applications/torii.desktop"
+          install -m 0644 packaging/linux/torii.desktop "${APPDIR}/torii.desktop"
+          install -m 0644 assets/icons/app-icon.png "${APPDIR}/usr/share/icons/hicolor/256x256/apps/torii.png"
+          install -m 0644 assets/icons/app-icon.png "${APPDIR}/torii.png"
+          install -m 0644 assets/icons/app-icon.svg "${APPDIR}/usr/share/icons/hicolor/scalable/apps/torii.svg"
+          install -m 0644 LICENSE "${APPDIR}/usr/share/doc/torii/LICENSE"
+          install -m 0644 SECURITY.md "${APPDIR}/usr/share/doc/torii/SECURITY.md"
+          install -m 0644 assets/fonts/OFL*.txt assets/fonts/LICENSE-*.txt "${APPDIR}/usr/share/doc/torii/licenses/fonts/"
+          ln -sf torii.png "${APPDIR}/.DirIcon"
+
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/usr/bin/env sh
+          set -eu
+          HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          exec "$HERE/usr/bin/torii" "$@"
+          EOF
+          chmod 0755 "${APPDIR}/AppRun"
+
+          desktop-file-validate "${APPDIR}/torii.desktop"
+
+          TOOL_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TOOL_DIR}"' EXIT
+          APPIMAGETOOL="${TOOL_DIR}/appimagetool-x86_64.AppImage"
+          APPIMAGE_RUNTIME="${TOOL_DIR}/runtime-x86_64"
+          curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
+            -o "${APPIMAGETOOL}"
+          echo "${APPIMAGETOOL_SHA256}  ${APPIMAGETOOL}" | sha256sum -c -
+          chmod 0755 "${APPIMAGETOOL}"
+
+          curl -fsSL \
+            "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_VERSION}/runtime-x86_64" \
+            -o "${APPIMAGE_RUNTIME}"
+          echo "${APPIMAGE_RUNTIME_SHA256}  ${APPIMAGE_RUNTIME}" | sha256sum -c -
+
+          APPIMAGE_OUT="dist/torii-${VERSION}-x86_64.AppImage"
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL}" \
+            --no-appstream \
+            --runtime-file "${APPIMAGE_RUNTIME}" \
+            "${APPDIR}" \
+            "${APPIMAGE_OUT}"
+          chmod 0755 "${APPIMAGE_OUT}"
+          ls -lh dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.AppImage
+
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -273,6 +361,7 @@ jobs:
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
+            dist/*.AppImage
           if-no-files-found: error
 
   publish-release:
@@ -327,5 +416,163 @@ jobs:
             ### Runtime prerequisites
 
             - **Windows (`x86_64` portable `.zip`):** Requires the Microsoft Visual C++ Redistributable (`x64`) if not already installed on the machine.
-            - **Linux (`.tar.gz`, `.deb`, `.rpm`):** Requires a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 client libraries (installed automatically by `.deb` and `.rpm` package dependencies).
+            - **Linux (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`):** Built on Ubuntu 24.04 (`glibc` 2.39+ baseline, supporting Ubuntu 24.04+, Debian 13+, Fedora 40+, and RHEL 10+). Requires a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 client libraries (installed automatically by `.deb` and `.rpm` package dependencies).
+            - **Signed Linux APT / RPM repositories:** See installation instructions in `README.md` for automatic updates via `apt upgrade` or `dnf upgrade`.
           files: release-assets/*
+
+  build-linux-repos:
+    name: Build Signed APT and RPM Repositories
+    needs:
+      - resolve-version
+      - build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.build.outputs.ready }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: release-assets
+
+      - name: Install APT and RPM repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm createrepo-c dpkg-dev apt-utils gnupg
+
+      - name: Build and verify static APT and RPM repositories
+        id: build
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          IS_TAG: ${{ needs.resolve-version.outputs.is_tag }}
+          IS_PRERELEASE: ${{ needs.resolve-version.outputs.is_prerelease }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          BASE_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          if [[ "${IS_TAG}" == "true" && "${IS_PRERELEASE}" == "false" ]]; then
+            if [[ -z "${GPG_PRIVATE_KEY:-}" ]]; then
+              echo "::warning::GPG_PRIVATE_KEY secret is not configured; skipping GitHub Pages APT and RPM repository deployment."
+              {
+                echo "ready=false"
+                echo "dry_run_built=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            bash packaging/linux/build-static-repos.sh \
+              --assets-dir release-assets \
+              --out-dir site \
+              --base-url "${BASE_URL}" \
+              --repo-url "${REPO_URL}" \
+              --version "${VERSION}"
+
+            {
+              echo "ready=true"
+              echo "dry_run_built=false"
+            } >> "$GITHUB_OUTPUT"
+          else
+            bash packaging/linux/build-static-repos.sh \
+              --assets-dir release-assets \
+              --out-dir site \
+              --base-url "${BASE_URL}" \
+              --repo-url "${REPO_URL}" \
+              --version "${VERSION}" \
+              --ephemeral-test-key
+
+            {
+              echo "ready=false"
+              echo "dry_run_built=true"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload GitHub Pages artifact
+        if: ${{ steps.build.outputs.ready == 'true' }}
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+          include-hidden-files: true
+
+      - name: Upload dry-run repository bundle
+        if: ${{ steps.build.outputs.dry_run_built == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-repos-dry-run-${{ needs.resolve-version.outputs.tag }}
+          path: site
+          if-no-files-found: error
+
+  deploy-linux-repos:
+    name: Publish APT and RPM Repositories
+    needs:
+      - resolve-version
+      - build-linux-repos
+    if: ${{ needs.resolve-version.outputs.is_tag == 'true' && needs.resolve-version.outputs.is_prerelease == 'false' && needs.build-linux-repos.outputs.ready == 'true' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages-linux-repos
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Guard against downgrading published stable repository
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Reject if any newer stable SemVer tag already exists in the repository.
+          TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags" --jq '.[].name')"
+          while IFS= read -r tag; do
+            if [[ "${tag}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              tag_ver="${BASH_REMATCH[1]}"
+              if dpkg --compare-versions "${tag_ver}" gt "${VERSION}"; then
+                echo "Refusing to deploy obsolete version ${VERSION}: newer stable tag ${tag} exists." >&2
+                exit 1
+              fi
+            fi
+          done <<< "${TAGS}"
+
+          # Also check the currently live GitHub Pages APT Packages index when present.
+          OWNER_LOWER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          LIVE_PACKAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}/apt/dists/stable/main/binary-amd64/Packages"
+          LIVE_FILE="$(mktemp)"
+          trap 'rm -f "${LIVE_FILE}"' EXIT
+          HTTP_CODE="$(curl -sSL --max-time 15 -o "${LIVE_FILE}" -w '%{http_code}' "${LIVE_PACKAGES_URL}")"
+          if [[ "${HTTP_CODE}" == "200" ]]; then
+            while IFS= read -r live_ver; do
+              if [[ -n "${live_ver}" ]] && dpkg --compare-versions "${live_ver}" gt "${VERSION}"; then
+                echo "Refusing to deploy obsolete version ${VERSION}: GitHub Pages currently serves ${live_ver}." >&2
+                exit 1
+              fi
+            done < <(awk '/^Version: / { print $2 }' "${LIVE_FILE}")
+          elif [[ "${HTTP_CODE}" != "404" ]]; then
+            echo "Unexpected HTTP ${HTTP_CODE} while checking live APT index at ${LIVE_PACKAGES_URL}." >&2
+            exit 1
+          fi
+
+          echo "Version guard passed for stable release ${VERSION}."
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

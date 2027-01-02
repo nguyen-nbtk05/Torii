@@ -10,6 +10,37 @@
 
 Torii is a cross-platform desktop SSH client and server management workspace built in Rust with GPUI and `gpui-kit`. It renders natively on the GPU without an embedded WebView or JavaScript runtime.
 
+## Installation
+
+Prebuilt binaries are published on [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), alongside signed APT and RPM repositories on [GitHub Pages](https://nguyen-nbtk05.github.io/Torii/) for updates through `apt upgrade` or `dnf upgrade`.
+
+### Debian and Ubuntu (APT)
+
+Add the signing key and APT source (requires `amd64` with `glibc` 2.39 or newer, such as Debian 13+ and Ubuntu 24.04+):
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://nguyen-nbtk05.github.io/Torii/pubkey.gpg | sudo gpg --dearmor --yes -o /etc/apt/keyrings/torii.gpg && sudo chmod a+r /etc/apt/keyrings/torii.gpg
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/torii.gpg] https://nguyen-nbtk05.github.io/Torii/apt stable main" | sudo tee /etc/apt/sources.list.d/torii.list > /dev/null
+sudo apt update && sudo apt install torii
+```
+
+### Fedora and RHEL (DNF / RPM)
+
+Import the GPG key and save `torii.repo` into `/etc/yum.repos.d/` (requires `x86_64` with `glibc` 2.39 or newer, such as Fedora 40+ and RHEL 10+):
+
+```bash
+sudo rpm --import https://nguyen-nbtk05.github.io/Torii/pubkey.gpg
+sudo curl -fsSL https://nguyen-nbtk05.github.io/Torii/rpm/torii.repo -o /etc/yum.repos.d/torii.repo
+sudo dnf install torii
+```
+
+### Standalone archives and Windows
+
+Download Linux packages (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`) or the 64-bit Windows portable `.zip` from [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), and check file hashes against `SHA256SUMS.txt`.
+
+Linux builds are compiled on Ubuntu 24.04 (`glibc` 2.39+ baseline) and need a Vulkan-capable GPU driver, Fontconfig, and Wayland or X11 libraries (`.deb` and `.rpm` pull these in automatically). On Windows, install the 64-bit Microsoft Visual C++ Redistributable if it is not already on the machine.
+
 ## Building from source
 
 You need Git and a Rust toolchain that supports Edition 2024, along with `rustfmt` and `clippy`.
@@ -24,8 +55,6 @@ cargo test --workspace --all-targets
 ```
 
 `cargo xtask quality` is pure Rust and checks naming rules, links, and English/Vietnamese heading parity.
-
-Prebuilt Windows portable archives require the 64-bit Microsoft Visual C++ Redistributable if it is not already installed on the host machine.
 
 ## Documentation
 
