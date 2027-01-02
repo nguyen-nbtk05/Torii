@@ -37,7 +37,7 @@ sudo dnf install torii
 
 ### Gói độc lập và Windows
 
-Tải các gói Linux (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`) hoặc bản `.zip` portable 64-bit cho Windows từ [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), rồi kiểm tra mã băm bằng `SHA256SUMS.txt`.
+Tải bộ cài Windows 64-bit (`-setup.exe`), bản `.zip` portable cho Windows, hoặc các gói Linux (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`) từ [GitHub Releases](https://github.com/nguyen-nbtk05/Torii/releases), rồi kiểm tra mã băm bằng `SHA256SUMS.txt`.
 
 Bản dựng Linux biên dịch trên Ubuntu 24.04 (yêu cầu `glibc` 2.39 trở lên) và cần driver GPU hỗ trợ Vulkan, Fontconfig cùng thư viện Wayland hoặc X11 (gói `.deb` và `.rpm` tự kéo các phụ thuộc này khi cài). Trên Windows, máy cần cài sẵn Microsoft Visual C++ Redistributable 64-bit.
 

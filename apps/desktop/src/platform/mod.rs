@@ -44,6 +44,17 @@ pub fn default_known_hosts_path() -> Option<PathBuf> {
     }
 }
 
+/// Register with the OS installer restart mechanism when supported (Windows Restart Manager).
+pub fn register_restart_for_updates() {
+    #[cfg(windows)]
+    if let Err(hr) = windows::register_restart_for_updates() {
+        tracing::warn!(
+            hresult = hr,
+            "failed to register with Windows Restart Manager for silent upgrades"
+        );
+    }
+}
+
 /// Browser launcher opening Cloudflare Access SSO URLs in the OS default browser.
 #[derive(Debug, Default, Clone)]
 pub struct OsUrlLauncher;
