@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use domain::model::{DiskMount, MemoryUsage, RemoteOsKind, TopProcess, TopProcesses};
+use domain::model::{
+    BatteryMetric, BatteryState, DiskMount, MemoryUsage, RemoteOsKind, TopProcess, TopProcesses,
+};
 
 use super::{
     CpuCounters, CpuRaw, NetRaw, RawCoreSample, parse_f32_token, parse_i64_token, parse_u64_token,
@@ -418,6 +420,157 @@ pub fn parse_core(text: &str) -> RawCoreSample {
     parse_core_sections(&sections)
 }
 
+/// Parse Linux `/sys/class/power_supply/*` blocks emitted in the `battery` section.
+///
+/// Filters out peripheral batteries (`scope=Device`, such as wireless mice or keyboards) so
+/// only host system power supplies (`BAT0`, `BAT1`, etc.) appear in the monitor sample.
+pub fn parse_linux_batteries(text: &str) -> Vec<BatteryMetric> {
+    let mut batteries = Vec::new();
+    for raw_block in text.split("===BAT===") {
+        let trimmed = raw_block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields: BTreeMap<String, String> = BTreeMap::new();
+        for line in trimmed.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() && !val.is_empty() {
+                    fields.insert(key.to_string(), val.to_string());
+                }
+            }
+        }
+        let Some(name) = fields.get("name").cloned().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if fields
+            .get("scope")
+            .is_some_and(|scope| scope.eq_ignore_ascii_case("device"))
+        {
+            continue;
+        }
+
+        let u64_field = |k: &str| fields.get(k).and_then(|v| parse_u64_token(v));
+        let abs_u64_field = |k: &str| {
+            fields
+                .get(k)
+                .and_then(|v| parse_i64_token(v))
+                .map(i64::unsigned_abs)
+        };
+
+        let energy_now = u64_field("energy_now");
+        let energy_full = u64_field("energy_full");
+        let energy_design = u64_field("energy_full_design");
+        let charge_now = u64_field("charge_now");
+        let charge_full = u64_field("charge_full");
+        let charge_design = u64_field("charge_full_design");
+
+        let percent = fields
+            .get("capacity")
+            .and_then(|v| parse_f32_token(v))
+            .or(match (energy_now, energy_full) {
+                (Some(now), Some(full)) if full > 0 => {
+                    Some((now as f64 / full as f64 * 100.0) as f32)
+                }
+                _ => None,
+            })
+            .or(match (charge_now, charge_full) {
+                (Some(now), Some(full)) if full > 0 => {
+                    Some((now as f64 / full as f64 * 100.0) as f32)
+                }
+                _ => None,
+            });
+        let Some(percent) = percent.map(|p| p.clamp(0.0, 100.0)) else {
+            continue;
+        };
+
+        let state = match fields
+            .get("status")
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("charging") => BatteryState::Charging,
+            Some("discharging") => BatteryState::Discharging,
+            Some("full") => BatteryState::Full,
+            Some("not charging") => BatteryState::NotCharging,
+            _ => BatteryState::Unknown,
+        };
+
+        let power_uw = abs_u64_field("power_now");
+        let current_ua = abs_u64_field("current_now");
+        let voltage_uv = u64_field("voltage_now");
+        let power_watts = power_uw
+            .filter(|&uw| uw > 0)
+            .map(|uw| (uw as f64 / 1_000_000.0) as f32)
+            .or(match (current_ua, voltage_uv) {
+                (Some(ua), Some(uv)) if ua > 0 && uv > 0 => {
+                    Some(((ua as f64 * uv as f64) / 1_000_000_000_000.0) as f32)
+                }
+                _ => None,
+            })
+            .filter(|w| w.is_finite() && *w > 0.0);
+
+        let health_percent = match (energy_full, energy_design) {
+            (Some(full), Some(design)) if full > 0 && design > 0 => {
+                Some(((full as f64 / design as f64) * 100.0).clamp(0.0, 100.0) as f32)
+            }
+            _ => match (charge_full, charge_design) {
+                (Some(full), Some(design)) if full > 0 && design > 0 => {
+                    Some(((full as f64 / design as f64) * 100.0).clamp(0.0, 100.0) as f32)
+                }
+                _ => None,
+            },
+        };
+
+        let cycle_count = u64_field("cycle_count")
+            .filter(|&c| c > 0)
+            .and_then(|c| u32::try_from(c).ok());
+
+        let hours_remaining: Option<f64> = match state {
+            BatteryState::Discharging => match (energy_now, power_uw) {
+                (Some(now), Some(rate)) if now > 0 && rate >= 100_000 => {
+                    Some(now as f64 / rate as f64)
+                }
+                _ => match (charge_now, current_ua) {
+                    (Some(now), Some(rate)) if now > 0 && rate >= 10_000 => {
+                        Some(now as f64 / rate as f64)
+                    }
+                    _ => None,
+                },
+            },
+            BatteryState::Charging => match (energy_now, energy_full, power_uw) {
+                (Some(now), Some(full), Some(rate)) if full > now && rate >= 100_000 => {
+                    Some((full - now) as f64 / rate as f64)
+                }
+                _ => match (charge_now, charge_full, current_ua) {
+                    (Some(now), Some(full), Some(rate)) if full > now && rate >= 10_000 => {
+                        Some((full - now) as f64 / rate as f64)
+                    }
+                    _ => None,
+                },
+            },
+            _ => None,
+        };
+        let time_remaining_mins = hours_remaining
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .map(|h| (h * 60.0).round() as u32)
+            .filter(|&mins| (1..=6000).contains(&mins));
+
+        batteries.push(BatteryMetric {
+            name,
+            percent,
+            state,
+            power_watts,
+            health_percent,
+            cycle_count,
+            time_remaining_mins,
+        });
+    }
+    batteries.sort_by(|a, b| a.name.cmp(&b.name));
+    batteries
+}
+
 /// Parse already-split Linux probe sections into a raw sample.
 pub fn parse_core_sections(sections: &BTreeMap<String, String>) -> RawCoreSample {
     let section = |name: &str| sections.get(name).map(String::as_str).unwrap_or("");
@@ -448,6 +601,7 @@ pub fn parse_core_sections(sections: &BTreeMap<String, String>) -> RawCoreSample
         ),
         net: parse_net_dev(section("net")),
         processes: top_processes(section("procs-cpu"), section("procs-mem")),
+        batteries: parse_linux_batteries(section("battery")),
     }
 }
 
@@ -577,5 +731,58 @@ mod tests {
 
         let malformed = parse_ps("nonsense line here\n\nPID USER TIME COMMAND\nx y z\n");
         assert!(malformed.is_empty());
+    }
+
+    #[test]
+    fn parses_linux_system_batteries_and_skips_peripheral_devices() {
+        let payload = "\
+===BAT===
+name=hidpp_battery_0
+scope=Device
+status=Discharging
+capacity=55
+===BAT===
+name=BAT0
+scope=System
+status=Discharging
+capacity=72
+current_now=1000000
+voltage_now=11500000
+charge_now=3000000
+charge_full=4000000
+charge_full_design=5000000
+cycle_count=142
+===BAT===
+name=BAT1
+status=Charging
+capacity=40
+power_now=20000000
+energy_now=20000000
+energy_full=50000000
+energy_full_design=50000000
+cycle_count=0
+";
+        let batteries = parse_linux_batteries(payload);
+        assert_eq!(batteries.len(), 2);
+
+        let primary = &batteries[0];
+        assert_eq!(primary.name, "BAT0");
+        assert_eq!(primary.percent, 72.0);
+        assert_eq!(primary.state, BatteryState::Discharging);
+        assert!((primary.power_watts.expect("watts") - 11.5).abs() < 0.05);
+        assert!((primary.health_percent.expect("health") - 80.0).abs() < 0.1);
+        assert_eq!(primary.cycle_count, Some(142));
+        assert_eq!(primary.time_remaining_mins, Some(180));
+
+        let secondary = &batteries[1];
+        assert_eq!(secondary.name, "BAT1");
+        assert_eq!(secondary.percent, 40.0);
+        assert_eq!(secondary.state, BatteryState::Charging);
+        assert!((secondary.power_watts.expect("watts") - 20.0).abs() < 0.05);
+        assert!((secondary.health_percent.expect("health") - 100.0).abs() < 0.1);
+        assert_eq!(secondary.cycle_count, None);
+        assert_eq!(secondary.time_remaining_mins, Some(90));
+
+        assert!(parse_linux_batteries("").is_empty());
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use domain::model::{MemoryUsage, RemoteOsKind};
+use domain::model::{BatteryMetric, BatteryState, MemoryUsage, RemoteOsKind};
 
 use super::linux::{parse_df_kp, top_processes};
 use super::{DirectCpu, RawCoreSample, parse_f32_token, parse_u64_token, sections::split_sections};
@@ -267,6 +267,80 @@ pub fn parse_netstat_ibn(text: &str) -> Vec<super::NetRaw> {
     interfaces
 }
 
+/// Parse macOS `pmset -g batt` output into host battery entries.
+///
+/// Desktop Macs without a battery emit no `-InternalBattery` rows and return an empty vector.
+pub fn parse_darwin_batteries(text: &str) -> Vec<BatteryMetric> {
+    let mut batteries = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('-') else {
+            continue;
+        };
+        let Some((name_part, detail_part)) = rest.split_once('\t').or_else(|| {
+            let pct_idx = rest.find('%')?;
+            let start = rest[..pct_idx].rfind(' ')?;
+            Some((&rest[..start], &rest[start..]))
+        }) else {
+            continue;
+        };
+        let name = name_part
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let segments: Vec<&str> = detail_part.split(';').map(str::trim).collect();
+        let Some(percent) = segments
+            .first()
+            .and_then(|seg| seg.strip_suffix('%'))
+            .and_then(|num| parse_f32_token(num.trim()))
+            .map(|p| p.clamp(0.0, 100.0))
+        else {
+            continue;
+        };
+
+        let lower_detail = detail_part.to_ascii_lowercase();
+        let state = if lower_detail.contains("discharging") {
+            BatteryState::Discharging
+        } else if lower_detail.contains("not charging") {
+            BatteryState::NotCharging
+        } else if lower_detail.contains("charged") {
+            BatteryState::Full
+        } else if lower_detail.contains("charging") || lower_detail.contains("finishing charge") {
+            BatteryState::Charging
+        } else {
+            BatteryState::Unknown
+        };
+
+        let time_remaining_mins = segments.iter().find_map(|seg| {
+            let token = seg.split_whitespace().next()?;
+            let (hours, mins) = token.split_once(':')?;
+            let h = hours.parse::<u32>().ok()?;
+            let m = mins.parse::<u32>().ok()?;
+            let total = h.saturating_mul(60).saturating_add(m);
+            (total > 0 && total <= 6000).then_some(total)
+        });
+
+        batteries.push(BatteryMetric {
+            name,
+            percent,
+            state,
+            power_watts: None,
+            health_percent: None,
+            cycle_count: None,
+            time_remaining_mins: match state {
+                BatteryState::Charging | BatteryState::Discharging => time_remaining_mins,
+                _ => None,
+            },
+        });
+    }
+    batteries
+}
+
 /// Parse a complete macOS core probe payload into a raw sample.
 pub fn parse_core(text: &str) -> RawCoreSample {
     let sections = split_sections(text);
@@ -309,6 +383,7 @@ pub fn parse_core_sections(sections: &BTreeMap<String, String>) -> RawCoreSample
         disks: parse_df_kp(section("disks")),
         net: parse_netstat_ibn(section("net")),
         processes: top_processes(section("procs-cpu"), section("procs-mem")),
+        batteries: parse_darwin_batteries(section("battery")),
     }
 }
 
@@ -401,5 +476,32 @@ mod tests {
         );
         let parsed = parse_darwin_memory(&huge);
         assert_eq!(parsed.available_kib, 0);
+    }
+
+    #[test]
+    fn parses_darwin_pmset_batteries_and_handles_desktop_macs() {
+        let discharging = "Now drawing from 'Battery Power'\n \
+            -InternalBattery-0 (id=12345678)\t82%; discharging; 4:15 remaining present: true\n";
+        let list = parse_darwin_batteries(discharging);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "InternalBattery-0");
+        assert_eq!(list[0].percent, 82.0);
+        assert_eq!(list[0].state, BatteryState::Discharging);
+        assert_eq!(list[0].time_remaining_mins, Some(255));
+
+        let full = "Now drawing from 'AC Power'\n \
+            -InternalBattery-0 (id=12345678)\t100%; charged; 0:00 remaining present: true\n";
+        let list_full = parse_darwin_batteries(full);
+        assert_eq!(list_full[0].state, BatteryState::Full);
+        assert_eq!(list_full[0].time_remaining_mins, None);
+
+        let charging = "Now drawing from 'AC Power'\n \
+            -InternalBattery-0 (id=12345678)\t64%; charging; 0:42 remaining present: true\n";
+        let list_chg = parse_darwin_batteries(charging);
+        assert_eq!(list_chg[0].state, BatteryState::Charging);
+        assert_eq!(list_chg[0].time_remaining_mins, Some(42));
+
+        let mac_mini = "Now drawing from 'AC Power'\n";
+        assert!(parse_darwin_batteries(mac_mini).is_empty());
     }
 }

@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use domain::model::{GpuStatus, MonitorHistoryPoint, MonitorPhase, MonitorSample};
+use domain::model::{BatteryState, GpuStatus, MonitorHistoryPoint, MonitorPhase, MonitorSample};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::chart::{AreaChart, LineChart};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -206,6 +206,63 @@ pub fn format_uptime(total_secs: u64) -> String {
     } else {
         format!("{minutes}m")
     }
+}
+
+/// Format an estimated battery duration compactly (`2h 05m`, `45m`, ...).
+pub fn format_battery_duration(total_mins: u32) -> String {
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Select the semantic bar/status color for a battery supply (inverted vs CPU/RAM thresholds).
+pub fn battery_level_color(percent: f32, state: BatteryState, palette: UiPalette) -> Hsla {
+    if matches!(state, BatteryState::Charging | BatteryState::Full) {
+        return palette.success;
+    }
+    let clamped = percent.clamp(0.0, 100.0);
+    if clamped <= 15.0 {
+        palette.danger
+    } else if clamped <= 30.0 {
+        palette.warning
+    } else {
+        palette.success
+    }
+}
+
+fn battery_state_locale_key(state: BatteryState) -> &'static str {
+    match state {
+        BatteryState::Charging => "battery_charging",
+        BatteryState::Discharging => "battery_discharging",
+        BatteryState::Full => "battery_full",
+        BatteryState::NotCharging => "battery_not_charging",
+        BatteryState::Unknown => "battery_unknown",
+    }
+}
+
+fn battery_status_badge(label: &str, color: Hsla, palette: UiPalette) -> AnyElement {
+    h_flex()
+        .gap(px(6.0))
+        .items_center()
+        .child(
+            div()
+                .w(px(7.0))
+                .h(px(7.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(color),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_HELP_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_secondary)
+                .child(label.to_string()),
+        )
+        .into_any_element()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1092,6 +1149,110 @@ impl Render for MonitorView {
             ));
         }
 
+        // 4b. Right: Optional Battery card (rendered only when the remote host reports a battery).
+        if let Some(sample) = &state.sample
+            && !sample.batteries.is_empty()
+        {
+            let multi_battery = sample.batteries.len() > 1;
+            let header_trailing = if !multi_battery {
+                sample.batteries.first().map(|bat| {
+                    let color = battery_level_color(bat.percent, bat.state, palette);
+                    let label = i18n.text("monitor", battery_state_locale_key(bat.state));
+                    battery_status_badge(label, color, palette)
+                })
+            } else {
+                None
+            };
+
+            let mut body = v_flex().gap(px(SPACE_MD));
+            for (index, bat) in sample.batteries.iter().enumerate() {
+                if index > 0 {
+                    body = body.child(div().w_full().h(px(1.0)).bg(palette.hairline));
+                }
+                let pct = bat.percent.clamp(0.0, 100.0);
+                let bar_color = battery_level_color(pct, bat.state, palette);
+                let state_label = i18n.text("monitor", battery_state_locale_key(bat.state));
+                let time_unit = bat
+                    .time_remaining_mins
+                    .filter(|mins| *mins > 0)
+                    .map(|mins| {
+                        let formatted = format_battery_duration(mins);
+                        let key = if bat.state == BatteryState::Charging {
+                            "battery_time_to_full"
+                        } else {
+                            "battery_time_left"
+                        };
+                        i18n.format("monitor", key, &[("time", &formatted)])
+                    });
+
+                let mut bat_box = v_flex().gap(px(SPACE_SM));
+                if multi_battery {
+                    bat_box = bat_box.child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_HELP_PX))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.ink_primary)
+                                    .child(bat.name.clone()),
+                            )
+                            .child(battery_status_badge(state_label, bar_color, palette)),
+                    );
+                }
+                bat_box = bat_box
+                    .child(metric_xl(format!("{pct:.0}%"), time_unit, palette))
+                    .child(usage_bar(
+                        format!("{id_prefix}-battery-bar-{}", bat.name),
+                        f64::from(pct),
+                        bar_color,
+                        palette,
+                    ));
+
+                let mut sub_row = h_flex().w_full().flex_wrap().pt(px(2.0)).gap(px(SPACE_XL));
+                let mut has_sub_metrics = false;
+                if let Some(watts) = bat.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
+                    sub_row = sub_row.child(sub_metric(
+                        i18n.text("monitor", "battery_power"),
+                        format!("{watts:.1} W"),
+                        palette,
+                    ));
+                    has_sub_metrics = true;
+                }
+                if let Some(health) = bat.health_percent.filter(|h| h.is_finite() && *h > 0.0) {
+                    sub_row = sub_row.child(sub_metric(
+                        i18n.text("monitor", "battery_health"),
+                        format!("{:.0}%", health.clamp(0.0, 100.0)),
+                        palette,
+                    ));
+                    has_sub_metrics = true;
+                }
+                if let Some(cycles) = bat.cycle_count.filter(|c| *c > 0) {
+                    sub_row = sub_row.child(sub_metric(
+                        i18n.text("monitor", "battery_cycles"),
+                        cycles.to_string(),
+                        palette,
+                    ));
+                    has_sub_metrics = true;
+                }
+                if has_sub_metrics {
+                    bat_box = bat_box.child(sub_row);
+                }
+                body = body.child(bat_box);
+            }
+
+            right_cards.push(monitor_card(
+                i18n.text("monitor", "battery"),
+                header_trailing,
+                body.into_any_element(),
+                palette,
+            ));
+        }
+
         // 5. Right: Network card (two-series `accent` TX + `series_secondary` RX + `15%` peak headroom).
         {
             let mut body = v_flex().gap(px(SPACE_MD));
@@ -1903,5 +2064,49 @@ mod tests {
         // Negative / out-of-range inputs are safely clamped.
         assert_eq!(clamp_memory_bar_fractions(-10.0, 150.0), (0.0, 1.0));
         assert_eq!(clamp_memory_bar_fractions(120.0, 20.0), (1.0, 0.0));
+    }
+
+    #[test]
+    fn battery_helpers_format_duration_and_apply_inverted_thresholds() {
+        assert_eq!(format_battery_duration(45), "45m");
+        assert_eq!(format_battery_duration(60), "1h 00m");
+        assert_eq!(format_battery_duration(125), "2h 05m");
+
+        for palette in [UiPalette::light(), UiPalette::dark()] {
+            // Charging and Full always render green even at low charge levels.
+            assert_eq!(
+                battery_level_color(10.0, BatteryState::Charging, palette),
+                palette.success
+            );
+            assert_eq!(
+                battery_level_color(100.0, BatteryState::Full, palette),
+                palette.success
+            );
+            // Discharging / NotCharging use inverted low-battery thresholds.
+            assert_eq!(
+                battery_level_color(12.0, BatteryState::Discharging, palette),
+                palette.danger
+            );
+            assert_eq!(
+                battery_level_color(15.0, BatteryState::Discharging, palette),
+                palette.danger
+            );
+            assert_eq!(
+                battery_level_color(25.0, BatteryState::Discharging, palette),
+                palette.warning
+            );
+            assert_eq!(
+                battery_level_color(30.0, BatteryState::Discharging, palette),
+                palette.warning
+            );
+            assert_eq!(
+                battery_level_color(60.0, BatteryState::NotCharging, palette),
+                palette.success
+            );
+            assert_eq!(
+                battery_level_color(85.0, BatteryState::Discharging, palette),
+                palette.success
+            );
+        }
     }
 }
