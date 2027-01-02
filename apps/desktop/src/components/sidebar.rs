@@ -293,9 +293,10 @@ pub struct SidebarProps<'a> {
     pub i18n: &'a I18n,
     pub vault_status: VaultUiStatus,
     pub has_local_shells: bool,
-    pub has_local_tab: bool,
     pub on_select: ValueCallback<NavSection>,
     pub on_open_local: ActionCallback,
+    pub on_cycle_privacy: ActionCallback,
+    pub on_disable_privacy: ActionCallback,
     pub on_select_workspace: ValueCallback<u64>,
     pub on_select_pane: ValueCallback<(u64, PaneId)>,
     pub on_close_workspace: ValueCallback<u64>,
@@ -512,9 +513,10 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         i18n,
         vault_status,
         has_local_shells,
-        has_local_tab,
         on_select,
         on_open_local,
+        on_cycle_privacy,
+        on_disable_privacy,
         on_select_workspace,
         on_select_pane,
         on_close_workspace,
@@ -580,7 +582,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                 .child(ui_icon(IconName::PanelLeft, 15.0, palette.ink_primary)),
         );
 
-    // 2. Primary `Home` row + `Local Terminal` quick launcher + `Manage` group.
+    // 2. Primary `Home` row + `Manage` group (keep Sidebar focused on navigation and live sessions).
     let select_home = on_select.clone();
     let home_row = nav_row(
         "nav-item-home",
@@ -592,49 +594,6 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         palette,
         move |window, cx| select_home(NavSection::Home, window, cx),
     );
-    let local_terminal_row: Option<AnyElement> = has_local_shells.then(|| {
-        let open_local_cb = on_open_local;
-        h_flex()
-            .id("nav-item-local-terminal")
-            .w_full()
-            .h(px(SIDEBAR_ROW_HEIGHT_PX))
-            .px(px(if collapsed { 0.0 } else { 10.0 }))
-            .gap(px(10.0))
-            .items_center()
-            .when(collapsed, |el| el.justify_center())
-            .rounded(px(RADIUS_MD))
-            .cursor_pointer()
-            .hover(move |s| s.bg(palette.row_hover))
-            .on_click(move |_ev, window, cx| open_local_cb(window, cx))
-            .child(ui_icon(IconName::SquareTerminal, 16.0, palette.accent))
-            .when(!collapsed, |el| {
-                el.child(
-                    div()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_size(px(FONT_NAV_PX))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.ink_primary)
-                        .line_height(relative(1.35))
-                        .child(i18n.text("sidebar", "local_terminal").to_string()),
-                )
-                .when(has_local_tab, |row| {
-                    row.child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .flex_none()
-                            .rounded(px(RADIUS_PILL))
-                            .bg(palette.success),
-                    )
-                })
-            })
-            .into_any_element()
-    });
 
     let manage_items = [
         (
@@ -715,20 +674,47 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         .pl(px(10.0))
         .pr(px(if collapsed { 10.0 } else { 14.0 }))
         .gap(px(2.0))
-        .child(home_row)
-        .children(local_terminal_row);
+        .child(home_row);
 
     if !session_groups.is_empty() {
         let mut sessions_col = v_flex().w_full().pt(px(SPACE_MD)).gap(px(2.0));
         if !collapsed {
+            let open_local_header = on_open_local.clone();
             sessions_col = sessions_col.child(
-                div()
+                h_flex()
+                    .w_full()
                     .px(px(10.0))
                     .pb(px(SPACE_XS))
-                    .text_size(px(FONT_HELP_PX))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(palette.ink_tertiary)
-                    .child(i18n.text("sidebar", "sessions").to_string()),
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(FONT_HELP_PX))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.ink_tertiary)
+                            .child(i18n.text("sidebar", "sessions").to_string()),
+                    )
+                    .when(has_local_shells, |row| {
+                        row.child(
+                            div()
+                                .id("sidebar-sessions-open-local")
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RADIUS_XS))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(palette.row_hover))
+                                .on_click(move |_ev, window, cx| open_local_header(window, cx))
+                                .child(ui_icon(
+                                    IconName::SquareTerminal,
+                                    13.0,
+                                    palette.ink_secondary,
+                                )),
+                        )
+                    }),
             );
         }
 
@@ -1101,15 +1087,95 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
         );
     }
 
+    let privacy_active = redaction.is_active();
+    let privacy_dot_color = match redaction {
+        PrivacyRedactionLevel::HideNamesAndAddresses => palette.accent,
+        PrivacyRedactionLevel::HideAddresses => palette.warning,
+        PrivacyRedactionLevel::Off => palette.ink_tertiary,
+    };
+    let privacy_button = div()
+        .id("sidebar-privacy-toggle")
+        .relative()
+        .w(px(SIDEBAR_ROW_HEIGHT_PX))
+        .h(px(SIDEBAR_ROW_HEIGHT_PX))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS_MD))
+        .when(privacy_active, |el| el.bg(palette.accent_fill))
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(if privacy_active {
+                palette.accent.opacity(0.18)
+            } else {
+                palette.row_hover
+            })
+        })
+        .on_click(move |_ev, window, cx| on_cycle_privacy(window, cx))
+        .on_mouse_down(MouseButton::Right, move |_ev, window, cx| {
+            if privacy_active {
+                cx.stop_propagation();
+                on_disable_privacy(window, cx);
+            }
+        })
+        .child(ui_icon(
+            if privacy_active {
+                IconName::EyeOff
+            } else {
+                IconName::Eye
+            },
+            15.0,
+            if privacy_active {
+                palette.accent
+            } else {
+                palette.ink_tertiary
+            },
+        ))
+        .when(privacy_active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(privacy_dot_color),
+            )
+        });
+
+    let footer_settings_strip: AnyElement = if collapsed {
+        v_flex()
+            .w_full()
+            .px(px(10.0))
+            .pt(px(SPACE_SM))
+            .gap(px(SPACE_XS))
+            .items_center()
+            .child(privacy_button)
+            .child(settings_row)
+            .into_any_element()
+    } else {
+        h_flex()
+            .w_full()
+            .px(px(10.0))
+            .pt(px(SPACE_SM))
+            .gap(px(SPACE_XS))
+            .items_center()
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .child(settings_row),
+            )
+            .child(privacy_button)
+            .into_any_element()
+    };
+
     bottom_anchor = bottom_anchor
         .child(div().w_full().h(px(1.0)).bg(palette.hairline))
-        .child(
-            div()
-                .w_full()
-                .px(px(10.0))
-                .pt(px(SPACE_SM))
-                .child(settings_row),
-        );
+        .child(footer_settings_strip);
 
     let mut rail = v_flex()
         .relative()

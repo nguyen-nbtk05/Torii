@@ -1,11 +1,14 @@
 //! Reusable SSH identities manager with floating `+ Add Identity` modal and `known_hosts` import.
 
-use domain::model::{AuthMethod, Identity, IdentityId, ServerProfile};
+use domain::model::{
+    AuthMethod, HostKeyId, HostKeyRecord, HostPatternKind, Identity, IdentityId, ServerProfile,
+    TrustState,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -13,14 +16,15 @@ use gpui_kit::{
 };
 
 use crate::app::i18n::I18n;
+use crate::components::privacy::{PrivacyRedactionLevel, render_redactable_text};
 use crate::components::ui::{
     inset_hairline, primary_pill_button, render_modal_overlay, soft_badge, ui_button, ui_icon,
 };
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
     FLOATING_PILL_HEIGHT_PX, FONT_AXIS_PX, FONT_BODY_PX, FONT_CODE_PX, FONT_DISPLAY_PX,
-    FONT_HELP_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_PILL, RADIUS_SM, SPACE_MD,
-    SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
+    FONT_HELP_PX, FONT_LABEL_PX, FONT_TITLE_PX, PAGE_PADDING_X_PX, RADIUS_CARD, RADIUS_PILL,
+    RADIUS_SM, SPACE_MD, SPACE_SM, SPACE_XS, SPACE_XXL, TOP_BAR_HEIGHT_PX, UiPalette,
 };
 
 /// Form inputs owned by the Identities modal editor.
@@ -33,15 +37,20 @@ pub struct IdentityEditorForm {
     pub auth_method: AuthMethod,
 }
 
-/// Render reusable identities paper table and top floating pill bar.
+/// Render reusable identities paper table, trusted/revoked host-keys card, and top floating pill bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_identities_view(
     identities: &[Identity],
     servers: &[ServerProfile],
+    host_keys: &[HostKeyRecord],
+    redaction: PrivacyRedactionLevel,
     i18n: &I18n,
     on_open_editor: ActionCallback,
     on_delete_identity: ValueCallback<IdentityId>,
     on_import_known_hosts: ActionCallback,
+    on_revoke_host_key: ValueCallback<HostKeyRecord>,
+    on_delete_host_key: ValueCallback<HostKeyId>,
+    on_copy_fingerprint: ValueCallback<String>,
     cx: &App,
 ) -> impl IntoElement {
     let palette = UiPalette::of(cx);
@@ -262,6 +271,266 @@ pub fn render_identities_view(
         }
     }
 
+    // 3. Known Host Keys card (view trusted/revoked keys, revoke or delete).
+    let mut host_keys_card = v_flex()
+        .w_full()
+        .rounded(px(RADIUS_CARD))
+        .bg(palette.surface)
+        .border(px(1.0))
+        .border_color(palette.hairline)
+        .shadow(palette.card_shadow())
+        .overflow_hidden();
+
+    if host_keys.is_empty() {
+        host_keys_card = host_keys_card.child(
+            v_flex()
+                .w_full()
+                .p(px(SPACE_XXL))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .justify_center()
+                .child(ui_icon(IconName::KeyRound, 24.0, palette.ink_tertiary))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("identities", "host_keys_empty").to_string()),
+                ),
+        );
+    } else {
+        host_keys_card = host_keys_card.child(
+            h_flex()
+                .w_full()
+                .h(px(38.0))
+                .px(px(18.0))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .border_b(px(1.0))
+                .border_color(palette.hairline)
+                .child(
+                    div()
+                        .flex_grow(1.2)
+                        .flex_basis(relative(0.0))
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(i18n.text("identities", "host_key_col_host").to_uppercase()),
+                )
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .flex_none()
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(
+                            i18n.text("identities", "host_key_col_algorithm")
+                                .to_uppercase(),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_grow(1.4)
+                        .flex_basis(relative(0.0))
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(
+                            i18n.text("identities", "host_key_col_fingerprint")
+                                .to_uppercase(),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(90.0))
+                        .flex_none()
+                        .text_size(px(FONT_AXIS_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_tertiary)
+                        .child(
+                            i18n.text("identities", "host_key_col_status")
+                                .to_uppercase(),
+                        ),
+                )
+                .child(div().w(px(98.0)).flex_none()),
+        );
+
+        for (idx, record) in host_keys.iter().enumerate() {
+            if idx > 0 {
+                host_keys_card = host_keys_card.child(inset_hairline(palette));
+            }
+            let key_id = record.id;
+            let is_revoked = record.trust_state == TrustState::Revoked;
+            let host_display = match record.host_pattern_kind {
+                HostPatternKind::Exact => {
+                    if record.port == 22 {
+                        record.host.clone()
+                    } else {
+                        format!("{}:{}", record.host, record.port)
+                    }
+                }
+                HostPatternKind::HashedHmac => {
+                    i18n.text("identities", "host_key_hashed_label").to_string()
+                }
+            };
+            let mask_host =
+                redaction.hides_addresses() && record.host_pattern_kind == HostPatternKind::Exact;
+            let status_badge = if is_revoked {
+                soft_badge(
+                    i18n.text("identities", "host_key_status_revoked")
+                        .to_string(),
+                    palette.danger,
+                    palette.danger.opacity(0.14),
+                )
+            } else {
+                soft_badge(
+                    i18n.text("identities", "host_key_status_trusted")
+                        .to_string(),
+                    palette.success,
+                    palette.success_halo,
+                )
+            };
+            let revoke_record = record.clone();
+            let revoke_cb = on_revoke_host_key.clone();
+            let delete_cb = on_delete_host_key.clone();
+            let copy_fp_cb = on_copy_fingerprint.clone();
+            let full_fingerprint = record.fingerprint_sha256.clone();
+            let copy_fp_label = i18n
+                .text("identities", "host_key_copy_fingerprint")
+                .to_string();
+            let copy_fp_tooltip = format!("{copy_fp_label}\n{full_fingerprint}");
+
+            host_keys_card = host_keys_card.child(
+                h_flex()
+                    .id(ElementId::Name(format!("hk-row-{key_id}").into()))
+                    .w_full()
+                    .min_h(px(50.0))
+                    .px(px(18.0))
+                    .py(px(8.0))
+                    .gap(px(SPACE_SM))
+                    .items_center()
+                    .hover(move |s| s.bg(palette.row_hover))
+                    .child(
+                        div()
+                            .flex_grow(1.2)
+                            .flex_basis(relative(0.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(render_redactable_text(
+                                &host_display,
+                                mask_host,
+                                FONT_CODE_PX,
+                                palette.ink_primary,
+                                false,
+                                palette,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(FONT_AXIS_PX))
+                            .text_color(palette.ink_secondary)
+                            .child(record.algorithm.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_grow(1.4)
+                            .flex_basis(relative(0.0))
+                            .min_w(px(0.0))
+                            .gap(px(SPACE_XS))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_grow(1.0)
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(FONT_AXIS_PX))
+                                    .text_color(palette.ink_tertiary)
+                                    .child(record.fingerprint_sha256.clone()),
+                            )
+                            .child(
+                                ui_button(ElementId::Name(format!("hk-copy-fp-{key_id}").into()))
+                                    .ghost()
+                                    .compact()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .p(px(0.0))
+                                    .icon(
+                                        Icon::new(IconName::Copy)
+                                            .size(px(12.0))
+                                            .text_color(palette.ink_tertiary),
+                                    )
+                                    .accessibility_label(copy_fp_label)
+                                    .tooltip(copy_fp_tooltip)
+                                    .on_click(move |_ev, window, cx| {
+                                        copy_fp_cb(full_fingerprint.clone(), window, cx);
+                                    }),
+                            ),
+                    )
+                    .child(h_flex().w(px(90.0)).flex_none().child(status_badge))
+                    .child(
+                        h_flex()
+                            .w(px(98.0))
+                            .flex_none()
+                            .gap(px(SPACE_XS))
+                            .items_center()
+                            .justify_end()
+                            .when(!is_revoked, |row| {
+                                row.child(
+                                    h_flex()
+                                        .id(ElementId::Name(format!("hk-revoke-{key_id}").into()))
+                                        .h(px(26.0))
+                                        .px(px(8.0))
+                                        .items_center()
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(palette.control_fill)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(palette.danger.opacity(0.14)))
+                                        .on_click(move |_ev, window, cx| {
+                                            revoke_cb(revoke_record.clone(), window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_AXIS_PX))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.danger)
+                                                .child(
+                                                    i18n.text("identities", "host_key_revoke")
+                                                        .to_string(),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("hk-del-{key_id}").into()))
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(RADIUS_SM))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(palette.control_fill))
+                                        .on_click(move |_ev, window, cx| {
+                                            delete_cb(key_id, window, cx)
+                                        })
+                                        .child(ui_icon(IconName::Trash, 14.0, palette.danger)),
+                                )
+                            }),
+                    ),
+            );
+        }
+    }
+
     let scroll_body = v_flex()
         .w_full()
         .px(px(PAGE_PADDING_X_PX))
@@ -275,7 +544,22 @@ pub fn render_identities_view(
                 .text_color(palette.ink_primary)
                 .child(i18n.text("identities", "title").to_string()),
         )
-        .child(table_card);
+        .child(table_card)
+        .child(
+            v_flex()
+                .w_full()
+                .pt(px(SPACE_SM))
+                .gap(px(SPACE_XS))
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .text_size(px(FONT_LABEL_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("identities", "host_keys_section").to_uppercase()),
+                )
+                .child(host_keys_card),
+        );
 
     v_flex()
         .relative()

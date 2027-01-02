@@ -169,7 +169,6 @@ pub struct ServersViewCallbacks {
     pub on_select_protocol: ValueCallback<ServersProtocolFilter>,
     pub on_select_view_mode: ValueCallback<ServersViewMode>,
     pub on_clear_filters: ActionCallback,
-    pub on_cycle_privacy: ActionCallback,
     pub on_toggle_open_terminals_menu: ActionCallback,
     pub on_close_open_terminals_menu: ActionCallback,
     pub on_focus_workspace: ValueCallback<u64>,
@@ -237,79 +236,36 @@ pub fn render_servers_view(
     let folder_map: HashMap<_, _> = folders.iter().map(|f| (f.id, f.name.as_str())).collect();
     let identity_map: HashMap<_, _> = identities.iter().map(|i| (i.id, i.name.as_str())).collect();
 
-    // 1. Top floating pill bar: [Privacy | Open Terminals...]  [+ New Server]  [Search servers]
-    let cycle_privacy_cb = callbacks.on_cycle_privacy.clone();
+    // 1. Top floating pill bar: [Open Terminals...]  [+ New Server]  [Search servers]
     let toggle_terms_cb = callbacks.on_toggle_open_terminals_menu.clone();
     let new_server_cb = callbacks.on_open_new_server.clone();
 
     let grouped_pill = h_flex()
+        .id("srv-open-terminals-btn")
         .h(px(FLOATING_PILL_HEIGHT_PX))
+        .px(px(14.0))
+        .gap(px(6.0))
+        .items_center()
         .rounded(px(RADIUS_PILL))
-        .bg(palette.pill)
+        .bg(if open_terminals_menu_open {
+            palette.row_selected
+        } else {
+            palette.pill
+        })
         .border(px(1.0))
         .border_color(palette.hairline)
         .shadow(palette.pill_shadow())
-        .overflow_hidden()
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.surface_elevated))
+        .on_click(move |_ev, window, cx| toggle_terms_cb(window, cx))
+        .child(ui_icon(IconName::SquareTerminal, 14.0, palette.accent))
         .child(
-            h_flex()
-                .id("srv-privacy-toggle")
-                .h_full()
-                .px(px(12.0))
-                .gap(px(6.0))
-                .items_center()
-                .rounded_l(px(RADIUS_PILL))
-                .cursor_pointer()
-                .when(redaction.is_active(), |el| el.bg(palette.accent_fill))
-                .hover(move |s| s.bg(palette.row_hover))
-                .on_click(move |_ev, window, cx| cycle_privacy_cb(window, cx))
-                .child(ui_icon(
-                    if redaction.is_active() {
-                        IconName::EyeOff
-                    } else {
-                        IconName::Eye
-                    },
-                    14.0,
-                    if redaction.is_active() {
-                        palette.accent
-                    } else {
-                        palette.ink_primary
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(px(FONT_BODY_PX - 0.5))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(if redaction.is_active() {
-                            palette.accent
-                        } else {
-                            palette.ink_primary
-                        })
-                        .whitespace_nowrap()
-                        .child(i18n.text("privacy", "toggle_label").to_string()),
-                ),
-        )
-        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.hairline))
-        .child(
-            h_flex()
-                .id("srv-open-terminals-btn")
-                .h_full()
-                .px(px(12.0))
-                .gap(px(6.0))
-                .items_center()
-                .rounded_r(px(RADIUS_PILL))
-                .cursor_pointer()
-                .when(open_terminals_menu_open, |el| el.bg(palette.row_selected))
-                .hover(move |s| s.bg(palette.row_hover))
-                .on_click(move |_ev, window, cx| toggle_terms_cb(window, cx))
-                .child(ui_icon(IconName::SquareTerminal, 14.0, palette.ink_primary))
-                .child(
-                    div()
-                        .text_size(px(FONT_BODY_PX - 0.5))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.ink_primary)
-                        .whitespace_nowrap()
-                        .child(i18n.text("servers", "open_terminals").to_string()),
-                ),
+            div()
+                .text_size(px(FONT_BODY_PX - 0.5))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.ink_primary)
+                .whitespace_nowrap()
+                .child(i18n.text("servers", "open_terminals").to_string()),
         );
 
     let search_pill = h_flex()

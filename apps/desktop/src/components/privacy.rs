@@ -4,17 +4,9 @@
 //! using width-stable neutral pills without mutating underlying domain models or connection
 //! targets.
 
-use gpui_kit::component::h_flex;
-use gpui_kit::{
-    AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, relative,
-};
+use gpui_kit::{AnyElement, Hsla, IntoElement, ParentElement, Styled, div, px, relative};
 
-use crate::app::i18n::I18n;
-use crate::components::ActionCallback;
-use crate::theme::{
-    CONTROL_HEIGHT_PX, FONT_HELP_PX, RADIUS_PILL, RADIUS_XS, SPACE_SM, SPACE_XS, UiPalette,
-};
+use crate::theme::{RADIUS_XS, UiPalette};
 
 /// Three-level presentation-layer redaction mode for screen sharing and demos.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,105 +143,6 @@ pub fn render_redactable_text(
         .border(px(1.0))
         .border_color(palette.hairline)
         .into_any_element()
-}
-
-/// Render a dismissible pill-shaped status banner when Privacy Redaction is active.
-pub fn render_redaction_banner(
-    level: PrivacyRedactionLevel,
-    i18n: &I18n,
-    on_cycle: ActionCallback,
-    on_disable: ActionCallback,
-    cx: &App,
-) -> Option<AnyElement> {
-    if !level.is_active() {
-        return None;
-    }
-    let palette = UiPalette::of(cx);
-    let level_label = i18n.text("privacy", level.label_key());
-    let summary = i18n.format("privacy", "banner_active", &[("level", level_label)]);
-
-    Some(
-        h_flex()
-            .h(px(CONTROL_HEIGHT_PX + 2.0))
-            .pl(px(12.0))
-            .pr(px(4.0))
-            .gap(px(SPACE_SM))
-            .items_center()
-            .justify_between()
-            .rounded(px(RADIUS_PILL))
-            .bg(palette.pill)
-            .border(px(1.0))
-            .border_color(palette.hairline)
-            .shadow(palette.pill_shadow())
-            .child(
-                h_flex()
-                    .gap(px(6.0))
-                    .items_center()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .flex_none()
-                            .rounded(px(RADIUS_PILL))
-                            .bg(palette.warning),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .text_size(px(FONT_HELP_PX))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.ink_primary)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(summary),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(SPACE_XS))
-                    .items_center()
-                    .flex_none()
-                    .child(
-                        h_flex()
-                            .id("privacy-banner-cycle")
-                            .h(px(22.0))
-                            .px(px(10.0))
-                            .items_center()
-                            .rounded(px(RADIUS_PILL))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(palette.row_hover))
-                            .on_click(move |_ev, window, cx| on_cycle(window, cx))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.ink_primary)
-                                    .child(i18n.text("privacy", "cycle_short").to_string()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .id("privacy-banner-off")
-                            .h(px(22.0))
-                            .px(px(10.0))
-                            .items_center()
-                            .rounded(px(RADIUS_PILL))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(palette.row_hover))
-                            .on_click(move |_ev, window, cx| on_disable(window, cx))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_HELP_PX))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.ink_secondary)
-                                    .child(i18n.text("privacy", "disable_short").to_string()),
-                            ),
-                    ),
-            )
-            .into_any_element(),
-    )
 }
 
 #[cfg(test)]
