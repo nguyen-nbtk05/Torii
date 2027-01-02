@@ -185,7 +185,7 @@ pub fn primary_pill_button(
                 .text_size(px(FONT_BODY_PX - 0.5))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.on_accent)
-                .line_height(relative(1.0))
+                .line_height(relative(1.3))
                 .whitespace_nowrap()
                 .child(label),
         )

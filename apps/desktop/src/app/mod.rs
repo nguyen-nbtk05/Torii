@@ -2613,7 +2613,7 @@ impl ToriiApp {
                 } else if self.state.pending_delete_identity.take().is_some() {
                     // Dismissed referenced-identity delete confirmation without deleting.
                 }
-                self.focus_active_terminal_if_workspace(window, cx);
+                self.restore_focus_after_blocking_modal_dismiss(window, cx);
                 cx.notify();
             }
             cx.stop_propagation();
@@ -2880,6 +2880,26 @@ impl ToriiApp {
         }
     }
 
+    fn restore_focus_after_blocking_modal_dismiss(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match post_blocking_modal_focus_target(
+            self.state.has_blocking_modal(),
+            !self.state.pending_ssh_passwords.is_empty(),
+        ) {
+            PostDismissFocusTarget::KeepCurrentModal => {}
+            PostDismissFocusTarget::SshPasswordInput => {
+                self.ssh_password_input
+                    .update(cx, |input, input_cx| input.focus(window, input_cx));
+            }
+            PostDismissFocusTarget::ActiveTerminal => {
+                self.focus_active_terminal_if_workspace(window, cx);
+            }
+        }
+    }
+
     fn cancel_ssh_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ssh_password_input
             .update(cx, |input, input_cx| input.set_value("", window, input_cx));
@@ -2890,7 +2910,7 @@ impl ToriiApp {
                 TabStatus::Error(self.i18n.text("common", "status_disconnected").to_string()),
             );
         }
-        self.focus_active_terminal_if_workspace(window, cx);
+        self.restore_focus_after_blocking_modal_dismiss(window, cx);
         cx.notify();
     }
 
@@ -6914,5 +6934,46 @@ mod settings_ack_tests {
         assert!(!should_arm_ctrl_hint(true, false, true, false, false));
         assert!(!should_arm_ctrl_hint(true, false, false, false, true));
         assert!(!should_arm_ctrl_hint(false, false, false, false, false));
+    }
+
+    #[test]
+    fn dismissing_host_key_modal_while_ssh_password_prompt_is_open_keeps_focus_on_password_input() {
+        // Blocking modal still remains (e.g. second host-key prompt) -> do not steal focus.
+        assert_eq!(
+            post_blocking_modal_focus_target(true, true),
+            PostDismissFocusTarget::KeepCurrentModal
+        );
+        // Host-key prompt dismissed via Escape while SSH password prompt stays open (CWE-200 guard):
+        // focus must stay on the SSH password input and NEVER return to an active terminal.
+        assert_eq!(
+            post_blocking_modal_focus_target(false, true),
+            PostDismissFocusTarget::SshPasswordInput
+        );
+        // Only when neither blocking modals nor SSH password prompts remain may terminal regain focus.
+        assert_eq!(
+            post_blocking_modal_focus_target(false, false),
+            PostDismissFocusTarget::ActiveTerminal
+        );
+    }
+}
+
+/// Target that should receive keyboard focus after dismissing a blocking security/confirmation modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostDismissFocusTarget {
+    KeepCurrentModal,
+    SshPasswordInput,
+    ActiveTerminal,
+}
+
+fn post_blocking_modal_focus_target(
+    has_blocking_modal: bool,
+    has_pending_ssh_passwords: bool,
+) -> PostDismissFocusTarget {
+    if has_blocking_modal {
+        PostDismissFocusTarget::KeepCurrentModal
+    } else if has_pending_ssh_passwords {
+        PostDismissFocusTarget::SshPasswordInput
+    } else {
+        PostDismissFocusTarget::ActiveTerminal
     }
 }

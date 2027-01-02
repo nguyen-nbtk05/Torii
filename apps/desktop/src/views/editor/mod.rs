@@ -130,6 +130,13 @@ fn resolve_sftp_state_after_open(sftp_acquired: bool, error: Option<&str>) -> Sf
     }
 }
 
+fn should_focus_deferred_document(
+    pending_focus_doc_id: Option<u64>,
+    active_doc_id: Option<u64>,
+) -> bool {
+    matches!((pending_focus_doc_id, active_doc_id), (Some(a), Some(b)) if a == b)
+}
+
 /// Multi-document remote editor pane using verified SFTP save-back.
 pub struct RemoteEditorView {
     services: AppServices,
@@ -139,6 +146,7 @@ pub struct RemoteEditorView {
     documents: Vec<OpenDocument>,
     next_doc_id: u64,
     active_index: Option<usize>,
+    pending_focus_doc_id: Option<u64>,
     focus_handle: FocusHandle,
     open_path_input: Entity<InputState>,
     _open_path_sub: Subscription,
@@ -206,6 +214,7 @@ impl RemoteEditorView {
             documents: Vec::new(),
             next_doc_id: 1,
             active_index: None,
+            pending_focus_doc_id: None,
             focus_handle: cx.focus_handle(),
             open_path_input,
             _open_path_sub: open_path_sub,
@@ -370,7 +379,6 @@ impl RemoteEditorView {
                                 .searchable(true)
                                 .default_value(initial_text)
                         });
-                        editor.update(cx, |ed, ed_cx| ed.focus(window, ed_cx));
                         let id = self.next_doc_id;
                         self.next_doc_id = self.next_doc_id.saturating_add(1);
                         let change_sub =
@@ -398,6 +406,9 @@ impl RemoteEditorView {
                             _change_sub: change_sub,
                         });
                         self.active_index = Some(self.documents.len() - 1);
+                        // Defer focusing the editor until `render` runs while this pane is visible,
+                        // so background opens never steal keyboard focus from an active terminal.
+                        self.pending_focus_doc_id = Some(id);
                         self.sftp_state = resolve_sftp_state_after_open(sftp_acquired, None);
                         self.last_open_error = None;
                         self.find_cursor = 0;
@@ -779,6 +790,14 @@ impl RemoteEditorView {
 
 impl Render for RemoteEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(pending_id) = self.pending_focus_doc_id.take() {
+            let active_doc = self.active_index.and_then(|idx| self.documents.get(idx));
+            if should_focus_deferred_document(Some(pending_id), active_doc.map(|doc| doc.id))
+                && let Some(doc) = active_doc
+            {
+                doc.editor.update(cx, |ed, ed_cx| ed.focus(window, ed_cx));
+            }
+        }
         if self.synced_locale != self.i18n.locale() {
             self.synced_locale = self.i18n.locale();
             let open_ph = self
@@ -1749,5 +1768,13 @@ mod tests {
             resolve_sftp_state_after_open(false, Some("connection refused")),
             SftpWarmupState::Failed(ref msg) if msg == "connection refused"
         ));
+    }
+
+    #[test]
+    fn deferred_editor_focus_targets_only_matching_active_document_on_render() {
+        assert!(should_focus_deferred_document(Some(7), Some(7)));
+        assert!(!should_focus_deferred_document(Some(7), Some(8)));
+        assert!(!should_focus_deferred_document(Some(7), None));
+        assert!(!should_focus_deferred_document(None, Some(7)));
     }
 }

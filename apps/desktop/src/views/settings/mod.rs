@@ -278,9 +278,13 @@ struct SettingsHelp<'a> {
 
 impl<'a> SettingsHelp<'a> {
     fn from_i18n(id: &'static str, locale_key: &'a str, i18n: &'a I18n) -> Self {
+        Self::from_section(id, "settings", locale_key, i18n)
+    }
+
+    fn from_section(id: &'static str, section: &str, locale_key: &'a str, i18n: &'a I18n) -> Self {
         Self {
             id,
-            body: i18n.text("settings", locale_key),
+            body: i18n.text(section, locale_key),
             tooltip: i18n.text("settings", "help_tooltip"),
         }
     }
@@ -987,6 +991,7 @@ pub fn render_settings_view(
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
                     .text_size(px(FONT_BODY_PX))
+                    .line_height(relative(1.35))
                     .font_weight(if active {
                         gpui_kit::FontWeight::MEDIUM
                     } else {

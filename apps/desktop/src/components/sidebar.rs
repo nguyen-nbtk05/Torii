@@ -459,8 +459,10 @@ fn nav_row(
                 div()
                     .flex_grow(1.0)
                     .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .truncate()
                     .text_size(px(FONT_NAV_PX))
                     .font_weight(if is_active {
                         gpui_kit::FontWeight::SEMIBOLD
@@ -468,7 +470,7 @@ fn nav_row(
                         gpui_kit::FontWeight::NORMAL
                     })
                     .text_color(text_color)
-                    .line_height(relative(1.0))
+                    .line_height(relative(1.35))
                     .child(label.to_string()),
             )
             .when_some(count.filter(|n| *n > 0), |row, n| {
@@ -554,7 +556,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                             .text_size(px(14.0))
                             .font_weight(gpui_kit::FontWeight::BOLD)
                             .text_color(palette.ink_primary)
-                            .line_height(relative(1.0))
+                            .line_height(relative(1.3))
                             .child(i18n.text("app", "name").to_string()),
                     ),
             )
@@ -617,6 +619,7 @@ pub fn render_sidebar(props: SidebarProps<'_>, cx: &App) -> impl IntoElement + u
                         .text_size(px(FONT_NAV_PX))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.ink_primary)
+                        .line_height(relative(1.35))
                         .child(i18n.text("sidebar", "local_terminal").to_string()),
                 )
                 .when(has_local_tab, |row| {

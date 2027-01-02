@@ -8,6 +8,7 @@ use domain::model::{
 use domain::{DomainError, DomainResult};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -15,13 +16,15 @@ use gpui_kit::{
     px, relative, rems,
 };
 
+use super::{SettingsHelp, settings_help_button};
 use crate::app::i18n::I18n;
 use crate::app::state::{BackupUiState, SyncUiState};
 use crate::app::vault_store::VaultUiStatus;
-use crate::components::ui::{ui_button, ui_button_enabled};
+use crate::components::ui::{inset_hairline, ui_button, ui_button_enabled};
 use crate::components::{ActionCallback, ValueCallback};
 use crate::theme::{
-    FONT_HELP_PX, FONT_LABEL_PX, RADIUS_CARD, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, UiPalette,
+    FONT_BODY_PX, FONT_HELP_PX, FONT_LABEL_PX, RADIUS_CARD, RADIUS_SM, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_TIGHT, SPACE_XS, SPACE_XXS, UiPalette,
 };
 
 fn labeled_field(
@@ -786,7 +789,7 @@ pub struct SecuritySyncCallbacks {
     pub on_rebootstrap_sync: ActionCallback,
 }
 
-/// Render the Backup Settings card (`r=16px` `surface` card with `CapsLabel` eyebrow).
+/// Render the Backup Settings card (`r=16px` `surface` card with `CapsLabel` eyebrow and `?` help).
 pub fn render_backup_card(
     backup_ui: &BackupUiState,
     form: &BackupForm,
@@ -802,6 +805,44 @@ pub fn render_backup_card(
     let export_cb = callbacks.on_export_backup.clone();
     let import_cb = callbacks.on_import_backup.clone();
 
+    let include_secrets_switch = Switch::new("backup-include-secrets")
+        .cursor_pointer()
+        .checked(backup_ui.include_secrets)
+        .color(palette.accent)
+        .on_click(move |_checked, w, cx| toggle_sec(w, cx));
+
+    let mode_picker = h_flex()
+        .gap(px(SPACE_XS))
+        .items_center()
+        .child(
+            ui_button("backup-mode-merge")
+                .compact()
+                .label(i18n.text("backup", "mode_merge"))
+                .when(
+                    backup_ui.mode == BackupRestoreMode::Merge,
+                    ButtonVariants::primary,
+                )
+                .when(
+                    backup_ui.mode != BackupRestoreMode::Merge,
+                    ButtonVariants::ghost,
+                )
+                .on_click(move |_e, w, cx| merge_cb(BackupRestoreMode::Merge, w, cx)),
+        )
+        .child(
+            ui_button("backup-mode-replace")
+                .compact()
+                .label(i18n.text("backup", "mode_replace"))
+                .when(
+                    backup_ui.mode == BackupRestoreMode::Replace,
+                    ButtonVariants::danger,
+                )
+                .when(
+                    backup_ui.mode != BackupRestoreMode::Replace,
+                    ButtonVariants::ghost,
+                )
+                .on_click(move |_e, w, cx| replace_cb(BackupRestoreMode::Replace, w, cx)),
+        );
+
     let mut card = v_flex()
         .p(px(SPACE_LG))
         .gap(px(SPACE_MD))
@@ -811,17 +852,23 @@ pub fn render_backup_card(
         .border_color(palette.hairline)
         .shadow(palette.card_shadow())
         .child(
-            div()
-                .text_size(px(FONT_LABEL_PX))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(palette.ink_secondary)
-                .child(i18n.text("backup", "title").to_uppercase()),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_HELP_PX))
-                .text_color(palette.ink_secondary)
-                .child(i18n.text("backup", "description").to_string()),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_SM))
+                .child(
+                    div()
+                        .text_size(px(FONT_LABEL_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_secondary)
+                        .child(i18n.text("backup", "title").to_uppercase()),
+                )
+                .child(settings_help_button(
+                    i18n.text("backup", "title"),
+                    SettingsHelp::from_section("backup-overview", "backup", "description", i18n),
+                    palette,
+                )),
         )
         .child(full_width_labeled_field(
             i18n.text("backup", "file_path"),
@@ -835,7 +882,7 @@ pub fn render_backup_card(
                 .flex_wrap()
                 .child(labeled_field(
                     i18n.text("backup", "passphrase"),
-                    210.0,
+                    180.0,
                     Input::new(&form.passphrase)
                         .mask_toggle()
                         .into_any_element(),
@@ -843,54 +890,47 @@ pub fn render_backup_card(
                 ))
                 .child(labeled_field(
                     i18n.text("backup", "confirm_passphrase"),
-                    210.0,
+                    180.0,
                     Input::new(&form.confirm_passphrase)
                         .mask_toggle()
                         .into_any_element(),
                     palette,
                 )),
         )
+        .child(inset_hairline(palette))
         .child(
             h_flex()
-                .gap(rems(0.5))
-                .flex_wrap()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_MD))
                 .child(
-                    ui_button("backup-include-secrets")
-                        .label(i18n.text("backup", "include_secrets"))
-                        .when(backup_ui.include_secrets, ButtonVariants::primary)
-                        .when(!backup_ui.include_secrets, ButtonVariants::ghost)
-                        .on_click(move |_e, w, cx| toggle_sec(w, cx)),
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("backup", "include_secrets").to_string()),
                 )
-                .child(
-                    ui_button("backup-mode-merge")
-                        .label(i18n.text("backup", "mode_merge"))
-                        .when(
-                            backup_ui.mode == BackupRestoreMode::Merge,
-                            ButtonVariants::primary,
-                        )
-                        .when(
-                            backup_ui.mode != BackupRestoreMode::Merge,
-                            ButtonVariants::ghost,
-                        )
-                        .on_click(move |_e, w, cx| merge_cb(BackupRestoreMode::Merge, w, cx)),
-                )
-                .child(
-                    ui_button("backup-mode-replace")
-                        .label(i18n.text("backup", "mode_replace"))
-                        .when(
-                            backup_ui.mode == BackupRestoreMode::Replace,
-                            ButtonVariants::danger,
-                        )
-                        .when(
-                            backup_ui.mode != BackupRestoreMode::Replace,
-                            ButtonVariants::ghost,
-                        )
-                        .on_click(move |_e, w, cx| replace_cb(BackupRestoreMode::Replace, w, cx)),
-                ),
+                .child(include_secrets_switch),
         )
         .child(
             h_flex()
-                .gap(rems(0.5))
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_MD))
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("backup", "restore_mode").to_string()),
+                )
+                .child(mode_picker),
+        )
+        .child(inset_hairline(palette))
+        .child(
+            h_flex()
+                .gap(px(SPACE_SM))
                 .justify_end()
                 .child(
                     ui_button_enabled("backup-import-btn", !backup_ui.in_progress)
@@ -978,6 +1018,12 @@ pub fn render_vault_card(
         VaultUiStatus::Unlocked => "status_unlocked",
     };
 
+    let use_vault_switch = Switch::new("vault-enable-toggle")
+        .cursor_pointer()
+        .checked(settings.use_local_vault)
+        .color(palette.accent)
+        .on_click(move |_checked, w, cx| toggle_cb(w, cx));
+
     let mut card = v_flex()
         .p(px(SPACE_LG))
         .gap(px(SPACE_MD))
@@ -990,18 +1036,34 @@ pub fn render_vault_card(
             h_flex()
                 .justify_between()
                 .items_center()
+                .gap(px(SPACE_SM))
                 .child(
-                    div()
-                        .text_size(px(FONT_LABEL_PX))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.ink_secondary)
-                        .child(i18n.text("vault", "title").to_uppercase()),
+                    h_flex()
+                        .items_center()
+                        .gap(px(SPACE_TIGHT))
+                        .child(
+                            div()
+                                .text_size(px(FONT_LABEL_PX))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.ink_secondary)
+                                .child(i18n.text("vault", "title").to_uppercase()),
+                        )
+                        .child(settings_help_button(
+                            i18n.text("vault", "title"),
+                            SettingsHelp::from_section(
+                                "vault-overview",
+                                "vault",
+                                "description",
+                                i18n,
+                            ),
+                            palette,
+                        )),
                 )
                 .child(
                     div()
-                        .px(px(SPACE_XS + 4.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
+                        .px(px(SPACE_SM))
+                        .py(px(SPACE_XXS))
+                        .rounded(px(RADIUS_SM))
                         .bg(palette.pill)
                         .border(px(1.0))
                         .border_color(palette.hairline)
@@ -1011,39 +1073,47 @@ pub fn render_vault_card(
                 ),
         )
         .child(
-            div()
-                .text_size(px(FONT_HELP_PX))
-                .text_color(palette.ink_secondary)
-                .child(i18n.text("vault", "description").to_string()),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_MD))
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("vault", "enable_toggle").to_string()),
+                )
+                .child(use_vault_switch),
         )
-        .child(
-            h_flex().w_full().items_center().flex_wrap().child(
-                ui_button("vault-enable-toggle")
-                    .label(i18n.text("vault", "enable_toggle"))
-                    .when(settings.use_local_vault, ButtonVariants::primary)
-                    .when(!settings.use_local_vault, ButtonVariants::ghost)
-                    .on_click(move |_e, w, cx| toggle_cb(w, cx)),
-            ),
-        )
+        .child(inset_hairline(palette))
         .child(
             h_flex()
                 .w_full()
-                .gap(px(SPACE_SM))
-                .items_end()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_MD))
                 .flex_wrap()
-                .child(labeled_field(
-                    i18n.text("vault", "auto_lock_mins"),
-                    210.0,
-                    Input::new(&form.auto_lock_mins).into_any_element(),
-                    palette,
-                ))
                 .child(
-                    ui_button("vault-save-autolock")
-                        .ghost()
-                        .label(i18n.text("common", "save"))
-                        .on_click(move |_e, w, cx| auto_lock_cb(w, cx)),
+                    div()
+                        .text_size(px(FONT_BODY_PX))
+                        .text_color(palette.ink_primary)
+                        .child(i18n.text("vault", "auto_lock_mins").to_string()),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(SPACE_SM))
+                        .items_center()
+                        .child(div().w(px(88.0)).child(Input::new(&form.auto_lock_mins)))
+                        .child(
+                            ui_button("vault-save-autolock")
+                                .ghost()
+                                .label(i18n.text("common", "save"))
+                                .on_click(move |_e, w, cx| auto_lock_cb(w, cx)),
+                        ),
                 ),
-        );
+        )
+        .child(inset_hairline(palette));
 
     if !local_vault_initialized {
         card = card
